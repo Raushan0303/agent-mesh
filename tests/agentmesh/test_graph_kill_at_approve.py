@@ -83,9 +83,21 @@ async def test_graph_kill_at_approve_resumes_at_approve():
         task_queue=TASK_QUEUE,
     )
 
-    # Wait for the graph to reach the Approve node (it should be RUNNING, paused)
-    await asyncio.sleep(5)
+    # Wait until the graph has really paused at Approve: the first graph
+    # Activity has COMPLETED in Event History. (A fixed sleep could kill the
+    # Worker mid-Activity, and Temporal would then wait out StartToClose
+    # before retrying, which is a different scenario from this test's.)
     handle = client.get_workflow_handle(workflow_id)
+    from temporalio.api.enums.v1 import EventType
+    deadline = time.time() + 60
+    paused = False
+    while time.time() < deadline and not paused:
+        history = await handle.fetch_history()
+        paused = any(e.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
+                     for e in history.events)
+        if not paused:
+            await asyncio.sleep(0.5)
+    assert paused, "Graph did not reach the approval gate within 60s"
     desc = await handle.describe()
     status_before_kill = desc.status.name
     print(f"\n  Status before kill: {status_before_kill}")

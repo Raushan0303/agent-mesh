@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.6, pytest-9.1.1, pluggy-1.6.0 -- /Users/raushan/personal/agent-mesh/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/raushan/personal/agent-mesh
+configfile: pyproject.toml
+plugins: locust-2.46.3, cov-7.1.0, asyncio-1.4.0, anyio-4.14.2, langsmith-0.10.16
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 1 item
+
+tests/agentmesh/test_chaos_idempotency.py::test_chaos_idempotency_zero_duplicates PASSED [100%]
+
+======================== 1 passed in 453.76s (0:07:33) =========================
