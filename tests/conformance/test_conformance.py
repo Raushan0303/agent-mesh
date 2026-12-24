@@ -1241,10 +1241,6 @@ CASES: list[Case] = [
         ),
         expect=StopReason.ERROR,
         turns=0,
-        bug=(
-            "BUG: openai_compat.parse_response assumes choices[0].message (and each tool call) is "
-            "a dict: a string raises AttributeError, which escapes arun instead of ProviderError"
-        ),
     ),
     Case(
         "http-corrupt-gzip-body",
@@ -1256,10 +1252,6 @@ CASES: list[Case] = [
         ),
         expect=StopReason.ERROR,
         turns=0,
-        bug=(
-            "BUG: httpx.DecodingError is a RequestError but not a TransportError, so "
-            "OpenAICompatible.complete does not catch it and it escapes arun"
-        ),
     ),
 ]
 
