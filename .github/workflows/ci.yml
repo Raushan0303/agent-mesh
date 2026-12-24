@@ -27,8 +27,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install . --group dev
-      - run: ruff check src tests/sdk tests/conformance
-      - run: ruff format --check src tests/sdk tests/conformance
+      - run: ruff check src tests/sdk tests/conformance tests/nonet.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py
       - run: mypy  # strict, settings in pyproject.toml
 
   test:
