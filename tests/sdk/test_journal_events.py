@@ -41,6 +41,7 @@ from meshloop.events import (
     ApprovalRequested,
     Event,
     ModelResponded,
+    OutcomeRequested,
     Record,
     RunFinished,
     RunStarted,
@@ -66,14 +67,20 @@ EMAIL = ToolCall(
     id="call_2", name="send_email", arguments='{"to": "ops@example.com", "body": "3 cables: $12"}'
 )
 
+NONCE = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"  # what uuid4().hex puts in a run_started
+SYSTEM = "You buy office supplies."
+
 # A short run that uses every event type, in the order the agent writes them: the model asks
-# for two tools, a person approves the email, both tools run, then the model answers.
+# for two tools, a person approves the email, both tools start, a crash cuts the email off,
+# the resumed run asks a person what happened, the person reports it, and the model answers.
 RUN_LOG: list[Event] = [
     RunStarted(
         run_id="run-1",
         input="Price 3 USB-C cables and email ops.",
         model="groq/llama-3.3-70b-versatile",
         fingerprint="3f" * 32,
+        nonce=NONCE,
+        system=SYSTEM,
     ),
     ModelResponded(
         turn=1,
@@ -92,11 +99,16 @@ RUN_LOG: list[Event] = [
         turn=1,
         call_id="call_2",
         name="send_email",
-        idempotency_key=idempotency_key("run-1", "call_2"),
+        idempotency_key=idempotency_key("run-1", "call_2", NONCE),
     ),
     ToolFinished(turn=1, call_id="call_1", name="get_price", output="4.0", duration_ms=3.25),
+    OutcomeRequested(turn=1, call=EMAIL),
     ToolFinished(
-        turn=1, call_id="call_2", name="send_email", output='{"sent": true}', duration_ms=180.0
+        turn=1,
+        call_id="call_2",
+        name="send_email",
+        output="Sent: the mail server shows it was delivered.",
+        reported=True,
     ),
     ModelResponded(
         turn=2,
@@ -213,7 +225,8 @@ async def test_a_record_is_one_json_envelope_around_its_event():
             "input": "Price 3 USB-C cables and email ops.",
             "model": "groq/llama-3.3-70b-versatile",
             "fingerprint": "3f" * 32,
-            "nonce": "",
+            "nonce": NONCE,
+            "system": SYSTEM,
         },
     }
 

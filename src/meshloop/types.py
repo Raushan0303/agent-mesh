@@ -170,8 +170,8 @@ class ModelRequest(Frozen):
     model: str
     messages: tuple[Message, ...]
     tools: tuple[ToolSchema, ...] = ()
-    max_output_tokens: int | None = None
-    temperature: float | None = None
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class ModelResponse(Frozen):

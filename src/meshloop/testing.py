@@ -91,6 +91,7 @@ def calls(
     usage: Usage | None = None,
     cost_usd: float | None = None,
     finish_reason: str = "tool_calls",
+    model: str | None = None,
 ) -> ModelResponse:
     """A reply that asks for one or more tools."""
     return ModelResponse(
@@ -98,6 +99,7 @@ def calls(
         usage=usage or Usage(),
         finish_reason=finish_reason,
         cost_usd=cost_usd,
+        model=model,
     )
 
 

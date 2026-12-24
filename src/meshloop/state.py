@@ -3,6 +3,15 @@
 ``RunState.apply`` is the only place that turns events into state, and the agent uses it
 both when it loads a log and after every new event. So a resumed run and a run that never
 stopped are in the same state by construction: there is no separate "replay mode".
+
+``apply`` keeps two rules:
+
+* Data that came from the model never makes it raise. A tool call with arguments that do
+  not parse is still a tool call; the tool reports the problem to the model.
+* A log that breaks the shape every run has (it starts with ``run_started``, nothing follows
+  ``run_finished``, results belong to calls of the current turn, and so on) raises
+  ``LogError``. Such a log was edited, or written by something else, and continuing from it
+  could repeat or skip work.
 """
 
 from __future__ import annotations
@@ -11,11 +20,13 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .errors import LogError
 from .events import (
     ApprovalDecided,
     ApprovalRequested,
     Event,
     ModelResponded,
+    OutcomeRequested,
     RunFinished,
     RunStarted,
     ToolFinished,
@@ -26,10 +37,14 @@ from .types import AssistantMessage, Message, ToolCall, ToolMessage, Usage, User
 
 
 def call_signature(call: ToolCall) -> str:
-    """Tool name plus normalised arguments, so {"a":1,"b":2} and {"b": 2, "a": 1} match."""
+    """Tool name plus normalised arguments, so {"a":1,"b":2} and {"b": 2, "a": 1} match.
+
+    Arguments that cannot be parsed are compared as raw text: bad JSON, a number too long
+    for ``int()`` (Python refuses more than 4,300 digits) or nesting too deep to recurse.
+    """
     try:
         args = canonical_json(json.loads(call.arguments or "{}"))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # json.JSONDecodeError is a ValueError
         args = call.arguments
     return f"{call.name}\x00{args}"
 
@@ -51,14 +66,19 @@ class Turn:
         """Calls of this turn that have no result yet, in the order the model asked."""
         return tuple(c for c in self.calls if c.id not in self.results)
 
+    def call(self, call_id: str) -> ToolCall | None:
+        return next((c for c in self.calls if c.id == call_id), None)
+
 
 @dataclass
 class RunState:
     started: RunStarted | None = None
     turns: list[Turn] = field(default_factory=list)
     started_calls: dict[str, ToolStarted] = field(default_factory=dict)
+    attempts: Counter[str] = field(default_factory=Counter)  # ToolStarted events per call
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
+    outcome_requests: dict[str, OutcomeRequested] = field(default_factory=dict)
     signatures: Counter[str] = field(default_factory=Counter)
     usage: Usage = field(default_factory=Usage)
     cost_usd: float = 0.0
@@ -75,6 +95,7 @@ class RunState:
         return state
 
     def apply(self, event: Event) -> None:
+        self._check(event)
         self.events.append(event)
         match event:
             case RunStarted():
@@ -92,21 +113,63 @@ class RunState:
                     self.signatures[call_signature(call)] += 1
             case ToolStarted():
                 self.started_calls[event.call_id] = event
+                self.attempts[event.call_id] += 1
             case ToolFinished():
-                turn = self._turn(event.turn)
-                turn.results[event.call_id] = event
+                self.turns[-1].results[event.call_id] = event
             case ApprovalRequested():
                 self.requested[event.call.id] = event
             case ApprovalDecided():
                 self.decisions[event.call_id] = event.approved
+            case OutcomeRequested():
+                self.outcome_requests[event.call.id] = event
             case RunFinished():
                 self.finished = event
 
-    def _turn(self, number: int) -> Turn:
-        for turn in reversed(self.turns):
-            if turn.number == number:
-                return turn
-        raise ValueError(f"log refers to turn {number}, which has no model reply")
+    def _check(self, event: Event) -> None:
+        """Refuse an event that cannot follow the ones before it."""
+        if self.started is None and not isinstance(event, RunStarted):
+            raise LogError(f"the log starts with {event.type}, not run_started")
+        if self.started is not None and isinstance(event, RunStarted):
+            raise LogError("the log has a second run_started")
+        if self.finished is not None:
+            raise LogError(f"the log has {event.type} after run_finished")
+        turn = self.last_turn
+        match event:
+            case ModelResponded():
+                expected = len(self.turns) + 1
+                if event.turn != expected:
+                    raise LogError(f"model reply for turn {event.turn}, expected turn {expected}")
+                if turn is not None and turn.pending:
+                    raise LogError(
+                        f"model reply for turn {event.turn} while tool calls of turn "
+                        f"{turn.number} have no result"
+                    )
+            case ToolStarted() | ToolFinished():
+                self._check_call(event.turn, event.call_id, event.type)
+                if isinstance(event, ToolStarted) and event.call_id in self.outcome_requests:
+                    raise LogError(
+                        f"tool_started for {event.call_id!r}, which is waiting for a person"
+                    )
+            case ApprovalRequested():
+                self._check_call(event.turn, event.call.id, event.type)
+            case OutcomeRequested():
+                self._check_call(event.turn, event.call.id, event.type)
+                if event.call.id not in self.started_calls:
+                    raise LogError(f"outcome_requested for {event.call.id!r}, which never started")
+            case ApprovalDecided():
+                if turn is None or turn.call(event.call_id) is None:
+                    raise LogError(f"approval_decided for {event.call_id!r}, not a current call")
+                if event.call_id in self.decisions:
+                    raise LogError(f"call {event.call_id!r} was decided twice")
+
+    def _check_call(self, turn_number: int, call_id: str, kind: str) -> None:
+        turn = self.last_turn
+        if turn is None or turn.number != turn_number:
+            raise LogError(f"{kind} for turn {turn_number}, but the current turn is not that one")
+        if turn.call(call_id) is None:
+            raise LogError(f"{kind} for {call_id!r}, which turn {turn_number} did not ask for")
+        if call_id in turn.results:
+            raise LogError(f"{kind} for {call_id!r}, which already has a result")
 
     @property
     def last_turn(self) -> Turn | None:
@@ -115,6 +178,14 @@ class RunState:
     @property
     def call_ids(self) -> set[str]:
         return {c.id for t in self.turns for c in t.calls}
+
+    def cut_off_calls(self) -> tuple[ToolCall, ...]:
+        """Calls that were started but have no result: a crash or a timeout cut them off,
+        so whether they took effect is unknown."""
+        turn = self.last_turn
+        if turn is None:
+            return ()
+        return tuple(c for c in turn.pending if c.id in self.started_calls)
 
     def messages(self) -> list[Message]:
         """The conversation so far, without the system prompt: the input, then each reply

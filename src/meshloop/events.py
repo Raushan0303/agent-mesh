@@ -44,6 +44,7 @@ class RunStarted(Frozen):
     # (after its log was deleted) still gets new keys and the outside system does not drop
     # the new run's actions as repeats of the old one's.
     nonce: str = ""
+    system: str | None = None  # the system prompt, so the log says what the model was told
 
 
 class ModelResponded(Frozen):
@@ -94,6 +95,19 @@ class ApprovalRequested(Frozen):
     call: ToolCall
 
 
+class OutcomeRequested(Frozen):
+    """The run paused because ``call`` was cut off after it started, and only a person can
+    say what it did. Continue the run with ``outcomes={call_id: "what happened"}``.
+
+    Without this event a call that is running right now and one that a crash cut off look
+    the same in the log; with it, a status check tells "working" from "waiting for you".
+    """
+
+    type: Literal["outcome_requested"] = "outcome_requested"
+    turn: int
+    call: ToolCall
+
+
 class ApprovalDecided(Frozen):
     """A human (or the approve callback) decided on a call. Belongs to this run's log only."""
 
@@ -118,6 +132,7 @@ Event = Annotated[
     | ToolFinished
     | ApprovalRequested
     | ApprovalDecided
+    | OutcomeRequested
     | RunFinished,
     Field(discriminator="type"),
 ]

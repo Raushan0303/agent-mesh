@@ -100,12 +100,17 @@ def assert_log_invariants(result: RunResult, records: Sequence[Record]) -> None:
     assert isinstance(events[0], RunStarted), "a log starts with RunStarted"
     assert sum(isinstance(e, RunStarted) for e in events) == 1
 
-    # 3. A finished run ends with exactly one RunFinished, as its very last event. A run that
-    #    paused for approval has none: it waits for a person, it is not finished.
+    # 3. A finished run ends with exactly one RunFinished, as its very last event. A paused
+    #    run has none: it waits for a person (a decision, or what a cut-off call did).
     finishes = [e for e in events if isinstance(e, RunFinished)]
-    if result.stop_reason is StopReason.NEEDS_APPROVAL:
+    if result.paused:
         assert finishes == [], "a paused run must not have a RunFinished"
-        assert result.pending_approvals, "a paused run must say which calls wait for a person"
+        waiting = (
+            result.pending_approvals
+            if result.stop_reason is StopReason.NEEDS_APPROVAL
+            else result.unknown_outcomes
+        )
+        assert waiting, "a paused run must say which calls wait for a person"
     else:
         assert len(finishes) == 1, f"expected exactly one RunFinished, found {len(finishes)}"
         assert isinstance(events[-1], RunFinished), "nothing may be written after RunFinished"
@@ -205,6 +210,7 @@ class Probe:
         self.barrier = asyncio.Barrier(3)  # three calls get through only if they run at once
         self.http_attempts = 0  # HTTP requests the fake server received, retries included
         self.sleeps: list[float] = []  # backoff waits the provider asked for
+        self.keys: list[str] = []  # idempotency keys an idempotent tool was called with
 
 
 PROBE = Probe()
@@ -324,6 +330,27 @@ async def charge_card(cents: int) -> str:
     return f"charged {cents} cents"
 
 
+@tool(side_effect=True, timeout_s=0.05)
+async def send_invoice(to: str) -> str:
+    """Changes the outside world, and takes longer than its 0.05 s timeout. When the agent
+    stops waiting, nobody knows whether the invoice went out: the request may have left."""
+    PROBE.ran.append("send_invoice")
+    await asyncio.sleep(10)
+    return f"sent to {to}"
+
+
+@tool(idempotent=True)
+async def refund(cents: int, ctx: ToolContext) -> str:
+    """Changes the outside world, but the payment API drops a repeat of the same idempotency
+    key, so a cut-off refund may simply be sent again. The first time, it hangs until the crash."""
+    PROBE.ran.append("refund")
+    PROBE.keys.append(ctx.idempotency_key)
+    if PROBE.ran.count("refund") == 1:
+        PROBE.in_tool.set()
+        await asyncio.sleep(60)
+    return f"refunded {cents} cents"
+
+
 @tool
 async def await_cancelled_work() -> str:
     """Awaits work that other code cancelled, so CancelledError comes out of the tool although
@@ -370,6 +397,8 @@ TOOLS = [
     nap,
     lookup,
     charge_card,
+    send_invoice,
+    refund,
     await_cancelled_work,
     list_files,
     raise_broken_error,
@@ -615,6 +644,31 @@ def charge_started_but_never_rerun(o: Outcome) -> None:
     assert not any(isinstance(e, ToolFinished) for e in o.result.events)
 
 
+def waits_for_outcome_of(*call_ids: str) -> Check:
+    """The run paused on exactly these cut-off calls, and says so in the result."""
+
+    def check(o: Outcome) -> None:
+        assert o.result.paused
+        assert [c.id for c in o.result.unknown_outcomes] == list(call_ids)
+
+    return check
+
+
+def charge_reported_by_a_person(o: Outcome) -> None:
+    """The charge started once; its result is the person's report, marked as such."""
+    started = [e for e in o.result.events if isinstance(e, ToolStarted)]
+    assert [e.call_id for e in started] == ["charge-1"]
+    [finished] = [e for e in o.result.events if isinstance(e, ToolFinished)]
+    assert finished.reported and finished.output == "Charged: the bank shows the payment."
+
+
+def refund_resent_with_the_same_key(o: Outcome) -> None:
+    """The refund started twice under one key, and the tool saw that key both times."""
+    started = [e for e in o.result.events if isinstance(e, ToolStarted)]
+    assert [e.call_id for e in started] == ["refund-1", "refund-1"]
+    assert PROBE.keys == [started[0].idempotency_key] * 2
+
+
 # ---- 5. The table ---------------------------------------------------------------------------
 
 
@@ -623,6 +677,7 @@ class Resume:
     """A later arun on a paused run: a person's decisions, and maybe a Stop press first."""
 
     approvals: Mapping[str, bool] = field(default_factory=dict)
+    outcomes: Mapping[str, str] = field(default_factory=dict)  # what cut-off calls really did
     cancel: bool = False
 
 
@@ -713,10 +768,6 @@ CASES: list[Case] = [
         script=(calls(call("add", '{"a": ' + "9" * 5000 + ', "b": 1}')), reply("Done.")),
         tool_errors=("bad_arguments",),
         ran=(),
-        bug=(
-            "BUG: json.loads raises ValueError (int > 4300 digits) in state.call_signature, which "
-            "catches only JSONDecodeError: arun crashes and the stored log can never be reopened"
-        ),
     ),
     # -- The tool misbehaves --------------------------------------------------------------
     Case(
@@ -881,10 +932,6 @@ CASES: list[Case] = [
         expect=StopReason.ERROR,
         ran=(),
         turns=1,
-        bug=(
-            "BUG: Agent._decide checks finish_reason only for replies without tool calls, so the "
-            "calls of a content-filtered reply run and the model is asked again"
-        ),
     ),
     Case(
         "cut-off-in-the-middle-of-a-tool-call",
@@ -1145,12 +1192,54 @@ CASES: list[Case] = [
     ),
     Case(
         "crash-in-a-side-effect-then-resume",
-        "an interrupted side effect (money!) is never run twice: resuming stops with ERROR",
-        script=(calls(call("charge_card", {"cents": 500})),),
+        "a cut-off side effect (money!) is never run twice: the resumed run waits for a person",
+        script=(calls(call("charge_card", {"cents": 500}, id="charge-1")),),
         crash_in_tool=True,
-        expect=StopReason.ERROR,
+        expect=StopReason.OUTCOME_UNKNOWN,
         ran=("charge_card",),
-        checks=(stop_says("interrupted"), charge_started_but_never_rerun),
+        checks=(waits_for_outcome_of("charge-1"), charge_started_but_never_rerun),
+    ),
+    Case(
+        "crash-in-a-side-effect-then-a-person-reports-it",
+        "after a person reports what the cut-off charge did, the run goes on without charging again",
+        script=(
+            calls(call("charge_card", {"cents": 500}, id="charge-1")),
+            reply("The card was charged $5."),
+        ),
+        crash_in_tool=True,
+        resume=(Resume(outcomes={"charge-1": "Charged: the bank shows the payment."}),),
+        ran=("charge_card",),
+        tool_errors=(None,),
+        checks=(answer_is("The card was charged $5."), charge_reported_by_a_person),
+    ),
+    Case(
+        "side-effect-times-out",
+        "a side effect that passes its timeout may still have happened: the run waits for a person",
+        script=(calls(call("send_invoice", {"to": "acme"}, id="inv-1")),),
+        expect=StopReason.OUTCOME_UNKNOWN,
+        ran=("send_invoice",),
+        checks=(waits_for_outcome_of("inv-1"),),
+    ),
+    Case(
+        "side-effect-times-out-then-a-person-reports-it",
+        "once a person says what the timed-out call did, the run goes on and never sends it again",
+        script=(
+            calls(call("send_invoice", {"to": "acme"}, id="inv-1")),
+            reply("The invoice went out."),
+        ),
+        resume=(Resume(outcomes={"inv-1": "Sent: acme has the invoice."}),),
+        ran=("send_invoice",),
+        tool_errors=(None,),
+        checks=(answer_is("The invoice went out."),),
+    ),
+    Case(
+        "crash-in-an-idempotent-call-then-resume",
+        "a cut-off idempotent call is sent again under the same key, which the receiver drops",
+        script=(calls(call("refund", {"cents": 500}, id="refund-1")), reply("Refunded $5.")),
+        crash_in_tool=True,
+        ran=("refund", "refund"),
+        tool_errors=(None,),
+        checks=(refund_resent_with_the_same_key,),
     ),
     # -- The provider fails ---------------------------------------------------------------
     Case(
@@ -1307,7 +1396,7 @@ async def drive(
         if step.cancel:
             PROBE.cancel.set()
         result = await new_agent().arun(
-            run_id=run_id, approvals=step.approvals, cancel=PROBE.cancel
+            run_id=run_id, approvals=step.approvals, outcomes=step.outcomes, cancel=PROBE.cancel
         )
         results.append(result)
     return results
@@ -1368,13 +1457,6 @@ async def test_failure_case_ends_in_a_defined_stop_reason(
 # ---- 7. Outside the table -----------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: _Run.begin accepts approvals= on a finished run and appends ApprovalDecided "
-        "after RunFinished (it never checks state.finished)"
-    ),
-)
 async def test_a_late_approval_cannot_change_a_finished_run(
     journals: Callable[[], Journal],
 ) -> None:

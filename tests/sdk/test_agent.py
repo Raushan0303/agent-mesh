@@ -111,7 +111,7 @@ async def test_reopening_a_finished_run_returns_the_same_result_and_calls_nothin
         system="You run a shop.",
         tools=[get_price],
         journal=later_journal,
-        on_event=new_events.append,
+        on_event=lambda run_id, record: new_events.append(record),
     )
     async with asyncio.timeout(TIMEOUT_S):
         original = await first.arun(question, run_id="order-1")
@@ -207,8 +207,11 @@ CRASH_POINTS = [
     pytest.param(4, "model_responded", 1, 1, StopReason.ANSWER, id="4 reply asking for email"),
     # The intent record never landed, so the email cannot have gone out: it is sent on resume.
     pytest.param(5, "tool_started", 1, 1, StopReason.ANSWER, id="5 email intent record"),
-    # The email went out but its result was lost. The outcome is unknown, so it is never re-sent.
-    pytest.param(6, "tool_finished", 1, 1, StopReason.ERROR, id="6 email result (documented)"),
+    # The email went out but its result was lost. The outcome is unknown, so it is never
+    # re-sent: the run pauses until a person says what happened.
+    pytest.param(
+        6, "tool_finished", 1, 1, StopReason.OUTCOME_UNKNOWN, id="6 email result (documented)"
+    ),
     pytest.param(7, "model_responded", 1, 1, StopReason.ANSWER, id="7 final reply"),
     pytest.param(8, "run_finished", 1, 1, StopReason.ANSWER, id="8 run_finished"),
 ]
@@ -220,7 +223,7 @@ CRASH_POINTS = [
 async def test_a_crash_at_any_write_resumes_without_repeating_logged_work(
     journals, crash_at, dies_writing, cable_starts, charger_starts, ends_as
 ):
-    """Kill the run while it writes event N, for every N: a fresh Agent finishes it, never redoes logged work, and sends the email exactly once, stopping with ERROR when it cannot know."""
+    """Kill the run while it writes event N, for every N: a fresh Agent finishes it, never redoes logged work, and sends the email exactly once, pausing for a person when it cannot know."""
     first_journal, later_journal = journals
     async with asyncio.timeout(TIMEOUT_S):
         # The same run with no crash: what every resumed run must match.
@@ -272,9 +275,21 @@ async def test_a_crash_at_any_write_resumes_without_repeating_logged_work(
         assert resumed.answer == baseline.answer
         assert resumed.messages == baseline.messages
         assert types_of(resumed.events) == types_of(baseline.events)
-    else:
+    else:  # paused: the email may have gone out, and only a person can say
         assert missing_replies.calls_made == 0  # it stopped before asking the model anything
-        assert EMAIL_CALL_ID in resumed.error and "send_email" in resumed.error
+        assert resumed.paused and [c.id for c in resumed.unknown_outcomes] == [EMAIL_CALL_ID]
+        # The person looks the key up in the email provider and reports back. The run carries
+        # on from there, and the email is still sent exactly once.
+        async with asyncio.timeout(TIMEOUT_S):
+            done = await survivor.arun(
+                run_id=CRASH_RUN_ID, outcomes={EMAIL_CALL_ID: "Sent: the provider has it."}
+            )
+        assert done.stop_reason is StopReason.ANSWER and done.answer == baseline.answer
+        assert starts["send_email"] == 1
+        reported = [e for e in done.events if isinstance(e, ToolFinished) and e.reported]
+        assert [(e.call_id, e.output) for e in reported] == [
+            (EMAIL_CALL_ID, "Sent: the provider has it.")
+        ]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -604,11 +619,6 @@ async def test_a_decision_can_be_repeated_but_never_changed(first, second, error
     assert agent.provider.calls_made == 2  # the request and the answer; nothing after that
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: _Run.begin logs each valid decision in approvals= before it checks the next "
-    "call id, so a call that raised ValueError has already approved the payment",
-)
 async def test_a_rejected_approvals_mapping_approves_nothing():
     """approvals= must be checked as a whole before anything is logged; otherwise a typo raises ValueError after the payment was approved, and the next plain arun(run_id=...) sends it."""
     paid: list[str] = []
@@ -624,11 +634,6 @@ async def test_a_rejected_approvals_mapping_approves_nothing():
     assert reopened.paused and paid == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: _Run.begin writes RunStarted before it validates approvals=, so a new run "
-    "given approvals= raises ValueError yet already exists in the journal",
-)
 async def test_approvals_on_a_new_run_fail_before_the_run_is_created():
     """A new run has no approval requests, so approvals= for one must fail before RunStarted is written; otherwise the ValueError leaves a half-created run that blocks reusing the id."""
     agent = Agent("fake", provider=FakeLLM("Hello."))
@@ -809,17 +814,21 @@ class Recorder(Hooks):
         self.block = block
         self.asked: list[tuple[str, str]] = []  # (call id, run id) for each before_tool
         self.results: list[ToolFinished] = []  # what after_tool received
+        self.after_ctx: list[tuple[str, str]] = []  # (call id, run id) for each after_tool
         self.events: list = []  # what on_event received
+        self.event_runs: set[str] = set()  # the run ids on_event was told
 
     def before_tool(self, tool_call, ctx):
         self.asked.append((tool_call.id, ctx.run_id))
         return self.block.get(tool_call.name)
 
-    def after_tool(self, tool_call, result):
+    def after_tool(self, tool_call, result, ctx):
         self.results.append(result)
+        self.after_ctx.append((tool_call.id, ctx.run_id))
 
-    def on_event(self, event):
-        self.events.append(event)
+    def on_event(self, run_id, record):
+        self.events.append(record.event)
+        self.event_runs.add(run_id)
 
 
 class AsyncRecorder(Recorder):
@@ -829,13 +838,13 @@ class AsyncRecorder(Recorder):
         await asyncio.sleep(0)
         return Recorder.before_tool(self, tool_call, ctx)
 
-    async def after_tool(self, tool_call, result):
+    async def after_tool(self, tool_call, result, ctx):
         await asyncio.sleep(0)
-        Recorder.after_tool(self, tool_call, result)
+        Recorder.after_tool(self, tool_call, result, ctx)
 
-    async def on_event(self, event):
+    async def on_event(self, run_id, record):
         await asyncio.sleep(0)
-        Recorder.on_event(self, event)
+        Recorder.on_event(self, run_id, record)
 
 
 @pytest.mark.parametrize("hook_class", [Recorder, AsyncRecorder], ids=["sync hooks", "async hooks"])
@@ -883,7 +892,9 @@ async def test_hooks_can_block_a_call_and_see_every_result_and_event(hook_class)
     assert hook.asked == [("c1", "hooked"), ("c2", "hooked")]
     # after_tool fires for calls that ran; the blocked call never ran (on_event still sees it).
     assert hook.results == [finished["c2"]]
+    assert hook.after_ctx == [("c2", "hooked")]  # after_tool gets the call's own context
     assert hook.events == [r.event for r in records] == list(result.events)
+    assert hook.event_runs == {"hooked"}  # one Agent serves many runs: each event names its run
     assert [r.seq for r in records] == list(range(len(records)))
 
 
@@ -905,12 +916,13 @@ async def test_on_event_callback_gets_every_event_after_it_is_stored(style):
     journal = StoreWatchingJournal()
     seen: list[tuple[str, bool]] = []  # (event type, was it already stored?)
 
-    def watch(event):
+    def watch(run_id, record):
+        event = record.event
         seen.append((event.type, bool(journal.stored) and journal.stored[-1] is event))
 
-    async def watch_async(event):
+    async def watch_async(run_id, record):
         await asyncio.sleep(0)
-        watch(event)
+        watch(run_id, record)
 
     llm = FakeLLM(
         calls(
@@ -957,12 +969,6 @@ async def test_an_exception_in_a_hook_propagates_and_the_run_can_be_resumed():
     assert result.ok and priced == ["cable"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: _run_tools writes call 1's ToolStarted before it runs before_tool for call 2, so "
-    "a hook that raises on call 2 leaves call 1 logged as started though it never ran; the "
-    "resumed run then ends in ERROR",
-)
 async def test_a_hook_that_raises_leaves_no_intent_record_for_calls_that_never_ran():
     """If before_tool raises on the second of two emails, neither was sent, so once the hook is fixed the run must resume and send each exactly once instead of ending in ERROR."""
     sent: list[str] = []
@@ -1044,12 +1050,13 @@ PRICE_LOOKUP = [
 
 @pytest.mark.parametrize(("prices", "expected"), PRICE_LOOKUP)
 async def test_prices_are_found_by_the_answering_model_then_the_wire_model_then_the_agent_model(
-    prices, expected
+    prices, expected, monkeypatch
 ):
     """With no reported cost, a price is looked up under the model that actually answered, then the name sent to the server, then the agent's own model string; no match means unknown, not zero."""
     llm = FakeLLM(reply("ok", usage=ONE_MILLION_INPUT, model="routed-70b"))
-    agent = Agent("ollama/llama3.2", prices=prices)  # resolves to wire model "llama3.2"
-    agent.provider = llm  # keep the resolved wire model, but answer from the script
+    # "ollama/llama3.2" resolves to the wire model "llama3.2"; answer from the script instead.
+    monkeypatch.setattr("meshloop.agent.resolve", lambda model, **_: (llm, "llama3.2"))
+    agent = Agent("ollama/llama3.2", prices=prices)
     async with asyncio.timeout(TIMEOUT_S):
         result = await agent.arun("hi")
     assert llm.requests[0].model == "llama3.2"
@@ -1206,7 +1213,7 @@ CANCEL_CASES = [
     pytest.param(
         True,
         ["run_started", "model_responded", "tool_started"],
-        StopReason.ERROR,
+        StopReason.OUTCOME_UNKNOWN,
         1,
         id="side-effecting tool: outcome unknown, never re-run",
     ),
@@ -1217,7 +1224,7 @@ CANCEL_CASES = [
 async def test_task_cancel_during_a_slow_tool_propagates_and_leaves_the_run_resumable(
     side_effect, log_left_open, ends_as, starts
 ):
-    """task.cancel() is a hard stop: CancelledError reaches the caller and the log stays open as after a crash, so a later arun finishes the run, or refuses to repeat a side effect."""
+    """task.cancel() is a hard stop: CancelledError reaches the caller and the log stays open as after a crash, so a later arun finishes the run, or pauses rather than repeat a side effect."""
     started = asyncio.Event()
     release = asyncio.Event()  # closed: the tool hangs until the test cancels it
     invocations: list[str] = []

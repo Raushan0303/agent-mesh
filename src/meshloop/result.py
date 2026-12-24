@@ -9,13 +9,21 @@ from .types import Frozen, Message, StopReason, ToolCall, Usage
 class RunResult(Frozen):
     """The outcome of a run, plus its whole log.
 
+    ``stop_reason`` is None only in what ``Agent.get`` returns for a run that has neither
+    stopped nor paused: it is running right now, or it was cut off by a crash and can be
+    continued with ``arun``.
     ``cost_usd`` is None when some model call had no reported cost and no known price.
     ``prefix_breaks`` counts calls whose request did not start with the previous request
     byte for byte: each one forced the provider to recompute part of the prompt cache.
+    ``pending_approvals``: the calls a paused run waits for a decision on (``approvals=``).
+    ``unknown_outcomes``: calls that change the outside world, started, and have no result.
+    With ``stop_reason="outcome_unknown"`` a person must say what each one did
+    (``outcomes=``). With ``stop_reason=None`` they are running now, or a crash cut them
+    off and the next ``arun`` decides: run an idempotent call again, or pause.
     """
 
     run_id: str
-    stop_reason: StopReason
+    stop_reason: StopReason | None
     answer: str | None = None
     error: str | None = None
     turns: int
@@ -23,6 +31,7 @@ class RunResult(Frozen):
     cost_usd: float | None
     prefix_breaks: int
     pending_approvals: tuple[ToolCall, ...] = ()
+    unknown_outcomes: tuple[ToolCall, ...] = ()
     messages: tuple[Message, ...]
     events: tuple[Event, ...]
 
@@ -37,5 +46,6 @@ class RunResult(Frozen):
 
     @property
     def paused(self) -> bool:
-        """True when the run waits for approvals and can be continued with ``approvals=``."""
-        return self.stop_reason is StopReason.NEEDS_APPROVAL
+        """True when the run waits for a person: decisions (``approvals=``) or the outcome of
+        a call that was cut off (``outcomes=``)."""
+        return self.stop_reason in (StopReason.NEEDS_APPROVAL, StopReason.OUTCOME_UNKNOWN)
