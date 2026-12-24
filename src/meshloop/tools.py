@@ -32,7 +32,7 @@ import time
 import types
 import typing
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Annotated, Any, overload
 
@@ -68,12 +68,17 @@ class ToolContext:
     ``idempotency_key`` stays the same when a crashed run is resumed, because the call is
     read back from the log. Pass it to the outside system (for example as an email API's
     ``Idempotency-Key`` header) so that a retried side effect happens only once.
+
+    ``attempt`` is 1 for a call's first start and counts up each time a call that was cut
+    off is started again (``tool_started`` events in the log). A hook can tell a re-run of a
+    call that may already have taken effect from a fresh one.
     """
 
     run_id: str
     call_id: str
     turn: int
     idempotency_key: str
+    attempt: int = 1
 
 
 def idempotency_key(run_id: str, call_id: str, nonce: str = "") -> str:
@@ -99,8 +104,20 @@ class ToolFailure(Exception):
         self.kind: ToolErrorKind = kind
 
 
-class _OutcomeUnknown(ToolFailure):
-    """A side-effecting call was cut off before it returned, so its action may have happened."""
+class OutcomeUnknown(ToolFailure):
+    """Raise from a side-effecting tool when its action may have happened even though the
+    tool cannot say so: a request timed out after it was sent, a connection dropped while
+    the reply was on its way, a receiver answered "this idempotency key is in use".
+
+    The call then gets no result. The agent handles it as a call that was cut off: an
+    idempotent tool runs again under the same idempotency key, any other side effect
+    pauses the run with ``stop_reason="outcome_unknown"`` until a person says what
+    happened. Raised from a read-only tool, it is an ordinary failure the model reads.
+    ``message`` is what the person checking is told.
+    """
+
+    def __init__(self, message: str, *, kind: ToolErrorKind = "exception") -> None:
+        super().__init__(kind, message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,7 +362,9 @@ class Toolbox:
             output = await self._call(t, call, ctx)
         except ToolFailure as failure:
             output, error = _failure_text(call.name, failure)
-            unknown = isinstance(failure, _OutcomeUnknown)
+            # Only a side effect can have an unknown outcome: a read-only call that raised
+            # OutcomeUnknown can simply be made again, so the model reads it as a failure.
+            unknown = isinstance(failure, OutcomeUnknown) and t is not None and t.side_effect
         except Exception as exc:
             logger.warning("tool %r raised %s", call.name, type(exc).__name__, exc_info=True)
             output, error = f"Error (exception): {_exception_text(exc)}", "exception"
@@ -414,7 +433,7 @@ def _cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:
     be made again. A side-effecting one may still take effect (Python cannot stop a thread,
     and a request cannot be unsent), so its outcome is unknown."""
     if t.side_effect:
-        return _OutcomeUnknown(kind, f"{message} {_MAY_HAVE_HAPPENED}")
+        return OutcomeUnknown(f"{message} {_MAY_HAVE_HAPPENED}", kind=kind)
     return ToolFailure(kind, message)
 
 
@@ -476,6 +495,78 @@ async def _in_tool_thread(call: Callable[[], Any]) -> Any:
     loop = asyncio.get_running_loop()
     in_context = functools.partial(contextvars.copy_context().run, call)
     return await loop.run_in_executor(_tool_threads(), in_context)
+
+
+# ---- Attempts that outlived their deadline (ADR 0007) -------------------------------------
+#
+# Python cannot stop a thread, so a side-effecting sync tool that passes its timeout keeps
+# running. While it runs, the agent must not start the same call again, nor accept a
+# person's report of what it did. The tools record each such attempt here, by the call's
+# idempotency key (unique per run and call), and the agent asks ``in_flight`` before it
+# retries a call that was cut off or accepts an outcome report. The record is per process:
+# no other process can see these threads, and none drives the run while this one holds it.
+
+
+class InFlight:
+    """A side-effecting sync call whose deadline passed while its thread kept running."""
+
+    def __init__(self, idempotency_key: str, call_id: str, name: str) -> None:
+        self.idempotency_key = idempotency_key
+        self.call_id = call_id
+        self.name = name
+        self._outcome: Future[ToolOutcome] = Future()
+        self._outcome.set_running_or_notify_cancel()  # so no waiter can cancel it
+
+    def done(self) -> bool:
+        """True once the thread has finished."""
+        return self._outcome.done()
+
+    async def wait(self, timeout_s: float) -> ToolOutcome | None:
+        """How the call ended, once its thread finishes: the outcome it would have had had
+        it been on time. None while it is still running after ``timeout_s`` (0: do not
+        wait)."""
+        if not self._outcome.done():
+            try:
+                await asyncio.wait_for(asyncio.wrap_future(self._outcome), timeout_s)
+            except TimeoutError:
+                return None
+        return self._outcome.result()
+
+    def forget(self) -> None:
+        """Drop this record once the call's outcome is in the log."""
+        with _in_flight_lock:
+            if _in_flight.get(self.idempotency_key) is self:
+                del _in_flight[self.idempotency_key]
+
+    def _settle(self, outcome: ToolOutcome) -> None:
+        """Record how the thread ended. Called once, from any thread."""
+        self._outcome.set_result(outcome)
+
+
+_in_flight: dict[str, InFlight] = {}  # insertion order: oldest first
+_in_flight_lock = threading.Lock()
+_MAX_SETTLED = 1024  # finished records kept for an agent that has not asked yet
+
+
+def in_flight(idempotency_key: str) -> InFlight | None:
+    """The attempt of the call with this key that passed its deadline in this process and
+    has not been forgotten: still running (``done()`` is False), or finished with an
+    outcome the log does not have yet. None when there is none."""
+    with _in_flight_lock:
+        return _in_flight.get(idempotency_key)
+
+
+def _track(idempotency_key: str, call_id: str, name: str) -> InFlight:
+    """Record an attempt whose deadline passed while its thread runs on. The caller settles
+    it (``_settle``) when the thread ends. Old finished records are dropped beyond
+    ``_MAX_SETTLED``; running ones never are."""
+    entry = InFlight(idempotency_key, call_id, name)
+    with _in_flight_lock:
+        _in_flight[idempotency_key] = entry
+        settled = [key for key, other in _in_flight.items() if other.done()]
+        for key in settled[: max(0, len(settled) - _MAX_SETTLED)]:
+            del _in_flight[key]
+    return entry
 
 
 def to_text(value: Any) -> str:

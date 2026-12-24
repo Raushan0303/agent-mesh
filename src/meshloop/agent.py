@@ -475,14 +475,33 @@ class Agent:
 
     def _cost(self, response: ModelResponse) -> float | None:
         """The call's cost: what the provider reported, else priced from its tokens. A
-        reported cost that is not a finite, non-negative number counts as unknown."""
+        reported cost that is not a finite, non-negative number counts as unknown, and so
+        does a reply without token counts: pricing it would make it look free. A call that
+        several models served is priced part by part, each at its own model's price."""
         reported = response.cost_usd
         if reported is not None:
             return reported if math.isfinite(reported) and reported >= 0 else None
+        if response.usage is None:
+            return None
+        if response.usage_by_model:
+            total = 0.0
+            for part in response.usage_by_model:
+                price = self._price(part.model)
+                cost = price.cost(part.usage) if price is not None else None
+                if cost is None:
+                    return None
+                total += cost
+            return total
         for name in (response.model, self._wire_model, self.model):
             if name and name in self.prices:
                 return self.prices[name].cost(response.usage)
         return None
+
+    def _price(self, model: str) -> Price | None:
+        """The price for a model a provider named; the agent's own model may be priced
+        under the name the agent was given (``"openai/gpt-5"``) or the one sent."""
+        names = (model, self.model) if model == self._wire_model else (model,)
+        return next((self.prices[name] for name in names if name in self.prices), None)
 
     async def _ask_approval(self, run: _Run, action: AskApproval) -> bool:
         """Decide every call in ``action``. False means the run pauses for a person."""
@@ -787,10 +806,11 @@ def _run_result(agent: Agent, run_id: str, state: RunState) -> RunResult:
     return RunResult(
         run_id=run_id,
         stop_reason=reason,
+        finished=finished is not None,
         answer=answer,
         error=error,
         turns=len(state.turns),
-        usage=state.usage,
+        usage=state.usage if state.usage_known else None,
         cost_usd=state.cost_usd if state.cost_known else None,
         prefix_breaks=state.prefix_breaks,
         pending_approvals=pending,
@@ -816,13 +836,19 @@ def _clean_message(message: AssistantMessage) -> AssistantMessage:
     """The reply with every string made encodable (see ``clean_text``). A broken escape from
     a server must not crash the next request, which repeats this message, or the log."""
     content = clean_text(message.content) if message.content is not None else None
+    refusal = clean_text(message.refusal) if message.refusal is not None else None
     calls = tuple(
         ToolCall(id=clean_text(c.id), name=clean_text(c.name), arguments=clean_text(c.arguments))
         for c in message.tool_calls
     )
-    if content == message.content and calls == message.tool_calls:
+    state = message.provider_state
+    if state is not None and clean_text(state.data) != state.data:
+        # JSON text stays valid: a lone surrogate becomes the escape "\udcxx" for it.
+        state = state.model_copy(update={"data": clean_text(state.data)})
+    cleaned = {"content": content, "refusal": refusal, "tool_calls": calls, "provider_state": state}
+    if all(getattr(message, key) == value for key, value in cleaned.items()):
         return message
-    return AssistantMessage(content=content, tool_calls=calls)
+    return message.model_copy(update=cleaned)
 
 
 def _unique_call_ids(message: AssistantMessage, state: RunState, turn: int) -> AssistantMessage:

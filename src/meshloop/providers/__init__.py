@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import Any
 
 from ..errors import ConfigError
-from .base import Provider
+from .base import Provider, StreamingProvider
 from .openai_compat import OpenAICompatible
 
 
@@ -45,11 +46,16 @@ PRESETS: dict[str, Preset] = {
 
 
 def resolve(
-    model: str, *, base_url: str | None = None, api_key: str | None = None
+    model: str, *, base_url: str | None = None, api_key: str | None = None, **options: Any
 ) -> tuple[Provider, str]:
-    """A provider for ``model`` and the model name to send it (see the module docstring)."""
+    """A provider for ``model`` and the model name to send it (see the module docstring).
+
+    ``options`` go to ``OpenAICompatible`` as they are, such as ``read_timeout_s=600`` or
+    ``max_retries=4``; ``max_tokens_param=`` replaces a preset's own field. An option the
+    provider does not take raises ``TypeError``.
+    """
     if base_url is not None:
-        return OpenAICompatible(base_url=base_url, api_key=api_key), model
+        return OpenAICompatible(base_url=base_url, api_key=api_key, **options), model
     prefix, _, rest = model.partition("/")
     preset = PRESETS.get(prefix) if rest else None
     if preset is None:
@@ -65,8 +71,8 @@ def resolve(
             f"model {model!r} needs an API key: set {preset.key_env} or pass api_key="
         )
     url = os.environ.get(f"MESHLOOP_{prefix.upper()}_BASE_URL") or preset.base_url
-    provider = OpenAICompatible(base_url=url, api_key=key, max_tokens_param=preset.max_tokens_param)
-    return provider, rest
+    settings: dict[str, Any] = {"max_tokens_param": preset.max_tokens_param, **options}
+    return OpenAICompatible(base_url=url, api_key=key, **settings), rest
 
 
-__all__ = ["PRESETS", "OpenAICompatible", "Preset", "Provider", "resolve"]
+__all__ = ["PRESETS", "OpenAICompatible", "Preset", "Provider", "StreamingProvider", "resolve"]

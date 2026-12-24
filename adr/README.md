@@ -10,3 +10,4 @@ but it is not settled until the line is filled in.
 | # | Decision | Status |
 |---|---|---|
 | [0001](0001-usage-and-cost.md) | How a run counts tokens and money | accepted |
+| [0007](0007-shared-shapes-for-the-fix-round.md) | Shared shapes for the fix round: reservations, limits on resume, provider state, request settings, streaming | proposed |

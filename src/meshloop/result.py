@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .events import Event, ModelResponded, ToolFinished
 from .types import Frozen, Message, StopReason, ToolCall, Usage
 
@@ -12,7 +14,12 @@ class RunResult(Frozen):
     ``stop_reason`` is None only in what ``Agent.get`` returns for a run that has neither
     stopped nor paused: it is running right now, or it was cut off by a crash and can be
     continued with ``arun``.
-    ``cost_usd`` is None when some model call had no reported cost and no known price.
+    ``finished`` is True once the log ends the run for good (``run_finished``); a run that
+    is not finished can be continued with ``arun(run_id=...)``.
+    ``output``: with ``Agent(output_type=...)``, the answer parsed into that type.
+    ``usage`` is None when some model reply came without token counts, and ``cost_usd``
+    when some call had no reported cost and no known price. ``cost_usd`` includes the
+    reservation of every model call whose reply never reached the log (ADR 0007).
     ``prefix_breaks`` counts calls whose request did not start with the previous request
     byte for byte: each one forced the provider to recompute part of the prompt cache.
     ``pending_approvals``: the calls a paused run waits for a decision on (``approvals=``).
@@ -24,10 +31,12 @@ class RunResult(Frozen):
 
     run_id: str
     stop_reason: StopReason | None
+    finished: bool
     answer: str | None = None
+    output: Any = None
     error: str | None = None
     turns: int
-    usage: Usage
+    usage: Usage | None
     cost_usd: float | None
     prefix_breaks: int
     pending_approvals: tuple[ToolCall, ...] = ()

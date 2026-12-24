@@ -23,7 +23,7 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .errors import LogError
-from .types import AssistantMessage, Frozen, StopReason, ToolCall, Usage
+from .types import AssistantMessage, Frozen, RunLimits, StopReason, ToolCall, Usage
 
 SCHEMA_VERSION = 1
 
@@ -45,6 +45,28 @@ class RunStarted(Frozen):
     # the new run's actions as repeats of the old one's.
     nonce: str = ""
     system: str | None = None  # the system prompt, so the log says what the model was told
+    # The limits the run started with. A resume runs under the stricter of these and its
+    # own agent's limits, so it can never loosen them (ADR 0007).
+    limits: RunLimits = Field(default_factory=RunLimits)
+
+
+class ModelRequested(Frozen):
+    """A model call for ``turn`` is about to be sent. Written, and stored durably, before
+    the request leaves, so a call whose reply never reaches the log is still counted.
+
+    ``reserved_usd`` is the most the call can cost (``Price.ceiling``), or None when that
+    cannot be bounded (no price for the model, or no ``max_output_tokens``). Until the reply
+    is stored, the run counts the reservation as spent; the reply's real cost then replaces
+    it. A request that never gets a reply stays counted at its reservation.
+
+    ``attempt_id`` is random per request, so two drivers that both reach this point write
+    different records: the second write conflicts, and its request is never sent.
+    """
+
+    type: Literal["model_requested"] = "model_requested"
+    turn: int
+    reserved_usd: float | None = Field(ge=0, allow_inf_nan=False)
+    attempt_id: str = Field(min_length=1)
 
 
 class ModelResponded(Frozen):
@@ -53,13 +75,42 @@ class ModelResponded(Frozen):
     type: Literal["model_responded"] = "model_responded"
     turn: int
     message: AssistantMessage
-    usage: Usage
+    usage: Usage | None  # None: the provider reported no token counts
     cost_usd: float | None
     finish_reason: str | None
     model: str | None
     latency_ms: float
     prefix_hash: str  # sha256 of the system prompt and tool schemas as sent
     cache_safe: bool  # this request began with the previous request, byte for byte
+    # Attempts within the call, before the one that answered, that may have been billed
+    # (``ModelResponse.lost_attempts``). Each counts at the call's reservation.
+    lost_attempts: int = Field(default=0, ge=0)
+
+
+class ModelFailed(Frozen):
+    """The model call for ``turn`` failed after the provider's own retries.
+
+    Retryable (an outage, a rate limit): the run is left open with
+    ``stop_reason="provider_unavailable"``, and ``arun(run_id=...)`` tries again later.
+    Not retryable (a bad key, a request the server refuses): the run finishes with
+    ``error``. ``lost_attempts`` counts the attempts that may have been billed, the last
+    one included.
+    """
+
+    type: Literal["model_failed"] = "model_failed"
+    turn: int
+    error: str
+    status: int | None = None
+    retryable: bool
+    lost_attempts: int = Field(default=0, ge=0)
+
+
+class CancelRequested(Frozen):
+    """The caller asked the run to stop (``cancel``) when it could not stop at once: a side
+    effect was cut off and its outcome is unknown. The run finishes with ``cancelled`` as
+    soon as every such call has a result, without the caller asking again."""
+
+    type: Literal["cancel_requested"] = "cancel_requested"
 
 
 class ToolStarted(Frozen):
@@ -70,6 +121,9 @@ class ToolStarted(Frozen):
     call_id: str
     name: str
     idempotency_key: str
+    # Random per start. Two drivers that both reach this call write different records, so
+    # the second write conflicts before its tool runs. Empty in logs written before it.
+    attempt_id: str = ""
 
 
 class ToolFinished(Frozen):
@@ -106,6 +160,9 @@ class OutcomeRequested(Frozen):
     type: Literal["outcome_requested"] = "outcome_requested"
     turn: int
     call: ToolCall
+    # What the person should know before checking, such as "it passed its 30 s timeout and
+    # its thread was still running in this process when the run paused".
+    note: str | None = None
 
 
 class ApprovalDecided(Frozen):
@@ -127,12 +184,15 @@ class RunFinished(Frozen):
 
 Event = Annotated[
     RunStarted
+    | ModelRequested
     | ModelResponded
+    | ModelFailed
     | ToolStarted
     | ToolFinished
     | ApprovalRequested
     | ApprovalDecided
     | OutcomeRequested
+    | CancelRequested
     | RunFinished,
     Field(discriminator="type"),
 ]
@@ -160,10 +220,15 @@ def dump_record(record: Record) -> str:
 
 
 def load_record(line: str) -> Record:
-    """Parse one stored line. Refuses unknown versions instead of guessing."""
+    """Parse one stored line. Refuses unknown versions instead of guessing.
+
+    Reading is strict: a value of the wrong JSON type is refused, never converted, so
+    ``"approved": "yes"`` or ``"turn": "1"`` makes the log unreadable instead of approving a
+    call. (JSON arrays still read as tuples, and integers as floats: neither loses meaning.)
+    """
     try:
         raw = json.loads(line)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:  # bad JSON, a 4,300+ digit int, deep nesting
         raise LogError(f"log line is not JSON: {exc}") from None
     version = raw.get("v") if isinstance(raw, dict) else None
     if type(version) is not int or version != SCHEMA_VERSION:  # True == 1, so check the type
@@ -172,8 +237,29 @@ def load_record(line: str) -> Record:
             f"{SCHEMA_VERSION}. A newer meshloop wrote it, or it is not a meshloop log."
         )
     try:
-        return _RECORD.validate_python(raw)
+        return _RECORD.validate_json(line, strict=True)
     except ValidationError as exc:
         raise LogError(
             f"log record does not match schema version {SCHEMA_VERSION}: {exc}"
         ) from None
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "ApprovalDecided",
+    "ApprovalRequested",
+    "CancelRequested",
+    "Event",
+    "ModelFailed",
+    "ModelRequested",
+    "ModelResponded",
+    "OutcomeRequested",
+    "Record",
+    "RunFinished",
+    "RunStarted",
+    "ToolErrorKind",
+    "ToolFinished",
+    "ToolStarted",
+    "dump_record",
+    "load_record",
+]

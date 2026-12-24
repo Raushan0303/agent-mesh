@@ -17,18 +17,42 @@ class ConfigError(MeshloopError, ValueError):
 
 
 class ProviderError(MeshloopError):
-    """A model call failed. ``retryable`` says whether trying again could help."""
+    """A model call failed. ``retryable`` says whether trying again could help.
 
-    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False):
+    ``lost_attempts`` counts the attempts of this call that sent the request and got no
+    usable reply, so may have been billed (a timeout after sending, a dropped connection, a
+    5xx from a gateway), the last attempt included. The agent charges each one at the
+    call's reservation (ADR 0007).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        retryable: bool = False,
+        lost_attempts: int = 0,
+    ):
         super().__init__(message)
+        if lost_attempts < 0:
+            raise ValueError("lost_attempts cannot be negative")
         self.status = status
         self.retryable = retryable
+        self.lost_attempts = lost_attempts
 
 
 class LogError(MeshloopError):
     """The event log cannot be used as it is: a write conflict, a gap, an unknown version,
-    a log no run could have written, or a file another writer changed. Also raised when a
-    write fails; the ``OSError`` is its ``__cause__``, and retrying the same append is safe."""
+    a log no run could have written, or a file another writer changed. When the storage
+    itself fails, the subclass ``StorageError`` is raised instead; retrying the same append
+    is safe then."""
+
+
+class StorageError(LogError):
+    """The journal could not read or write its storage (a full disk, a permission, a lost
+    network mount). The ``OSError`` is its ``__cause__``. The log itself may be fine:
+    trying again once the storage works is safe. Every other ``LogError`` means the log
+    cannot be used as it is."""
 
 
 class RunBusyError(MeshloopError):

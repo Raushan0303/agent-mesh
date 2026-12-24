@@ -50,7 +50,10 @@ from meshloop.errors import LogError, RunBusyError
 from meshloop.events import (
     ApprovalDecided,
     ApprovalRequested,
+    CancelRequested,
     Event,
+    ModelFailed,
+    ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
@@ -64,7 +67,7 @@ from meshloop.events import (
 from meshloop.journal import Journal, JsonlJournal, LeasingJournal, MemoryJournal
 from meshloop.state import RunState
 from meshloop.tools import idempotency_key
-from meshloop.types import AssistantMessage, StopReason, ToolCall, Usage
+from meshloop.types import AssistantMessage, RunLimits, StopReason, ToolCall, Usage
 
 pytestmark = pytest.mark.asyncio
 
@@ -82,9 +85,11 @@ EMAIL = ToolCall(
 NONCE = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"  # what uuid4().hex puts in a run_started
 SYSTEM = "You buy office supplies."
 
-# A short run that uses every event type, in the order the agent writes them: the model asks
-# for two tools, a person approves the email, both tools start, a crash cuts the email off,
-# the resumed run asks a person what happened, the person reports it, and the model answers.
+# A short run that uses almost every event type, in the order the agent writes them: the
+# model asks for two tools, a person approves the email, both tools start, a crash cuts the
+# email off, the resumed run asks a person what happened, the person reports it, the
+# provider is down for the next call, and a later arun gets the answer. (OTHER_SHAPES has
+# the rest: a cancel that waits for a cut-off call cannot end in an answer.)
 RUN_LOG: list[Event] = [
     RunStarted(
         run_id="run-1",
@@ -93,6 +98,7 @@ RUN_LOG: list[Event] = [
         fingerprint="3f" * 32,
         nonce=NONCE,
         system=SYSTEM,
+        limits=RunLimits(max_turns=10, budget_usd=0.05, loop_limit=3),
     ),
     ModelResponded(
         turn=1,
@@ -122,6 +128,14 @@ RUN_LOG: list[Event] = [
         output="Sent: the mail server shows it was delivered.",
         reported=True,
     ),
+    ModelRequested(turn=2, reserved_usd=0.00215, attempt_id="5d1c" * 8),
+    ModelFailed(
+        turn=2,
+        error="model call failed: HTTP 503 from https://api.groq.com/openai/v1: overloaded",
+        status=503,
+        retryable=True,
+    ),
+    ModelRequested(turn=2, reserved_usd=0.00215, attempt_id="9a7e" * 8),
     ModelResponded(
         turn=2,
         message=AssistantMessage(content="3 cables cost $12. Ops has the email."),
@@ -174,6 +188,39 @@ OTHER_SHAPES = [
         id="tool_finished that failed",
     ),
     pytest.param(ApprovalDecided(call_id="call_2", approved=False), id="approval denied"),
+    pytest.param(
+        ModelRequested(turn=3, reserved_usd=None, attempt_id="c3" * 16),
+        id="model_requested whose worst case cannot be bounded",
+    ),
+    pytest.param(
+        ModelFailed(
+            turn=3,
+            error="model call failed: model call timed out (ReadTimeout)",
+            retryable=True,
+            lost_attempts=3,
+        ),
+        id="model_failed after attempts that may have been billed",
+    ),
+    pytest.param(
+        ModelResponded(
+            turn=3,
+            message=AssistantMessage(content=None, refusal="I can't help with that."),
+            usage=None,
+            cost_usd=None,
+            finish_reason="refusal",
+            model="claude-opus-4-8",
+            latency_ms=900.0,
+            prefix_hash="cd" * 32,
+            cache_safe=True,
+            lost_attempts=1,
+        ),
+        id="model_responded refused, with no usage and a lost attempt",
+    ),
+    pytest.param(CancelRequested(), id="cancel_requested"),
+    pytest.param(
+        OutcomeRequested(turn=1, call=EMAIL, note="it passed its 30 s timeout"),
+        id="outcome_requested with a note",
+    ),
     pytest.param(
         RunFinished(stop_reason=StopReason.BUDGET, error="spent $0.051000 of the $0.05 budget"),
         id="run_finished on budget, with an error",
@@ -273,10 +320,12 @@ class GatedWrite:
 
 
 async def test_the_test_data_has_one_of_every_event_type():
-    """Fails when events.py gains an event type that RUN_LOG lacks, so no type goes untested."""
+    """Fails when events.py gains an event type that the test data lacks, so no type goes
+    untested. RUN_LOG holds every type a run that ends in an answer can have."""
     union = typing.get_args(Event)[0]  # Event is Annotated[A | B | ..., Field(discriminator=...)]
     tags = {member.model_fields["type"].default for member in typing.get_args(union)}
-    assert tags == {event.type for event in RUN_LOG}
+    assert tags == {case.values[0].type for case in EVENT_CASES}
+    assert tags - {event.type for event in RUN_LOG} == {"cancel_requested"}
 
 
 async def test_a_record_is_one_json_envelope_around_its_event():
@@ -294,6 +343,7 @@ async def test_a_record_is_one_json_envelope_around_its_event():
             "fingerprint": "3f" * 32,
             "nonce": NONCE,
             "system": SYSTEM,
+            "limits": {"max_turns": 10, "budget_usd": 0.05, "loop_limit": 3},
         },
     }
 

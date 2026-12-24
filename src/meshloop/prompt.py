@@ -26,7 +26,17 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .types import Message, ModelRequest, SystemMessage, ToolSchema
+from pydantic import BaseModel
+
+from .types import (
+    Message,
+    ModelRequest,
+    ReasoningEffort,
+    ResponseFormat,
+    SystemMessage,
+    ToolChoice,
+    ToolSchema,
+)
 
 
 def canonical_json(value: Any) -> str:
@@ -54,6 +64,11 @@ def build_request(
     messages: Sequence[Message],
     max_output_tokens: int | None = None,
     temperature: float | None = None,
+    tool_choice: ToolChoice | None = None,
+    parallel_tool_calls: bool | None = None,
+    response_format: ResponseFormat | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
+    metadata: Mapping[str, str] | None = None,
 ) -> ModelRequest:
     head: tuple[Message, ...] = (SystemMessage(content=system),) if system else ()
     return ModelRequest(
@@ -62,6 +77,11 @@ def build_request(
         tools=tuple(sorted(tools, key=lambda t: t.name)),
         max_output_tokens=max_output_tokens,
         temperature=temperature,
+        tool_choice=tool_choice,
+        parallel_tool_calls=parallel_tool_calls,
+        response_format=response_format,
+        reasoning_effort=reasoning_effort,
+        metadata=dict(metadata or {}),
     )
 
 
@@ -102,6 +122,7 @@ def fingerprint(
     system: str | None,
     tools: Sequence[ToolSchema],
     rules: Mapping[str, Mapping[str, bool]] | None = None,
+    request: Mapping[str, Any] | None = None,
 ) -> str:
     """Identity of an agent's configuration. A run must be resumed by the same configuration.
 
@@ -109,11 +130,28 @@ def fingerprint(
     ``idempotent``). They are part of the identity because they decide what a resumed run
     does: whether a pending call still needs a person, and whether a call that was cut off
     may run again. A deploy that changes them must not change runs already in flight.
+
+    ``request`` holds the request settings that decide what a reply means: ``tool_choice``,
+    ``parallel_tool_calls`` and ``response_format`` (the output schema), as JSON values or
+    pydantic models. Settings that are None are left out, so an agent that sets none of
+    them keeps the fingerprint it had before they existed.
+
+    Not identity, so the agent that continues a run supplies them: how hard the model
+    thinks and how long it may write (``reasoning_effort``, ``temperature``,
+    ``max_output_tokens``), prices, metadata and hooks. Limits are kept in ``run_started``
+    instead (ADR 0007).
     """
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "system": system or "",
         "tools": [t.model_dump(mode="json") for t in sorted(tools, key=lambda t: t.name)],
         "rules": {name: dict(flags) for name, flags in sorted((rules or {}).items())},
     }
+    settings = {
+        key: value.model_dump(mode="json") if isinstance(value, BaseModel) else value
+        for key, value in (request or {}).items()
+        if value is not None
+    }
+    if settings:
+        payload["request"] = settings
     return hashlib.sha256(canonical_json(payload).encode("utf-8", "surrogatepass")).hexdigest()

@@ -10,6 +10,9 @@ Each model call takes the next step of the script. A step can be a ``ModelRespon
 string (a plain reply), an exception (raised from the call, e.g. ``ProviderError``) or a
 function of the request. A call after the script ran out fails the test loudly, which is
 also how "resuming a finished run calls nothing" is checked.
+
+``FakeLLM`` can also stream (``StreamingProvider``): ``stream`` takes the same next step and
+yields the reply's text a word at a time, then each tool call, then the response.
 """
 
 from __future__ import annotations
@@ -17,10 +20,20 @@ from __future__ import annotations
 import inspect
 import itertools
 import json
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from .types import AssistantMessage, ModelRequest, ModelResponse, ToolCall, Usage
+from .types import (
+    AssistantMessage,
+    ModelRequest,
+    ModelResponse,
+    StreamDelta,
+    TextDelta,
+    ToolCall,
+    ToolCallDelta,
+    Usage,
+)
 
 Step = (
     ModelResponse
@@ -69,6 +82,16 @@ class FakeLLM:
         if inspect.isawaitable(result):
             result = await result
         return result
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamDelta | ModelResponse]:
+        """``complete``, as it would stream: the text a word at a time, then each tool call
+        whole, then the response. A step that raises does so before anything is yielded."""
+        response = await self.complete(request)
+        for piece in re.findall(r"\S+\s*|\s+", response.message.content or ""):
+            yield TextDelta(text=piece)
+        for index, c in enumerate(response.message.tool_calls):
+            yield ToolCallDelta(index=index, id=c.id, name=c.name, arguments=c.arguments)
+        yield response
 
 
 def call(

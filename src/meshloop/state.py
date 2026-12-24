@@ -24,7 +24,10 @@ from .errors import LogError
 from .events import (
     ApprovalDecided,
     ApprovalRequested,
+    CancelRequested,
     Event,
+    ModelFailed,
+    ModelRequested,
     ModelResponded,
     OutcomeRequested,
     RunFinished,
@@ -72,6 +75,15 @@ class Turn:
 
 @dataclass
 class RunState:
+    """The fold of a run's events.
+
+    Money (ADR 0001, ADR 0007): ``cost_usd`` is every reply's cost, plus the reservation of
+    every model call that has no reply in the log: one still in flight, one cut off by a
+    crash, and each attempt a provider reported as lost. A reply replaces its call's
+    reservation, so nothing is counted twice. ``cost_known`` is False once any of those
+    amounts is unknown.
+    """
+
     started: RunStarted | None = None
     turns: list[Turn] = field(default_factory=list)
     started_calls: dict[str, ToolStarted] = field(default_factory=dict)
@@ -80,12 +92,24 @@ class RunState:
     decisions: dict[str, bool] = field(default_factory=dict)
     outcome_requests: dict[str, OutcomeRequested] = field(default_factory=dict)
     signatures: Counter[str] = field(default_factory=Counter)
-    usage: Usage = field(default_factory=Usage)
-    cost_usd: float = 0.0
-    cost_known: bool = True  # False once any call had no reported or priced cost
+    usage: Usage = field(default_factory=Usage)  # summed over the replies that reported it
+    usage_known: bool = True  # False once a reply came without token counts
+    # The model call that has neither a reply nor a failure yet: in flight right now, or
+    # cut off by a crash. Its reservation counts as spent.
+    pending_request: ModelRequested | None = None
+    # model_requested events for the turn that has no reply yet: the crash-loop breaker
+    # (and the cap on provider outages) counts these.
+    unanswered_requests: int = 0
+    # The last model call's failure, until the next request or reply. A retryable one
+    # leaves the run open ("provider_unavailable"); any other one finishes it.
+    model_failure: ModelFailed | None = None
+    cancel_requested: bool = False  # a cancel that waits for cut-off calls to get a result
     prefix_breaks: int = 0
     finished: RunFinished | None = None
     events: list[Event] = field(default_factory=list)
+    _reply_cost: float = field(default=0.0, repr=False)  # replies whose cost is known
+    _lost_cost: float = field(default=0.0, repr=False)  # reservations of lost calls
+    _unknown_costs: int = field(default=0, repr=False)  # replies or lost calls of unknown cost
 
     @classmethod
     def from_events(cls, events: list[Event]) -> RunState:
@@ -94,23 +118,62 @@ class RunState:
             state.apply(event)
         return state
 
+    @property
+    def cost_usd(self) -> float:
+        """What the run has spent, as far as the log can tell (see the class docstring).
+        Meaningful only while ``cost_known`` is True."""
+        return self._reply_cost + self.reserved_usd
+
+    @property
+    def reserved_usd(self) -> float:
+        """The part of ``cost_usd`` that is reservations rather than reported or priced
+        costs: model calls whose replies the log does not have."""
+        pending = self.pending_request.reserved_usd if self.pending_request is not None else None
+        return self._lost_cost + (pending or 0.0)
+
+    @property
+    def cost_known(self) -> bool:
+        """False once a reply had no reported or priced cost, or a call without a reply has
+        no reservation (its worst case could not be bounded)."""
+        pending_unknown = (
+            self.pending_request is not None and self.pending_request.reserved_usd is None
+        )
+        return self._unknown_costs == 0 and not pending_unknown
+
     def apply(self, event: Event) -> None:
         self._check(event)
         self.events.append(event)
         match event:
             case RunStarted():
                 self.started = event
+            case ModelRequested():
+                if self.pending_request is not None:  # the last request never got a reply
+                    self._charge_lost(1, self.pending_request)
+                self.pending_request = event
+                self.unanswered_requests += 1
+                self.model_failure = None
             case ModelResponded():
                 self.turns.append(Turn(number=event.turn, response=event))
-                self.usage = self.usage + event.usage
-                if event.cost_usd is None:
-                    self.cost_known = False
+                if event.usage is None:
+                    self.usage_known = False
                 else:
-                    self.cost_usd += event.cost_usd
+                    self.usage = self.usage + event.usage
+                if event.cost_usd is None:
+                    self._unknown_costs += 1
+                else:
+                    self._reply_cost += event.cost_usd
+                self._charge_lost(event.lost_attempts, self.pending_request)
+                self.pending_request = None
+                self.unanswered_requests = 0
+                self.model_failure = None
                 if not event.cache_safe:
                     self.prefix_breaks += 1
                 for call in event.message.tool_calls:
                     self.signatures[call_signature(call)] += 1
+            case ModelFailed():
+                self._charge_lost(event.lost_attempts, self.pending_request)
+                self.pending_request = None
+                self.model_failure = event
             case ToolStarted():
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
@@ -122,8 +185,21 @@ class RunState:
                 self.decisions[event.call_id] = event.approved
             case OutcomeRequested():
                 self.outcome_requests[event.call.id] = event
+            case CancelRequested():
+                self.cancel_requested = True
             case RunFinished():
                 self.finished = event
+
+    def _charge_lost(self, count: int, request: ModelRequested | None) -> None:
+        """Count ``count`` attempts that may have been billed and left no reply, each at
+        ``request``'s reservation. Without a reservation (none was bounded, or the log
+        predates them) their cost is unknown."""
+        if count == 0:
+            return
+        if request is None or request.reserved_usd is None:
+            self._unknown_costs += 1
+        else:
+            self._lost_cost += count * request.reserved_usd
 
     def _check(self, event: Event) -> None:
         """Refuse an event that cannot follow the ones before it."""
@@ -135,14 +211,23 @@ class RunState:
             raise LogError(f"the log has {event.type} after run_finished")
         turn = self.last_turn
         match event:
-            case ModelResponded():
+            case ModelRequested() | ModelResponded():
+                # A reply may stand alone: logs written before model_requested existed have
+                # replies with no request before them.
+                what = "model request" if isinstance(event, ModelRequested) else "model reply"
                 expected = len(self.turns) + 1
                 if event.turn != expected:
-                    raise LogError(f"model reply for turn {event.turn}, expected turn {expected}")
+                    raise LogError(f"{what} for turn {event.turn}, expected turn {expected}")
                 if turn is not None and turn.pending:
                     raise LogError(
-                        f"model reply for turn {event.turn} while tool calls of turn "
+                        f"{what} for turn {event.turn} while tool calls of turn "
                         f"{turn.number} have no result"
+                    )
+            case ModelFailed():
+                request = self.pending_request
+                if request is None or request.turn != event.turn:
+                    raise LogError(
+                        f"model_failed for turn {event.turn}, which has no model request open"
                     )
             case ToolStarted() | ToolFinished():
                 self._check_call(event.turn, event.call_id, event.type)
