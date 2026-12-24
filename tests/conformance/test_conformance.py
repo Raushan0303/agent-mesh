@@ -772,10 +772,6 @@ CASES: list[Case] = [
         tool_errors=("exception",),
         ran=("await_cancelled_work",),
         deadline_s=1.0,  # the bug is a hang; a second is plenty to see it
-        bug=(
-            "BUG: Toolbox.run catches only Exception, so the CancelledError ends the task with no "
-            "ToolFinished; the call stays pending and the read-only tool is re-run forever (hang)"
-        ),
     ),
     Case(
         "tool-output-not-valid-utf8",
@@ -783,10 +779,6 @@ CASES: list[Case] = [
         script=(calls(call("list_files")), reply("There are two files.")),
         tool_errors=(None,),
         ran=("list_files",),
-        bug=(
-            "BUG: an unpaired surrogate in tool output crashes arun: UnicodeEncodeError in "
-            "prompt.render (MemoryJournal), PydanticSerializationError on append (JsonlJournal)"
-        ),
     ),
     Case(
         "tool-exception-whose-str-raises",
@@ -794,10 +786,6 @@ CASES: list[Case] = [
         script=(calls(call("raise_broken_error")), reply("The tool failed.")),
         tool_errors=("exception",),
         ran=("raise_broken_error",),
-        bug=(
-            "BUG: Toolbox.run calls str(exc) inside its except block; when __str__ raises, the "
-            "error escapes, crashes arun, and every resume re-runs the tool and crashes again"
-        ),
     ),
     # -- Parallel calls and call ids ---------------------------------------------------------
     Case(

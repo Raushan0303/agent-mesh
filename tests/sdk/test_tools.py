@@ -8,10 +8,12 @@ Read top to bottom; the sections follow the life of a tool call:
  4. Set-up errors   mistakes caught as ConfigError, before any model call
  5. Toolbox         the agent's tools, by name
  6. parse()         checking the argument text the model wrote
- 7. run()           calling the tool: threads, timeouts, failures, caps
+ 7. run()           calling the tool: threads, timeouts, cut-off calls, failures, caps
  8. to_text, cap    turning a return value into the text the model reads
  9. Guarantees      direct calls, side effects, idempotency keys
-10. Known bugs      strict xfails: each states the behaviour we want and fails today
+
+A known bug gets a strict xfail that states the behaviour we want. When the bug is fixed,
+strict=True turns the pass into a failure, so the fix and the unmarked test land together.
 
 Async tests are marked one by one with @pytest.mark.asyncio. A module-wide pytestmark
 would make pytest-asyncio warn about every sync test, and most tests here are sync. Every
@@ -19,6 +21,7 @@ await is bounded by asyncio.timeout, so a broken test fails instead of hanging.
 """
 
 import asyncio
+import contextvars
 import dataclasses
 import enum
 import functools
@@ -28,13 +31,24 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional, Union
 
 import pytest
 from pydantic import BaseModel, Field
 
-from meshloop import ConfigError, FunctionTool, Tool, Toolbox, ToolCall, ToolContext, tool
+from meshloop import (
+    ConfigError,
+    FunctionTool,
+    Tool,
+    Toolbox,
+    ToolCall,
+    ToolContext,
+    ToolFinished,
+    tool,
+)
 from meshloop.tools import ToolFailure, ToolOutcome, cap, idempotency_key, to_text
 
 # ---------------------------------------------------------------------------------------
@@ -209,6 +223,85 @@ def test_string_annotations_are_resolved():
         "address": {"$ref": "#/$defs/Address"},
         "qty": {"type": "integer"},
     }
+
+
+# --- keywords bound with functools.partial: pinned, and hidden from the model ---
+
+
+def list_orders(customer_id: str, status: str) -> str:
+    """List one customer's orders that have a given status."""
+    return f"orders of {customer_id} with status {status}"
+
+
+async def list_orders_async(customer_id: str, status: str) -> str:
+    """List one customer's orders that have a given status."""
+    return f"orders of {customer_id} with status {status}"
+
+
+def two_levels(fn: Callable[..., Any], **keywords: Any) -> functools.partial[Any]:
+    """partial(partial(fn, **keywords)) that really stays two levels deep: an attribute on
+    the inner partial stops functools.partial from merging the two levels into one."""
+    inner = functools.partial(fn, **keywords)
+    inner.note = "kept apart"  # type: ignore[attr-defined]
+    outer = functools.partial(inner)
+    assert outer.func is inner
+    return outer
+
+
+@pytest.mark.parametrize(
+    "pinned",
+    [
+        pytest.param(functools.partial(list_orders, customer_id="cust-42"), id="partial"),
+        pytest.param(two_levels(list_orders, customer_id="cust-42"), id="partial of a partial"),
+        pytest.param(
+            functools.partial(list_orders_async, customer_id="cust-42"),
+            id="partial of an async function",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_keyword_bound_with_partial_is_pinned_and_hidden(pinned):
+    """partial(list_orders, customer_id=...) must pin the customer: the model never sees the id, so it cannot swap it for another customer's."""
+    my_orders = FunctionTool(pinned, name="my_orders")
+    outcome = await run_tool(my_orders, '{"status": "open", "customer_id": "cust-99"}')
+    assert outcome.error == "bad_arguments"
+    assert "customer_id" not in my_orders.parameters["properties"]
+    pinned_call = await run_tool(my_orders, '{"status": "open"}')
+    assert pinned_call.output == "orders of cust-42 with status open"
+
+
+class Database:
+    """A connection object: the tool needs one, but the model cannot send one."""
+
+
+def test_binding_a_dependency_with_partial_keeps_it_out_of_the_schema():
+    """partial(run_sql, db=conn) is how a tool gets an object the model cannot send: the bound `db` is not a parameter the model must fill in."""
+
+    def run_sql(sql: str, db: Database) -> str:
+        """Run one SQL query."""
+        return sql
+
+    assert FunctionTool(functools.partial(run_sql, db=Database()), name="run_sql").parameters == {
+        "type": "object",
+        "properties": {"sql": {"type": "string"}},
+        "required": ["sql"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_private_parameter_is_hidden_and_keeps_its_default():
+    """A name that starts with '_' is private: it is not in the schema and the model cannot set it, so the function's own default always applies."""
+
+    def search(query: str, _page_size: int = 20) -> str:
+        """Search the catalogue."""
+        return f"{query}: {_page_size} per page"
+
+    t = tool(search)
+    assert list(t.parameters["properties"]) == ["query"]
+    assert (await run_tool(t, '{"query": "cable"}')).output == "cable: 20 per page"
+    forced = await run_tool(t, '{"query": "cable", "_page_size": 100000}')
+    assert forced.error == "bad_arguments"
 
 
 # --- title keywords: pydantic adds them, the model does not need them ---
@@ -406,6 +499,106 @@ def test_the_description_argument_replaces_only_the_summary():
     assert t.parameters["properties"]["limit"]["description"] == "Most results to return."
 
 
+def test_a_keyword_args_header_does_not_leak_into_the_previous_parameter():
+    """Google style puts keyword-only parameters under "Keyword Args:"; that header is not part of `query`."""
+
+    @tool
+    def search(query: str, *, limit: int = 10) -> list[str]:
+        """Search the catalogue.
+
+        Args:
+            query: Words to look for.
+
+        Keyword Args:
+            limit: Most results to return.
+        """
+        return []
+
+    assert search.parameters["properties"]["query"]["description"] == "Words to look for."
+    assert search.parameters["properties"]["limit"]["description"] == "Most results to return."
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Keyword Args:",
+        "Keyword Arguments:",
+        "Other Parameters:",
+        "See Also:",
+        "Raise:",
+        "Raises:",
+        "Warns:",
+        "Warning:",
+        "Todo:",
+        "Attributes:",
+        "References:",
+    ],
+)
+def test_every_section_header_ends_the_args_section(header):
+    """A header, of one word or two, starts a new section; it never becomes part of the parameter above it."""
+    t = with_docstring(
+        "Look up an item.\n\n"
+        "Args:\n    sku: The stock keeping unit.\n\n"
+        f"{header}\n    other: Something else.\n"
+    )
+    assert t.parameters["properties"]["sku"]["description"] == "The stock keeping unit."
+
+
+@pytest.mark.parametrize("header", ["Keyword Args:", "Keyword Arguments:", "Other Parameters:"])
+def test_keyword_args_and_other_parameters_describe_parameters_too(header):
+    """Google style lists keyword-only and rarely used parameters under these headers; they are parameters all the same."""
+    t = with_docstring(f"Look up an item.\n\n{header}\n    sku: The stock keeping unit.\n")
+    assert t.parameters["properties"]["sku"]["description"] == "The stock keeping unit."
+
+
+def test_a_type_with_nested_parentheses_is_read_whole():
+    """`weights (dict(str, list(int))): ...` is one entry; its parentheses must not swallow it into the parameter above."""
+
+    @tool
+    def rank(query: str, weights: dict[str, list[int]]) -> list[str]:
+        """Rank the items that match.
+
+        Args:
+            query (str): What to look for.
+            weights (dict(str, list(int))): Points per word.
+        """
+        return []
+
+    properties = rank.parameters["properties"]
+    assert properties["query"]["description"] == "What to look for."
+    assert properties["weights"]["description"] == "Points per word."
+
+
+def test_an_unknown_header_ends_the_args_section_too():
+    """A header this parser does not know (a custom "Rate Limits:") sits left of the entries, so it ends the section instead of joining the last parameter."""
+    t = with_docstring(
+        "Look up an item.\n\n"
+        "Args:\n    sku: The stock keeping unit.\n\n"
+        "Rate Limits:\n    At most 10 calls a minute.\n"
+    )
+    assert t.parameters["properties"]["sku"]["description"] == "The stock keeping unit."
+
+
+def test_an_example_inside_a_parameter_stays_part_of_it():
+    """An indented "Example:" belongs to the parameter above it: it neither ends the section nor loses the parameters after it."""
+
+    @tool
+    def search(query: str, limit: int = 10) -> list[str]:
+        """Search the catalogue.
+
+        Args:
+            query: Words to look for.
+                Example:
+                    usb cable
+            limit: Most results to return.
+        """
+        return []
+
+    properties = search.parameters["properties"]
+    assert properties["query"]["description"] == "Words to look for. Example: usb cable"
+    assert properties["limit"]["description"] == "Most results to return."
+
+
 # ---------------------------------------------------------------------------------------
 # 3. ToolContext: facts the runner injects and the model never sees
 # ---------------------------------------------------------------------------------------
@@ -472,6 +665,85 @@ def test_the_context_is_read_only():
         CTX.run_id = "another-run"  # type: ignore[misc]
 
 
+@pytest.mark.asyncio
+async def test_an_optional_tool_context_is_still_injected_and_hidden():
+    """`ctx: ToolContext | None = None` keeps a tool callable without one; it must still be injected and hidden, or the model could forge the idempotency key."""
+
+    @tool
+    def stamp(item: str, ctx: ToolContext | None = None) -> str:
+        """Label an item with the run that handled it."""
+        return f"{item} handled by {ctx.run_id if ctx else 'nobody'}"
+
+    assert list(stamp.parameters["properties"]) == ["item"]  # ctx's fields stay out
+    outcome = await run_tool(stamp, '{"item": "cable"}')
+    assert outcome.output == "cable handled by run-1"  # not "nobody": the context came in
+
+
+def stamp_with(hint: Any) -> Callable[..., str]:
+    """A tool function whose `ctx` parameter has the given type hint."""
+
+    def stamp(item: str, ctx=None) -> str:  # type: ignore[no-untyped-def]
+        """Label an item with the run that handled it."""
+        return f"{item} handled by {ctx.run_id if ctx else 'nobody'}"
+
+    stamp.__annotations__["ctx"] = hint
+    return stamp
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        pytest.param(Optional[ToolContext], id="Optional[ToolContext]"),  # noqa: UP045
+        pytest.param(ToolContext | None, id="ToolContext | None"),
+        pytest.param(Annotated[ToolContext, "the call"], id="Annotated[ToolContext, ...]"),
+        pytest.param(
+            Annotated[ToolContext | None, "the call"], id="Annotated[ToolContext | None, ...]"
+        ),
+        pytest.param(
+            Optional[Annotated[ToolContext, "the call"]],  # noqa: UP045
+            id="Optional[Annotated[ToolContext, ...]]",
+        ),
+        pytest.param("ToolContext | None", id="the string 'ToolContext | None'"),
+        pytest.param(
+            "Annotated[Optional[ToolContext], 'the call']", id="the string 'Annotated[...]'"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_every_spelling_of_the_context_parameter_is_injected_and_hidden(hint):
+    """Optional, `| None` and Annotated all mean the same parameter, also as the strings a module with `from __future__ import annotations` stores: the agent fills it in and the model never sees it."""
+    t = tool(stamp_with(hint))
+    assert list(t.parameters["properties"]) == ["item"]
+    outcome = await run_tool(t, '{"item": "cable"}')
+    assert outcome.output == "cable handled by run-1"
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        pytest.param(ToolContext | str, id="ToolContext | str"),
+        pytest.param(Union[ToolContext, int, None], id="Union[ToolContext, int, None]"),  # noqa: UP007
+        pytest.param(list[ToolContext], id="list[ToolContext]"),
+        pytest.param(dict[str, ToolContext | None], id="dict[str, ToolContext | None]"),
+    ],
+)
+def test_a_tool_context_mixed_with_other_types_is_a_config_error(hint):
+    """The agent can fill in a ToolContext parameter only when that is all it is; anywhere else, the model would be asked to send a context, so it is refused at set-up."""
+    with pytest.raises(ConfigError, match="tool 'stamp': parameter 'ctx'"):
+        tool(stamp_with(hint))
+
+
+def test_two_context_parameters_are_a_config_error():
+    """The agent passes one context per call, so a second ToolContext parameter is a mistake."""
+
+    def stamp(item: str, ctx: ToolContext, again: ToolContext) -> str:
+        """Label an item with the run that handled it."""
+        return item
+
+    with pytest.raises(ConfigError, match="two ToolContext parameters, 'ctx' and 'again'"):
+        tool(stamp)
+
+
 # ---------------------------------------------------------------------------------------
 # 4. Set-up errors: mistakes caught as ConfigError, before any model call
 # ---------------------------------------------------------------------------------------
@@ -501,6 +773,11 @@ def unresolvable_hint(query: "NoSuchType") -> str:  # type: ignore[name-defined]
     return ""
 
 
+def unparsable_hint(query: "list[") -> str:  # noqa: F722
+    """Search the catalogue."""
+    return ""
+
+
 @pytest.mark.parametrize(
     ("fn", "message"),
     [
@@ -517,6 +794,7 @@ def unresolvable_hint(query: "NoSuchType") -> str:  # type: ignore[name-defined]
             id="positional-only",
         ),
         pytest.param(unresolvable_hint, "cannot read its signature", id="unknown name in a hint"),
+        pytest.param(unparsable_hint, "cannot read its signature", id="a hint that is not Python"),
     ],
 )
 def test_signatures_the_model_cannot_call_are_config_errors(fn, message):
@@ -583,6 +861,26 @@ def test_valid_names_are_kept_as_given(name):
     assert FunctionTool(get_price.fn, name=name).name == name
 
 
+def test_an_empty_name_is_a_config_error():
+    """name='' is a mistake, like description='' (which raises too); it must not quietly become 'get_price'. Only name=None means "use the function's name"."""
+    with pytest.raises(ConfigError, match="must be 1-64 letters"):
+        FunctionTool(get_price.fn, name="")
+
+
+def test_a_callable_with_no_name_of_its_own_needs_name():
+    """A partial or a callable object has no __name__, so the error asks for name= instead of complaining about an empty name."""
+    with pytest.raises(ConfigError, match=r"partial objects have no __name__ .* Pass name="):
+        FunctionTool(functools.partial(list_orders, customer_id="cust-42"))
+
+
+def test_something_that_cannot_be_called_is_a_config_error():
+    """@tool("get_price") passes the name where the function goes; the error says how to name a tool."""
+    with pytest.raises(
+        ConfigError, match=r"not a str\. To name a tool, pass the name as a keyword"
+    ):
+        tool("get_price")  # type: ignore[call-overload]
+
+
 @pytest.mark.parametrize(
     "settings",
     [
@@ -595,6 +893,49 @@ def test_timeout_and_output_limit_must_be_positive(settings):
     """A zero timeout or output limit would make every call fail, so it is refused at set-up."""
     with pytest.raises(ConfigError, match="must be positive"):
         FunctionTool(get_price.fn, **settings)
+
+
+def run_sql(sql: str, db: Database) -> str:
+    """Run one SQL query."""
+    return sql
+
+
+def stream_rows(sql: str, on_row: Callable[[str], None]) -> str:
+    """Run one SQL query and pass each row to a callback."""
+    return sql
+
+
+@pytest.mark.parametrize(
+    ("fn", "message"),
+    [
+        pytest.param(
+            run_sql,
+            "tool 'run_sql': parameter 'db' has type Database",
+            id="a class pydantic cannot check",
+        ),
+        pytest.param(
+            stream_rows,
+            "tool 'stream_rows': parameter 'on_row' has type",
+            id="a type with no JSON schema",
+        ),
+    ],
+)
+def test_a_parameter_type_the_model_cannot_send_is_a_config_error(fn, message):
+    """Every tool set-up mistake should be a ConfigError, so one `except ConfigError` catches them all; it names the parameter and says how to bind the value instead."""
+    with pytest.raises(ConfigError, match=re.escape(message)) as caught:
+        tool(fn)
+    assert "functools.partial" in str(caught.value)
+
+
+def test_a_required_underscore_parameter_is_refused_at_set_up():
+    """The model can never send `_page`, so the tool could never work: say so at decoration, not on every call."""
+
+    def search(query: str, _page: int) -> str:
+        """Search the catalogue."""
+        return query
+
+    with pytest.raises(ConfigError, match="parameter '_page' starts with '_'"):
+        tool(search)
 
 
 # ---------------------------------------------------------------------------------------
@@ -665,6 +1006,21 @@ class Echo(Tool):
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
         return args["text"]
+
+
+@pytest.mark.parametrize(
+    ("one", "name"),
+    [
+        pytest.param(get_price, "get_price", id="a tool"),
+        pytest.param(plain_lookup, "plain_lookup", id="a plain function"),
+        pytest.param(Echo(), "echo", id="a schema-defined tool"),
+    ],
+)
+def test_a_toolbox_takes_a_single_tool_or_function(one, name):
+    """Agent(tools=send_email) is an easy slip: one tool works like a list of one, instead of failing with a confusing TypeError."""
+    box = Toolbox(one)
+    assert len(box) == 1
+    assert name in box
 
 
 @pytest.mark.asyncio
@@ -744,6 +1100,28 @@ def test_arguments_must_be_a_json_object(arguments):
     """Arguments are named, so only an object makes sense, not even a JSON string that holds one."""
     with pytest.raises(ToolFailure, match="must be a JSON object") as caught:
         buy.parse(arguments)
+    assert caught.value.kind == "bad_arguments"
+
+
+@pytest.mark.parametrize(
+    "parse", [pytest.param(buy.parse, id="FunctionTool"), pytest.param(Echo().parse, id="Tool")]
+)
+def test_a_number_too_long_to_read_is_a_bad_argument(parse):
+    """Python will not read an integer of more than 4,300 digits (a model stuck repeating a digit writes one). That is not a crash: the model is told to send it as a string."""
+    with pytest.raises(ToolFailure, match="Send a number that long as a string") as caught:
+        parse('{"qty": ' + "9" * 5000 + "}")
+    assert caught.value.kind == "bad_arguments"
+
+
+def test_arguments_nested_too_deeply_are_a_bad_argument(monkeypatch):
+    """json.loads raises RecursionError on very deep nesting. How deep depends on the Python version and the thread's stack (about 1,000 levels on 3.11, about 1,000,000 on 3.14's main thread), so the parser is made to fail here the way it does there."""
+
+    def too_deep(text: str) -> Any:
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(ToolFailure, match="nested too deeply to read") as caught:
+        buy.parse('{"tags": [[["usb"]]]}')
     assert caught.value.kind == "bad_arguments"
 
 
@@ -842,7 +1220,7 @@ def test_a_nested_object_arrives_as_its_model():
 
 
 # ---------------------------------------------------------------------------------------
-# 7. run(): calling the tool. Threads, timeouts, failures, caps
+# 7. run(): calling the tool. Threads, timeouts, cut-off calls, failures, caps
 # ---------------------------------------------------------------------------------------
 
 # Each of these returns the label it got and the id of the thread that ran it.
@@ -946,6 +1324,55 @@ async def test_a_sync_function_that_returns_a_coroutine_is_awaited():
     assert outcome.output == "sunny in Pune"
 
 
+# --- sync tools run on the tools' own thread pool ---
+
+request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="none")
+
+
+@pytest.mark.asyncio
+async def test_a_sync_tool_runs_on_a_meshloop_thread_with_the_callers_context_variables():
+    """Sync tools get a pool of their own (threads named meshloop-tool), and see the caller's context variables, such as a request id for their logs, as asyncio.to_thread would pass them."""
+
+    def where_am_i() -> dict[str, str]:
+        """Say which thread runs this, and for which request."""
+        return {"thread": threading.current_thread().name, "request": request_id.get()}
+
+    request_id.set("req-7")  # this test's task has its own copy of the context
+    result = json.loads((await run_tool(tool(where_am_i))).output)
+    assert result["thread"].startswith("meshloop-tool")
+    assert result["request"] == "req-7"
+
+
+@pytest.mark.asyncio
+async def test_a_hung_sync_tool_holds_up_neither_asyncio_run_nor_the_default_pool():
+    """asyncio.run() waits for its default pool's threads when it ends (up to 300 s), and the journal writes on that pool. A sync tool that hangs past its timeout must hold up neither."""
+    release, finished = threading.Event(), threading.Event()
+
+    def stuck() -> str:
+        """Wait for a server that never answers."""
+        release.wait(timeout=5)
+        finished.set()
+        return "late"
+
+    async def script() -> ToolOutcome:
+        # One default worker: if the hung tool held it, the write below would wait for it.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        outcome = await run_tool(FunctionTool(stuck, timeout_s=0.05))
+        async with asyncio.timeout(1):
+            await asyncio.to_thread(lambda: None)  # what JsonlJournal does for every write
+        return outcome
+
+    try:
+        outcome = await asyncio.to_thread(asyncio.run, script())  # as a script's agent.run()
+        assert outcome.error == "timeout"
+        assert not finished.is_set()  # asyncio.run() returned while the tool still runs
+    finally:
+        release.set()
+
+
+# --- timeouts ---
+
+
 async def sleeps_too_long() -> str:
     """Wait far longer than the tool's timeout."""
     await asyncio.sleep(10)
@@ -1032,6 +1459,100 @@ async def test_a_timed_out_sync_tool_keeps_running_in_its_thread():
         assert await asyncio.to_thread(finished.wait, 5)
 
 
+# --- calls cut off before they returned: read-only ones fail, side-effecting ones are unknown ---
+
+MAY_HAVE_HAPPENED = (
+    "Its action may have happened anyway, or may still happen, so do not repeat it until "
+    "someone has checked."
+)
+
+
+@pytest.mark.parametrize(
+    ("settings", "unknown"),
+    [
+        pytest.param({}, False, id="read-only: an ordinary timeout"),
+        pytest.param({"side_effect": True}, True, id="side effect: outcome unknown"),
+        pytest.param({"idempotent": True}, True, id="idempotent: outcome unknown too"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_timed_out_call_that_changes_the_world_has_an_unknown_outcome(settings, unknown):
+    """A request can land after the deadline. A read-only call may simply be retried; a side-effecting one may already have happened, so the text says not to repeat it and the outcome is unknown, which the agent handles like a crash."""
+    outcome = await run_tool(FunctionTool(sleeps_too_long, timeout_s=0.05, **settings))
+    assert (outcome.error, outcome.unknown) == ("timeout", unknown)
+    assert outcome.output.startswith("Error (timeout): the tool did not finish within 0.05 s")
+    assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_sync_tool_with_a_side_effect_has_an_unknown_outcome():
+    """Python cannot stop the thread, so the money really may still be wired after the model was told about the timeout."""
+    release = threading.Event()
+
+    def wire_money(cents: int) -> str:
+        """Wire money to a supplier."""
+        release.wait(timeout=5)
+        return "wired"
+
+    try:
+        outcome = await run_tool(
+            FunctionTool(wire_money, side_effect=True, timeout_s=0.05), '{"cents": 100}'
+        )
+    finally:
+        release.set()
+    assert (outcome.error, outcome.unknown) == ("timeout", True)
+    assert outcome.output == (
+        f"Error (timeout): the tool did not finish within 0.05 seconds. {MAY_HAVE_HAPPENED}"
+    )
+
+
+async def await_cancelled_work() -> str:
+    """Await work that other code cancelled (a shared request that another caller gave up on)."""
+    work: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    work.cancel()
+    return await work
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "unknown"),
+    [pytest.param(False, False, id="read-only"), pytest.param(True, True, id="side effect")],
+)
+@pytest.mark.asyncio
+async def test_a_cancelled_error_from_inside_a_tool_is_a_result_not_a_cancel(side_effect, unknown):
+    """Nobody cancelled the run, so a CancelledError that comes out of the tool is a tool failure. Left to propagate, it would end the call with no result, and the agent would run the call again forever."""
+    outcome = await run_tool(FunctionTool(await_cancelled_work, side_effect=side_effect))
+    assert (outcome.error, outcome.unknown) == ("exception", unknown)
+    assert outcome.output.startswith(
+        "Error (exception): CancelledError: the tool was cancelled from inside."
+    )
+    assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
+
+
+@pytest.mark.parametrize("side_effect", [False, True], ids=["read-only", "side effect"])
+@pytest.mark.asyncio
+async def test_cancelling_the_task_propagates_instead_of_becoming_a_result(side_effect):
+    """task.cancel() is the caller stopping the run, not a tool failure: CancelledError goes up, untouched, and never turns into an unknown outcome."""
+    started = asyncio.Event()
+
+    async def wait_for_payment() -> str:
+        """Wait for a payment to clear."""
+        started.set()
+        await asyncio.sleep(60)
+        return "cleared"
+
+    box = Toolbox([tool(side_effect=side_effect)(wait_for_payment)])
+    call = ToolCall(id="c1", name="wait_for_payment", arguments="{}")
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(box.run(call, CTX))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+# --- failures: each becomes a result the model can read; none crashes run() ---
+
+
 @pytest.mark.asyncio
 async def test_an_exception_becomes_an_error_result_the_model_can_read():
     """A crash inside a tool never crashes the run: the model reads the exception type and message."""
@@ -1059,6 +1580,80 @@ async def test_exception_text_is_capped_at_2000_characters():
     assert outcome.output == "Error (exception): ValueError: " + "x" * 2000
 
 
+class UnprintableError(Exception):
+    """An exception whose message cannot be built: str() raises, as in some library errors."""
+
+    def __str__(self) -> str:
+        raise AttributeError("'UnprintableError' object has no attribute 'detail'")
+
+
+class HopelessError(UnprintableError):
+    """An exception that cannot be repr()-ed either."""
+
+    def __repr__(self) -> str:
+        raise AttributeError("no repr either")
+
+
+@pytest.mark.parametrize(
+    ("error", "output"),
+    [
+        pytest.param(
+            UnprintableError(),
+            "Error (exception): UnprintableError: UnprintableError()",
+            id="str() raises: repr() instead",
+        ),
+        pytest.param(
+            HopelessError(),
+            "Error (exception): HopelessError: <unprintable HopelessError object>",
+            id="repr() raises too: a fixed text",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_exception_that_cannot_describe_itself_is_still_a_result(error, output):
+    """Describing the error must never crash run(): the call would stay pending, and every resume would run the tool and crash again."""
+
+    def fail() -> str:
+        """Fail in an unhelpful way."""
+        raise error
+
+    outcome = await run_tool(tool(fail))
+    assert (outcome.error, outcome.output) == ("exception", output)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_can_report_a_failure_of_a_known_kind():
+    """A tool that raises ToolFailure itself chooses the kind the model sees, like the runner does."""
+
+    def transfer(cents: int) -> str:
+        """Move money between two accounts."""
+        raise ToolFailure("denied", "the account is frozen")
+
+    outcome = await run_tool(tool(transfer), '{"cents": 100}')
+    assert (outcome.error, outcome.output) == ("denied", "Error (denied): the account is frozen")
+
+
+@pytest.mark.asyncio
+async def test_a_tool_failure_of_a_kind_the_log_does_not_know_becomes_an_exception(caplog):
+    """ToolFailure("rate_limited", ...) would make the ToolFinished event invalid and crash the run. It is reported as 'exception', the text keeps the kind the tool meant, and the log tells the developer which kinds exist."""
+
+    def fetch_quotes() -> str:
+        """Fetch stock quotes."""
+        raise ToolFailure("rate_limited", "slow down")  # type: ignore[arg-type]
+
+    caplog.set_level(logging.WARNING, logger="meshloop.tools")
+    outcome = await run_tool(tool(fetch_quotes))
+    assert (outcome.error, outcome.output) == (
+        "exception",
+        "Error (exception): rate_limited: slow down",
+    )
+    ToolFinished(
+        turn=1, call_id=CALL_ID, name="fetch_quotes", output=outcome.output, error="exception"
+    )
+    [record] = [r for r in caplog.records if r.name == "meshloop.tools"]
+    assert "Use one of: unknown_tool, bad_arguments, timeout" in record.getMessage()
+
+
 @pytest.mark.asyncio
 async def test_an_exception_is_logged_with_its_traceback(caplog):
     """The model gets one short line; the operator gets a warning with the full traceback in the logs."""
@@ -1073,29 +1668,6 @@ async def test_an_exception_is_logged_with_its_traceback(caplog):
     assert record.levelno == logging.WARNING
     assert record.getMessage() == "tool 'fragile' raised RuntimeError"
     assert record.exc_info is not None and record.exc_info[0] is RuntimeError
-
-
-@pytest.mark.asyncio
-async def test_long_output_is_capped_with_a_notice():
-    """max_output_chars bounds what enters the context window; the notice tells the model it saw part."""
-
-    def dump_logs() -> str:
-        """Return the service logs."""
-        return "a" * 50
-
-    outcome = await run_tool(FunctionTool(dump_logs, max_output_chars=10))
-    assert outcome.output == "a" * 10 + "\n[truncated: showing 10 of 50 characters]"
-    assert outcome.error is None  # truncation is not a failure
-
-
-@pytest.mark.asyncio
-async def test_error_messages_are_capped_too():
-    """The cap applies to every result, so code should read outcome.error, not parse the text."""
-    outcome = await run_tool(FunctionTool(get_price.fn, max_output_chars=20), '{"wrong": 1}')
-    assert outcome.error == "bad_arguments"
-    assert re.fullmatch(
-        r"Error \(bad_arguments\n\[truncated: showing 20 of \d+ characters\]", outcome.output
-    )
 
 
 @pytest.mark.asyncio
@@ -1126,25 +1698,75 @@ async def test_bad_arguments_never_reach_the_tool():
     assert sent == []
 
 
+# --- what run() returns: text the log can store, capped ---
+
+
 @pytest.mark.asyncio
-async def test_cancelling_the_task_propagates_instead_of_becoming_a_result():
-    """task.cancel() is the caller stopping the run, not a tool failure: CancelledError goes up, untouched."""
-    started = asyncio.Event()
+async def test_long_output_is_capped_with_a_notice():
+    """max_output_chars bounds what enters the context window; the notice tells the model it saw part."""
 
-    async def wait_for_payment() -> str:
-        """Wait for a payment to clear."""
-        started.set()
-        await asyncio.sleep(60)
-        return "cleared"
+    def dump_logs() -> str:
+        """Return the service logs."""
+        return "a" * 50
 
-    box = Toolbox([tool(wait_for_payment)])
-    call = ToolCall(id="c1", name="wait_for_payment", arguments="{}")
-    async with asyncio.timeout(5):
-        task = asyncio.create_task(box.run(call, CTX))
-        await started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    outcome = await run_tool(FunctionTool(dump_logs, max_output_chars=10))
+    assert outcome.output == "a" * 10 + "\n[truncated: showing 10 of 50 characters]"
+    assert outcome.error is None  # truncation is not a failure
+
+
+@pytest.mark.asyncio
+async def test_error_messages_are_capped_too():
+    """The cap applies to every result, so code should read outcome.error, not parse the text."""
+    outcome = await run_tool(FunctionTool(get_price.fn, max_output_chars=20), '{"wrong": 1}')
+    assert outcome.error == "bad_arguments"
+    assert re.fullmatch(
+        r"Error \(bad_arguments\n\[truncated: showing 20 of \d+ characters\]", outcome.output
+    )
+
+
+def list_reports() -> str:
+    """List the report files (one name is not valid UTF-8)."""
+    return "report-\udc80.txt"
+
+
+def open_report() -> str:
+    """Open the newest report."""
+    raise FileNotFoundError("report-\udc80.txt")
+
+
+def delete_report() -> str:
+    """Delete the newest report."""
+    raise ToolFailure("denied", "report-\udc80.txt is locked")
+
+
+@pytest.mark.parametrize(
+    ("fn", "escaped"),
+    [
+        pytest.param(list_reports, "report-\\udc80.txt", id="in a result"),
+        pytest.param(
+            open_report, "FileNotFoundError: report-\\udc80.txt", id="in an exception message"
+        ),
+        pytest.param(delete_report, "report-\\udc80.txt is locked", id="in a ToolFailure"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_lone_surrogates_are_escaped_in_every_result(fn, escaped):
+    """os.listdir returns lone surrogates for file names that are not UTF-8. UTF-8 cannot encode them, so writing the result to the log would crash after the side effect; each becomes a visible \\udcxx escape instead."""
+    outcome = await run_tool(tool(fn))
+    assert escaped in outcome.output
+    assert outcome.output.encode("utf-8")  # the log can store it
+
+
+@pytest.mark.asyncio
+async def test_the_cap_applies_to_the_escaped_text():
+    """Each lone surrogate becomes six characters, so escaping comes first and the cap still bounds what the log stores."""
+
+    def file_names() -> str:
+        """List file names."""
+        return "\udc80" * 5
+
+    outcome = await run_tool(FunctionTool(file_names, max_output_chars=10))
+    assert outcome.output == ("\\udc80" * 5)[:10] + "\n[truncated: showing 10 of 30 characters]"
 
 
 @pytest.mark.asyncio
@@ -1172,6 +1794,16 @@ class Opaque:
         return "<opaque value>"
 
 
+class Unrenderable:
+    """A value with no JSON form whose str() raises."""
+
+    def __str__(self) -> str:
+        raise RuntimeError("no text form")
+
+    def __repr__(self) -> str:
+        return "<Unrenderable>"
+
+
 @pytest.mark.parametrize(
     ("value", "text"),
     [
@@ -1189,6 +1821,7 @@ class Opaque:
         pytest.param(True, "true", id="bool"),
         pytest.param((1, 2), "[1, 2]", id="tuple as a list"),
         pytest.param(Opaque(), "<opaque value>", id="not JSON-able falls back to str()"),
+        pytest.param(Unrenderable(), "<Unrenderable>", id="str() raises: repr() is used"),
     ],
 )
 def test_to_text_turns_any_return_value_into_text(value, text):
@@ -1243,6 +1876,45 @@ def test_bare_decorator_and_empty_parentheses_build_the_same_kind_of_tool():
     assert isinstance(get_price, FunctionTool)
 
 
+class EmailSender:
+    """An email client object whose own attributes happen to share names with tool settings."""
+
+    def __init__(self) -> None:
+        self.name = "smtp-relay"  # its own label, for its logs
+        self.timeout_s = 2.0  # its own HTTP timeout
+        self.requires_approval = False  # its own config flag
+        self.side_effect = False  # its own flag, too
+        self.parameters = {"retries": 3}  # its own HTTP settings
+
+    async def __call__(self, to: str, body: str) -> str:
+        """Send one email."""
+        return f"sent to {to}"
+
+
+def test_a_callable_objects_attributes_do_not_override_tool_settings():
+    """The settings passed in must win: otherwise the object's requires_approval=False would remove the approval gate, and its parameters would replace the schema."""
+    send_email = FunctionTool(
+        EmailSender(), name="send_email", timeout_s=30, requires_approval=True
+    )
+    assert (send_email.name, send_email.timeout_s, send_email.requires_approval) == (
+        "send_email",
+        30,
+        True,
+    )
+    assert send_email.side_effect is True
+    assert list(send_email.parameters["properties"]) == ["to", "body"]
+
+
+def test_no_attribute_the_tool_sets_can_come_from_the_wrapped_object():
+    """Whatever attributes a callable object carries, each attribute the tool sets keeps the tool's own value, including attributes added to FunctionTool later."""
+    settings = [k for k in vars(FunctionTool(SyncEcho(), name="echo")) if not k.startswith("__")]
+    impostor = SyncEcho()
+    for setting in settings:
+        setattr(impostor, setting, "set by the object")
+    wrapped = FunctionTool(impostor, name="echo")
+    assert [s for s in settings if getattr(wrapped, s) == "set by the object"] == []
+
+
 @pytest.mark.parametrize(
     ("requires_approval", "side_effect", "expected_side_effect"),
     [
@@ -1280,145 +1952,3 @@ def test_a_new_nonce_gives_new_keys_to_a_reused_run_id():
 def test_json_encoding_keeps_idempotency_keys_apart():
     """Joined as plain text, ("ab", "c") and ("a", "bc") would both hash the text "abc"."""
     assert idempotency_key("ab", "c") != idempotency_key("a", "bc")
-
-
-# ---------------------------------------------------------------------------------------
-# 10. Known bugs. Each test states the behaviour we want; it fails today, so it is a strict
-#     xfail. When a bug is fixed its test starts passing, strict=True turns that into a
-#     failure, and the marker must be removed: the fix and its test land together.
-# ---------------------------------------------------------------------------------------
-
-
-class EmailSender:
-    """An email client object whose own attributes happen to share names with tool settings."""
-
-    def __init__(self) -> None:
-        self.name = "smtp-relay"  # its own label, for its logs
-        self.timeout_s = 2.0  # its own HTTP timeout
-        self.requires_approval = False  # its own config flag
-
-    async def __call__(self, to: str, body: str) -> str:
-        """Send one email."""
-        return f"sent to {to}"
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: functools.update_wrapper copies a callable object's __dict__ over the tool's own settings",
-)
-def test_a_callable_objects_attributes_do_not_override_tool_settings():
-    """The settings passed in must win; today the object's requires_approval=False removes the approval gate."""
-    send_email = FunctionTool(
-        EmailSender(), name="send_email", timeout_s=30, requires_approval=True
-    )
-    assert (send_email.name, send_email.timeout_s, send_email.requires_approval) == (
-        "send_email",
-        30,
-        True,
-    )
-
-
-def list_orders(customer_id: str, status: str) -> str:
-    """List one customer's orders that have a given status."""
-    return f"orders of {customer_id} with status {status}"
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a keyword bound with functools.partial stays in the schema (value shown as default) and the model can override it",
-)
-@pytest.mark.asyncio
-async def test_a_keyword_bound_with_partial_is_pinned_and_hidden():
-    """partial(list_orders, customer_id=...) must pin the customer; today the model sees the id and can swap it."""
-    my_orders = FunctionTool(
-        functools.partial(list_orders, customer_id="cust-42"), name="my_orders"
-    )
-    outcome = await run_tool(my_orders, '{"status": "open", "customer_id": "cust-99"}')
-    assert outcome.error == "bad_arguments"  # today it runs: "orders of cust-99 with status open"
-    assert "customer_id" not in my_orders.parameters["properties"]  # today: "default": "cust-42"
-    # Same root cause: binding a dependency, partial(run_sql, db=conn), crashes in pydantic,
-    # because the bound `db` is still treated as a parameter the model must fill in.
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: only a bare ToolContext hint is injected; ToolContext | None goes into the schema for the model to fill",
-)
-@pytest.mark.asyncio
-async def test_an_optional_tool_context_is_still_injected_and_hidden():
-    """`ctx: ToolContext | None = None` keeps a tool callable without one; it must still be injected and hidden."""
-
-    @tool
-    def stamp(item: str, ctx: ToolContext | None = None) -> str:
-        """Label an item with the run that handled it."""
-        return f"{item} handled by {ctx.run_id if ctx else 'nobody'}"
-
-    assert list(stamp.parameters["properties"]) == ["item"]  # today: ctx's fields are in the schema
-    outcome = await run_tool(stamp, '{"item": "cable"}')
-    assert outcome.output == "cable handled by run-1"  # today: "cable handled by nobody"
-
-
-class Database:
-    """A connection object: the tool needs one, but the model cannot send one."""
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a parameter type pydantic cannot describe raises PydanticSchemaGenerationError, not ConfigError",
-)
-def test_a_parameter_type_the_model_cannot_send_is_a_config_error():
-    """Every tool set-up mistake should be a ConfigError, so one `except ConfigError` catches them all."""
-
-    def run_sql(sql: str, db: Database) -> str:
-        """Run one SQL query."""
-        return sql
-
-    with pytest.raises(ConfigError):
-        tool(run_sql)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a required parameter whose name starts with '_' is silently dropped from the schema, so every call fails with TypeError",
-)
-def test_a_required_underscore_parameter_is_refused_at_set_up():
-    """The model can never send `_page`, so the tool can never work: say so at decoration, not per call."""
-
-    def search(query: str, _page: int) -> str:
-        """Search the catalogue."""
-        return query
-
-    with pytest.raises(ConfigError):
-        tool(search)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a two-word section header such as 'Keyword Args:' is glued onto the previous parameter's description",
-)
-def test_a_keyword_args_header_does_not_leak_into_the_previous_parameter():
-    """Google style puts keyword-only parameters under "Keyword Args:"; that header is not part of `query`."""
-
-    @tool
-    def search(query: str, *, limit: int = 10) -> list[str]:
-        """Search the catalogue.
-
-        Args:
-            query: Words to look for.
-
-        Keyword Args:
-            limit: Most results to return.
-        """
-        return []
-
-    assert search.parameters["properties"]["query"]["description"] == "Words to look for."
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: name='' silently falls back to the function's name instead of raising ConfigError",
-)
-def test_an_empty_name_is_a_config_error():
-    """name='' is a mistake, like description='' (which does raise); it should not quietly become 'get_price'."""
-    with pytest.raises(ConfigError):
-        FunctionTool(get_price.fn, name="")
