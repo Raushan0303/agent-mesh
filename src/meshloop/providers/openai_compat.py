@@ -225,17 +225,46 @@ def parse_response(response: httpx.Response) -> ModelResponse:
 
 
 def _usage(raw: Any) -> Usage:
+    """The ``usage`` block in the inclusive form of ADR 0001.
+
+    Where servers put the cache counts:
+    * ``prompt_tokens_details.cached_tokens``: tokens read from the cache (OpenAI, vLLM,
+      Groq, OpenRouter); ``prompt_cache_hit_tokens`` on DeepSeek.
+    * ``prompt_tokens_details.cache_write_tokens``: tokens written to it (OpenRouter, for
+      models that charge for writes).
+    A gateway that reports cache counts next to an uncached ``prompt_tokens`` (the
+    Anthropic convention) gives a total smaller than its parts; those parts are then added
+    on, so ``input_tokens`` still counts every prompt token. A value that is not a count is
+    read as 0 rather than failing the call.
+    """
     if not isinstance(raw, dict):
         return Usage()
-    details = raw.get("prompt_tokens_details") or {}
-    cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    if cached is None:
-        cached = raw.get("prompt_cache_hit_tokens", 0)  # DeepSeek's name for it
+    details = raw.get("prompt_tokens_details")
+    details = details if isinstance(details, dict) else {}
+    read = _count(details.get("cached_tokens")) or _count(raw.get("prompt_cache_hit_tokens"))
+    write = _count(details.get("cache_write_tokens"))
+    prompt = _count(raw.get("prompt_tokens"))
+    if read + write > prompt:  # exclusive numbers: prompt_tokens left the cached part out
+        prompt += read + write
     return Usage(
-        input_tokens=int(raw.get("prompt_tokens") or 0),
-        output_tokens=int(raw.get("completion_tokens") or 0),
-        cached_input_tokens=int(cached or 0),
+        input_tokens=prompt,
+        output_tokens=_count(raw.get("completion_tokens")),
+        cache_read_tokens=read,
+        cache_write_tokens=write,
     )
+
+
+def _count(value: Any) -> int:
+    """A token count from JSON: a non-negative int, an integral float, or a numeric string."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(value, 0)
+    if isinstance(value, float) and value.is_integer():
+        return max(int(value), 0)
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        return int(value.strip()[:18])  # 18 digits: a count, never a 4300-digit int() error
+    return 0
 
 
 def _reported_cost(data: dict[str, Any]) -> float | None:

@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import itertools
 import random
 import time
@@ -72,6 +71,7 @@ from meshloop import (
 from meshloop.events import ApprovalDecided, ApprovalRequested
 from meshloop.prompt import prefix_hash, render
 from meshloop.testing import FakeLLM, Step, call, calls, reply
+from meshloop.tools import idempotency_key
 
 pytestmark = pytest.mark.asyncio
 
@@ -152,10 +152,12 @@ def assert_log_invariants(result: RunResult, records: Sequence[Record]) -> None:
             assert e.output.startswith(f"Error ({e.error}):"), e.output
 
     # 8. A side effect is announced before it runs: ToolStarted comes before its result and
-    #    carries idempotency_key = sha256(run_id NUL call_id)[:32], stable across resumes.
+    #    carries the key made from what the log holds (run id, the run's nonce, call id), so
+    #    it is the same across resumes.
+    nonce = events[0].nonce if isinstance(events[0], RunStarted) else ""
     for i, e in enumerate(events):
         if isinstance(e, ToolStarted):
-            key = hashlib.sha256(f"{result.run_id}\x00{e.call_id}".encode()).hexdigest()[:32]
+            key = idempotency_key(result.run_id, e.call_id, nonce)
             assert e.idempotency_key == key
             assert not any(
                 isinstance(x, ToolFinished) and x.call_id == e.call_id for x in events[:i]

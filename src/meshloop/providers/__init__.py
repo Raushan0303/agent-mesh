@@ -41,7 +41,7 @@ def resolve(
     preset = PRESETS.get(prefix) if rest else None
     if preset is not None:
         wire_model = rest
-        url = base_url or os.environ.get(f"AGENTMESH_{prefix.upper()}_BASE_URL") or preset.base_url
+        url = base_url or os.environ.get(f"MESHLOOP_{prefix.upper()}_BASE_URL") or preset.base_url
         key = api_key or (os.environ.get(preset.key_env) if preset.key_env else None)
         if preset.key_required and not key:
             raise ConfigError(

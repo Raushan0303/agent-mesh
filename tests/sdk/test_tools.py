@@ -1261,16 +1261,24 @@ def test_requires_approval_implies_side_effect(
     assert t.side_effect is expected_side_effect
 
 
-def test_the_idempotency_key_is_a_stable_hash_of_run_and_call():
-    """sha256(run_id NUL call_id)[:32]: the same call gets the same key when a crashed run resumes."""
-    key = idempotency_key("run-1", "call-1")
-    assert key == hashlib.sha256(b"run-1\x00call-1").hexdigest()[:32]
+def test_the_idempotency_key_is_a_stable_hash_of_run_nonce_and_call():
+    """sha256 of the JSON list [tag, run_id, nonce, call_id], 32 hex characters: the same call
+    of the same run gets the same key when a crashed run resumes."""
+    key = idempotency_key("run-1", "call-1", "n0")
+    parts = json.dumps(["meshloop/idempotency/v1", "run-1", "n0", "call-1"], separators=(",", ":"))
+    assert key == hashlib.sha256(parts.encode()).hexdigest()[:32]
     assert len(key) == 32
-    assert idempotency_key("run-1", "call-1") == key
+    assert idempotency_key("run-1", "call-1", "n0") == key
 
 
-def test_the_separator_keeps_idempotency_keys_apart():
-    """Without the NUL between them, ("ab", "c") and ("a", "bc") would both hash the text "abc"."""
+def test_a_new_nonce_gives_new_keys_to_a_reused_run_id():
+    """A run id used again after its log was deleted gets a new nonce, so the outside system
+    does not drop the new run's actions as repeats of the old run's."""
+    assert idempotency_key("run-1", "call-1", "n0") != idempotency_key("run-1", "call-1", "n1")
+
+
+def test_json_encoding_keeps_idempotency_keys_apart():
+    """Joined as plain text, ("ab", "c") and ("a", "bc") would both hash the text "abc"."""
     assert idempotency_key("ab", "c") != idempotency_key("a", "bc")
 
 

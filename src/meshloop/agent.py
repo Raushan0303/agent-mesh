@@ -490,13 +490,9 @@ class _Run:
     def result(self) -> RunResult:
         state, finished = self.state, self.state.finished
         system = (SystemMessage(content=self.agent.system),) if self.agent.system else ()
+        pending: tuple[ToolCall, ...] = ()
         if finished is not None:
-            reason, answer, error, pending = (
-                finished.stop_reason,
-                finished.answer,
-                finished.error,
-                (),
-            )
+            reason, answer, error = finished.stop_reason, finished.answer, finished.error
         else:  # only a paused run returns without a run_finished event
             reason, answer, error = StopReason.NEEDS_APPROVAL, None, None
             pending = tuple(

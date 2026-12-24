@@ -197,7 +197,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     for name, preset in PRESETS.items():
         if preset.key_env:
             monkeypatch.delenv(preset.key_env, raising=False)
-        monkeypatch.delenv(f"AGENTMESH_{name.upper()}_BASE_URL", raising=False)
+        monkeypatch.delenv(f"MESHLOOP_{name.upper()}_BASE_URL", raising=False)
     return monkeypatch
 
 
@@ -516,7 +516,7 @@ def test_finish_reason_arrives_unchanged(finish_reason: str | None):
                 "completion_tokens": 50,
                 "prompt_tokens_details": {"cached_tokens": 1024},
             },
-            Usage(input_tokens=1200, output_tokens=50, cached_input_tokens=1024),
+            Usage(input_tokens=1200, output_tokens=50, cache_read_tokens=1024),
             id="openai-prompt_tokens_details.cached_tokens",
         ),
         pytest.param(
@@ -526,17 +526,17 @@ def test_finish_reason_arrives_unchanged(finish_reason: str | None):
                 "prompt_cache_hit_tokens": 1024,
                 "prompt_cache_miss_tokens": 176,
             },
-            Usage(input_tokens=1200, output_tokens=50, cached_input_tokens=1024),
+            Usage(input_tokens=1200, output_tokens=50, cache_read_tokens=1024),
             id="deepseek-prompt_cache_hit_tokens",
         ),
         pytest.param(
             {"prompt_tokens": 1200, "completion_tokens": 50, "prompt_tokens_details": None},
-            Usage(input_tokens=1200, output_tokens=50, cached_input_tokens=0),
+            Usage(input_tokens=1200, output_tokens=50, cache_read_tokens=0),
             id="details-null-as-vllm-sends",
         ),
         pytest.param(
             {"prompt_tokens": 1200, "completion_tokens": 50},
-            Usage(input_tokens=1200, output_tokens=50, cached_input_tokens=0),
+            Usage(input_tokens=1200, output_tokens=50, cache_read_tokens=0),
             id="no-cache-information",
         ),
         pytest.param(None, Usage(), id="no-usage-at-all"),
@@ -1148,21 +1148,21 @@ async def test_the_api_key_argument_is_the_key_sent(
         pytest.param("vllm/qwen2.5", {}, None, "http://localhost:8000/v1", id="the-preset"),
         pytest.param(
             "vllm/qwen2.5",
-            {"AGENTMESH_VLLM_BASE_URL": "http://gpu-box:8000/v1"},
+            {"MESHLOOP_VLLM_BASE_URL": "http://gpu-box:8000/v1"},
             None,
             "http://gpu-box:8000/v1",
             id="env-beats-the-preset",
         ),
         pytest.param(
             "vllm/qwen2.5",
-            {"AGENTMESH_VLLM_BASE_URL": "http://gpu-box:8000/v1"},
+            {"MESHLOOP_VLLM_BASE_URL": "http://gpu-box:8000/v1"},
             "http://other-box:9000/v1",
             "http://other-box:9000/v1",
             id="argument-beats-env",
         ),
         pytest.param(
             "openai/gpt-4o-mini",
-            {"OPENAI_API_KEY": "sk-test", "AGENTMESH_OPENAI_BASE_URL": "http://proxy.test/v1"},
+            {"OPENAI_API_KEY": "sk-test", "MESHLOOP_OPENAI_BASE_URL": "http://proxy.test/v1"},
             None,
             "http://proxy.test/v1",
             id="hosted-providers-too",
@@ -1176,7 +1176,7 @@ def test_where_a_preset_sends_its_requests(
     base_url: str | None,
     expected: str,
 ):
-    """base_url= wins, then AGENTMESH_<PROVIDER>_BASE_URL, then the preset: one setting moves a model to another box."""
+    """base_url= wins, then MESHLOOP_<PROVIDER>_BASE_URL, then the preset: one setting moves a model to another box."""
     for name, value in variables.items():
         env.setenv(name, value)
 

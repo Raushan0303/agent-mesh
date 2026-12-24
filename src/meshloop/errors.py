@@ -29,5 +29,10 @@ class LogError(MeshloopError):
     """The event log cannot be used as it is: a write conflict, a gap or an unknown version."""
 
 
+class RunBusyError(MeshloopError):
+    """Another caller is driving this run right now, in this process or in another one that
+    holds the run's lock. Wait for it to finish, or read the run with ``Agent.get``."""
+
+
 class ReplayError(MeshloopError):
     """A run was resumed with an agent or input that does not match its log."""

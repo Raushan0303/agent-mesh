@@ -60,8 +60,15 @@ class ToolContext:
     idempotency_key: str
 
 
-def idempotency_key(run_id: str, call_id: str) -> str:
-    return hashlib.sha256(f"{run_id}\x00{call_id}".encode()).hexdigest()[:32]
+def idempotency_key(run_id: str, call_id: str, nonce: str = "") -> str:
+    """The key for one call: the same when a crashed run resumes, different in every run.
+
+    ``nonce`` is the run's own random value from its ``run_started`` event, so a run id that
+    is reused after its log was deleted still gets new keys. The parts are JSON-encoded, so
+    no choice of ids can make two different calls share a key.
+    """
+    parts = json.dumps(["meshloop/idempotency/v1", run_id, nonce, call_id], separators=(",", ":"))
+    return hashlib.sha256(parts.encode()).hexdigest()[:32]
 
 
 class ToolFailure(Exception):
@@ -77,6 +84,9 @@ class ToolOutcome:
     output: str
     error: ToolErrorKind | None
     duration_ms: float
+    # True: a call that changes the outside world ran out of time, so nobody knows whether
+    # it took effect. The agent records no result for it and handles it like a crash.
+    unknown: bool = False
 
 
 class Tool:
@@ -91,6 +101,7 @@ class Tool:
         parameters: dict[str, Any],
         requires_approval: bool = False,
         side_effect: bool = False,
+        idempotent: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> None:
@@ -107,7 +118,10 @@ class Tool:
         self.description = description.strip()
         self.parameters = parameters
         self.requires_approval = requires_approval
-        self.side_effect = side_effect or requires_approval
+        # idempotent: the outside system drops a repeat of the same ctx.idempotency_key (as
+        # Stripe and Resend do), so a call that was cut off can safely run again.
+        self.idempotent = idempotent
+        self.side_effect = side_effect or requires_approval or idempotent
         self.timeout_s = timeout_s
         self.max_output_chars = max_output_chars
 
@@ -138,6 +152,7 @@ class FunctionTool(Tool):
         description: str | None = None,
         requires_approval: bool = False,
         side_effect: bool = False,
+        idempotent: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> None:
@@ -155,10 +170,11 @@ class FunctionTool(Tool):
             parameters=_clean_schema(self._model.model_json_schema()),
             requires_approval=requires_approval,
             side_effect=side_effect,
+            idempotent=idempotent,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
         )
-        functools.update_wrapper(self, fn)  # type: ignore[arg-type]
+        functools.update_wrapper(self, fn)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
@@ -194,6 +210,7 @@ def tool(
     description: str | None = None,
     requires_approval: bool = False,
     side_effect: bool = False,
+    idempotent: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> Callable[[Callable[..., Any]], FunctionTool]: ...
@@ -207,6 +224,7 @@ def tool(
     description: str | None = None,
     requires_approval: bool = False,
     side_effect: bool = False,
+    idempotent: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> FunctionTool | Callable[[Callable[..., Any]], FunctionTool]:
@@ -214,8 +232,10 @@ def tool(
 
     * ``requires_approval``: the run asks ``Agent(approve=...)``, or pauses, before each call.
     * ``side_effect``: the call changes the outside world (sends, pays, writes). Implied by
-      ``requires_approval``. A side-effecting call interrupted by a crash is never re-run
-      blindly on resume.
+      ``requires_approval``. A side-effecting call cut off by a crash or a timeout is never
+      run again blindly: the run pauses with ``stop_reason="outcome_unknown"``.
+    * ``idempotent``: the outside system drops a repeat of ``ctx.idempotency_key``, so a cut
+      off call is simply run again with the same key. Implies ``side_effect``.
     """
 
     def wrap(f: Callable[..., Any]) -> FunctionTool:
@@ -225,6 +245,7 @@ def tool(
             description=description,
             requires_approval=requires_approval,
             side_effect=side_effect,
+            idempotent=idempotent,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
         )
@@ -382,9 +403,7 @@ def _arguments_model(
             annotation,
             Field(default, description=description) if description else default,
         )
-    model = create_model(  # type: ignore[call-overload]
-        f"{tool_name}_arguments", __config__=ConfigDict(extra="forbid"), **fields
-    )
+    model = create_model(f"{tool_name}_arguments", __config__=ConfigDict(extra="forbid"), **fields)
     return model, ctx_param
 
 

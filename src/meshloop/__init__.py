@@ -13,7 +13,14 @@ print(result.answer, result.cost_usd, result.prefix_breaks)
 """
 
 from .agent import Agent, Hooks
-from .errors import ConfigError, LogError, MeshloopError, ProviderError, ReplayError
+from .errors import (
+    ConfigError,
+    LogError,
+    MeshloopError,
+    ProviderError,
+    ReplayError,
+    RunBusyError,
+)
 from .events import (
     ApprovalDecided,
     ApprovalRequested,
@@ -25,7 +32,7 @@ from .events import (
     ToolFinished,
     ToolStarted,
 )
-from .journal import Journal, JsonlJournal, MemoryJournal
+from .journal import Journal, JsonlJournal, LeasingJournal, MemoryJournal
 from .providers import OpenAICompatible, Provider
 from .result import RunResult
 from .tools import FunctionTool, Tool, Toolbox, ToolContext, tool
@@ -57,6 +64,7 @@ __all__ = [
     "Hooks",
     "Journal",
     "JsonlJournal",
+    "LeasingJournal",
     "LogError",
     "MemoryJournal",
     "MeshloopError",
@@ -70,6 +78,7 @@ __all__ = [
     "ProviderError",
     "Record",
     "ReplayError",
+    "RunBusyError",
     "RunFinished",
     "RunResult",
     "RunStarted",

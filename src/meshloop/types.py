@@ -10,7 +10,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Frozen(BaseModel):
@@ -30,6 +30,24 @@ class StopReason(StrEnum):
     LOOP_DETECTED = "loop_detected"  # the model asked for the same call too many times
     CANCELLED = "cancelled"  # the caller set the cancel event
     ERROR = "error"  # the provider failed for good, or the model sent nothing usable
+    # paused: a call that changes the outside world was cut off (a crash or a timeout), so
+    # nobody knows whether it took effect. Check, then continue with ``outcomes=``.
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+def clean_text(text: str) -> str:
+    """``text`` as something UTF-8 can encode.
+
+    A lone surrogate (``os.listdir`` returns them for file names that are not valid UTF-8; a
+    broken JSON escape produces them too) can be held in a Python string but cannot be
+    encoded, so it would crash the request or the log write. Each one becomes a visible
+    ``\\udcxx`` escape instead. Text without one comes back unchanged.
+    """
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
 
 
 class ToolCall(Frozen):
@@ -74,36 +92,67 @@ Message = Annotated[
 
 
 class Usage(Frozen):
-    """Token counts for one call, or summed over a run.
+    """Token counts for one call, or summed over a run (ADR 0001).
 
-    ``input_tokens`` counts every prompt token, including the ones the provider served from
-    its prompt cache; ``cached_input_tokens`` is the cached part of it.
+    ``input_tokens`` counts every prompt token, the cached ones included, as the
+    OpenTelemetry GenAI conventions define it. ``cache_read_tokens`` and
+    ``cache_write_tokens`` are the parts of it that the provider read from, or wrote to, its
+    prompt cache, so together they can never exceed ``input_tokens``.
     """
 
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cached_input_tokens: int = 0
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cache_read_tokens: int = Field(default=0, ge=0)
+    cache_write_tokens: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _cache_parts_fit(self) -> Usage:
+        if self.cache_read_tokens + self.cache_write_tokens > self.input_tokens:
+            raise ValueError(
+                "cache_read_tokens + cache_write_tokens cannot exceed input_tokens: "
+                f"{self.cache_read_tokens} + {self.cache_write_tokens} > {self.input_tokens}"
+            )
+        return self
+
+    @property
+    def uncached_input_tokens(self) -> int:
+        """Prompt tokens the provider computed from scratch."""
+        return self.input_tokens - self.cache_read_tokens - self.cache_write_tokens
 
     def __add__(self, other: Usage) -> Usage:
         return Usage(
             input_tokens=self.input_tokens + other.input_tokens,
             output_tokens=self.output_tokens + other.output_tokens,
-            cached_input_tokens=self.cached_input_tokens + other.cached_input_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
         )
 
 
 class Price(Frozen):
-    """What a model costs, in USD per million tokens."""
+    """What a model costs, in USD per million tokens (ADR 0001).
 
-    input: float
-    output: float
-    cached_input: float | None = None  # None: cached tokens cost the same as fresh ones
+    ``cache_read``: a prompt token read from the cache. None charges the input price, which
+    can only overcount. ``cache_write``: a prompt token written to the cache (Anthropic
+    charges 1.25x input for a 5-minute write). None means unknown: a call that wrote to the
+    cache then has no cost (None), rather than a guessed one.
+    """
 
-    def cost(self, usage: Usage) -> float:
-        cached = usage.cached_input_tokens
-        fresh = usage.input_tokens - cached
-        cached_rate = self.input if self.cached_input is None else self.cached_input
-        total = fresh * self.input + cached * cached_rate + usage.output_tokens * self.output
+    input: float = Field(ge=0, allow_inf_nan=False)
+    output: float = Field(ge=0, allow_inf_nan=False)
+    cache_read: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    cache_write: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    def cost(self, usage: Usage) -> float | None:
+        """USD for one call, or None when this price cannot tell."""
+        if usage.cache_write_tokens and self.cache_write is None:
+            return None
+        read_rate = self.input if self.cache_read is None else self.cache_read
+        total = (
+            usage.uncached_input_tokens * self.input
+            + usage.cache_read_tokens * read_rate
+            + usage.cache_write_tokens * (self.cache_write or 0.0)
+            + usage.output_tokens * self.output
+        )
         return total / 1_000_000
 
 

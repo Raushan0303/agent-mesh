@@ -78,7 +78,7 @@ RUN_LOG: list[Event] = [
     ModelResponded(
         turn=1,
         message=AssistantMessage(content="Checking the price first.", tool_calls=(PRICE, EMAIL)),
-        usage=Usage(input_tokens=1200, output_tokens=40, cached_input_tokens=1024),
+        usage=Usage(input_tokens=1200, output_tokens=40, cache_read_tokens=1024),
         cost_usd=0.00071,
         finish_reason="tool_calls",
         model="llama-3.3-70b-versatile",
@@ -101,7 +101,7 @@ RUN_LOG: list[Event] = [
     ModelResponded(
         turn=2,
         message=AssistantMessage(content="3 cables cost $12. Ops has the email."),
-        usage=Usage(input_tokens=1350, output_tokens=12, cached_input_tokens=1280),
+        usage=Usage(input_tokens=1350, output_tokens=12, cache_read_tokens=1280),
         cost_usd=0.00009,
         finish_reason="stop",
         model="llama-3.3-70b-versatile",
@@ -213,6 +213,7 @@ async def test_a_record_is_one_json_envelope_around_its_event():
             "input": "Price 3 USB-C cables and email ops.",
             "model": "groq/llama-3.3-70b-versatile",
             "fingerprint": "3f" * 32,
+            "nonce": "",
         },
     }
 
@@ -276,12 +277,7 @@ NOT_VERSION_1 = [
     pytest.param(
         {"v": True, "seq": 0},
         "schema version True",
-        id="v is true",
-        marks=pytest.mark.xfail(
-            strict=True,
-            reason="BUG: load_record checks `v != 1` and Python's True == 1, "
-            "so a boolean version passes as version 1",
-        ),
+        id="v is true",  # Python's True == 1, so the check must look at the type too
     ),
 ]
 

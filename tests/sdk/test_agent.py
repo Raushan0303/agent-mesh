@@ -13,7 +13,6 @@ building an Agent is plain sync code either way.
 """
 
 import asyncio
-import hashlib
 import itertools
 import json
 import time
@@ -46,6 +45,7 @@ from meshloop import (
 from meshloop.prompt import build_request, is_cache_safe, prefix_hash, render
 from meshloop.state import RunState, call_signature
 from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.tools import idempotency_key
 from meshloop.types import (
     AssistantMessage,
     ModelRequest,
@@ -258,9 +258,11 @@ async def test_a_crash_at_any_write_resumes_without_repeating_logged_work(
     assert starts == Counter(
         {"lookup cable": cable_starts, "lookup charger": charger_starts, "send_email": 1}
     )
-    # The email tool saw one idempotency key: the one in its ToolStarted record. It is a pure
-    # function of (run id, call id), the same in every process, so an email API can dedupe on it.
-    key = hashlib.sha256(f"{CRASH_RUN_ID}\x00{EMAIL_CALL_ID}".encode()).hexdigest()[:32]
+    # The email tool saw one idempotency key: the one in its ToolStarted record. It depends
+    # only on what the log holds (run id, the run's nonce, call id), so it is the same in
+    # every process and an email API can dedupe on it.
+    nonce = next(e.nonce for e in resumed.events if isinstance(e, RunStarted))
+    key = idempotency_key(CRASH_RUN_ID, EMAIL_CALL_ID, nonce)
     assert email_keys == [key]
     intent_records = [e for e in resumed.events if isinstance(e, ToolStarted)]
     assert [(e.call_id, e.idempotency_key) for e in intent_records] == [(EMAIL_CALL_ID, key)]
@@ -1073,13 +1075,13 @@ async def test_usage_and_cost_are_summed_over_every_model_call():
         ),
         reply(
             "A cable is $4.",
-            usage=Usage(input_tokens=150, output_tokens=20, cached_input_tokens=100),
+            usage=Usage(input_tokens=150, output_tokens=20, cache_read_tokens=100),
             cost_usd=0.002,
         ),
     )
     async with asyncio.timeout(TIMEOUT_S):
         result = await Agent("fake", provider=llm, tools=[lookup]).arun("Price a cable")
-    assert result.usage == Usage(input_tokens=250, output_tokens=30, cached_input_tokens=100)
+    assert result.usage == Usage(input_tokens=250, output_tokens=30, cache_read_tokens=100)
     assert result.cost_usd == pytest.approx(0.003)
 
 
@@ -1116,20 +1118,20 @@ PRICE_COST = [
         id="no cached tokens",
     ),
     pytest.param(
-        Price(input=2.0, output=8.0, cached_input=0.5),
-        Usage(input_tokens=1000, output_tokens=100, cached_input_tokens=400),
+        Price(input=2.0, output=8.0, cache_read=0.5),
+        Usage(input_tokens=1000, output_tokens=100, cache_read_tokens=400),
         (600 * 2.0 + 400 * 0.5 + 100 * 8.0) / 1e6,
         id="400 of 1000 input tokens cached at a lower rate",
     ),
     pytest.param(
         Price(input=2.0, output=8.0),
-        Usage(input_tokens=1000, output_tokens=100, cached_input_tokens=400),
+        Usage(input_tokens=1000, output_tokens=100, cache_read_tokens=400),
         (1000 * 2.0 + 100 * 8.0) / 1e6,
         id="no cached rate: cached tokens cost full price",
     ),
     pytest.param(
-        Price(input=2.0, output=8.0, cached_input=0.0),
-        Usage(input_tokens=1000, cached_input_tokens=1000),
+        Price(input=2.0, output=8.0, cache_read=0.0),
+        Usage(input_tokens=1000, cache_read_tokens=1000),
         0.0,
         id="every input token cached for free",
     ),
@@ -1137,7 +1139,7 @@ PRICE_COST = [
 
 
 @pytest.mark.parametrize(("price", "usage", "expected"), PRICE_COST)
-async def test_price_cost_bills_cached_input_tokens_at_the_cached_rate(price, usage, expected):
+async def test_price_cost_bills_cache_read_tokens_at_the_cache_read_rate(price, usage, expected):
     """Price.cost charges fresh input, cached input and output tokens each at their own rate, because cached tokens are most of an agent's input and often far cheaper."""
     assert price.cost(usage) == pytest.approx(expected)
 
@@ -1329,7 +1331,7 @@ async def test_run_state_is_rebuilt_from_events_alone():
         responded(
             2,
             AssistantMessage(content="$13 in all."),
-            usage=Usage(input_tokens=30, output_tokens=5, cached_input_tokens=10),
+            usage=Usage(input_tokens=30, output_tokens=5, cache_read_tokens=10),
             cost_usd=None,
             cache_safe=False,
         ),
@@ -1347,7 +1349,7 @@ async def test_run_state_is_rebuilt_from_events_alone():
         log[4].message,
     ]
     assert state.messages_before_last_turn() == state.messages()[:4]  # what call 2 was sent
-    assert state.usage == Usage(input_tokens=40, output_tokens=7, cached_input_tokens=10)
+    assert state.usage == Usage(input_tokens=40, output_tokens=7, cache_read_tokens=10)
     assert state.cost_usd == pytest.approx(0.01)
     assert state.cost_known is False  # call 2 has no cost, so the total is not known
     assert state.prefix_breaks == 1

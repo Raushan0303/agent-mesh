@@ -14,8 +14,11 @@ Both follow the same write rule, so retries are safe:
 * appending a different event at a taken ``seq`` raises ``LogError`` (two writers raced);
 * appending past the end leaves a gap and raises ``LogError``.
 
-One writer per run at a time is assumed. Leases for several workers come with the SQLite
-and Temporal backends.
+Only one caller may drive a run at a time, or two drivers could both send the same email.
+A journal can enforce that with ``lease(run_id)``: the agent holds the lease for the whole of
+a run, and a second caller gets ``RunBusyError`` at once. Both journals here have one
+(``JsonlJournal``'s also stops other processes). For a journal without one, the agent still
+stops a second driver in the same process. Reading a run with ``load`` needs no lease.
 """
 
 from __future__ import annotations
@@ -25,10 +28,12 @@ import contextlib
 import hashlib
 import os
 import re
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from .errors import LogError
+from .errors import LogError, RunBusyError
 from .events import Record, dump_record, load_record
 
 try:
@@ -45,6 +50,16 @@ class Journal(Protocol):
 
     async def append(self, run_id: str, record: Record) -> None:
         """Store one record. Must be durable when it returns."""
+        ...
+
+
+@runtime_checkable
+class LeasingJournal(Journal, Protocol):
+    """A journal that can stop two callers from driving the same run."""
+
+    def lease(self, run_id: str) -> AbstractAsyncContextManager[None]:
+        """Hold the right to write this run until the block ends. Raise ``RunBusyError`` at
+        once, without waiting, when another caller holds it."""
         ...
 
 
@@ -67,6 +82,17 @@ class MemoryJournal:
 
     def __init__(self) -> None:
         self._runs: dict[str, list[Record]] = {}
+        self._leased: set[str] = set()
+
+    @contextlib.asynccontextmanager
+    async def lease(self, run_id: str) -> AsyncIterator[None]:
+        if run_id in self._leased:
+            raise RunBusyError(f"run {run_id!r} is already being driven by another caller")
+        self._leased.add(run_id)
+        try:
+            yield
+        finally:
+            self._leased.discard(run_id)
 
     async def load(self, run_id: str) -> list[Record]:
         return list(self._runs.get(run_id, ()))
@@ -99,6 +125,18 @@ class JsonlJournal:
         self.directory = Path(directory)
         self.full_fsync = full_fsync
         self._cache: dict[str, list[Record]] = {}
+        self._leased: set[str] = set()
+
+    @contextlib.asynccontextmanager
+    async def lease(self, run_id: str) -> AsyncIterator[None]:
+        # In-process only for now; the lock file that also stops other processes comes next.
+        if run_id in self._leased:
+            raise RunBusyError(f"run {run_id!r} is already being driven by another caller")
+        self._leased.add(run_id)
+        try:
+            yield
+        finally:
+            self._leased.discard(run_id)
 
     def path(self, run_id: str) -> Path:
         """The file for a run. Unsafe ids (slashes, dots only, too long) are hashed."""

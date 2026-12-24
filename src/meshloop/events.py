@@ -5,8 +5,8 @@ reason and the point to resume from are all computed from that list (see ``state
 Two consequences carry the whole design:
 
 * Durability is just persisting the list (see ``journal.py``).
-* Resuming never repeats work: a model reply or tool result that is in the log is read back,
-  never produced again.
+* Resuming continues from the log: a model reply or tool result that is in the log is read
+  back, never produced again. (What happens to a step that was cut off is in DESIGN.md.)
 
 Each stored record is an envelope ``{"v": 1, "seq": 3, "at": ..., "event": {...}}``.
 ``seq`` numbers the events of one run from 0 with no gaps, so a retried write of the same
@@ -39,7 +39,11 @@ class RunStarted(Frozen):
     run_id: str
     input: str
     model: str
-    fingerprint: str  # hash of model + system prompt + tool schemas; checked on resume
+    fingerprint: str  # hash of model + system prompt + tools and their rules; checked on resume
+    # Random per run. It goes into every idempotency key, so a run id that is used again
+    # (after its log was deleted) still gets new keys and the outside system does not drop
+    # the new run's actions as repeats of the old one's.
+    nonce: str = ""
 
 
 class ModelResponded(Frozen):
@@ -77,6 +81,9 @@ class ToolFinished(Frozen):
     output: str
     error: ToolErrorKind | None = None  # None means the call succeeded
     duration_ms: float = 0.0
+    # True: the call was cut off and a person reported what happened (``outcomes=``); the
+    # tool itself never returned this output.
+    reported: bool = False
 
 
 class ApprovalRequested(Frozen):
@@ -144,10 +151,10 @@ def load_record(line: str) -> Record:
     except json.JSONDecodeError as exc:
         raise LogError(f"log line is not JSON: {exc}") from None
     version = raw.get("v") if isinstance(raw, dict) else None
-    if version != SCHEMA_VERSION:
+    if type(version) is not int or version != SCHEMA_VERSION:  # True == 1, so check the type
         raise LogError(
             f"log record has schema version {version!r}; this meshloop reads version "
-            f"{SCHEMA_VERSION}. A newer meshloop wrote it, or it is not an meshloop log."
+            f"{SCHEMA_VERSION}. A newer meshloop wrote it, or it is not a meshloop log."
         )
     try:
         return _RECORD.validate_python(raw)
