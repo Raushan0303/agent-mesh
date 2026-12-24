@@ -19,3 +19,5 @@ htmlcov/
 docs/
 blog/
 rebuild_git.sh
+.claude/worktrees/
+.claude/settings.local.json
