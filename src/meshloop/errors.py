@@ -26,7 +26,9 @@ class ProviderError(MeshloopError):
 
 
 class LogError(MeshloopError):
-    """The event log cannot be used as it is: a write conflict, a gap or an unknown version."""
+    """The event log cannot be used as it is: a write conflict, a gap, an unknown version,
+    a log no run could have written, or a file another writer changed. Also raised when a
+    write fails; the ``OSError`` is its ``__cause__``, and retrying the same append is safe."""
 
 
 class RunBusyError(MeshloopError):
