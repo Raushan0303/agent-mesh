@@ -1049,7 +1049,7 @@ report, no case in common).
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
-| 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses |
+| 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run (ADR 0004, which says when the live spans can differ from the export's) |
 
 Proof for layer 8: "on_event is called at most once per event, even across a crash".
 
@@ -1059,7 +1059,8 @@ Each row of [PROOFS.md](PROOFS.md) is a claim and the tests behind it. `python s
 writes the file only when every one of those tests passed, and CI runs `--check`, which fails when
 the file no longer matches the tests. No proof rests on a test that is skipped without the
 `anthropic` extra. The MCP interop claim needs the official MCP SDK, which the `interop` group
-installs, so the CI step that runs `--check` installs that group.
+installs, and the OpenTelemetry claims need the OpenTelemetry SDK, which the `otel-test` group
+installs, so the CI step that runs `--check` installs both groups and the `otel` extra.
 
 | Guarantee in this document | Proof row in PROOFS.md |
 |---|---|
@@ -1103,6 +1104,9 @@ installs, so the CI step that runs `--check` installs that group.
 | A memory outage never makes a run raise ([Memory](#memory)) | memory down is not the run down: a recall that fails or hangs at the start of a run starts the run with a recorded note that memory was unavailable, and the run answers |
 | A backend's error text never reaches the log or the model | a secret in a memory backend's error never reaches the run log or the model |
 | Recalling facts costs far fewer prompt tokens than carrying the history | with 40 past sessions, recalling 5 facts sends at least 10x fewer prompt tokens on a 2-call task than carrying the full history, and at least 3x fewer than carrying every past question and answer, and every fact the answer needs is still in the prompt |
+| A run's OpenTelemetry trace comes from its log alone ([Where each layer plugs in](#where-each-layer-plugs-in), layer 8) | a run's trace comes from its log alone: exporting it later gives the same spans |
+| The export gives the live hook's spans, across a pause and a resume | an exported run log gives the same OpenTelemetry spans as the live hook, across a pause and a resume in a new process |
+| Every golden log exports through OpenTelemetry | every log the fix round can write exports without error: golden-v1 and golden-v1-shapes |
 
 These guarantees have tests, but no proof row yet:
 

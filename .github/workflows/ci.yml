@@ -7,6 +7,8 @@
 # and "evals" and "evals-lowest" add the optional evals extra (jsonschema), for the JSON
 # Schema grader's tests. The memory-graphiti job adds the graphiti extra, to test
 # meshloop.memory against the real graphiti-core.
+# The otel job adds the otel extra (the lint job has it too, so mypy checks meshloop.otel)
+# and the OpenTelemetry SDK, for meshloop.otel's tests.
 # Every other job skips those tests, and that is the proof that `meshloop` needs nothing
 # else: the platform's packages in app/ are never installed here.
 name: ci
@@ -33,8 +35,9 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
-      # With the anthropic extra: mypy checks the Anthropic provider against the SDK's types.
-      - run: python -m pip install ".[anthropic]" --group dev
+      # With the anthropic and otel extras: mypy checks the Anthropic provider against the
+      # SDK's types, and meshloop.otel against the OpenTelemetry API's.
+      - run: python -m pip install ".[anthropic,otel]" --group dev
       - run: ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
       - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
       - run: mypy  # strict, settings in pyproject.toml
@@ -112,6 +115,35 @@ jobs:
       # clients and FakeLLM for the agent, so it needs no network and no key.
       - run: python examples/memory_graphiti.py --offline
 
+  # meshloop.otel with the OpenTelemetry API and SDK: at the lowest versions pyproject.toml
+  # allows (1.30.0, with the lowest core versions) and at the latest. No other test job has the
+  # SDK, so every other one skips the tests that need it. Some have the API, through a package
+  # that requires it (the anthropic SDK and MCP SDK 2.x do), but the test legs with no extra
+  # (`. --group dev`) have no OpenTelemetry package at all: they prove that meshloop imports and
+  # runs without it. No `scripts/proofs.py --check` here: the package job runs it once.
+  otel:
+    name: otel (py${{ matrix.python }}, ${{ matrix.deps }} deps)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", deps: lowest }
+          - { python: "3.14", deps: latest }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[otel]" --group dev --group otel-test
+      - if: matrix.deps == 'lowest'
+        run: >-
+          python -m pip install "httpx==0.27.0" "pydantic==2.7.0"
+          "opentelemetry-api==1.30.0" "opentelemetry-sdk==1.30.0"
+      - run: python -m pytest tests/sdk tests/conformance -q -rs
+
   package:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -141,8 +173,9 @@ jobs:
           /tmp/clean/bin/pip install dist/*.whl
           cd /tmp && /tmp/clean/bin/python -c "import meshloop; print(meshloop.__version__)"
       # After the package checks, so this install cannot change what was built. Without the
-      # anthropic extra: no claim may depend on it. With the interop group: the MCP interop
-      # claim needs the official MCP SDK.
-      - run: python -m pip install . --group dev --group interop
+      # anthropic extra: no claim may depend on it. With the interop group, the otel extra and
+      # the otel-test group: the MCP interop claim needs the official MCP SDK, and the
+      # OpenTelemetry claims need the OpenTelemetry SDK.
+      - run: python -m pip install ".[otel]" --group dev --group interop --group otel-test
       # Fails when a proof test fails, or when PROOFS.md no longer matches the proof tests.
       - run: python scripts/proofs.py --check

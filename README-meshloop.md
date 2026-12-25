@@ -22,6 +22,7 @@ pip install .
 pip install ".[anthropic]"   # also installs the official anthropic SDK, for AnthropicProvider
 pip install ".[evals]"       # jsonschema 4.18 or newer, for json_schema() with a JSON Schema
 pip install ".[graphiti]"    # graphiti-core 1.x, for meshloop.memory.GraphitiMemory
+pip install ".[otel]"        # the OpenTelemetry API, for meshloop.otel
 ```
 
 ## Quick start
@@ -292,7 +293,7 @@ with a different setup, and `StorageError` for a full disk. [DESIGN.md](DESIGN.m
 
 ```bash
 python -m pip install --upgrade pip           # --group needs pip 25.1 or later
-python -m pip install -e ".[anthropic]" --group dev --group interop
+python -m pip install -e ".[anthropic,otel]" --group dev --group interop --group otel-test
 python -m pytest -q tests/sdk tests/conformance
 ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
 ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
@@ -307,8 +308,9 @@ import-not-found errors, from the `TYPE_CHECKING` imports in `anthropic.py`. An
 `Any`.
 
 The `interop` group installs the official MCP SDK, for the tests that run `meshloop.mcp`
-against its server. Without it those tests skip, and `python scripts/proofs.py --check` fails,
-because the MCP interop claim then has no passing test.
+against its server, and the `otel-test` group the OpenTelemetry SDK, for the tests of
+`meshloop.otel`. Without them those tests skip, and `python scripts/proofs.py --check` fails,
+because the MCP interop and OpenTelemetry claims then have no passing test.
 
 The tests in `tests/sdk` and `tests/conformance` never use the network: `tests/nonet.py`
 fails a test at once when it tries to reach another machine through Python's sockets. A test

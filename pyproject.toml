@@ -38,6 +38,9 @@ evals = ["jsonschema>=4.18"]
 # Long-term memory on Graphiti (meshloop.memory.GraphitiMemory), imported lazily. Add
 # "graphiti-core[relate]" for the embedded graph (no server).
 graphiti = ["graphiti-core>=1.0.1,<2"]
+# meshloop.otel: a run as an OpenTelemetry trace, live or from its log. 1.30 is the first API
+# with the histogram bucket advice its metrics use; the module imports without it.
+otel = ["opentelemetry-api>=1.30"]
 
 # Dependency groups (PEP 735) stay in the repo and are never published, unlike extras.
 # Install with `pip install --group dev` (pip 25.1+). The pre-SDK platform in app/ keeps
@@ -55,6 +58,14 @@ dev = [
 interop = [
     "mcp>=2.3",
     "uvicorn>=0.31.1",
+]
+# The OpenTelemetry SDK, for the tests of meshloop.otel (the otel CI job, and the proofs step of
+# the package job). Kept out of dev, so no other test job has the SDK, and the test legs with no
+# extra (`. --group dev`) have no OpenTelemetry package at all: they prove that meshloop works
+# without it.
+otel-test = [
+    "opentelemetry-api>=1.30",
+    "opentelemetry-sdk>=1.30",
 ]
 
 [tool.setuptools.packages.find]
