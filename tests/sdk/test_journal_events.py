@@ -79,6 +79,7 @@ from meshloop.events import (
     load_record,
 )
 from meshloop.journal import Journal, JsonlJournal, LeasingJournal, MemoryJournal
+from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls
 from meshloop.tools import idempotency_key
@@ -613,12 +614,17 @@ async def test_a_record_cannot_be_edited_after_it_is_made():
 # ---- Both journals: the write rule ----------------------------------------------------------
 
 
-@pytest.fixture(params=["memory", "jsonl"])
+@pytest.fixture(params=["memory", "jsonl", "sqlite"])
 def journal(request, tmp_path):
-    """Tests that take this fixture run once per journal: both must keep the same rules."""
+    """Tests that take this fixture run once per journal: all must keep the same rules."""
     if request.param == "memory":
-        return MemoryJournal()
-    return JsonlJournal(tmp_path / "runs")  # does not exist yet: the first append creates it
+        yield MemoryJournal()
+    elif request.param == "jsonl":
+        yield JsonlJournal(tmp_path / "runs")  # does not exist yet: the first append creates it
+    else:
+        journal = SqliteJournal(tmp_path / "runs" / "journal.db")  # nor does this one
+        yield journal
+        journal.close()
 
 
 async def test_both_journals_satisfy_the_journal_protocols(journal):

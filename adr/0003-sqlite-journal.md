@@ -393,6 +393,11 @@ default load to the same records.
   imports `SqliteJournal` on first use, so `import meshloop` still works on a Python built
   without `sqlite3`; type checkers see a plain import. `from meshloop import *` does need
   `sqlite3`, because `SqliteJournal` is one of the names in `__all__` it imports.
+- Not done yet: at the merge, `FencedError` moved to `errors.py`, but the two exports (and
+  the import on first use) wait for the owner, because the test that pins `__all__` is in
+  the frozen `tests/sdk/test_shared_shapes.py`. Until then `__all__` keeps its 62 names,
+  `SqliteJournal` is imported from `meshloop.journal_sqlite`, and `FencedError` from
+  `meshloop.errors`.
 
 ## Measurements
 

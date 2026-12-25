@@ -52,14 +52,25 @@ class LogError(MeshloopError):
 
 class StorageError(LogError):
     """The journal could not read or write its storage (a full disk, a permission, a lost
-    network mount). The ``OSError`` is its ``__cause__``. The log itself may be fine:
-    trying again once the storage works is safe. Every other ``LogError`` means the log
-    cannot be used as it is."""
+    network mount). The ``OSError`` (or ``sqlite3.Error``) is its ``__cause__``. The log
+    itself may be fine: trying again once the storage works is safe. Every other
+    ``LogError`` means the log cannot be used as it is."""
 
 
 class RunBusyError(MeshloopError):
     """Another caller is driving this run right now, in this process or in another one that
-    holds the run's lock. Wait for it to finish, or read the run with ``Agent.get``."""
+    holds the run's lock or lease. Wait for it to finish, or read the run with
+    ``Agent.get``."""
+
+
+class FencedError(LogError):
+    """The journal refused a write because the caller does not hold the run's lease.
+
+    Either this caller's lease ran out and another caller took the run (with the next
+    epoch), or another caller holds the run's lease and this caller has none. Nothing was
+    written, and retrying fails the same way: stop driving the run. It goes on under its
+    current holder, and ``load`` still reads it.
+    """
 
 
 class ReplayError(MeshloopError):

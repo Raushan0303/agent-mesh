@@ -3,9 +3,10 @@ the processes of one machine share, with leases that fence out a stale writer.
 
 What these tests pin down
 * The same rules as every journal. The tests that pin the write rule and the lease down for
-  MemoryJournal and JsonlJournal run here too, unchanged: they are taken from
-  test_journal_events.py, test_durability.py and test_agent.py, and the fixtures below hand
-  them a SqliteJournal.
+  MemoryJournal and JsonlJournal run on SqliteJournal too: "sqlite" is one of the journals
+  the fixtures of test_journal_events.py, test_durability.py, test_agent.py and
+  tests/conformance/test_conformance.py hand them, and section 1 checks that each of those
+  fixtures keeps it. This file tests what is SQLite's own.
 * The file: WAL, synchronous=FULL, F_FULLFSYNC by default on macOS (as JsonlJournal), mode
   0600 in a 0700 folder, regular files only, a layout version whose migrations are all or
   nothing, and a reader that never writes and parses every record with
@@ -83,6 +84,7 @@ from meshloop.events import ApprovalRequested, Event, Record, ToolFinished, Tool
 from meshloop.journal_sqlite import FencedError, SqliteJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
+from tests.conformance import test_conformance as conformance
 from tests.conformance.test_conformance import assert_log_invariants
 from tests.sdk import test_agent, test_durability
 from tests.sdk import test_journal_events as shared
@@ -101,75 +103,34 @@ CRASH = "kill -9 in the middle of appends leaves the SQLite log a clean prefix t
 _connect = sqlite3.connect  # the real one, for the tests' own connections
 
 
-# ---- 1. The rules every journal keeps, from the other suites --------------------------------
-# These are the very tests that pin the write rule and the lease down for MemoryJournal and
-# JsonlJournal. pytest collects them here as well, where the fixtures below give them a
-# SqliteJournal.
+# ---- 1. The rules every journal keeps run in the shared suites ----------------------------
+# The tests that pin the write rule and the lease down for every journal run on SqliteJournal
+# in their own files, where "sqlite" is a param of the journal fixtures; this file keeps no
+# copies of them. A fixture that lost the param would drop SQLite from those tests with every
+# test still passing, so this test checks each one.
+
+SHARED_FIXTURES = [
+    pytest.param(shared.journal, id="test_journal_events.journal"),
+    pytest.param(test_durability.journal, id="test_durability.journal"),
+    pytest.param(test_agent.journals, id="test_agent.journals"),
+    pytest.param(conformance.journals, id="test_conformance.journals"),
+]
 
 
-@pytest.fixture(params=["sqlite"])
-def journal(tmp_path: Path) -> Iterator[SqliteJournal]:
-    """The journal the shared tests take. Its file and folder do not exist yet."""
-    journal = SqliteJournal(tmp_path / "runs" / "journal.db")
-    yield journal
-    journal.close()
+def fixture_params(fixture: object) -> tuple[object, ...]:
+    """The params a pytest fixture was declared with: pytest 8.4 and later keep them on the
+    object that @pytest.fixture returns, earlier versions on the function it marks."""
+    for name in ("_fixture_function_marker", "_pytestfixturefunction"):
+        marker = getattr(fixture, name, None)
+        if marker is not None:
+            return tuple(marker.params or ())
+    raise AssertionError(f"pytest keeps the params of {fixture!r} elsewhere now: update this")
 
 
-@pytest.fixture(params=["sqlite"])
-def journals(tmp_path: Path) -> Iterator[tuple[SqliteJournal, SqliteJournal]]:
-    """For test_agent's replay and crash tests: the journal a first process writes, and the
-    one a restarted process reads, on the same file."""
-    first, later = SqliteJournal(tmp_path / "runs.db"), SqliteJournal(tmp_path / "runs.db")
-    yield first, later
-    first.close()
-    later.close()
-
-
-test_both_journals_satisfy_the_journal_protocols = (
-    shared.test_both_journals_satisfy_the_journal_protocols
-)
-test_a_run_never_written_loads_as_empty = shared.test_a_run_never_written_loads_as_empty
-test_append_then_load_gives_back_every_record_in_order = (
-    shared.test_append_then_load_gives_back_every_record_in_order
-)
-test_writing_a_stored_event_again_changes_nothing = (
-    shared.test_writing_a_stored_event_again_changes_nothing
-)
-test_a_different_event_at_a_taken_seq_is_a_conflict = (
-    shared.test_a_different_event_at_a_taken_seq_is_a_conflict
-)
-test_a_seq_past_the_end_is_a_gap_and_is_refused = (
-    shared.test_a_seq_past_the_end_is_a_gap_and_is_refused
-)
-test_a_negative_seq_is_refused = shared.test_a_negative_seq_is_refused
-test_the_journal_itself_refuses_a_negative_seq = (
-    shared.test_the_journal_itself_refuses_a_negative_seq
-)
-test_a_run_started_that_names_another_run_is_refused = (
-    shared.test_a_run_started_that_names_another_run_is_refused
-)
-test_changing_the_list_load_returned_cannot_change_the_log = (
-    shared.test_changing_the_list_load_returned_cannot_change_the_log
-)
-test_each_run_has_its_own_log = shared.test_each_run_has_its_own_log
-test_a_second_lease_on_a_run_is_refused_at_once = (
-    shared.test_a_second_lease_on_a_run_is_refused_at_once
-)
-test_a_lease_ends_with_its_block_after_an_error_or_a_cancel = (
-    shared.test_a_lease_ends_with_its_block_after_an_error_or_a_cancel
-)
-test_a_double_submitted_approval_pays_once = (
-    test_durability.test_a_double_submitted_approval_pays_once
-)
-test_a_status_check_on_a_live_run_neither_ends_it_nor_waits_for_it = (
-    test_durability.test_a_status_check_on_a_live_run_neither_ends_it_nor_waits_for_it
-)
-test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing = (
-    test_agent.test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing
-)
-test_a_crash_at_any_write_resumes_without_repeating_logged_work = (
-    test_agent.test_a_crash_at_any_write_resumes_without_repeating_logged_work
-)
+@pytest.mark.parametrize("fixture", SHARED_FIXTURES)
+async def test_the_shared_journal_suites_still_run_on_sqlite(fixture):
+    """Each journal fixture of the shared suites still hands its tests a SqliteJournal."""
+    assert "sqlite" in fixture_params(fixture)
 
 
 # ---- Helpers ----------------------------------------------------------------------------------

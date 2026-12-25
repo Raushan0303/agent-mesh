@@ -64,6 +64,7 @@ from meshloop import (
     tool,
 )
 from meshloop.agent import IDEMPOTENT_ATTEMPTS, MODEL_ATTEMPTS
+from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import idempotency_key, in_flight
@@ -135,15 +136,20 @@ class SlowDisk(PlainJournal):
         await self.inner.append(run_id, record)
 
 
-@pytest.fixture(params=["memory", "no-lease", "jsonl"])
+@pytest.fixture(params=["memory", "no-lease", "jsonl", "sqlite"])
 def journal(request, tmp_path):
     """One of each kind of journal: one with an in-process lease, one with no lease at all
-    (the agent then guards the run itself), and the file journal."""
+    (the agent then guards the run itself), and the two file journals."""
     if request.param == "memory":
-        return YieldingJournal()
-    if request.param == "no-lease":
-        return PlainJournal()
-    return JsonlJournal(tmp_path)
+        yield YieldingJournal()
+    elif request.param == "no-lease":
+        yield PlainJournal()
+    elif request.param == "jsonl":
+        yield JsonlJournal(tmp_path)
+    else:
+        journal = SqliteJournal(tmp_path / "runs.db")
+        yield journal
+        journal.close()
 
 
 def event_types(records) -> list[str]:

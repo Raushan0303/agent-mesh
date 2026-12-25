@@ -36,7 +36,7 @@ import contextlib
 import itertools
 import random
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -75,6 +75,7 @@ from meshloop import (
     tool,
 )
 from meshloop.events import ApprovalDecided, ApprovalRequested
+from meshloop.journal_sqlite import SqliteJournal
 from meshloop.prompt import prefix_hash, render
 from meshloop.testing import FakeLLM, Step, call, calls, refusal, reply
 from meshloop.tools import idempotency_key
@@ -1547,15 +1548,27 @@ def as_param(case: Case) -> Any:
 # ---- 6. The runner ----------------------------------------------------------------------------
 
 
-@pytest.fixture(params=["memory", "jsonl"])
-def journals(request: pytest.FixtureRequest, tmp_path: Path) -> Callable[[], Journal]:
+@pytest.fixture(params=["memory", "jsonl", "sqlite"])
+def journals(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[[], Journal]]:
     """Where the log lives. Each call gives the journal for the next step of the run: in memory
-    the same one; on disk a NEW JsonlJournal on the same folder, so every resume and reopen
-    reads the log back from the file, the way a restarted process would."""
+    the same one; on disk a NEW journal on the same folder or file, so every resume and reopen
+    reads the log back from storage, the way a restarted process would. Each SqliteJournal is
+    closed at the end, so no test leaves threads or connections behind."""
     if request.param == "memory":
         journal = MemoryJournal()
-        return lambda: journal
-    return lambda: JsonlJournal(tmp_path)
+        yield lambda: journal
+    elif request.param == "jsonl":
+        yield lambda: JsonlJournal(tmp_path)
+    else:
+        made: list[SqliteJournal] = []
+
+        def new() -> Journal:
+            made.append(SqliteJournal(tmp_path / "runs.db"))
+            return made[-1]
+
+        yield new
+        for each in made:
+            each.close()
 
 
 async def crash_inside_a_tool(agent: Agent, run_id: str) -> None:

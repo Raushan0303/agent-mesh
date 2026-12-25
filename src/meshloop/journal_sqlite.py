@@ -76,7 +76,7 @@ from typing import Any, Self, TypeVar
 
 from pydantic_core import PydanticSerializationError
 
-from .errors import ConfigError, LogError, RunBusyError, StorageError
+from .errors import ConfigError, FencedError, LogError, RunBusyError, StorageError
 from .events import SCHEMA_VERSION, Record, RunStarted, load_record
 
 try:
@@ -185,16 +185,6 @@ def _new_opening_lock() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_new_opening_lock)
-
-
-class FencedError(LogError):
-    """The journal refused a write because the caller does not hold the run's lease.
-
-    Either this caller's lease ran out and another caller took the run (with the next
-    epoch), or another caller holds the run's lease and this caller has none. Nothing was
-    written, and retrying fails the same way: stop driving the run. It goes on under its
-    current holder, and ``load`` still reads it.
-    """
 
 
 def _busy(run_id: str, holder: str) -> RunBusyError:

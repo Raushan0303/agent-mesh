@@ -241,9 +241,9 @@ Apart from that known limit, exceptions are only for misuse, for bugs, and for s
 - `ReplayError`: continuing a run with a different configuration or input.
 - `RunBusyError`: another caller drives the run.
 - `LogError`: a broken log. Its subclass `StorageError` means the storage failed: a full disk, a
-  permission, a file at a log's path that the journal did not make. The `OSError` is its
-  `__cause__`, and the run resumes once the cause is fixed. Proof: "a storage failure raises
-  StorageError, and the run resumes once it is fixed".
+  permission, a file at a log's path that the journal did not make. The `OSError` or
+  `sqlite3.Error` is its `__cause__`, and the run resumes once the cause is fixed. Proof: "a
+  storage failure raises StorageError, and the run resumes once it is fixed".
 - `ValueError`: a `run_id` that UTF-8 cannot encode, or `arun(run_id=...)` with no input for a run
   that does not exist.
 - `TypeError` or `ValueError`: bad `approvals=` or `outcomes=`.
@@ -597,6 +597,10 @@ run. Proof: "two run ids never share a log file".
   link. It writes one only if the file has no other name and, on POSIX, belongs to the user. Its
   files are 0600, and the directories it creates are 0700.
 
+`SqliteJournal` keeps every run of one machine in one SQLite file, with leases that expire and an
+epoch that fences out a stale writer. Writes and syncs, Reading and Writers describe `JsonlJournal`;
+the end of [The lease](#the-lease) describes `SqliteJournal`; Schema policy holds for every journal.
+
 ### Writes and syncs
 
 Every append is `fsync`-ed before it returns. A new file also gets its directory `fsync`-ed, because
@@ -690,10 +694,31 @@ Other file systems:
   (Azure Files over SMB, for example). The architect is deciding the design.
 
 A local lock never expires: a process that is paused (a long GC pause, `SIGSTOP`) keeps its runs,
-and nothing races. A journal shared over a network needs leases that expire, and then a lock alone
-is not enough: a worker that wakes up after its lease expired could still write. Layer 3 is to add
-an epoch number to each lease, and the journal will then refuse appends from an older epoch. The
-epoch is a fencing token, as described in Martin Kleppmann's "How to do distributed locking" (2016).
+and nothing races.
+
+A lock that never expires has a cost: a worker that is stopped but not dead (`SIGSTOP`, a debugger,
+a hung tool) keeps its runs until a person kills it. `SqliteJournal` (`journal_sqlite.py`) keeps
+every run of one machine in one SQLite file (WAL, `synchronous=FULL`, every append one
+`BEGIN IMMEDIATE` transaction, and on macOS `F_FULLFSYNC` by default, as `JsonlJournal`) with leases
+that expire. A lease gets the run's next **epoch**, is renewed in the background and released when
+the block ends; epochs never repeat. Every append checks, inside its own write transaction, that its
+journal still holds the run at its epoch (or, for an append made without a lease, that nobody else
+holds the run), and otherwise raises `FencedError` (a `LogError`, never a `StorageError`: a retry
+fails the same way) and writes nothing, even a record identical to the stored one. So a worker that
+wakes up after another took its run cannot send an email twice, nor drive the run past its new
+holder by reaching a seq first, which the agent's random attempt ids alone would not stop. The epoch
+is a fencing token, as described in Martin Kleppmann's "How to do distributed locking" (2016). For a
+lease holder, the clock decides only when its run may be taken over, never whether its write lands.
+The journal keeps the rules of `JsonlJournal`: every row is parsed with `load_record`, a failure of
+the storage is `StorageError` with the `sqlite3` or OS error as its cause, and it writes only
+regular files with one name that belong to its user, made 0600. The file must be on a local disk,
+and only SQLite may open it: on POSIX, a process that opens and closes the database file itself
+(`Path.read_bytes`, `shutil.copy`) drops its SQLite locks on it, so copy it with SQLite's backup
+API. Its rows carry no checksum yet, so a flipped bit in a row can read as a different event.
+Whoever makes the journal closes it (`close()`, `await aclose()` or `async with`); the agent does
+not. Proof: "a worker paused past its lease is fenced out: none of its writes land, so it never
+repeats a side effect that the run's new driver already ran". Options, measurements and limits:
+[ADR 0003](adr/0003-sqlite-journal.md).
 
 ### Schema policy
 
@@ -721,8 +746,8 @@ gets a new golden log of its own; an existing one is never edited. Next to them,
 so any change to what a record can hold is seen and decided on (`MESHLOOP_WRITE_SCHEMA_SNAPSHOT=1`
 writes a new one to review). A journal stores only what it can read back: a record of another
 version, or one whose line its own reader would refuse, is a `LogError`, and nothing is written.
-Checksums belong to the JSONL file format, not to the record, so other journals keep their own
-integrity checks.
+Checksums belong to the JSONL file format, not to the record, so each journal keeps its own
+integrity checks: `SqliteJournal` has none on its rows yet (ADR 0003).
 
 Version 1 has not been released, so fields and events were added to it in place: `nonce`, `system`,
 `reported` and `outcome_requested`, and then ADR 0007's `model_requested`, `model_failed` and
@@ -898,7 +923,7 @@ section).
 | Layer | Extension point |
 |---|---|
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox` |
-| 3 Durability | the `Journal` and `LeasingJournal` protocols (SQLite, Temporal); verifying a cut-off call against the outside system |
+| 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
 | 4 Context | building the request from the log (`prompt.build_request`), offloading through `ToolFinished.output` |
 | 5 Evals | final state checked outside the agent; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
@@ -933,7 +958,9 @@ the file no longer matches the tests. No proof rests on a test that is skipped w
 | Requests only grow, and every prefix break is counted ([Cache safety](#cache-safety)) | each request starts with the previous one byte for byte, and each break is counted |
 | Cache token counts are kept exactly ([Usage and cost](#usage-and-cost)) | cache read and write tokens survive the server, the log and a replay exactly |
 | Two run ids never share a file ([Journals](#journals)) | two run ids never share a log file |
-| A flipped bit is never a different event | a flipped bit in a JSONL log is a LogError, never a different event |
+| A worker paused past its lease is fenced out (`SqliteJournal`, [The lease](#the-lease)) | a worker paused past its lease is fenced out: none of its writes land, so it never repeats a side effect that the run's new driver already ran |
+| `kill -9` during appends leaves a clean SQLite log | kill -9 in the middle of appends leaves the SQLite log a clean prefix that holds every acknowledged record |
+| A flipped bit in a JSONL log is never a different event | a flipped bit in a JSONL log is a LogError, never a different event |
 | A storage failure is a `StorageError`, and the run resumes | a storage failure raises StorageError, and the run resumes once it is fixed |
 | Every golden log still loads and folds ([Schema policy](#schema-policy)) | every version 1 golden log still loads and folds |
 | `on_event` is called at most once per event | on_event is called at most once per event, even across a crash |

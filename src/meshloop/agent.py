@@ -333,10 +333,11 @@ class Agent:
                 provider that cannot honour a value fails the call instead of guessing.
             metadata: string pairs the provider or a gateway may use to attribute cost.
             journal: where run logs are kept. Default: in memory. The Agent never closes a
-                journal, because other agents may share it: close a journal you made (a
-                ``JsonlJournal``'s ``close()``) when you are done with it. A journal without
-                ``lease()`` is guarded by run id within this process only (a warning says
-                so once): two processes over one store could both drive a run.
+                journal, because other agents may share it: close a journal you made when you
+                are done with it (``close()``; a ``SqliteJournal`` also has ``await aclose()``
+                and ``async with``). A journal without ``lease()`` is guarded by run id
+                within this process only (a warning says so once): two processes over one
+                store could both drive a run.
             hooks: ``Hooks`` objects, called in order.
             on_event: called with ``(run_id, record)`` for every event once it is stored,
                 after the hooks' ``on_event``. At most once, as ``Hooks.on_event`` says: a

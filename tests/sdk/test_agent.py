@@ -52,6 +52,7 @@ from meshloop import (
     tool,
 )
 from meshloop.agent import MODEL_ATTEMPTS
+from meshloop.journal_sqlite import SqliteJournal
 from meshloop.prompt import build_request, is_cache_safe, prefix_hash, render, response_format_for
 from meshloop.state import RunState, call_signature
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
@@ -88,16 +89,22 @@ def types_of(events) -> list[str]:
 # ---------------------------------------------------------------------------------------------
 
 
-@pytest.fixture(params=["memory", "jsonl"])
+@pytest.fixture(params=["memory", "jsonl", "sqlite"])
 def journals(request, tmp_path):
     """(journal the first process writes to, journal a later process reads), same storage.
 
-    In memory that is one object. On disk it is a second JsonlJournal over the same folder,
-    which is what a restarted process opens: nothing is cached from the first one."""
+    In memory that is one object. On disk it is a second journal over the same folder or
+    file, which is what a restarted process opens: nothing is cached from the first one."""
     if request.param == "memory":
         journal = MemoryJournal()
-        return journal, journal
-    return JsonlJournal(tmp_path), JsonlJournal(tmp_path)
+        yield journal, journal
+    elif request.param == "jsonl":
+        yield JsonlJournal(tmp_path), JsonlJournal(tmp_path)
+    else:
+        first, later = SqliteJournal(tmp_path / "runs.db"), SqliteJournal(tmp_path / "runs.db")
+        yield first, later
+        first.close()
+        later.close()
 
 
 @pytest.mark.proof("a finished run is answered from its log, with no model or tool call")
