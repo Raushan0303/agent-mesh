@@ -1,8 +1,9 @@
 """Evals: does the agent still do its job? A small harness that products run in CI.
 
-    from meshloop import Agent
+    from meshloop import Agent, Price
     from meshloop.evals import Case, Suite, called, contains, max_cost
 
+    MODEL = "groq/llama-3.3-70b-versatile"
     suite = Suite(
         "support",
         [
@@ -13,7 +14,11 @@
             ),
         ],
         agent=lambda setup: Agent(
-            "groq/llama-3.3-70b-versatile", tools=[lookup_order], journal=setup.journal
+            MODEL,
+            tools=[lookup_order],
+            prices={MODEL: Price(input=0.59, output=0.79)},  # USD per million tokens
+            max_output_tokens=1024,  # bounds each call, so a budget can count one in flight
+            journal=setup.journal,
         ),
     )
     report = suite.run(trials=3, budget_usd=0.50, store=".evals/support")
@@ -31,19 +36,26 @@ What it promises (``runner.py`` has the details):
   cut-off runs continue from their logs, and no model reply or judge verdict in the store
   is bought twice.
 * A store holds one version of a suite. A changed case input or settings, or another
-  agent configuration (its fingerprint, sampling, limits, budget, approvals, prices or
-  tool timeouts), is refused with ``ReplayError`` before any model call, never mixed in;
-  changed graders grade the stored runs again.
-* ``budget_usd`` covers the agent's and the judges' calls, and a spent budget stops runs
-  between steps, so they can be continued later. A trial with a world that has acted on
-  it runs to its end instead. ``timeout_s`` bounds each run, across invocations, and each
-  grader and each call of the world and agent factories.
+  agent configuration (its fingerprint, sampling, reasoning effort, limits, budget,
+  approvals, prices, tool timeouts, or the settings of its provider that change the
+  request, such as Anthropic's thinking), is refused with ``ReplayError`` before any model
+  call, never mixed in; changed graders grade the stored runs again.
+* ``budget_usd`` covers the agent's and the judges' calls, counted as the SDK counts them
+  (reservations and lost attempts included), and a spent budget stops runs between steps,
+  so they can be continued later. A trial with a world that has acted on it runs to its
+  end instead. ``timeout_s`` bounds each run, across invocations, and each grader and each
+  call of the world and agent factories.
 * An error is never a pass, and never in a pass rate: a trial that could not be judged is
   ``error``, kept as a note and never reused, so the next run of the eval tries it again.
-  A trial whose run was cut short by a failed model call or paused on a side effect whose
-  outcome nobody knows, or that erred after its world was lost, starts over, up to three
-  such runs (a paused one only when the suite has a world). ``Report.compare`` fails
-  while either report holds errors.
+  A provider outage is an error, never a failure, and the next run of the eval continues
+  the same run (or, with a world the run has acted on, starts the trial over: the world
+  ended with the eval that made it). A trial whose run was cut short by a model call that
+  failed for good or paused on a side effect whose outcome nobody knows, or that erred
+  after its world was lost, starts over, up to three such runs (a paused one only when the
+  suite has a world).
+  ``Report.compare`` fails while either report holds errors.
+* Token counts a provider did not report are never read as zero: ``usage_known`` says
+  so, and the table marks such counts as partial.
 """
 
 from .graders import (
@@ -60,6 +72,7 @@ from .graders import (
     max_calls,
     max_cost,
     not_called,
+    output,
     regex,
     stopped_with,
 )
@@ -113,6 +126,7 @@ __all__ = [
     "max_calls",
     "max_cost",
     "not_called",
+    "output",
     "parse_verdict",
     "pass_at_k",
     "pass_hat_k",

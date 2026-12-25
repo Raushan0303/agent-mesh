@@ -3,7 +3,8 @@
 A grader reads what a run left behind (its ``RunResult`` and its log, and for a final-state
 check the trial's world) and returns a ``Grade``. A trial passes when every grader passes.
 
-* The final answer: ``exact``, ``contains``, ``regex``, ``json_schema``.
+* The final answer: ``exact``, ``contains``, ``regex``, ``json_schema``; and the structured
+  answer of an agent with an ``output_type``: ``output(check)``.
 * The final state of the outside world: ``final_state(check)``, where ``check`` inspects
   the world ``Suite(world=...)`` made for the trial, such as a fake inbox.
 * The trajectory, read from the log: ``approved_before``, ``max_calls``, ``called``,
@@ -21,8 +22,8 @@ Rules every grader keeps:
 * ``spec()`` describes, as JSON, everything that decides the verdicts. It is part of the
   case's grading key, so a stored trial graded under another spec is graded again. Of a
   function or a pydantic model, only its name is recorded, not its body: rename it when its
-  meaning changes. A lambda has no name of its own, so ``final_state`` and ``grader`` need
-  ``name=`` for one, and that name is what to change.
+  meaning changes. A lambda has no name of its own, so ``output``, ``final_state`` and
+  ``grader`` need ``name=`` for one, and that name is what to change.
 * ``reads_world`` says whether a grader may read ``ctx.world``. Only ``final_state`` and
   ``grader`` functions do among the built-in ones. When a trial's world is gone (the process
   that ran it ended after its run used a tool), the verdicts of the graders that read the
@@ -88,6 +89,11 @@ class GradeContext:
     @property
     def answer(self) -> str | None:
         return self.result.answer
+
+    @property
+    def output(self) -> Any:
+        """The answer parsed into the agent's ``output_type`` (``RunResult.output``), or None."""
+        return self.result.output
 
     @property
     def events(self) -> tuple[Event, ...]:
@@ -320,6 +326,40 @@ def _first_problem(exc: ValidationError) -> str:
     where = ".".join(str(part) for part in first["loc"]) or "the answer"
     more = f" (and {len(errors) - 1} more)" if len(errors) > 1 else ""
     return f"{where}: {first['msg']}{more}"
+
+
+class _Output(Grader):
+    """A check of the structured answer: ``RunResult.output``, the answer parsed into the
+    agent's ``output_type``. A run that gave none fails, and says why: no answer, or one
+    that does not fit the type (the SDK ends that run with an error, the answer kept). An
+    answer with no output at all means the agent has no ``output_type``: the grader cannot
+    decide, so the grade is an error, never a pass."""
+
+    reads_world = False
+
+    def __init__(self, check: Callable[[Any], Any], *, name: str | None) -> None:
+        if not callable(check):
+            raise ConfigError("output() takes a function of the run's structured answer")
+        _check_named("output", check, name)
+        super().__init__(name if name is not None else _name("output", _short_name(check)))
+        self.check = check
+
+    def spec(self) -> dict[str, Any]:
+        return {"kind": "output", "check": qualified_name(self.check)}
+
+    async def grade(self, ctx: GradeContext) -> Grade:
+        output, result = ctx.result.output, ctx.result
+        if output is not None:
+            return await _run_check(self, lambda: self.check(output))
+        if result.stop_reason is StopReason.ANSWER:
+            return self.undecided(
+                "the run answered, but has no structured answer to check: give the agent an "
+                "output_type (Agent(output_type=...))"
+            )
+        why = f": {result.error}" if result.error else ""
+        return self.verdict(
+            False, f"the run gave no structured answer (stop reason: {result.stop_reason}{why})"
+        )
 
 
 # ---- the final state of the world ------------------------------------------------------
@@ -560,6 +600,14 @@ def json_schema(schema: Mapping[str, Any] | type[BaseModel], *, name: str | None
     extra package) or a JSON Schema dict (needs ``pip install 'meshloop[evals]'``). The
     schema is checked when the grader is made: a bad one is a ``ConfigError``."""
     return _JsonSchema(schema, name=name)
+
+
+def output(check: Callable[[Any], Any], *, name: str | None = None) -> Grader:
+    """``check(output)`` inspects the structured answer of an agent with an ``output_type``:
+    ``RunResult.output``, an instance of that type. It returns True or False (sync or
+    async), or a ``Grade``, or fails an ``assert``. A run with no structured answer fails. A
+    lambda needs ``name=``: ``output(lambda o: o.status == "shipped", name="shipped")``."""
+    return _Output(check, name=name)
 
 
 def final_state(check: Callable[[Any], Any], *, name: str | None = None) -> Grader:

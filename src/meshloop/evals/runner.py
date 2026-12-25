@@ -27,11 +27,20 @@ A store holds one version of a suite. Before anything runs, every trial is check
 the store: its case (input and settings) against its record and its run's log, and its
 agent against its record and the log. For that check the agent factory is called with
 ``setup.world`` None. The agent's key (``agent_key``) covers its fingerprint (model, system
-prompt, tool schemas and rules) and every setting that changes what a run does: the
-temperature, the output and turn limits, the loop limit, its own budget, whether it has an
-approve function, its prices, and each tool's timeout and output limit. A difference is a
-``ReplayError``, never a mix. Not covered: the code of tools, hooks, graders and the
-approve function, the provider, and what the world factory puts in a world.
+prompt, tool schemas and rules, and the request settings the fingerprint covers) and every
+other setting that changes what a run does: the turn and output limits, the loop limit, its
+own budget, the temperature, the reasoning effort, its prices, whether it has an approve
+function, each tool's timeout and output limit, and the settings of its provider that change
+the request the model is sent (Anthropic's thinking, cache and fallbacks; an OpenAI-compatible
+server's extra body fields). ``IN_FINGERPRINT``, ``IN_KEY``, ``THROUGH_PROVIDER`` and
+``NOT_IN_KEY`` place every parameter of ``Agent``; ``TOOL_IN_FINGERPRINT``, ``TOOL_IN_KEY``
+and ``TOOL_NOT_IN_KEY`` every parameter of the ways ``meshloop.tools`` makes a tool; and
+``_util.PROVIDER_IN_KEY`` and ``PROVIDER_NOT_IN_KEY`` every parameter of each provider
+meshloop ships. Tests walk the signatures to keep them complete. A difference is a
+``ReplayError``, never a mix. Not covered: the code of tools, hooks, graders and the approve
+function, how the provider reaches the model (its server, key, timeouts and retries), the
+settings of a provider meshloop does not ship, metadata, and what the world factory puts in
+a world.
 
 One trial cannot just continue: one whose suite has a world (``Suite(world=...)``) and whose
 log shows a call that reached a tool (a ``tool_started`` event, or a tool result other than
@@ -45,30 +54,44 @@ under the same terms, from every grader that reads the world (``Grader.reads_wor
 verdicts are kept, and only the other graders grade the run again: a judge that was down,
 or a grader that changed.
 
-Some endings say nothing about the agent: a model call failed for good (the provider gave
-up after its own retries); the run paused because a side effect was cut off (by the tool's
-timeout, a crash or a cancel) and nobody knows whether it took effect; or the trial was an
-error after its world was lost. Such an attempt is inconclusive, and the trial starts over
-as ``restart-<n>``. A paused trial starts over only when the suite has a world: a fresh
-world is what makes running the side effect again safe. Without one, the trial stays an
-error until a person decides (a new store, or a world). At most ``RUN_ATTEMPTS`` (3)
-attempts of one trial may be inconclusive, as counted in its record and its logs. After
-that the trial stays an error on that store and is read back for free, so a provider or a
-grader that keeps failing on it is not paid forever. An empty or blocked reply is the
-model's doing, so that run is graded.
+A provider that cannot serve a call for now (an outage, a rate limit: the SDK's
+``provider_unavailable``) leaves the run open, its log ending with the failed call. That
+says nothing about the agent, so the trial is an error, never a failure, and the next
+invocation continues the same run: only the failed call is made again, once per
+invocation, until the SDK's breaker (``MODEL_ATTEMPTS`` requests for one turn) ends the run
+with an error. A run that has acted on its trial's world is the exception, as above: its
+world ends with the invocation, so the trial starts over instead, and the attempt counts as
+inconclusive. Some other endings say nothing about the agent either: a model call failed
+for good (the provider refused it, or the breaker gave up); the run paused because a side
+effect was cut off (by the tool's timeout, a crash or a cancel) and nobody knows whether it
+took effect; or the trial was an error after its world was lost. Such an attempt is
+inconclusive, and the trial starts over as ``restart-<n>``. A paused trial starts over only
+when the suite has a world: a fresh world is what makes running the side effect again safe.
+Without one, the trial stays an error until a person decides (a new store, or a world). At
+most ``RUN_ATTEMPTS`` (3) attempts of one trial may be inconclusive, as counted in its record
+and its logs. After that the trial stays an error on that store and is read back for free,
+so a provider or a grader that keeps failing on it is not paid forever. An error's note
+shows the provider's HTTP status when the log has it. An empty reply, a refusal, and an
+answer that does not fit the agent's output type are the model's doing, so those runs are
+graded.
 
 The budget (``budget_usd``) covers everything the suite's runs cost, the judges' included,
-across invocations: what earlier ones spent is read from the store first. When it is spent,
-no new trial starts, no new run starts, and a run stops right after the model reply that
-spent it, before the tools that reply asked for. It stops between steps, with its log open,
-as if the process had died there, so a later invocation with a larger budget continues it.
-Calls that are already in flight finish, so the suite can overrun its budget by at most one
-model call per trial running at the time. A trial whose suite has a world is the exception
-once its run has reached a tool: stopping it would lose its world, and a later invocation
-would pay for the whole trial again. So it runs to its end, graders included, and with a
-world the overrun is at most the rest of each trial running at the time. With a budget set,
-a call whose cost is unknown stops the eval with ``ConfigError``: the budget could no longer
-be enforced.
+across invocations: what earlier ones spent is read from the store first. The spend is the
+SDK's own count, the ``RunState`` fold of each run's log as it is written: every reply's
+cost, the reservation of a call in flight, and each lost attempt at its call's reservation,
+so it always equals the runs' own ``cost_usd``. When it is spent, no new trial starts, no
+new run starts, and a run stops right after the model reply that spent it, before the tools
+that reply asked for. It stops between steps, with its log open, as if the process had died
+there, so a later invocation with a larger budget continues it. Calls that are already in
+flight finish, so the suite can overrun its budget by at most one model call (with the
+attempts it lost) per trial running at the time. A trial whose suite has a world is the
+exception once its run has reached a tool: stopping it would lose its world, and a later
+invocation would pay for the whole trial again. So it runs to its end, graders included,
+and with a world the overrun is at most the rest of each trial running at the time. With a
+budget set, an agent or a judge whose calls could never have a known cost (no price, and a
+provider that reports none) is a ``ConfigError`` before any model call, and a call whose
+cost turns out unknown stops the eval with ``ConfigError``: the budget could no longer be
+enforced.
 
 ``timeout_s`` bounds each run, each grader, and each call of the world and agent factories,
 in wall-clock time. A run's time is counted across invocations: one continued from its log
@@ -94,14 +117,17 @@ import asyncio
 import contextlib
 import logging
 import math
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ..agent import Agent
 from ..errors import ConfigError, LogError, MeshloopError, ReplayError, RunBusyError
 from ..events import (
     Event,
+    ModelFailed,
+    ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
@@ -113,7 +139,7 @@ from ..journal import Journal, LeasingJournal
 from ..result import RunResult
 from ..state import RunState
 from ..types import Price, StopReason, Usage, clean_text
-from ._util import being_cancelled, describe, digest, maybe_await
+from ._util import being_cancelled, describe, digest, maybe_await, provider_settings
 from .graders import GradeContext, Grader, reached_a_tool
 from .judge import Judge
 from .report import CaseReport, Grade, Outcome, Report, TrialResult, Unfinished
@@ -193,38 +219,139 @@ class Setup:
     journal: Journal
 
 
+# Where each parameter of ``Agent.__init__`` stands in an agent's key (ADR 0005, section 1).
+# Every parameter is in exactly one of the four lists, and a test walks the signature, so a
+# setting added to the Agent is placed here on purpose instead of being missed.
+#
+# Covered by the SDK's fingerprint, which the key includes. A ``guard`` joins this list
+# when the Agent gets one: the fingerprint is to cover it.
+IN_FINGERPRINT: tuple[str, ...] = (
+    "model",
+    "system",
+    "tools",  # their schemas and rules; the key adds each tool's settings (TOOL_IN_KEY)
+    "tool_choice",
+    "parallel_tool_calls",
+    "output_type",
+)
+# In the key by value, read from the Agent attribute of the same name. A setting at the
+# value given here (its default when the key's format was set) is left out of the digest,
+# so a setting added later keeps every key made before it, for every agent that leaves it
+# alone. Prices are dumped without the fields a price does not set, for the same reason.
+# These values are part of the key's format: never change one, even when an Agent default
+# moves, or an agent at the old value and one at the new would share a key.
+IN_KEY: Mapping[str, object] = MappingProxyType(
+    {
+        "max_turns": 10,
+        "budget_usd": None,
+        "loop_limit": 3,
+        "max_output_tokens": None,
+        "temperature": None,
+        "reasoning_effort": None,
+        "prices": None,  # none
+        "approve": None,  # whether there is an approve function, not its code
+    }
+)
+# In the key through the provider the Agent holds, whether it made the provider from the
+# model and ``provider_options`` or was given one: the provider's settings that change the
+# request the model is sent (Anthropic's thinking, cache and fallbacks, an OpenAI-compatible
+# server's extra body fields), by value, for each provider meshloop ships
+# (``_util.PROVIDER_IN_KEY``). How a request travels is left out (``PROVIDER_NOT_IN_KEY``).
+THROUGH_PROVIDER: tuple[str, ...] = ("provider", "provider_options")
+# Not in the key. The server's address and key are how the provider the Agent makes reaches
+# the model, whose name is in the fingerprint; the journal is the eval's own; metadata only
+# tags requests in the provider's logs; and hooks and callbacks are code, which has no
+# identity a digest could see (ADR 0005, Limits).
+NOT_IN_KEY: tuple[str, ...] = (
+    "base_url",
+    "api_key",
+    "metadata",
+    "journal",
+    "hooks",
+    "on_event",
+    "on_delta",
+)
+# Where each parameter of the ways ``meshloop.tools`` makes a tool stands in an agent's key:
+# ``Tool.__init__``, which every tool goes through, each other Tool class of that module
+# (``FunctionTool``) and ``@tool``. Every parameter is in exactly one of the three lists,
+# and a test walks the signatures, as for Agent, so a tool setting added later is placed on
+# purpose too. In the SDK's fingerprint: the tool's schema and its rules.
+TOOL_IN_FINGERPRINT: tuple[str, ...] = (
+    "name",
+    "description",
+    "parameters",
+    "requires_approval",
+    "side_effect",
+    "idempotent",
+)
+# Each tool's settings in the key by value, read from the tool's attribute of the same name,
+# at the value left out (the Tool defaults when the key's format was set).
+TOOL_IN_KEY: Mapping[str, object] = MappingProxyType(
+    {"timeout_s": 30.0, "max_output_chars": 20_000}
+)
+# Not in the key: a function tool's function is code (ADR 0005, Limits). Its name, docstring
+# and signature are what make the tool's schema, which the fingerprint holds.
+TOOL_NOT_IN_KEY: tuple[str, ...] = ("fn",)
+
+
 def agent_key(agent: Agent) -> str:
     """An agent configuration's identity in an eval's store: a digest of the agent's
-    fingerprint (model, system prompt, tool schemas and rules) and of every setting that
-    changes what its runs do: temperature, output and turn limits, the loop limit, its own
-    budget, whether it has an approve function, its prices, and each tool's timeout and
-    output limit. Not covered: the code of its tools, hooks and approve function, and its
-    provider."""
+    fingerprint (model, system prompt, tool schemas and rules, and the request settings it
+    covers) and of every other setting that changes what its runs do (``IN_KEY``): the turn
+    and output limits, the loop limit, its own budget, the temperature, the reasoning effort,
+    its prices, whether it has an approve function, each tool's timeout and output limit,
+    and its provider's settings that change the request (``THROUGH_PROVIDER``). Not covered
+    (``NOT_IN_KEY``): how its provider reaches the model, its metadata and journal, and the
+    code of its tools, hooks and approve function."""
+    payload: dict[str, object] = {"fingerprint": agent.fingerprint}
+    for name, left_out in IN_KEY.items():
+        value = _key_value(agent, name)
+        if not _same(value, left_out):
+            payload[name] = value
+    provider = provider_settings(agent.provider)
+    if provider is not None:
+        payload["provider"] = provider
     tools: dict[str, object] = {}
     for schema in agent.toolbox.schemas():
         found = agent.toolbox.get(schema.name)
         assert found is not None  # the schemas come from the toolbox
-        tools[schema.name] = {
-            "timeout_s": _plain(found.timeout_s),
-            "max_output_chars": _plain(found.max_output_chars),
+        settings = {}
+        for name, left_out in TOOL_IN_KEY.items():
+            value = _plain(getattr(found, name))
+            if not _same(value, left_out):
+                settings[name] = value
+        if settings:
+            tools[schema.name] = settings
+    if tools:
+        payload["tools"] = tools
+    return digest(payload)
+
+
+def _key_value(agent: Agent, name: str) -> object:
+    """One setting of ``IN_KEY`` as a JSON value for the digest."""
+    value = getattr(agent, name)
+    if name == "prices":
+        prices = {
+            str(model): price.model_dump(mode="json", exclude_none=True)
+            if isinstance(price, Price)
+            else repr(price)
+            for model, price in value.items()
         }
-    prices = {
-        str(name): price.model_dump(mode="json") if isinstance(price, Price) else repr(price)
-        for name, price in agent.prices.items()
-    }
-    return digest(
-        {
-            "fingerprint": agent.fingerprint,
-            "temperature": _plain(agent.temperature),
-            "max_output_tokens": _plain(agent.max_output_tokens),
-            "max_turns": _plain(agent.max_turns),
-            "loop_limit": _plain(agent.loop_limit),
-            "budget_usd": _plain(agent.budget_usd),
-            "approve": agent.approve is not None,
-            "prices": prices,
-            "tools": tools,
-        }
-    )
+        return prices or None
+    if name == "approve":
+        return True if value is not None else None
+    return _plain(value)
+
+
+def _same(value: object, left_out: object) -> bool:
+    """``value`` is the one a key leaves out. The types must match too: True == 1."""
+    return type(value) is type(left_out) and value == left_out
+
+
+def _unpriced(prices: Mapping[str, Price], names: Sequence[str], provider: object) -> bool:
+    """Whether no call to the model could ever have a known cost: no price under any of its
+    names, and a provider that says it reports none (``reports_cost`` False, ADR 0007)."""
+    priced = any(name in prices for name in names)
+    return not priced and getattr(provider, "reports_cost", None) is False
 
 
 class _Halt(BaseException):
@@ -258,7 +385,12 @@ class _TrialJournal:
     not start once the budget is spent, and a run stops after the reply that spent it if
     that reply asks for tools. A reply without tool calls is let through: what is left of
     that run costs nothing. In a suite with a world, a trial whose run has reached a tool
-    is never stopped: it runs to its end, graders included (see the module docstring)."""
+    is never stopped: it runs to its end, graders included (see the module docstring).
+
+    The spend is the SDK's own count (``RunState``, the one money rule): each run's log is
+    folded as it is written, so the spend holds every reply's cost, the reservation of a
+    call in flight, and each lost attempt at its call's reservation, exactly as the run's
+    own ``cost_usd`` does."""
 
     def __init__(self, inner: Journal, spend: _Spend, leased: set[str], *, world: bool) -> None:
         self.inner = inner
@@ -266,23 +398,49 @@ class _TrialJournal:
         self._leased = leased  # runs driven now, shared by the eval's trials
         self._world = world
         self.committed = False  # its world has been acted on: losing it costs the trial
+        self._runs: dict[str, RunState] = {}  # the fold of each run read or written here
+        self._counted: dict[str, float] = {}  # how much of each run's cost the spend holds
 
     async def load(self, run_id: str) -> list[Record]:
-        return await self.inner.load(run_id)
+        records = await self.inner.load(run_id)
+        self._follow(run_id, records)
+        return records
+
+    def _follow(self, run_id: str, records: Sequence[Record]) -> RunState:
+        state = RunState.from_events([r.event for r in records])
+        self._runs[run_id] = state
+        # What the store held of the run was counted when the eval read the store.
+        self._counted.setdefault(run_id, state.cost_usd)
+        return state
 
     async def append(self, run_id: str, record: Record) -> None:
+        state = self._runs.get(run_id)
+        if state is None:  # a writer that did not read the run first: fold what it holds
+            state = self._follow(run_id, await self.inner.load(run_id))
         await self.inner.append(run_id, record)  # durable first: a halt never loses an event
         event = record.event
+        if record.seq == len(state.events):  # an append repeated is stored, and folded, once
+            state.apply(event)
+        self._charge(run_id, state, event)
         if self._world and reached_a_tool(event):
             self.committed = True
         if isinstance(event, ModelResponded):
-            if event.cost_usd is None and self.spend.limit is not None:
-                raise _CostUnknown(run_id, event.model)
-            self.spend.spent += event.cost_usd or 0.0
             if event.message.tool_calls and self._stops():
                 raise _Halt(_BUDGET)
         elif isinstance(event, RunStarted) and self._stops():
             raise _Halt(_BUDGET)
+
+    def _charge(self, run_id: str, state: RunState, event: Event) -> None:
+        """Bring the spend up to what the run's fold says it cost now. A request may have
+        no reservation (no price, or no ``max_output_tokens``): its reply tells the cost. A
+        reply or a lost attempt whose cost is unknown stops the eval while a budget is set."""
+        unknown = not state.cost_known and not isinstance(event, ModelRequested)
+        if unknown and self.spend.limit is not None:
+            model = event.model if isinstance(event, ModelResponded) else None
+            raise _CostUnknown(run_id, model)
+        cost = state.cost_usd
+        self.spend.spent += cost - self._counted.get(run_id, 0.0)
+        self._counted[run_id] = cost
 
     def _stops(self) -> bool:
         return self.spend.exhausted and not self.committed
@@ -305,12 +463,15 @@ class _TrialJournal:
 
 @dataclass(slots=True)
 class _Tally:
-    """What a trial's runs cost, read from their logs."""
+    """What a trial's runs cost, read from their logs. A reply without token counts leaves
+    its run's tokens partial (``usage_known`` False): they are never read as zero."""
 
     cost: float | None = 0.0
     usage: Usage = field(default_factory=Usage)
+    usage_known: bool = True
     judge_cost: float | None = 0.0
     judge_usage: Usage = field(default_factory=Usage)
+    judge_usage_known: bool = True
 
     def add(self, records: Sequence[Record], *, judge: bool) -> None:
         if not records:
@@ -320,9 +481,11 @@ class _Tally:
         if judge:
             self.judge_cost = _plus(self.judge_cost, cost)
             self.judge_usage = self.judge_usage + state.usage
+            self.judge_usage_known = self.judge_usage_known and state.usage_known
         else:
             self.cost = _plus(self.cost, cost)
             self.usage = self.usage + state.usage
+            self.usage_known = self.usage_known and state.usage_known
 
     @property
     def total(self) -> float | None:
@@ -365,6 +528,7 @@ class Runner:
         return base if attempt == 0 else f"{base}/restart-{attempt}"
 
     async def run(self) -> Report:
+        self._check_judge_prices()
         plans = [
             await self._plan(case, trial)
             for case in self.suite.cases
@@ -388,6 +552,40 @@ class Runner:
 
     # ---- planning: read the store, check it holds this suite, count what it cost ----------
 
+    def _check_judge_prices(self) -> None:
+        """With a budget, a judge whose verdicts could never have a known cost fails here,
+        before any model call, instead of at its first verdict, once the agent's runs were
+        paid for."""
+        if self.settings.budget_usd is None:
+            return
+        for case in self.suite.cases:
+            for grader in self.suite.graders(case):
+                if isinstance(grader, Judge) and _unpriced(
+                    grader.prices, grader.model_names, grader.provider
+                ):
+                    raise ConfigError(
+                        f"budget_usd is set, but judge {grader.name!r} of case {case.id!r} has "
+                        f"no price for model {grader.model!r} and its provider reports no cost, "
+                        "so the cost of its verdicts could never be known: the eval would stop "
+                        "at its first verdict. Pass judge(..., prices="
+                        f"{{{grader.model!r}: Price(input=..., output=...)}}), in USD per "
+                        "million tokens, or drop budget_usd."
+                    )
+
+    def _check_agent_prices(self, case: Case, agent: Agent) -> None:
+        """The same for the agent: its own model's price, under either of its names."""
+        if self.settings.budget_usd is None:
+            return
+        names = (agent.model, getattr(agent, "_wire_model", agent.model))
+        if _unpriced(agent.prices, names, agent.provider):
+            raise ConfigError(
+                f"budget_usd is set, but the agent for case {case.id!r} has no price for model "
+                f"{agent.model!r} and its provider reports no cost, so the cost of its runs "
+                "could never be known: the eval would stop at its first reply. Pass "
+                f"Agent(..., prices={{{agent.model!r}: Price(input=..., output=...)}}), in USD "
+                "per million tokens, or drop budget_usd."
+            )
+
     async def _plan(self, case: Case, trial: int) -> _Plan:
         world = self.suite.world is not None
         journal = _TrialJournal(self.store.journal, self.spend, self._leased, world=world)
@@ -406,6 +604,7 @@ class Runner:
         if agent is None:  # the factory failed: the trial is an error, and nothing runs
             self._count((await self._tally(plan)).total)
             return plan
+        self._check_agent_prices(case, agent)
         plan.agent_key, plan.fingerprint = agent_key(agent), agent.fingerprint
         if record is not None and record.agent_key != plan.agent_key:
             raise ReplayError(self._another_agent(plan))
@@ -516,8 +715,9 @@ class Runner:
         return (
             f"suite {self.suite.name!r}: trial {plan.trial} of case {plan.case.id!r} was run "
             "by an agent with a different model, system prompt, tools or settings "
-            "(temperature, limits, budget, approvals, prices or tool timeouts). A store holds "
-            "the runs of one agent configuration: use a new store."
+            "(temperature, reasoning effort, limits, budget, approvals, prices, tool "
+            "timeouts, or provider settings such as thinking or extra body fields). A store "
+            "holds the runs of one agent configuration: use a new store."
         )
 
     def _kept(
@@ -563,9 +763,11 @@ class Runner:
         if cost is None:
             if self.spend.limit is not None:
                 raise ConfigError(
-                    "budget_usd is set, but the store holds runs whose cost is unknown, so the "
-                    "budget cannot be enforced. Give the agent and the judges prices=, or "
-                    "drop budget_usd."
+                    "budget_usd is set, but the store holds runs whose cost is unknown (a "
+                    "reply with no reported cost and no price, or a call cut off before its "
+                    "reply that no price and max_output_tokens bounded), so the budget cannot "
+                    "be enforced. Give the agent and the judges prices= and max_output_tokens=, "
+                    "and use a new store or drop budget_usd."
                 )
             return
         self.spend.spent += cost
@@ -638,8 +840,9 @@ class Runner:
             model = f" (model {halt.model!r})" if halt.model else ""
             raise ConfigError(
                 f"budget_usd is set, but the cost of a call in run {halt.run_id!r}{model} is "
-                "unknown: the provider reported none, and there is no price for it. Give the "
-                "agent and the judges prices=, or drop budget_usd."
+                "unknown: the provider reported none and there is no price for it, or an "
+                "attempt was lost that no price and max_output_tokens bounded. Give the agent "
+                "and the judges prices= and max_output_tokens=, or drop budget_usd."
             ) from None
         except _Halt:
             return await self._unfinished(plan)
@@ -689,7 +892,8 @@ class Runner:
     ) -> tuple[RunResult | None, Outcome | None, str | None]:
         """Run (or continue, or read back) the trial's run, within what is left of its time.
         The outcome is None when the run ended on its own and must be graded, else TIMEOUT
-        or ERROR with a reason."""
+        or ERROR with a reason. A run the provider could not serve for now (an outage, a
+        rate limit) stays open: an error this time, continued by the next invocation."""
         limit = self.settings.timeout_s
         reason = "" if limit is None else f"the run did not finish within {limit:g} seconds"
         left = self._time_left(plan)
@@ -712,6 +916,13 @@ class Runner:
         except Exception as exc:
             failure = exc
         else:
+            outage = _open_failure(result.events)
+            if outage is not None:  # provider_unavailable: says nothing about the agent
+                if self.suite.world is not None and any(map(reached_a_tool, result.events)):
+                    # Its world ends with this invocation, so the next one starts it over.
+                    again = _again(len(plan.inconclusive) + 1)
+                    return result, Outcome.ERROR, _unavailable(outage, again=again)
+                return result, Outcome.ERROR, _unavailable(outage)
             unknown = _outcome_unknown(result.events)
             if not (unknown or _call_failed(result.events)):
                 return result, None, None
@@ -736,7 +947,7 @@ class Runner:
                     "trial cannot start over safely: give the suite one, or use a new store"
                 )
         else:
-            why = result.error or "a model call failed"
+            why = (result.error or "a model call failed") + _status(_last_failure(result.events))
         return f"the run was not graded: {why} ({_again(len(plan.inconclusive) + 1)})"
 
     async def _grade(
@@ -831,6 +1042,8 @@ class Runner:
             judge_cost_usd=tally.judge_cost,
             usage=tally.usage,
             judge_usage=tally.judge_usage,
+            usage_known=tally.usage_known,
+            judge_usage_known=tally.judge_usage_known,
             turns=result.turns if result is not None else 0,
             latency_ms=latency_ms(result.events) if result is not None else 0.0,
             prefix_breaks=result.prefix_breaks if result is not None else 0,
@@ -899,8 +1112,10 @@ def latency_ms(events: Sequence[Event]) -> float:
 
 def _call_failed(events: Sequence[Event]) -> bool:
     """Whether the run ended because a model call failed for good: it finished with an
-    error and no reply after its last step. A reply that was empty or blocked is followed
-    by its error, and is the model's doing, not the provider's."""
+    error and no reply after its last step (the provider refused the call, or the SDK's
+    breaker gave up after ``MODEL_ATTEMPTS`` requests for one turn). A reply that was empty,
+    or one that does not fit the output type, is followed by its error and is the model's
+    doing, not the provider's: that run is graded, and so is a refusal."""
     if len(events) < 2:
         return False
     last, before = events[-1], events[-2]
@@ -909,6 +1124,41 @@ def _call_failed(events: Sequence[Event]) -> bool:
         and last.stop_reason is StopReason.ERROR
         and not isinstance(before, ModelResponded)
     )
+
+
+def _open_failure(events: Sequence[Event]) -> ModelFailed | None:
+    """The failed model call a run's log ends with, open: the provider could not serve it
+    for now (``provider_unavailable``), and the next ``arun`` asks again. None otherwise."""
+    last = events[-1] if events else None
+    return last if isinstance(last, ModelFailed) else None
+
+
+def _last_failure(events: Sequence[Event]) -> ModelFailed | None:
+    """The failed model call after the run's last reply, if there is one."""
+    for event in reversed(events):
+        if isinstance(event, ModelFailed):
+            return event
+        if isinstance(event, ModelResponded):
+            return None
+    return None
+
+
+def _status(failure: ModelFailed | None) -> str:
+    """The provider's HTTP status for a failed call, as the log keeps it, for a note."""
+    if failure is None or failure.status is None:
+        return ""
+    return f" (status {failure.status})"
+
+
+def _unavailable(failure: ModelFailed, *, again: str | None = None) -> str:
+    """Why a run the provider could not serve for now was not graded, and what happens: the
+    next run of the eval continues it, unless its trial has a world that the run acted on.
+    That world ends with this invocation, so the trial starts over instead, and ``again``
+    says so (see ``_again``)."""
+    why = f"the run was not graded: the provider is unavailable{_status(failure)}: {failure.error}"
+    if again is None:
+        return f"{why}. The run stays open, and the next run of the eval continues it"
+    return f"{why}. The run acted on its world, which ends with this run of the eval ({again})"
 
 
 def _outcome_unknown(events: Sequence[Event]) -> bool:

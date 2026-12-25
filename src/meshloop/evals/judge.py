@@ -5,21 +5,26 @@ the trial's run and the judge's key, a digest of everything that shapes the call
 ``<trial run id>/judge/<key>``. So:
 
 * a resumed eval reads a verdict back from the log instead of paying for it again;
-* a judgment whose model call failed is asked again the next time the trial is graded,
-  under ``.../retry-<n>``, up to ``JUDGE_ATTEMPTS`` (3) times: an outage is not a verdict;
-* a changed rubric, model, scale or prompt gets a new key, so a new judgment, never an old
-  verdict given under other terms;
+* a judgment whose model call failed (an outage the run was left open on, or a call the
+  provider refused) is asked again the next time the trial is graded, under
+  ``.../retry-<n>``, up to ``JUDGE_ATTEMPTS`` (3) times in all, one model call each: an
+  outage is not a verdict;
+* a changed rubric, model, scale, prompt, temperature or effort gets a new key, so a new
+  judgment, never an old verdict given under other terms; so does a provider of the judge's
+  whose settings change the request (``AnthropicProvider(thinking=None)``, say), as for an
+  agent's key;
 * the judge's name and ``pass_score`` are not part of the key: renaming a judge, or making
   it stricter, grades from the stored verdict for free, and two judges of one case that
   make the same call share one verdict;
 * the judgment's tokens and cost are counted like the agent's, and the suite's budget
   covers them.
 
-"Fixed" means three things. The model is named explicitly, with no default. It runs at
-temperature 0 unless told otherwise. And it is part of the judge's ``spec``, so a baseline
-graded by another judge is not compared with this one. ``Grade.model`` records the model
-that actually answered, as the provider reported it: a provider alias that moved to a new
-snapshot shows up there.
+"Fixed" means two things. The model is named explicitly, with no default. And it is part
+of the judge's ``spec``, so a baseline graded by another judge is not compared with this
+one. No temperature is sent unless one is set: some providers refuse the setting (the
+Anthropic API refuses any temperature), and pinning a dated snapshot does more for
+repeatable verdicts. ``Grade.model`` records the model that actually answered, as the
+provider reported it: a provider alias that moved to a new snapshot shows up there.
 
 The run's task, answer and (optionally) transcript reach the judge as one JSON object, with
 an instruction to treat it as data. JSON quoting stops the answer from posing as the
@@ -33,24 +38,35 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, get_args
 
 from ..agent import Agent
 from ..errors import ConfigError
-from ..events import ApprovalDecided, Event, ModelResponded, Record, RunFinished, ToolFinished
+from ..events import (
+    ApprovalDecided,
+    Event,
+    ModelFailed,
+    ModelResponded,
+    Record,
+    RunFinished,
+    ToolFinished,
+)
+from ..journal import Journal
 from ..providers import Provider, resolve
 from ..result import RunResult
-from ..types import Price, StopReason
-from ._util import digest
+from ..types import Price, ReasoningEffort, StopReason, Usage
+from ._util import digest, provider_settings
 from .graders import GradeContext, Grader
 from .report import Grade
 
 TEMPLATE_VERSION = 1  # the prompt format below; part of every judge's identity
 # How many times one trial's judgment is asked when its model call keeps failing, counted
-# across runs of the eval. Each attempt is a run of its own, so the count survives crashes.
+# across runs of the eval. Each attempt is a run of its own, so the count survives crashes,
+# and each makes one model call at most when the judge is down.
 JUDGE_ATTEMPTS = 3
 _OUTPUT_CHARS = 2_000  # of each tool result shown in a transcript
 _TRANSCRIPT_STEPS = 200
+_EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 
 _SYSTEM = (
     "You grade one run of an AI agent against a rubric.\n\n"
@@ -69,9 +85,10 @@ class Judge(Grader):
     """A model scores the run from 0 to ``max_score``; the grade passes at ``pass_score``.
 
     ``Grade.score`` is the score divided by ``max_score``, from 0 to 1. A reply that is not
-    a verdict (not JSON, a score out of range, no reason), a failed model call or a cut-off
-    reply is an error, never a pass. A run that gave no answer fails without a model call,
-    unless the judge reads the transcript. A judge reads the run, never the trial's world.
+    a verdict (not JSON, a score out of range, no reason), a failed model call, a refusal
+    or a cut-off reply is an error, never a pass. A run that gave no answer fails without a
+    model call, unless the judge reads the transcript. A judge reads the run, never the
+    trial's world.
     """
 
     reads_world = False
@@ -87,7 +104,8 @@ class Judge(Grader):
         pass_score: int = 7,
         max_score: int = 10,
         transcript: bool = False,
-        temperature: float | None = 0.0,
+        temperature: float | None = None,
+        effort: ReasoningEffort | None = None,
         max_output_tokens: int = 512,
         prices: Mapping[str, Price] | None = None,
         name: str = "judge",
@@ -108,6 +126,10 @@ class Judge(Grader):
             isinstance(temperature, int | float) and math.isfinite(temperature) and temperature >= 0
         ):
             raise ConfigError("temperature must be a number of 0 or more, or None")
+        if effort is not None and effort not in _EFFORTS:
+            raise ConfigError(
+                f"effort must be one of {', '.join(map(repr, _EFFORTS))}, or None; got {effort!r}"
+            )
         if not _whole(max_output_tokens) or max_output_tokens < 1:
             raise ConfigError("max_output_tokens must be a whole number of 1 or more")
         if provider is not None and (base_url is not None or api_key is not None):
@@ -123,6 +145,7 @@ class Judge(Grader):
         self.max_score = max_score
         self.transcript = transcript
         self.temperature = None if temperature is None else float(temperature)
+        self.effort: ReasoningEffort | None = effort
         self.max_output_tokens = max_output_tokens
         self.prices: Mapping[str, Price] = dict(prices or {})
         self._wire_model = wire_model
@@ -131,21 +154,35 @@ class Judge(Grader):
             rubric=self.rubric,
             max_score=max_score,
         )
+        # The settings of its provider that change the request (Anthropic's thinking, say),
+        # as an agent's key holds them; None for a provider at its defaults.
+        self._provider_settings = provider_settings(provider)
         # Everything that shapes the model call, and so the run id of its verdict. The name
-        # and pass_score only read the verdict: changing them buys no new one.
-        self.key = digest(
-            {
-                "template": TEMPLATE_VERSION,
-                "model": model,
-                "system": self._system,
-                "transcript": transcript,
-                "temperature": self.temperature,
-                "max_output_tokens": max_output_tokens,
-            }
-        )
+        # and pass_score only read the verdict: changing them buys no new one. A setting
+        # that is not set is left out, so a setting added later keeps every key before it.
+        shape: dict[str, Any] = {
+            "template": TEMPLATE_VERSION,
+            "model": model,
+            "system": self._system,
+            "transcript": transcript,
+            "max_output_tokens": max_output_tokens,
+        }
+        if self.temperature is not None:
+            shape["temperature"] = self.temperature
+        if effort is not None:
+            shape["effort"] = effort
+        if self._provider_settings is not None:
+            shape["provider"] = self._provider_settings
+        self.key = digest(shape)
+
+    @property
+    def model_names(self) -> tuple[str, ...]:
+        """The names a price for the judge's model may be given under: the one the judge
+        was given (``"groq/llama-3.3-70b-versatile"``) and the one sent to the provider."""
+        return (self.model, self._wire_model)
 
     def spec(self) -> dict[str, Any]:
-        return {
+        spec: dict[str, Any] = {
             "kind": "judge",
             "template": TEMPLATE_VERSION,
             "model": self.model,
@@ -154,8 +191,12 @@ class Judge(Grader):
             "max_score": self.max_score,
             "transcript": self.transcript,
             "temperature": self.temperature,
+            "effort": self.effort,
             "max_output_tokens": self.max_output_tokens,
         }
+        if self._provider_settings is not None:  # absent at the defaults: old specs stand
+            spec["provider"] = self._provider_settings
+        return spec
 
     def run_id(self, run_id: str, attempt: int = 0) -> str:
         """The id of this judge's run on the trial whose run is ``run_id``."""
@@ -170,26 +211,39 @@ class Judge(Grader):
             return self.verdict(
                 False, f"the run gave no answer to judge (stop reason: {ctx.result.stop_reason})"
             )
-        # A judgment whose model call failed (the provider gave up after its own retries) is
-        # asked again, under a new id, the next time the trial is graded: a stored verdict
-        # is read back, but a stored outage must not be. At most JUDGE_ATTEMPTS in all.
+        # A judgment whose model call failed is asked again, under a new id, the next time
+        # the trial is graded: a stored verdict is read back, but a stored outage must not
+        # be. An outage leaves its run open (provider_unavailable), and continuing that run
+        # would call the model again on every grading, up to the SDK's breaker: it counts as
+        # an attempt instead. So at most JUDGE_ATTEMPTS model calls fail, in all.
+        agent = self._agent(ctx.journal)
         for attempt in range(JUDGE_ATTEMPTS):
             run_id = self.run_id(ctx.run_id, attempt)
             if not _call_failed(await ctx.journal.load(run_id)):
-                break
-        agent = Agent(
+                return self._grade_from(await agent.arun(self.prompt(ctx), run_id=run_id))
+        # Every attempt failed: the last one is read back, and nothing is asked again.
+        judged = await agent.aget(run_id)
+        assert judged is not None  # its log was just read
+        return self._grade_from(judged, gave_up=True)
+
+    def _agent(self, journal: Journal) -> Agent:
+        """The judge's Agent, on the trial's journal. A price given under the judge's own
+        model name (``"groq/..."``) also prices the name sent to the provider."""
+        prices = dict(self.prices)
+        if self.model in prices:
+            prices.setdefault(self._wire_model, prices[self.model])
+        return Agent(
             self._wire_model,
             provider=self.provider,
             system=self._system,
             max_turns=1,
             temperature=self.temperature,
+            reasoning_effort=self.effort,
             max_output_tokens=self.max_output_tokens,
-            prices=self.prices,
+            prices=prices,
             loop_limit=None,
-            journal=ctx.journal,
+            journal=journal,
         )
-        judged = await agent.arun(self.prompt(ctx), run_id=run_id)
-        return self._grade_from(judged)
 
     def prompt(self, ctx: GradeContext) -> str:
         """The judge's user message: the run as one JSON object. Deterministic, so a resumed
@@ -199,15 +253,22 @@ class Judge(Grader):
             data["transcript"] = transcript(ctx.result.events)
         return json.dumps(data, ensure_ascii=False, indent=1)
 
-    def _grade_from(self, judged: RunResult) -> Grade:
+    def _grade_from(self, judged: RunResult, *, gave_up: bool = False) -> Grade:
         paid: dict[str, Any] = {
             "grader": self.name,
             "cost_usd": judged.cost_usd,
-            "usage": judged.usage,
+            # A reply without token counts leaves them unknown: never read as zero.
+            "usage": judged.usage or Usage(),
+            "usage_known": judged.usage is not None,
             "model": _answered_by(judged.events),
         }
         if judged.stop_reason is not StopReason.ANSWER or judged.answer is None:
             why = f": {judged.error}" if judged.error else ""
+            failure = _failure(judged.events)
+            if failure is not None and failure.status is not None:
+                why += f" (status {failure.status})"
+            if gave_up:
+                why += f"; it was asked {JUDGE_ATTEMPTS} times, and is not asked again"
             return Grade(
                 passed=False, error=f"the judge stopped with {judged.stop_reason}{why}", **paid
             )
@@ -238,7 +299,8 @@ def judge(
     pass_score: int = 7,
     max_score: int = 10,
     transcript: bool = False,
-    temperature: float | None = 0.0,
+    temperature: float | None = None,
+    effort: ReasoningEffort | None = None,
     max_output_tokens: int = 512,
     prices: Mapping[str, Price] | None = None,
     name: str = "judge",
@@ -252,8 +314,13 @@ def judge(
             ``Agent`` (``"openai/gpt-4.1-2025-04-14"``), or ``base_url=`` names a server.
         pass_score: the lowest score, out of ``max_score``, that passes.
         transcript: also show the judge every step of the run, not only its answer.
-        temperature: 0 by default. None sends none, for models that refuse the setting.
+        temperature: None by default, which sends none: some providers refuse the setting
+            (Claude through Anthropic's API refuses any). Set one, such as 0, for a model
+            that takes it.
+        effort: how hard a reasoning model thinks (the Agent's ``reasoning_effort``,
+            ``"none"`` to ``"max"``). None sends none.
         prices: USD per million tokens, by model name, for providers that report no cost.
+            With a suite budget, a judge whose provider reports no cost needs one.
     """
     return Judge(
         rubric,
@@ -265,6 +332,7 @@ def judge(
         max_score=max_score,
         transcript=transcript,
         temperature=temperature,
+        effort=effort,
         max_output_tokens=max_output_tokens,
         prices=prices,
         name=name,
@@ -321,10 +389,22 @@ def transcript(events: tuple[Event, ...]) -> list[dict[str, Any]]:
 
 
 def _call_failed(records: list[Record]) -> bool:
-    """Whether a stored judgment ended in an error, with no verdict: a failed model call,
-    or a reply that was empty or blocked."""
+    """Whether a stored judgment has no verdict and will not get one by going on: it ended
+    in an error (a failed model call, an empty reply), or its log ends with a model call
+    the provider could not serve for now (an outage, left open). A judgment cut off by a
+    crash in the middle of its call is not one: it is continued."""
     last = records[-1].event if records else None
+    if isinstance(last, ModelFailed):
+        return True
     return isinstance(last, RunFinished) and last.stop_reason is StopReason.ERROR
+
+
+def _failure(events: tuple[Event, ...]) -> ModelFailed | None:
+    """The failed model call a judgment's log ends with, or ends on just before its error."""
+    for event in reversed(events[-2:]):
+        if isinstance(event, ModelFailed):
+            return event
+    return None
 
 
 def _answered_by(events: tuple[Event, ...]) -> str | None:

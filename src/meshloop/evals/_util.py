@@ -1,4 +1,5 @@
-"""Helpers the eval modules share: ids, digests, JSON copies, and files that survive a crash.
+"""Helpers the eval modules share: ids, digests, JSON copies, the provider settings that
+the keys of agents and judges hold, and files that survive a crash.
 
 ``write_atomically`` writes a temporary file, syncs it, renames it over the target and syncs
 the directory, so a reader, or a crash, sees the old file or the new one and never part of
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import inspect
 import json
@@ -18,9 +20,10 @@ import os
 import re
 import secrets
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar
 
 from ..errors import ConfigError
@@ -40,6 +43,8 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _PLAIN = getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
 _FLAGS = _PLAIN | getattr(os, "O_NOFOLLOW", 0)
 _DETAIL_CHARS = 500
+# What F_FULLFSYNC answers on a file system that cannot empty the drive's cache.
+_NO_FULL_FSYNC = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY})
 
 
 def check_id(kind: str, value: object) -> str:
@@ -74,6 +79,114 @@ def json_copy(value: Any, what: str) -> Any:
             f"{what} must be JSON values (str, int, float, bool, None, lists and "
             f"dicts with string keys): {exc}"
         ) from None
+
+
+# The settings of each provider meshloop ships that change the request a model is sent, by
+# the name of the provider's __init__ parameter. They are in the key of an agent or a judge
+# by value, read from the provider's attribute of that name (or of that name after "_",
+# where the provider keeps it private). As for the agent's own settings (runner.IN_KEY), a
+# setting at the value given here, the provider's default when the key's format was set, is
+# left out of the digest, and these values never change. The provider's other parameters
+# (PROVIDER_NOT_IN_KEY) are how a request travels: the address and credentials, timeouts,
+# retries and backoff, a cap on a reply's size, what the provider says about the server's
+# costs, and stand-ins for tests. One of those can change which calls fail, never what the
+# model is asked, and a failed call is never graded as the agent's. A test walks each
+# provider's signature, so a parameter it gains is placed here on purpose. A provider that
+# meshloop does not ship (FakeLLM, your own) adds nothing to a key: its settings are not seen.
+PROVIDER_IN_KEY: Mapping[str, Mapping[str, object]] = MappingProxyType(
+    {
+        "meshloop.providers.openai_compat.OpenAICompatible": MappingProxyType(
+            {
+                "max_tokens_param": "max_tokens",  # the field the output-token limit is sent in
+                "extra_body": {},  # fields added to every request body
+            }
+        ),
+        "meshloop.providers.anthropic.AnthropicProvider": MappingProxyType(
+            {
+                "cache": "5m",
+                "fallbacks": None,  # the models the API runs when the model declines
+                "thinking": "adaptive",
+                "thinking_display": None,
+                "eager_input_streaming": True,
+                "default_max_tokens": 32_000,  # max_tokens for a request without a limit
+            }
+        ),
+    }
+)
+PROVIDER_NOT_IN_KEY: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "meshloop.providers.openai_compat.OpenAICompatible": (
+            "base_url",
+            "api_key",
+            "headers",
+            "connect_timeout_s",
+            "read_timeout_s",
+            "request_timeout_s",
+            "max_retries",
+            "max_retry_time_s",
+            "backoff_base_s",
+            "backoff_cap_s",
+            "max_retry_after_s",
+            "max_response_bytes",
+            "reports_cost",
+            "transport",
+            "sleep",
+            "clock",
+            "rng",
+        ),
+        "meshloop.providers.anthropic.AnthropicProvider": (
+            "api_key",
+            "base_url",
+            "timeout_s",
+            "max_retries",
+            "backoff_base_s",
+            "backoff_cap_s",
+            "max_retry_after_s",
+            "client",
+            "transport",
+            "sleep",
+            "rng",
+        ),
+    }
+)
+
+
+def provider_settings(provider: object) -> dict[str, dict[str, Any]] | None:
+    """What the key of an agent or a judge holds of its provider: each setting of
+    ``PROVIDER_IN_KEY`` that is not at the value left out, as JSON, under the provider's
+    class name (``{"AnthropicProvider": {"thinking": None}}``). None when there is none:
+    every such setting is at that value, or meshloop does not ship the provider. A subclass
+    of a provider meshloop ships is read as that provider."""
+    known = _known_provider(provider)
+    if known is None:
+        return None
+    name, left_out = known
+    changed: dict[str, Any] = {}
+    for setting, default in left_out.items():
+        attribute = setting if hasattr(provider, setting) else f"_{setting}"
+        value = _as_json(getattr(provider, attribute))
+        if canonical(value) != canonical(default):  # as JSON, True is not 1 and 10 not 10.0
+            changed[setting] = value
+    return {name: changed} if changed else None
+
+
+def _known_provider(provider: object) -> tuple[str, Mapping[str, object]] | None:
+    """The class name and the settings in the key of the first class in the provider's
+    method resolution order that meshloop ships, if there is one."""
+    for cls in type(provider).__mro__:
+        settings = PROVIDER_IN_KEY.get(f"{cls.__module__}.{cls.__qualname__}")
+        if settings is not None:
+            return cls.__qualname__, settings
+    return None
+
+
+def _as_json(value: object) -> Any:
+    """``value`` as plain JSON (a tuple as a list), else by its repr, so an odd value still
+    has an identity."""
+    try:
+        return json.loads(canonical(value))
+    except (TypeError, ValueError, RecursionError):
+        return repr(value)
 
 
 def safe_str(value: object) -> str:
@@ -121,7 +234,7 @@ def write_atomically(
     ``os.replace`` is atomic on POSIX and on Windows. The data is synced before the rename,
     and the directory after it, so the new name survives a power cut too. ``full_fsync``:
     on macOS, also make the drive flush its own cache (``F_FULLFSYNC``), as ``JsonlJournal``
-    does when asked. ``mode``: the new file's permissions, less the umask, as for any file
+    does by default there. ``mode``: the new file's permissions, less the umask, as for any file
     a program creates. The default keeps a store's records to their owner; a report, which
     CI hands around, passes 0o666.
     """
@@ -146,10 +259,16 @@ def write_atomically(
 
 
 def _sync(fd: int, full_fsync: bool) -> None:
+    """fsync, and with ``full_fsync`` on macOS ``F_FULLFSYNC``, as ``JsonlJournal`` does. A
+    file system that cannot empty the drive's cache gets a plain fsync, the most it can do."""
     if full_fsync and fcntl is not None and hasattr(fcntl, "F_FULLFSYNC"):
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-    else:
-        os.fsync(fd)
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError as exc:
+            if exc.errno not in _NO_FULL_FSYNC:
+                raise
+    os.fsync(fd)
 
 
 def read_file(path: Path, *, follow_symlinks: bool = False) -> bytes | None:

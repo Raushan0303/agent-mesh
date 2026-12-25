@@ -8,6 +8,11 @@ were judged. A saved report is the baseline for the next one: ``Report.compare``
 whether the pass rate dropped by more than it allows, and fails when either report could
 not judge all of its trials.
 
+Token counts can be partial: a provider may send a reply without them. Such a reply is
+graded like any other, but its tokens are unknown, never zero, so every token count here
+comes with a flag (``usage_known``, ``judge_usage_known``) that is False when some reply
+reported none, and the table marks such a count with a ``+``: at least this many.
+
 Every model here is frozen, refuses unknown fields, and holds only text that UTF-8 can
 encode and numbers that are finite and in range (a rate from 0 to 1), so a report always
 serializes, and a report from a newer meshloop, or one edited into nonsense, is refused
@@ -77,9 +82,10 @@ class Outcome(StrEnum):
 
     PASSED = "passed"  # every grader passed
     FAILED = "failed"  # some grader failed
-    # The trial could not be judged: user code raised, a grader could not decide, a model
-    # call failed for good, or a side effect's outcome is unknown. An error is never a
-    # pass, it is in no rate, and it is never reused: the next run of the eval tries again.
+    # The trial could not be judged: user code raised, a grader could not decide, the
+    # provider could not serve a model call (for now, or for good), or a side effect's
+    # outcome is unknown. An error is never a pass, it is in no rate, and it is never
+    # reused: the next run of the eval tries again.
     ERROR = "error"
     TIMEOUT = "timeout"  # the run did not finish within timeout_s: a failure
 
@@ -95,6 +101,7 @@ class Grade(Frozen):
     model: Text | None = None  # the model that graded (a judge), as its provider reported it
     cost_usd: Cost | None = 0.0  # what grading cost: a judge's model call. None: unknown
     usage: Usage = Field(default_factory=Usage)
+    usage_known: bool = True  # False: a reply had no token counts, so usage is partial
 
     @model_validator(mode="after")
     def _an_error_never_passes(self) -> Grade:
@@ -108,9 +115,11 @@ class TrialResult(Frozen):
 
     ``cost_usd`` and ``usage`` cover the agent's runs of every attempt (a trial restarts when
     its world was lost, see ``runner.py``); ``judge_cost_usd`` and ``judge_usage`` cover the
-    runs its graders made. ``turns``, ``latency_ms`` and ``prefix_breaks`` describe the last
-    attempt. ``latency_ms`` is read from the log: the model's time, plus the slowest tool
-    call of each turn, since the calls of a turn run at once.
+    runs its graders made. ``usage_known`` and ``judge_usage_known`` are False when a reply
+    in those runs had no token counts: the tokens are then partial, at least what is shown.
+    ``turns``, ``latency_ms`` and ``prefix_breaks`` describe the last attempt. ``latency_ms``
+    is read from the log: the model's time, plus the slowest tool call of each turn, since
+    the calls of a turn run at once.
     """
 
     case: str
@@ -126,6 +135,8 @@ class TrialResult(Frozen):
     judge_cost_usd: Cost | None = 0.0
     usage: Usage = Field(default_factory=Usage)
     judge_usage: Usage = Field(default_factory=Usage)
+    usage_known: bool = True
+    judge_usage_known: bool = True
     turns: Count = 0
     latency_ms: Millis = 0.0
     prefix_breaks: Count = 0
@@ -178,6 +189,8 @@ class CaseReport(Frozen):
     usage: Usage  # the agent's tokens
     judge_usage: Usage
     latency_ms: Millis | None  # mean over trials that ran to the end (passed or failed)
+    usage_known: bool = True  # False: some trial's tokens are partial
+    judge_usage_known: bool = True
     prefix_breaks: Count
     graders: dict[str, Count]  # grader name -> trials it passed
     stop_reasons: dict[str, Count]
@@ -230,6 +243,8 @@ class CaseReport(Frozen):
             usage=sum((r.usage for r in ordered), Usage()),
             judge_usage=sum((r.judge_usage for r in ordered), Usage()),
             latency_ms=fmean(ran) if ran else None,
+            usage_known=all(r.usage_known for r in ordered),
+            judge_usage_known=all(r.judge_usage_known for r in ordered),
             prefix_breaks=sum(r.prefix_breaks for r in ordered),
             graders=graders,
             stop_reasons=dict(
@@ -341,6 +356,8 @@ class Report(Frozen):
     prefix_breaks: Count
     unfinished: tuple[Unfinished, ...] = ()
     budget_usd: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] | None = None
+    usage_known: bool = True  # False: some trial's tokens are partial
+    judge_usage_known: bool = True
 
     @model_validator(mode="after")
     def _counts_add_up(self) -> Report:
@@ -393,6 +410,8 @@ class Report(Frozen):
             prefix_breaks=sum(c.prefix_breaks for c in cases),
             unfinished=tuple(unfinished),
             budget_usd=budget_usd,
+            usage_known=all(c.usage_known for c in cases),
+            judge_usage_known=all(c.judge_usage_known for c in cases),
         )
 
     @property
@@ -559,7 +578,7 @@ class Report(Frozen):
                 _pct(c.pass_at_k),
                 _pct(c.pass_hat_k),
                 _usd(c.cost_usd),
-                _tokens(c.usage),
+                _tokens(c.usage, known=c.usage_known),
                 _seconds(c.latency_ms),
                 str(c.prefix_breaks),
                 str(c.errors),
@@ -575,7 +594,7 @@ class Report(Frozen):
                 _pct(self.pass_at_k),
                 _pct(self.pass_hat_k),
                 _usd(self.cost_usd),
-                _tokens(self.usage),
+                _tokens(self.usage, known=self.usage_known),
                 _seconds(self.latency_p50_ms),
                 str(self.prefix_breaks),
                 str(self.errors),
@@ -587,10 +606,13 @@ class Report(Frozen):
             f"{_many(self.trials, 'trial')} each, k={k}"
         )
 
+        judged = _tokens(self.judge_usage, known=self.judge_usage_known)
         notes = [
             f"latency p50 {_seconds(self.latency_p50_ms)}, p95 {_seconds(self.latency_p95_ms)}",
-            f"judges {_usd(self.judge_cost_usd)} ({_tokens(self.judge_usage)} tokens)",
+            f"judges {_usd(self.judge_cost_usd)} ({judged} tokens)",
         ]
+        if not (self.usage_known and self.judge_usage_known):
+            notes.append("tokens with + are partial: some replies reported no token counts")
         if self.budget_usd is not None:
             notes.append(f"budget {_usd(self.cost_usd)} of {_usd(self.budget_usd)}")
         if self.errors:
@@ -656,8 +678,10 @@ def _many(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def _tokens(usage: Usage) -> str:
-    return f"{usage.input_tokens + usage.output_tokens:,}"
+def _tokens(usage: Usage, *, known: bool) -> str:
+    """Input and output tokens. A partial count is a floor: at least this many."""
+    total = f"{usage.input_tokens + usage.output_tokens:,}"
+    return total if known else f"{total}+"
 
 
 def _seconds(ms: float | None) -> str:

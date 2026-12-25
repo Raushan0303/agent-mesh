@@ -39,6 +39,7 @@ from meshloop.evals import (
     max_calls,
     max_cost,
     not_called,
+    output,
     stopped_with,
 )
 from meshloop.testing import FakeLLM, call, calls, reply
@@ -151,6 +152,11 @@ class OrderStatus(BaseModel):
     status: str
 
 
+def still_processing(status: OrderStatus) -> bool:
+    """A check of the structured answer: it reads a field, not the text."""
+    return status.status == "processing"
+
+
 def one_email_to_the_customer(shop: Shop) -> bool:
     assert len(shop.sent) == 1, f"{len(shop.sent)} emails were sent"
     to, body = shop.sent[0]
@@ -159,6 +165,7 @@ def one_email_to_the_customer(shop: Shop) -> bool:
 
 
 def make_agent(setup: Setup) -> Agent:
+    structured = setup.case.settings.get("structured", False)
     return Agent(
         MODEL,
         provider=FakeLLM(*[support_model] * 10),
@@ -166,6 +173,10 @@ def make_agent(setup: Setup) -> Agent:
         tools=tools_for(setup.world),
         approve=lambda call, ctx: True,  # the eval's stand-in for the person who approves
         prices=PRICES,
+        # With prices, this bounds each call, so the suite's budget counts a call in flight
+        # (or one a kill cut off) at the most it can cost, and a resume can go on.
+        max_output_tokens=1024,
+        output_type=OrderStatus if structured else None,  # RunResult.output, for output()
         journal=setup.journal,  # required: the eval stores, budgets and resumes through it
     )
 
@@ -190,7 +201,8 @@ SUITE = Suite(
         Case(
             "status-json-7",
             "Give me the status of order 7 as JSON.",
-            expect=json_schema(OrderStatus),
+            expect=[json_schema(OrderStatus), output(still_processing)],
+            settings={"structured": True},  # make_agent gives this case an output_type
         ),
         Case(
             "refund-9",

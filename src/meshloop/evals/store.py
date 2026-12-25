@@ -9,7 +9,9 @@ including checks of the outside world that no log could answer again later.
 * ``MemoryStore`` keeps both in memory: one process, nothing to resume.
 * ``DirectoryStore(path)`` keeps the runs in ``path/runs`` (a ``JsonlJournal``, synced after
   every event) and one JSON file per trial in ``path/trials``. A record is replaced
-  atomically: a crash leaves the old file or the new one, never part of either.
+  atomically: a crash leaves the old file or the new one, never part of either. Both are
+  synced the way ``JsonlJournal`` syncs by default: on macOS that includes the drive's own
+  cache (``F_FULLFSYNC``), so a power cut cannot take back a write it acknowledged.
 
 A record is written before a trial's first run, and again whenever the trial moves on to a
 new attempt and when an attempt ends. So a run in the store always has a record that says
@@ -142,14 +144,23 @@ class MemoryStore:
 class DirectoryStore:
     """Runs in ``<directory>/runs``, trial records in ``<directory>/trials``."""
 
-    def __init__(self, directory: str | os.PathLike[str], *, full_fsync: bool = False) -> None:
-        """``full_fsync``: also make a Mac's drive flush its own cache on every write (see
-        ``JsonlJournal``)."""
+    def __init__(
+        self, directory: str | os.PathLike[str], *, full_fsync: bool | None = None
+    ) -> None:
+        """``full_fsync``: whether every write also makes the drive flush its own cache, on
+        macOS (``F_FULLFSYNC``; see ``JsonlJournal``), for the runs and the trial records
+        alike. None, the default, keeps ``JsonlJournal``'s own default: True on macOS, False
+        elsewhere. False is faster, where losing the last writes to a power cut is
+        acceptable."""
         self.directory = Path(directory)
         if self.directory.exists() and not self.directory.is_dir():
             raise ConfigError(f"the eval store {self.directory} is a file, not a directory")
-        self.journal: JsonlJournal = JsonlJournal(self.directory / "runs", full_fsync=full_fsync)
-        self.full_fsync = full_fsync
+        runs = self.directory / "runs"
+        if full_fsync is None:  # nothing passed on: the journal's default holds
+            self.journal: JsonlJournal = JsonlJournal(runs)
+        else:
+            self.journal = JsonlJournal(runs, full_fsync=full_fsync)
+        self.full_fsync: bool = self.journal.full_fsync  # the records follow the runs
         self._trials = self.directory / "trials"
         self._worker = Worker("meshloop-evals")
 

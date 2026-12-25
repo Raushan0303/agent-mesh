@@ -59,13 +59,50 @@ or was cut off:
 - The case's input and settings (`case_key`), against the record, and the input against
   the run's log. If they changed, the eval raises `ReplayError`, because the old trials
   measured another task.
-- The agent (`agent_key`), against the record, and its fingerprint against the log. The
-  SDK's fingerprint covers what a run must be continued with (model, system prompt, tool
-  schemas and rules). The agent key adds every setting that changes what a run does: the
-  temperature, the output and turn limits, the loop limit, the agent's own budget, whether
-  it has an approve function, its prices, and each tool's timeout and output limit. If it
+- The agent (`agent_key`), against the record, and its fingerprint against the log. If it
   changed, the eval raises `ReplayError`. To get the agent, the factory is called with
-  `setup.world` None: no world is made to check a store.
+  `setup.world` None: no world is made to check a store. Every `Agent` setting is in one of
+  four lists, and a test walks `Agent.__init__`'s signature, so a setting added later fails
+  that test until it is placed on purpose:
+  - in the SDK's fingerprint, which the key includes (`IN_FINGERPRINT`): the model, the
+    system prompt, the tools' schemas and rules, `tool_choice`, `parallel_tool_calls` and
+    `output_type`. The taint gate's `guard`, when the Agent gets one, goes here: the SDK's
+    fingerprint is to cover it;
+  - in the key by value (`IN_KEY`): the turn and output limits, the loop limit, the agent's
+    own budget, the temperature, the reasoning effort, its prices, whether it has an
+    approve function, and each tool's timeout and output limit (`TOOL_IN_KEY`). Each tool
+    setting is placed too, in one of three lists, and a second test walks the signatures
+    of the ways `meshloop.tools` makes a tool (`Tool.__init__`, which every tool goes
+    through, `FunctionTool.__init__` and `@tool`): in the fingerprint
+    (`TOOL_IN_FINGERPRINT`: the name, description and parameters, which are the schema,
+    and the three flags, which are the rules), in the key (`TOOL_IN_KEY`), or left out
+    (`TOOL_NOT_IN_KEY`: a function tool's function, which is code; its name, docstring
+    and signature make the schema). The test also fails when `Toolbox` gets a setting of
+    its own;
+  - in the key through the provider the Agent holds (`THROUGH_PROVIDER`: `provider` and
+    `provider_options`), whether the Agent made it or was given it. For each provider
+    meshloop ships, every setting that changes the request the model is sent is in the key
+    by value (`PROVIDER_IN_KEY`): Anthropic's `thinking`, `thinking_display`, `cache`,
+    `fallbacks`, `eager_input_streaming` and `default_max_tokens`, and an OpenAI-compatible
+    server's `extra_body` and `max_tokens_param`. How the request travels is left out
+    (`PROVIDER_NOT_IN_KEY`): the address, the credentials and headers, the timeouts,
+    retries and backoff, the cap on a reply's size, `reports_cost`, and stand-ins for
+    tests. One of those changes which calls fail, never what the model is asked, and a
+    failed call is never graded as the agent's. A third test walks each shipped
+    provider's signature, so a provider setting added later is placed on purpose too;
+  - left out (`NOT_IN_KEY`): the server's address and key (how the provider the Agent makes
+    reaches the model, whose name is in the fingerprint), the metadata (it only tags
+    requests), the journal (the eval's own), and the hooks and callbacks (code, see
+    Limits).
+
+  A setting at its default when the key's format was set is left out of the digest, a
+  provider's settings included, and prices are hashed without the fields a price leaves
+  unset. So a setting or a price field added later keeps every key made before it, for
+  every agent that leaves it alone. The key format freezes before the first paid suite. A
+  test pins it now (the digest, the values each key leaves out, each key's layout, and the
+  literal keys of a case and of a default and a configured judge), so a change to it can
+  only be made on purpose. A test also fails when a provider default moves, since agents at
+  the new default get new keys.
 - The graders (`grading_key`, a digest of every grader's spec, plus one key per grader). If
   they changed, the stored runs are graded again. Reading a finished run back is free, so
   this costs nothing unless a judge has to give a new verdict.
@@ -117,12 +154,23 @@ its world, and the next invocation would restart the trial and pay for all of it
 (section 2). So it runs to its end, graders included. Before its first tool, a world trial
 stops like any other: its world is still as the factory made it.
 
-The money spent by earlier invocations is read from the store first, so the budget covers
-the suite across invocations. Calls that are already in flight finish. Without a world, the
-suite can therefore overrun its budget by at most one model call for each trial running at
-the time (a trial's model calls happen one after another). With a world, the overrun is at
-most the rest of each trial running at the time. If a call's cost is unknown while a budget
-is set, the eval stops with `ConfigError`, because the budget could no longer be enforced.
+The spend is the SDK's own count, the one money rule: each run's log is folded with
+`RunState` as it is written, so the spend holds every reply's cost, the reservation of a
+call in flight (`model_requested.reserved_usd`, with prices and `max_output_tokens`), and
+each attempt a reply says was lost at its call's reservation, exactly as the run's own
+`cost_usd` does. The money spent by earlier invocations is read from the store first, the
+same way, so the budget covers the suite across invocations. Calls that are already in
+flight finish. Without a world, the suite can therefore overrun its budget by at most one
+model call for each trial running at the time (a trial's model calls happen one after
+another): its cost, plus its lost attempts at its reservation. With a world, the overrun is
+at most the rest of each trial running at the time.
+
+If a call's cost is unknown while a budget is set, the eval stops with `ConfigError`,
+because the budget could no longer be enforced. When that is certain from the start (no
+price for the agent's or a judge's model, and a provider that reports no cost,
+`reports_cost` False, as Anthropic's), the `ConfigError` comes before any model call and
+names the price to pass. A store whose runs hold a cost that is unknown (a call cut off
+before its reply, with no reservation) is refused the same way while a budget is set.
 
 ### 4. Which outcomes are stored
 
@@ -137,13 +185,23 @@ A trial ends in one of four outcomes:
   longer `timeout_s` continues the run; one with the same or a shorter limit reads the
   timeout back, even when the graders changed, since a timeout has no grades.
 - `error`: the trial could not be judged. User code raised, a grader could not decide, a
-  judge gave no verdict, a model call failed for good, or a side effect's outcome is
-  unknown. An error is never a pass and is in no pass rate. It is kept in the trial's
-  record as a note, and **never reused** as a result: that would freeze an outage into the
-  results. The next invocation tries again.
+  judge gave no verdict, the provider could not serve a model call, or a side effect's
+  outcome is unknown. An error is never a pass and is in no pass rate. It is kept in the
+  trial's record as a note, and **never reused** as a result: that would freeze an outage
+  into the results. The next invocation tries again.
 
-Some endings say nothing about the agent: a model call that failed for good (the provider
-gave up after its own retries); a pause because a side effect was cut off (by the tool's
+An eval never counts a provider outage as an agent failure. When the provider still failed
+after its own retries, in a way that may pass (a 503, a rate limit), the SDK leaves the run
+open (`provider_unavailable`, not final). The trial is an error, its note shows the status
+the log keeps (`model_failed.status`), and the next invocation continues the same run: what
+its log holds is not bought again, and only the failed call is sent again. Each invocation
+asks once more, until the SDK's breaker ends the run with `error` after `MODEL_ATTEMPTS`
+requests for one turn. A world trial whose run has reached a tool is the exception: its
+world ended with the invocation, so the next one starts the trial over (section 2), the
+attempt counts as inconclusive (below), and the note says so.
+
+Some endings say nothing about the agent: a run the breaker ended, or one whose call the
+provider refused for good (a 400); a pause because a side effect was cut off (by the tool's
 timeout, a crash or a cancel) and nobody knows whether it took effect; and an error after
 the trial's world was lost, which can only be judged again by running the trial again. Such
 an attempt is inconclusive, and the trial starts over as `restart-<n>` on the next
@@ -152,12 +210,17 @@ is what makes running the side effect again safe. Without one, the trial stays a
 until a person decides, as the SDK does for any run.
 
 Retries need limits, so that a provider or a grader that keeps failing is not paid forever.
-A judgment is asked at most 3 times per run (`JUDGE_ATTEMPTS`), counted from the logs. At
-most 3 attempts of one trial may be inconclusive (`RUN_ATTEMPTS`), counted in the trial's
-record and its logs, so the count survives crashes. After that the trial stays an error on
-that store, read back for free. A crash or a cancel does not count: the trial was not the
-problem. An empty reply, or one the provider's filter blocked, is the model's doing: that
-run is graded like any other.
+A judgment is asked at most 3 times per run (`JUDGE_ATTEMPTS`), counted from the logs: a
+judge's call the provider could not serve is one failed attempt, and the next invocation
+asks in a new run (`/retry-<n>`). At most 3 attempts of one trial may be inconclusive
+(`RUN_ATTEMPTS`), counted in the trial's record and its logs, so the count survives
+crashes. After that the trial stays an error on that store, read back for free. So a trial
+whose provider stays down costs at most `RUN_ATTEMPTS` x `MODEL_ATTEMPTS` failed calls
+(15), one per invocation. A crash or a cancel does not count: the trial was not the
+problem. A refusal (`refused`), an empty reply, one the provider's filter blocked, and an
+answer that does not fit the agent's `output_type` are the model's doing: such a run is
+graded like any other, so it fails its answer graders, and `stopped_with("refused")` can
+expect a refusal.
 
 A `MeshloopError` ends the whole eval. That means misuse, a damaged store, or a store that
 holds another version of the suite. Anything that is not an `Exception` (a crash) also ends
@@ -171,7 +234,8 @@ included.
 A grader is a function of the `RunResult` and the run's log, plus the world when there is
 one. The built-in graders are:
 
-- On the final answer: `exact`, `contains`, `regex` and `json_schema`.
+- On the final answer: `exact`, `contains`, `regex` and `json_schema`; and `output` on the
+  structured answer (`RunResult.output`, the answer parsed into the agent's `output_type`).
 - On the log: `approved_before` (no `send_email` ran before an approval), `max_calls`,
   `called` and `not_called`, `max_cost`, and `stopped_with`.
 - On the outside world: `final_state`.
@@ -196,7 +260,7 @@ qualified name only. Python offers no stable hash of a function's body. Pydantic
 schema output also differs between pydantic versions, and a pydantic upgrade must not
 re-grade a whole store. So a function or model whose meaning changes needs a new name. A
 lambda, a `functools.partial` or a callable object has no name of its own to change, so
-`final_state` and `grader` refuse one without `name=`.
+`final_state`, `output` and `grader` refuse one without `name=`.
 
 ### 6. The LLM judge
 
@@ -204,19 +268,25 @@ There were two options: call the judge model outside the SDK, or make each judgm
 meshloop run. **Recommendation: a run.** Then a verdict is journaled, read back on resume,
 costed and covered by the budget, with no extra code. The judge's key is a digest of
 everything that shapes the call: the prompt template version, the model, the system
-prompt, whether the transcript is shown, the temperature and the output limit. A changed
-rubric therefore gets a new verdict, never an old one given under other terms. The run id
+prompt, whether the transcript is shown, the output limit, the temperature and the
+reasoning effort when they are set (unset, they leave the key as it was), and, as for an
+agent, the settings of its provider that change the request (none at the provider's
+defaults; they are in the judge's spec too). A changed rubric or provider setting
+therefore gets a new verdict, never an old one given under other terms. The run id
 holds the key alone, not the judge's name or pass score: renaming a judge (a second judge
 in a case needs a name of its own) or making it stricter grades from the stored verdict,
 and two judges of one case that make the same call share one verdict, counted once.
 
 Other choices:
 
-- The model must be named; there is no default. The temperature is 0 unless set.
-  `Grade.model` records which model actually answered, as the provider reported it.
+- The model must be named; there is no default. No temperature is sent unless one is
+  set, since some providers refuse any (Anthropic's newer models), and a judge must work on
+  each. `effort=` sets the reasoning effort. `Grade.model` records which model actually
+  answered, as the provider reported it.
 - The reply must be one JSON object, `{"reason": ..., "score": ...}`. One code fence
   around it is allowed. The score is divided by `max_score`. A reply that is not a verdict
-  is an error, never a pass.
+  is an error, never a pass. So is a refusal: it is the judge model's own answer, so it is
+  read back from its run, never asked again under the same key.
 - The task, the answer and, if asked, the transcript reach the judge as one JSON object,
   with an instruction to treat it as data.
 
@@ -267,13 +337,27 @@ Other choices:
   lock is a journal lease, which the operating system releases even after `kill -9`.
 - Cost and tokens are reported separately for the agent and the judges. Latency comes from
   the log: model time, plus the slowest tool of each turn.
+- Token counts can be partial: a provider may send a reply without them. That reply is
+  still graded; its tokens are not read as zero. `usage_known` and `judge_usage_known`
+  (on each trial, case and report, and `Grade.usage_known` for a judge's verdict) are False,
+  and the table marks such counts with a `+`: at least this many. A total that holds a
+  partial count is partial too: a case's flags are False when one of its trials' is, and
+  the report's when one case's is.
+- A `DirectoryStore` syncs its trial records as the SDK's journal syncs its logs:
+  `full_fsync=None`, the default, keeps `JsonlJournal`'s own default (`F_FULLFSYNC` on
+  macOS, which empties the drive's cache), and `True` or `False` sets both. A file system
+  that refuses `F_FULLFSYNC` gets a plain `fsync`.
 
 ## Limits (not handled yet)
 
 - **A body change is not noticed.** A changed grader function or pydantic model under the
   same name, or a changed tool, hook or approve function (the agent key covers tool
-  schemas, rules and limits, not code), is not detected. Neither is a changed provider, or
-  a world factory that now puts something else in a world. Rename it, or use a new store.
+  schemas, rules and limits, not code), is not detected. Neither is a change in what the
+  key leaves out (`NOT_IN_KEY`, `PROVIDER_NOT_IN_KEY`): a server or a header that now serves
+  another model under the same name or changes replies (a gateway's cache or routing
+  header), the settings of a provider meshloop does not ship (`FakeLLM`, your own; a
+  subclass of a shipped provider is read as that provider, its own settings unseen), or a
+  world factory that now puts something else in a world. Rename it, or use a new store.
 - **World trials pay again.** After a crash, a world trial whose run reached a tool starts
   over. So does one whose graders that read the world changed, or whose verdict from one of
   them was an error. A custom grader that reads the world but says `reads_world = False`
@@ -284,13 +368,16 @@ Other choices:
 - **A log without its record is checked less.** A journal that lost its records (a new
   `MemoryStore` over an old journal) still has each log's input and fingerprint checked,
   but not the case settings or the agent's other settings.
-- **The budget can overrun** by one model call per trial running at once, or with a world
-  by the rest of each trial running at once, as above. A custom grader that calls a model
-  by itself, not through `GradeContext.journal`, is not counted at all.
+- **The budget can overrun** by one model call per trial running at once (with its lost
+  attempts at its reservation), or with a world by the rest of each trial running at once,
+  as above. A custom grader that calls a model by itself, not through
+  `GradeContext.journal`, is not counted at all.
 - **The budget covers only the trials asked for now.** Runs still in the store for trials
   no longer asked for (fewer trials, a removed case, an old judge key) are not counted.
-- **A call lost in a crash is paid but not recorded.** The provider charged for it, the log
-  never saw it, and resume sends it again. This is a limit of the SDK, not of the evals.
+- **A call lost in a crash is counted at its reservation, if it has one.** The provider may
+  have charged for it, and resume sends it again. With prices and `max_output_tokens`, its
+  `model_requested` reserved the most it could cost, and the spend counts that, as the SDK
+  does. Without them its cost is unknown: such a store is refused while a budget is set.
 - **Hooks miss one event.** An `on_event` hook does not see the event at which a budget
   halt happens. That event is in the log.
 - **A blocking check cannot be timed out.** A synchronous grader or factory runs on the
@@ -301,10 +388,10 @@ Other choices:
 - **Retries have fixed limits.** After 3 failed judge attempts on a run, or 3 inconclusive
   attempts of a trial, the trial stays an error on that store, read back for free. A judge
   can be asked up to 3 times on each attempt of a trial that restarts, so up to 9 times in
-  all. A failed call is told apart from an empty reply by the log alone (no reply was
-  stored before the error), because the log does not keep the provider's status code. So
-  a request the provider refuses every time, such as a context that grew too long, is also
-  an error, never a failure.
+  all, and a trial whose provider stays down up to 15 times. A request the provider refuses
+  every time, such as a context that grew too long, is an error, never a failure, and
+  starts over like an outage; its note shows the status, so a person can tell the two
+  apart.
 - **Timeouts count what the log saw.** A run's used time is its model calls plus the
   slowest tool call of each turn, as the log recorded them. Time spent in hooks, and a
   call that was in flight when the process died, are not in the log and not counted. A
