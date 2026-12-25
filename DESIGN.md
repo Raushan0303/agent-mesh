@@ -953,6 +953,57 @@ cookie, session, sig or credential, or 20 characters or more.
 These tests run only with the extra installed, so no proof row rests on them (see the last
 section).
 
+## Evals
+
+ADR 0005 (`adr/0005-evals.md`) holds the reasons. `meshloop.evals` runs a `Suite` of `Case`s,
+with a fresh agent per trial. Every run goes into the store's journal under an id made from the
+suite, the case and the trial (`eval/<suite>/<case>/<trial>`, with `/restart-<n>` when a trial
+starts over), and a judge's run goes under `<trial run id>/judge/<key>`. Next to the runs, each
+trial has a record (`TrialRecord`), written before its first run, that says what the trial
+measures: the case's key and the agent's key. So an eval that crashed, was cancelled or ran out
+of budget resumes on the same store: finished trials are read back from their records, cut-off
+runs continue from their logs, and nothing in the store is bought twice.
+
+A store holds one version of a suite and one agent configuration. Before any model call, every
+trial is checked against its record and its log: a changed case, or an agent with another
+fingerprint or other settings, is a `ReplayError`. For this check the agent factory is called
+with `setup.world` None, so no world is made; worlds are made only for trials that run, under
+the concurrency limit. The agent's key places every `Agent` parameter in one of four lists, and
+a test walks the signature, so a new parameter is placed on purpose: in the fingerprint; in the
+key by value (limits, the agent's own budget, temperature, reasoning effort, prices, approvals,
+each tool's timeout and output limit), where a setting at its default adds nothing; in the key
+through its provider (each setting of a provider meshloop ships that changes the request:
+Anthropic's thinking, cache and fallbacks, an OpenAI-compatible server's extra body fields); or
+left out (how the request travels: the server's address, key, timeouts and retries; metadata;
+the journal; code). Two more tests walk the signatures of the ways `meshloop.tools` makes a tool
+(`Tool`, `FunctionTool`, `@tool`) and of each provider meshloop ships, so a tool or provider
+setting is placed on purpose too. A test pins the key's format, which freezes before the first
+paid suite. Changed graders grade the stored runs again, for free. With a world, a trial whose
+run reached a tool cannot continue once its world is gone: it starts over with a fresh world,
+unless every grader that reads the world (`Grader.reads_world`) already gave its verdict under
+the same terms; then only the other graders grade the finished run again.
+
+The suite's budget is the SDK's own count: the suite's journal folds each run's log with
+`RunState` after each event, so reservations and lost attempts count as they do in the run's
+`cost_usd`. A run stops between steps, and the suite overruns by at most one model call per
+running trial; a world trial that has acted on its world runs to its end instead. With a budget,
+an agent or a judge whose cost could never be known (no price, and a provider that reports none)
+is a `ConfigError` before any model call. `timeout_s` counts a run's time across invocations.
+
+An error (a trial that could not be judged) is kept in its record as a note, never reused, and
+in no pass rate. A provider outage is such an error, never a failure: the run stays open
+(`provider_unavailable`), and the next invocation continues it, unless the run had acted on a
+world, which ends with the invocation. An attempt that says nothing about the agent (the SDK's
+breaker gave up, the provider refused the call, an unknown side-effect outcome when the suite has a
+world, an error after the world was lost, an outage after the run acted on its world) starts the
+trial over, at most 3 times; its note shows the provider's status. A refusal, an empty reply and an
+answer that does not fit the `output_type` are graded: they are the model's doing. Token counts a
+provider did not send are never read as zero: `usage_known` says so, and the table marks the count
+as partial. Reports are JSON plus a table, with each case's pass rate, pass@k and pass^k (the
+unbiased estimators), and `Report.compare` is the CI gate: it fails on a drop larger than
+`max_drop`, and whenever it cannot measure (another suite, unfinished trials, errors in either
+report, no case in common).
+
 ## Where each layer plugs in
 
 | Layer | Extension point |
@@ -960,7 +1011,7 @@ section).
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
 | 4 Context | building the request from the log (`prompt.build_request`), offloading through `ToolFinished.output` |
-| 5 Evals | final state checked outside the agent; `FakeLLM` for deterministic runs |
+| 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
 | 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses |
@@ -1005,6 +1056,10 @@ installs, so the CI step that runs `--check` installs that group.
 | MCP tools run in an agent as meshloop tools, over stdio and Streamable HTTP, in both protocol eras ([MCP](#mcp)) | The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools |
 | A side-effecting MCP call cut off by a dead connection or a timeout is never repeated ([MCP](#mcp)) | A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown |
 | The MCP client works with the official MCP Python SDK server ([MCP](#mcp)) | meshloop's MCP client works with the official MCP Python SDK server |
+| An eval that crashed resumes without buying a reply twice ([Evals](#evals)) | a crashed eval resumes without buying any model reply twice |
+| A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |
+| A provider outage is never an agent failure, and a missing token count is never zero ([Evals](#evals)) | an eval never counts a provider outage as an agent failure, and never reads missing token counts as zero |
+| A report's pass@k and pass^k are exact ([Evals](#evals)) | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials |
 
 These guarantees have tests, but no proof row yet:
 

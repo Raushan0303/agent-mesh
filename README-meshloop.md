@@ -20,6 +20,7 @@ a checkout of this repository:
 ```bash
 pip install .
 pip install ".[anthropic]"   # also installs the official anthropic SDK, for AnthropicProvider
+pip install ".[evals]"       # jsonschema 4.18 or newer, for json_schema() with a JSON Schema
 ```
 
 ## Quick start

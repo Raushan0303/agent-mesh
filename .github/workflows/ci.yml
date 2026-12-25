@@ -2,8 +2,10 @@
 #
 # The SDK tests install the core dependencies only (httpx, pydantic) plus the test tools,
 # except the test jobs named after what they add: "anthropic" adds the optional anthropic
-# extra (the lint job has it too, so mypy checks the Anthropic provider), and "interop" and
-# "interop-legacy" add the official MCP SDK and uvicorn, for meshloop.mcp's interop tests.
+# extra (the lint job has it too, so mypy checks the Anthropic provider), "interop" and
+# "interop-legacy" add the official MCP SDK and uvicorn, for meshloop.mcp's interop tests,
+# and "evals" and "evals-lowest" add the optional evals extra (jsonschema), for the JSON
+# Schema grader's tests.
 # Every other job skips those tests, and that is the proof that `meshloop` needs nothing
 # else: the platform's packages in app/ are never installed here.
 name: ci
@@ -35,6 +37,7 @@ jobs:
       - run: ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
       - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
       - run: mypy  # strict, settings in pyproject.toml
+      - run: MYPYPATH=src mypy examples/evals_example.py  # the example users copy, as strict as the package
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
       - run: python examples/journal_sqlite_bench.py --records 50 --runs 2
 
@@ -65,6 +68,10 @@ jobs:
           # With MCP SDK 1.x, which speaks only the legacy protocol: its interop tests skip
           # wherever SDK 2.x is installed, so they run only here.
           - { os: ubuntu-latest, python: "3.14", deps: interop-legacy }
+          # With the optional evals extra (jsonschema): the JSON Schema grader's tests, at the
+          # newest jsonschema, and at its lower bound (4.18.0) with the lowest core versions.
+          - { os: ubuntu-latest, python: "3.14", deps: evals }
+          - { os: ubuntu-latest, python: "3.11", deps: evals-lowest }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -80,6 +87,10 @@ jobs:
         run: python -m pip install --group interop
       - if: matrix.deps == 'interop-legacy'
         run: python -m pip install "mcp>=1.26,<2" "uvicorn>=0.31.1"
+      - if: matrix.deps == 'evals'
+        run: python -m pip install ".[evals]"
+      - if: matrix.deps == 'evals-lowest'
+        run: python -m pip install ".[evals]" "httpx==0.27.0" "pydantic==2.7.0" "jsonschema==4.18.0"
       - run: python -m pytest tests/sdk tests/conformance -q -rs
 
   package:

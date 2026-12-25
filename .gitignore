@@ -21,3 +21,5 @@ blog/
 rebuild_git.sh
 .claude/worktrees/
 .claude/settings.local.json
+.evals/
+eval-report.json
