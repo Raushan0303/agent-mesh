@@ -650,10 +650,12 @@ async def test_facts_and_episodes_cannot_be_changed_or_given_unknown_fields(valu
 
 
 async def test_memory_backend_error_is_a_meshloop_error_that_memory_exports_not_meshloop():
-    """An application catches it as meshloop.memory.MemoryBackendError, or as any MeshloopError. Both of the old import paths keep working, and it stays out of the top-level namespace, since no core module raises it."""
+    """It lives in meshloop.errors with every other meshloop error, and an application catches it as meshloop.memory.MemoryBackendError, or as any MeshloopError. Both of the old import paths keep working, and it stays out of the top-level namespace, since no core module raises it."""
     import meshloop
+    import meshloop.errors
     import meshloop.memory.base
 
+    assert meshloop.errors.MemoryBackendError is MemoryBackendError
     assert issubclass(MemoryBackendError, meshloop.MeshloopError)
     assert meshloop.memory.base.MemoryBackendError is MemoryBackendError
     assert "MemoryBackendError" not in meshloop.__all__
@@ -2848,11 +2850,10 @@ def declared_extras() -> dict[str, list[str]]:
 
 
 async def test_the_graphiti_extra_installs_what_the_hint_says():
-    """The "graphiti" extra in pyproject.toml must pin the same range as the hint's plain requirement, so both commands install a graphiti-core the adapter supports. Skipped, and so shown in the summary, while the extra is not declared: then only the plain requirement works."""
+    """pyproject.toml declares the "graphiti" extra that the hint names, with the same range as the hint's plain requirement, so both commands install a graphiti-core the adapter supports. A merge that leaves the extra out fails here: the hint would name an extra that does not exist."""
     assert REQUIREMENT == "graphiti-core>=1.0.1,<2", "the oldest graphiti-core checked is 1.0.1"
     extras = declared_extras()
-    if "graphiti" not in extras:
-        pytest.skip('pyproject.toml declares no "graphiti" extra yet')
+    assert "graphiti" in extras, 'pyproject.toml declares no "graphiti" extra'
     assert extras["graphiti"] == [REQUIREMENT]
 
 

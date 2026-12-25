@@ -325,8 +325,8 @@ scripted, so this measures what the prompt holds, not answer quality.
 
 - meshloop's core dependencies stay httpx and pydantic. `meshloop.memory` imports without
   graphiti-core; the extra is `graphiti = ["graphiti-core>=1.0.1,<2"]`, which must land in
-  `pyproject.toml` in the same merge as the module (the install hint names it; until then
-  only the plain requirement in the hint works, and a test skips with that reason). Installing
+  `pyproject.toml` in the same merge as the module (the install hint names it, and a test fails
+  when the extra is missing or pins a range other than the hint's plain requirement). Installing
   it raises the floor to what graphiti-core needs (pydantic 2.11.5, httpx 0.28.1) and brings
   its own dependencies: neo4j, numpy, openai, posthog (the telemetry), tenacity and
   python-dotenv. The embedded graph is one more: `graphiti-core[relate]` pins

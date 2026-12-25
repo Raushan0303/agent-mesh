@@ -32,7 +32,8 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import Field, ValidationInfo, field_validator
 
-from ..errors import ConfigError, MeshloopError
+from ..errors import ConfigError
+from ..errors import MemoryBackendError as MemoryBackendError  # re-exported: it lives there
 from ..types import Frozen
 
 # The rule Graphiti enforces for group ids, so a group that works on the reference backend
@@ -45,16 +46,6 @@ MAX_FACT_CHARS = 1_000
 # The longest query memory is searched with. An embedding model has an input limit, and a
 # question that long is a document, not a query.
 MAX_QUERY_CHARS = 1_000
-
-
-class MemoryBackendError(MeshloopError):
-    """A memory backend failed to store or search.
-
-    The message names the operation and the type of the error, never the error's text: a
-    database or model error can quote a connection string or an API key, and this message
-    reaches tool results, run logs and application logs. The original exception stays on
-    ``__context__`` for local debugging; tracebacks do not print it.
-    """
 
 
 class Fact(Frozen):

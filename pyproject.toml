@@ -35,6 +35,9 @@ anthropic = ["anthropic>=2.25,<3"]
 # meshloop.evals: json_schema() with a JSON Schema dict. 4.18 is the first release with the
 # referencing registry, which is how a remote $ref is kept from being fetched.
 evals = ["jsonschema>=4.18"]
+# Long-term memory on Graphiti (meshloop.memory.GraphitiMemory), imported lazily. Add
+# "graphiti-core[relate]" for the embedded graph (no server).
+graphiti = ["graphiti-core>=1.0.1,<2"]
 
 # Dependency groups (PEP 735) stay in the repo and are never published, unlike extras.
 # Install with `pip install --group dev` (pip 25.1+). The pre-SDK platform in app/ keeps
@@ -67,7 +70,7 @@ meshloop = ["py.typed"]
 pythonpath = ["src", "."]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "integration: needs running services (Temporal, Postgres, Redis) or a network",
+    "integration: needs running services (Temporal, Postgres, Redis, Neo4j) or a network",
     "proof(claim): evidence for a public claim; scripts/proofs.py writes PROOFS.md from these",
 ]
 

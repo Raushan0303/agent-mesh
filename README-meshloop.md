@@ -21,6 +21,7 @@ a checkout of this repository:
 pip install .
 pip install ".[anthropic]"   # also installs the official anthropic SDK, for AnthropicProvider
 pip install ".[evals]"       # jsonschema 4.18 or newer, for json_schema() with a JSON Schema
+pip install ".[graphiti]"    # graphiti-core 1.x, for meshloop.memory.GraphitiMemory
 ```
 
 ## Quick start

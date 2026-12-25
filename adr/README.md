@@ -13,7 +13,8 @@ but it is not settled until the line is filled in.
 | [0002](0002-mcp-client.md) | How meshloop uses the tools of MCP servers | proposed |
 | [0003](0003-sqlite-journal.md) | A SQLite journal with fenced leases | proposed |
 | [0005](0005-evals.md) | Evals: resumable trials, budgets and baselines | proposed |
+| [0006](0006-memory.md) | Long-term memory: what an agent recalls, where it enters the prompt, how it is recorded | proposed |
 | [0007](0007-shared-shapes-for-the-fix-round.md) | Shared shapes for the fix round: reservations, limits on resume, provider state, request settings, streaming | proposed |
 
-Records 0004 and 0006 arrive with their modules, at milestones M5 and M4. Each gets its row
-here when its file is in the tree.
+Record 0004 arrives with its module, at milestone M5. It gets its row here when its file is
+in the tree.

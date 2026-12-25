@@ -131,3 +131,16 @@ class MCPTimeoutError(MCPError):
 class MCPProtocolError(MCPError):
     """The server broke the protocol: a message that is not JSON-RPC, a result of the wrong
     shape, a message over the size limit, or no protocol version both sides speak."""
+
+
+# meshloop.memory's error. meshloop.memory imports it from here, and meshloop itself does not
+# export it: no core module raises it.
+class MemoryBackendError(MeshloopError):
+    """A memory backend failed to store or search (``meshloop.memory``, ADR 0006).
+
+    The message names the operation and the type of the error, never the error's text: a
+    database or model error can quote a connection string or an API key, and this message
+    reaches tool results, run logs and application logs. The original exception stays on
+    ``__context__`` for local debugging; tracebacks do not print it. Import it from
+    ``meshloop.memory``: no core module raises it, so it is not in ``meshloop.__all__``.
+    """

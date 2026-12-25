@@ -260,6 +260,9 @@ When each one is raised:
   any append. The events written before it stay in the log, and the next `arun` carries on from
   them.
 
+A memory outage is none of these (see [Memory](#memory)): only `MemoryContext(strict=True)` turns
+it into `MemoryBackendError`, and that too is raised before anything is written.
+
 A provider that breaks its contract (a stream that ends without the reply) raises `TypeError`
 after the request was recorded, like a bug in a hook.
 
@@ -352,6 +355,38 @@ Tool-call arguments are stored as the exact text the model wrote, never parsed a
 because re-encoding can change bytes. Text that cannot be encoded (a lone surrogate from a file
 name, a broken escape from a server) is escaped once, at the boundary, so it can break neither the
 log nor the next request.
+
+## Memory
+
+`meshloop.memory` gives an agent long-term memory without bending the log or the cache (ADR
+0006). A backend implements `Memory`: async `remember(episode, group=, at=, source=, key=)` and
+`recall(query, group=, limit=)`, which returns facts with the times they were true.
+`InMemoryMemory` is the reference; `GraphitiMemory` adapts graphiti-core 1.x (the `graphiti`
+extra, imported lazily).
+
+Recalled text reaches the model only through the log: as the output of a `memory_search` call
+(`tool_finished`), or inside `run_started.input`, where `MemoryContext` puts a `<memory>` block
+before the question when a run starts. Continuing a run never recalls again, so it sends the
+same bytes. `MemoryContext.arun` takes every parameter `Agent.arun` takes and hands each one on
+(a test compares the two signatures). The system prompt and tools never change, so the prefix
+holds across runs. `memory_add` is a side effect keyed by the call's idempotency key, so on a
+backend that drops a repeated key (`idempotent`, as both built-in backends are) a cut-off
+write runs again under the same key and is stored once; on Graphiti a keyed write finishes in
+its own task even when its caller is cut off, and the retry waits for that same write. The
+application binds the group; no tool schema carries one. `remember_run` reads the run with
+`Agent.aget`, so it refuses every log the agent refuses, and stores the question and answer of
+a run that ended with `answer` as one episode whose source is `meshloop:run/<run_id>`.
+
+A memory outage never makes a run raise. A backend that raises is a tool error that names the
+operation and the error's type, never the error's text, and the run goes on: a `memory_add`
+whose backend raised is such an error, not an unknown outcome. A backend that hangs is cut off
+by the call's deadline. A `memory_search` that times out is a tool error too, but a
+`memory_add` that times out may still land, so it is a cut-off side effect like any other: on
+an idempotent backend it runs again under the same key, and after `IDEMPOTENT_ATTEMPTS` (3)
+starts the run pauses (`outcome_unknown`); on a backend that is not idempotent the run pauses
+at once. `MemoryContext` waits at most `recall_timeout_s` and then starts the run with a
+recorded block that says memory was unavailable; `strict=True` raises `MemoryBackendError`
+(import it from `meshloop.memory`) instead, before the run's first event.
 
 ## Tools
 
@@ -1010,7 +1045,7 @@ report, no case in common).
 |---|---|
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
-| 4 Context | building the request from the log (`prompt.build_request`), offloading through `ToolFinished.output` |
+| 4 Context | building the request from the log (`prompt.build_request`), offloading through `ToolFinished.output`; long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
@@ -1060,6 +1095,14 @@ installs, so the CI step that runs `--check` installs that group.
 | A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |
 | A provider outage is never an agent failure, and a missing token count is never zero ([Evals](#evals)) | an eval never counts a provider outage as an agent failure, and never reads missing token counts as zero |
 | A report's pass@k and pass^k are exact ([Evals](#evals)) | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials |
+| Recalled facts enter through the log, so a resumed run sends the same bytes ([Memory](#memory)) | a run started with recalled facts recalls once: resumed in a new process after memory changed, it reads its facts back from the log and sends byte-identical requests |
+| A keyed memory write is stored once ([Memory](#memory)) | a keyed memory write is stored once, however many times it is retried |
+| A keyed memory write is stored once on Graphiti without raw episode text | a keyed memory write is stored once even when Graphiti keeps no raw episode text (store_raw_episode_content=False) |
+| A memory write cut off by a timeout runs again under its key | a memory write cut off by a timeout runs again with the same key and is stored once |
+| Queued memory writes are never extracted twice | memory writes that queue behind each other in one turn finish without being extracted twice: a call cut off by its deadline is run again and waits for the same write |
+| A memory outage never makes a run raise ([Memory](#memory)) | memory down is not the run down: a recall that fails or hangs at the start of a run starts the run with a recorded note that memory was unavailable, and the run answers |
+| A backend's error text never reaches the log or the model | a secret in a memory backend's error never reaches the run log or the model |
+| Recalling facts costs far fewer prompt tokens than carrying the history | with 40 past sessions, recalling 5 facts sends at least 10x fewer prompt tokens on a 2-call task than carrying the full history, and at least 3x fewer than carrying every past question and answer, and every fact the answer needs is still in the prompt |
 
 These guarantees have tests, but no proof row yet:
 
