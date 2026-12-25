@@ -10,12 +10,28 @@ output, $0.20 for a cache read and $5 for a 5-minute cache write (1.25x input).
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import httpx
 import pytest
+from pydantic import BaseModel
 
-from meshloop import Agent, JsonlJournal, OpenAICompatible, Price, StopReason, Usage, tool
+import meshloop.agent
+from meshloop import (
+    Agent,
+    ConfigError,
+    JsonlJournal,
+    ModelRequested,
+    ModelResponded,
+    OpenAICompatible,
+    Price,
+    ProviderError,
+    StopReason,
+    Usage,
+    tool,
+)
+from meshloop.prompt import render
 from meshloop.providers.openai_compat import parse_response
 from meshloop.testing import FakeLLM, reply
 
@@ -231,7 +247,7 @@ async def test_cache_tokens_survive_the_server_the_log_and_a_replay(tmp_path):
     async with asyncio.timeout(TIMEOUT_S):
         first = await agent.arun("what is it?", run_id="r1")
         again = await replayer.arun("what is it?", run_id="r1")
-        await agent.aclose()
+        await provider.aclose()  # the Agent leaves a provider it was given open
     assert first.stop_reason is StopReason.ANSWER and len(requests) == 2
     assert first.usage == TURN + TURN
     assert first.cost_usd == pytest.approx(2 * TURN_COST)
@@ -249,3 +265,110 @@ async def test_an_unpriced_cache_write_leaves_the_runs_cost_unknown():
     async with asyncio.timeout(TIMEOUT_S):
         result = await agent.arun("hello")
     assert result.ok and result.cost_usd is None
+
+
+# ---------------------------------------------------------------------------------------------
+# 5. Each model call is reserved at its worst case; attempts a provider lost are charged at it
+# ---------------------------------------------------------------------------------------------
+
+
+class Summary(BaseModel):
+    """The shape a structured answer must have."""
+
+    title: str
+    words: int
+
+
+@pytest.mark.asyncio
+async def test_a_calls_reservation_counts_its_whole_prompt_and_its_output_schema():
+    """CORE-3: before a call is sent, its worst case is reserved, input included: the request's size in UTF-8 bytes (a token is at least one byte), its output schema once more (a server turns it into prompt text of its own) and 2,048 tokens of slack for what a server adds, all at the dearer of the input and cache-write prices, plus max_output_tokens at the output price. With a long prompt the input is most of that worst case (here about $0.25 of $0.27): without it, a crash while a 48,000-character document is summarised would be charged as if its prompt were free, and spend could pass the budget by more than one reservation."""
+    document = "lorem " * 8000  # 48,000 characters
+    llm = FakeLLM(reply('{"title": "Lorem", "words": 8000}'))
+    agent = Agent(
+        "fake", provider=llm, prices={"fake": OPUS}, max_output_tokens=1000, output_type=Summary
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun(document)
+    (requested,) = [e for e in result.events if isinstance(e, ModelRequested)]
+    (request,) = llm.requests
+    assert result.ok and request.response_format is not None
+    schema_bytes = len(json.dumps(request.response_format.json_schema).encode())
+    tokens_in = len(render(request)) + schema_bytes + 2048
+    assert tokens_in > len(document) + 2048  # every byte of the document is counted
+    # Opus writes to its cache at $5, dearer than fresh input at $4: any input token may be one.
+    assert requested.reserved_usd == pytest.approx((tokens_in * 5.0 + 1000 * 20.0) / 1_000_000)
+
+
+# $30 per million output tokens and at most 1,000 of them: each call reserves $0.03.
+RESERVING: dict[str, Any] = {
+    "prices": {"fake": Price(input=0, output=30.0)},
+    "max_output_tokens": 1000,
+}
+
+
+@pytest.mark.asyncio
+async def test_attempts_a_provider_lost_before_its_reply_are_charged_at_the_reservation():
+    """SURF-M3: a provider that timed out twice before a reply came back may have been billed for both attempts, which no reply accounts for. It reports them (lost_attempts=2), and the run charges each at the call's reservation, on top of the reply's own cost."""
+    llm = FakeLLM(reply("done", cost_usd=0.01, lost_attempts=2))
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await Agent("fake", provider=llm, budget_usd=1.0, **RESERVING).arun("go")
+    (responded,) = [e for e in result.events if isinstance(e, ModelResponded)]
+    assert result.ok and responded.lost_attempts == 2
+    assert result.cost_usd == pytest.approx(0.01 + 2 * 0.03)
+
+
+@pytest.mark.asyncio
+async def test_attempts_lost_in_a_call_that_failed_count_against_the_budget():
+    """SURF-M3: a call that failed after two lost attempts leaves the run open (the provider may come back), but its lost attempts are already spent: with them past the budget, the next arun stops at the budget instead of calling the model again."""
+    llm = FakeLLM(ProviderError("read timeout", retryable=True, lost_attempts=2), reply("never"))
+    agent = Agent("fake", provider=llm, budget_usd=0.05, **RESERVING)
+    async with asyncio.timeout(TIMEOUT_S):
+        first = await agent.arun("go", run_id="r")
+        later = await agent.arun(run_id="r")
+    assert first.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert first.cost_usd == pytest.approx(2 * 0.03)
+    assert later.stop_reason is StopReason.BUDGET and llm.calls_made == 1
+
+
+# ---------------------------------------------------------------------------------------------
+# 6. A budget the agent can never measure fails at once
+# ---------------------------------------------------------------------------------------------
+
+
+class SaysNoCosts(FakeLLM):
+    """A provider that says it never reports a reply's cost (OpenAI, a local vLLM)."""
+
+    reports_cost = False
+
+
+class SaysCosts(FakeLLM):
+    """A provider that says it reports every reply's cost (OpenRouter)."""
+
+    reports_cost = True
+
+
+@pytest.mark.asyncio
+async def test_a_budget_no_call_could_ever_be_measured_against_fails_when_the_agent_is_built():
+    """LEAD-1(b): with budget_usd set, no price for the model and a provider that reports no costs, no call's cost could ever be known, and the run would stop with error after its first paid reply. That is a ConfigError at construction, naming the model and saying to pass prices=. A price, or a provider that reports costs, makes it fine."""
+    with pytest.raises(ConfigError, match=r"model 'fake'.*prices="):
+        Agent("fake", provider=SaysNoCosts(), budget_usd=0.05)
+    Agent("fake", provider=SaysNoCosts(), budget_usd=0.05, **RESERVING)
+    Agent("fake", provider=SaysCosts(), budget_usd=0.05)
+    Agent("fake", provider=SaysNoCosts())  # no budget, nothing to measure
+
+
+@pytest.mark.asyncio
+async def test_a_budget_that_cannot_bound_a_lost_call_warns_once_per_model(caplog, monkeypatch):
+    """A budget without a price (cost unknown unless the provider reports it) or without max_output_tokens (a lost call cannot be bounded) works until a call goes wrong, then stops with error. The agent says so once per model when it is built, not on every Agent a service builds per request; a budget it can bound is silent."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    priced = {"prices": {"fake": Price(input=1.0, output=2.0)}}
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        for _ in range(3):
+            Agent("fake", provider=FakeLLM(), budget_usd=0.05)
+            Agent("fake", provider=FakeLLM(), budget_usd=0.05, **priced)
+            Agent("fake", provider=FakeLLM(), budget_usd=0.05, **RESERVING)
+            Agent("fake", provider=FakeLLM())
+    warnings = [r.getMessage() for r in caplog.records if r.name == "meshloop.agent"]
+    assert len(warnings) == 2, warnings
+    assert "no price for model 'fake'" in warnings[0]
+    assert "max_output_tokens is not" in warnings[1]

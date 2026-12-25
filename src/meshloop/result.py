@@ -15,8 +15,15 @@ class RunResult(Frozen):
     stopped nor paused: it is running right now, or it was cut off by a crash and can be
     continued with ``arun``.
     ``finished`` is True once the log ends the run for good (``run_finished``); a run that
-    is not finished can be continued with ``arun(run_id=...)``.
-    ``output``: with ``Agent(output_type=...)``, the answer parsed into that type.
+    is not finished can be continued with ``arun(run_id=...)``. Three stop reasons leave it
+    open: the two pauses (``paused``), and ``provider_unavailable``, a provider that still
+    failed after its own retries in a way that may pass. That one needs no person: call
+    ``arun(run_id=...)`` again later, with backoff, and it calls the model again.
+    ``stop_reason="refused"``: the model declined, or the provider's content filter stopped
+    the reply; ``error`` says why when the provider did.
+    ``output``: with ``Agent(output_type=...)``, the answer parsed into that type (None when
+    the run did not end with an answer). An answer that does not match the type ends the
+    run with ``error``, and ``answer`` keeps its text.
     ``usage`` is None when some model reply came without token counts, and ``cost_usd``
     when some call had no reported cost and no known price. ``cost_usd`` includes the
     reservation of every model call whose reply never reached the log (ADR 0007).

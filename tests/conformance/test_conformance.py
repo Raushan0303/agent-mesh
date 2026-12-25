@@ -9,18 +9,22 @@ server: no network, no API key, no cost), runs the agent, and names the one stop
 run must end in. Then, for every row, the same runner proves the same four things:
 
 1. ``agent.arun`` returned: no exception (0 crashes), inside a 5-second deadline (0 hangs).
-2. The run's log keeps every rule in ``assert_log_invariants``.
+2. The run's log keeps every rule in ``assert_log_invariants``, and every model call was
+   written down (``model_requested``) before it was sent.
 3. Every request to the model began with the previous request, byte for byte, so the
    provider's prompt cache never broke (``assert_cache_safe``).
-4. Opening the finished run again returns the same result and calls nothing: no model call,
-   no tool, no new event.
+4. Opening the run again returns the same result and calls nothing: no model call, no tool,
+   no new event. A run left open for a provider to come back (``provider_unavailable``) is
+   read with ``aget``, since ``arun`` would rightly ask the model again.
 
 Every row runs twice: once with the log in memory, once in JSON-lines files on disk, where
 each resume reads the log back from the file as a restarted process would.
 
 A row with ``bug=...`` is a failure case the SDK gets wrong today. It stays in the table as a
 strict xfail: it reports "xfailed" while the bug is there, and fails loudly as "XPASS" once it
-is fixed, so the marker gets removed and the case starts counting.
+is fixed, so the marker gets removed and the case starts counting. It may fail only the way
+the bug fails (``bug_raises``, an AssertionError unless the row says otherwise): a setup
+that breaks some other way fails the test instead of passing for the known bug.
 
 Read the file top to bottom: the log rules, the tools, the table, then the runner.
 """
@@ -48,7 +52,9 @@ from meshloop import (
     Journal,
     JsonlJournal,
     MemoryJournal,
+    ModelFailed,
     ModelRequest,
+    ModelRequested,
     ModelResponded,
     ModelResponse,
     OpenAICompatible,
@@ -70,7 +76,7 @@ from meshloop import (
 )
 from meshloop.events import ApprovalDecided, ApprovalRequested
 from meshloop.prompt import prefix_hash, render
-from meshloop.testing import FakeLLM, Step, call, calls, reply
+from meshloop.testing import FakeLLM, Step, call, calls, refusal, reply
 from meshloop.tools import idempotency_key
 
 pytestmark = pytest.mark.asyncio
@@ -101,7 +107,8 @@ def assert_log_invariants(result: RunResult, records: Sequence[Record]) -> None:
     assert sum(isinstance(e, RunStarted) for e in events) == 1
 
     # 3. A finished run ends with exactly one RunFinished, as its very last event. A paused
-    #    run has none: it waits for a person (a decision, or what a cut-off call did).
+    #    run has none: it waits for a person (a decision, or what a cut-off call did). Nor
+    #    does a run waiting for its provider: its last event is the failure that may pass.
     finishes = [e for e in events if isinstance(e, RunFinished)]
     if result.paused:
         assert finishes == [], "a paused run must not have a RunFinished"
@@ -111,6 +118,10 @@ def assert_log_invariants(result: RunResult, records: Sequence[Record]) -> None:
             else result.unknown_outcomes
         )
         assert waiting, "a paused run must say which calls wait for a person"
+    elif result.stop_reason is StopReason.PROVIDER_UNAVAILABLE:
+        assert finishes == [] and not result.finished, "the run stays open for a retry"
+        last = events[-1]
+        assert isinstance(last, ModelFailed) and last.retryable, "it ends with the failure"
     else:
         assert len(finishes) == 1, f"expected exactly one RunFinished, found {len(finishes)}"
         assert isinstance(events[-1], RunFinished), "nothing may be written after RunFinished"
@@ -171,6 +182,18 @@ def assert_log_invariants(result: RunResult, records: Sequence[Record]) -> None:
     # 9. The run itself saw no prompt-cache break, and one fixed prefix (system + tools).
     assert result.prefix_breaks == 0
     assert len({e.prefix_hash for e in events if isinstance(e, ModelResponded)}) <= 1
+
+    # 10. Every model call is written down before it is sent (model_requested), and every
+    #     reply or failure answers the request just before it. No story here dies during a
+    #     model call, so each request is answered by the very next event.
+    for i, e in enumerate(events):
+        if isinstance(e, ModelResponded | ModelFailed):
+            before = events[i - 1]
+            assert isinstance(before, ModelRequested), f"{e.type} without a request before it"
+            assert before.turn == e.turn, "a reply answers its own turn's request"
+        if isinstance(e, ModelRequested):
+            after = events[i + 1] if i + 1 < len(events) else None
+            assert isinstance(after, ModelResponded | ModelFailed), "a request left unanswered"
 
 
 def assert_cache_safe(requests: Sequence[ModelRequest]) -> None:
@@ -585,6 +608,14 @@ def model_was_called(times: int) -> Check:
     return check
 
 
+def first_waited_for_the_provider(o: Outcome) -> None:
+    """The first arun left the run open for the provider to come back, said why, and a
+    later arun took it from there."""
+    first = o.results[0]
+    assert first.stop_reason is StopReason.PROVIDER_UNAVAILABLE and not first.finished
+    assert "upstream went away" in (first.error or "")
+
+
 def http_attempts(count: int) -> Check:
     """The provider sent ``count`` HTTP requests, retries included, waiting between each two."""
 
@@ -701,6 +732,9 @@ class Case:
     checks: tuple[Check, ...] = ()  # anything else this case must prove
     deadline_s: float = DEADLINE_S  # the whole story must finish within this
     bug: str | None = None  # "BUG: ...": the SDK gets this case wrong today
+    # How the bug fails: a wrong stop reason or a broken rule is an AssertionError (so is a
+    # runaway loop, ScriptExhausted), a hang is TimeoutError. Nothing else may pass for it.
+    bug_raises: type[BaseException] | tuple[type[BaseException], ...] = AssertionError
 
 
 CASES: list[Case] = [
@@ -920,18 +954,35 @@ CASES: list[Case] = [
     ),
     Case(
         "content-filter",
-        "a reply blocked by the provider's content filter is an error, not an answer",
+        "a reply blocked by the provider's content filter is refused, never an answer",
         script=(reply("[removed]", finish_reason="content_filter"),),
-        expect=StopReason.ERROR,
+        expect=StopReason.REFUSED,
         checks=(stop_says("content filter"),),
     ),
     Case(
         "content-filter-with-tool-calls",
         "tool calls inside a content-filtered reply are not run",
         script=(calls(call("add", {"a": 1, "b": 2}), finish_reason="content_filter"),),
-        expect=StopReason.ERROR,
+        expect=StopReason.REFUSED,
         ran=(),
         turns=1,
+    ),
+    Case(
+        "model-refuses",
+        "a model that declines ends REFUSED, with its own words as the reason, not as an answer",
+        script=(refusal("I can't help with that request."),),
+        expect=StopReason.REFUSED,
+        turns=1,
+        checks=(stop_says("I can't help with that request."),),
+    ),
+    Case(
+        "refusal-with-tool-calls",
+        "a reply marked as a refusal is not acted on, even when it carries tool calls",
+        script=(calls(call("add", {"a": 1, "b": 2}), finish_reason="refusal"),),
+        expect=StopReason.REFUSED,
+        ran=(),
+        turns=1,
+        checks=(stop_says("declined"),),
     ),
     Case(
         "cut-off-in-the-middle-of-a-tool-call",
@@ -1252,13 +1303,36 @@ CASES: list[Case] = [
     ),
     Case(
         "provider-error-mid-run",
-        "a provider failure after some work keeps that work in the log",
+        "a failure that may pass (a 502) keeps the work in the log and the run open",
         script=(add_call(1, 2), ProviderError("upstream went away", status=502, retryable=True)),
-        expect=StopReason.ERROR,
+        expect=StopReason.PROVIDER_UNAVAILABLE,
         turns=1,
         ran=("add",),
         tool_errors=(None,),
         checks=(stop_says("upstream went away"),),
+    ),
+    Case(
+        "provider-back-after-an-outage",
+        "once the provider is back, continuing the open run finishes it from where it stopped",
+        script=(
+            add_call(1, 2),
+            ProviderError("upstream went away", status=502, retryable=True),
+            reply("1 + 2 = 3."),
+        ),
+        resume=(Resume(),),
+        turns=2,
+        ran=("add",),
+        tool_errors=(None,),
+        checks=(answer_is("1 + 2 = 3."), first_waited_for_the_provider, model_was_called(3)),
+    ),
+    Case(
+        "provider-never-comes-back",
+        "a provider that fails every retry for one turn ends the run after 5 requests",
+        script=(ProviderError("rate limited", status=429, retryable=True),) * 5,
+        resume=(Resume(),) * 4,
+        expect=StopReason.ERROR,
+        turns=0,
+        checks=(model_was_called(5), stop_says("sent 5 times"), stop_says("rate limited")),
     ),
     Case(
         "fake-model-step-is-a-callable",
@@ -1278,9 +1352,9 @@ CASES: list[Case] = [
     ),
     Case(
         "http-503-on-every-attempt",
-        "a server that stays down is retried with backoff, then the run ends with ERROR",
+        "a server that stays down is retried with backoff, then the run waits, open, for it",
         provider=http_model(lambda n: httpx.Response(503, text="overloaded")),
-        expect=StopReason.ERROR,
+        expect=StopReason.PROVIDER_UNAVAILABLE,
         turns=0,
         checks=(http_attempts(3), stop_says("HTTP 503")),
     ),
@@ -1296,9 +1370,9 @@ CASES: list[Case] = [
     ),
     Case(
         "http-connection-refused",
-        "a server that cannot be reached is retried, then the run ends with ERROR",
+        "a server that cannot be reached is retried, then the run waits, open, for it",
         provider=http_model(refuse),
-        expect=StopReason.ERROR,
+        expect=StopReason.PROVIDER_UNAVAILABLE,
         turns=0,
         checks=(http_attempts(3), stop_says("could not reach")),
     ),
@@ -1346,8 +1420,13 @@ CASES: list[Case] = [
 
 
 def as_param(case: Case) -> Any:
-    """One table row as a pytest parameter. A row with a known bug is a strict xfail."""
-    marks = [pytest.mark.xfail(strict=True, reason=case.bug)] if case.bug else []
+    """One table row as a pytest parameter. A row with a known bug is a strict xfail that
+    only the bug's own failure satisfies (``bug_raises``)."""
+    marks = (
+        [pytest.mark.xfail(strict=True, reason=case.bug, raises=case.bug_raises)]
+        if case.bug
+        else []
+    )
     return pytest.param(case, id=case.id, marks=marks)
 
 
@@ -1391,7 +1470,8 @@ async def drive(
         result = await new_agent().arun(INPUT, run_id=run_id, cancel=PROBE.cancel)
     results = [result]
     for step in case.resume:
-        assert result.paused, f"only a paused run takes decisions; it ended {result.stop_reason}"
+        waiting = result.paused or result.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+        assert waiting, f"only an open run can be continued; it ended {result.stop_reason}"
         assert_log_invariants(result, await journals().load(run_id))
         if step.cancel:
             PROBE.cancel.set()
@@ -1430,6 +1510,8 @@ async def test_failure_case_ends_in_a_defined_stop_reason(
         records = await journals().load(run_id)
         assert_log_invariants(result, records)
         assert_cache_safe(model.requests)
+        requested = sum(isinstance(r.event, ModelRequested) for r in records)
+        assert requested == len(model.requests), "each model call is in the log before it is sent"
 
         # What this row says about its tool calls and turns.
         if case.tool_errors is not None:
@@ -1443,9 +1525,13 @@ async def test_failure_case_ends_in_a_defined_stop_reason(
             check(outcome)
 
         # Opening the run again changes nothing: same result, no model call, no tool, no event.
+        # A run open for its provider is read with aget: arun would rightly ask the model again.
         calls_before, ran_before = len(model.requests), list(PROBE.ran)
         async with asyncio.timeout(case.deadline_s):
-            again = await new_agent().arun(run_id=run_id)
+            if result.stop_reason is StopReason.PROVIDER_UNAVAILABLE:
+                again = await new_agent().aget(run_id)
+            else:
+                again = await new_agent().arun(run_id=run_id)
         assert again == result, "reopening a run must return the same result"
         assert len(model.requests) == calls_before, "reopening must not call the model"
         assert PROBE.ran == ran_before, "reopening must not run a tool"
@@ -1475,6 +1561,19 @@ async def test_a_late_approval_cannot_change_a_finished_run(
     assert isinstance(records[-1].event, RunFinished), "nothing may follow RunFinished"
     assert [r.event for r in records] == list(cancelled.events)
     assert PROBE.ran == []
+
+
+async def test_a_bug_row_passes_only_for_its_own_failure() -> None:
+    """A known-bug row is a strict xfail that names the failure it expects, so a case whose setup breaks some other way (a TypeError, a missing fixture) fails loudly instead of counting as the documented bug."""
+    plain = Case("x", "a row with no known bug")
+    assert list(as_param(plain).marks) == []
+    for raises in (AssertionError, TimeoutError):
+        row = Case("y", "a row with a known bug", bug="BUG: it hangs", bug_raises=raises)
+        (mark,) = as_param(row).marks
+        assert mark.name == "xfail"
+        assert mark.kwargs == {"strict": True, "reason": "BUG: it hangs", "raises": raises}
+    (default,) = as_param(Case("z", "a row with a known bug", bug="BUG: wrong stop")).marks
+    assert default.kwargs["raises"] is AssertionError
 
 
 @pytest.mark.proof(HEADLINE)

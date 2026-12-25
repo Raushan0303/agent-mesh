@@ -9,7 +9,8 @@
 Each model call takes the next step of the script. A step can be a ``ModelResponse``, a
 string (a plain reply), an exception (raised from the call, e.g. ``ProviderError``) or a
 function of the request. A call after the script ran out fails the test loudly, which is
-also how "resuming a finished run calls nothing" is checked.
+also how "resuming a finished run calls nothing" is checked. ``reply``, ``calls`` and
+``refusal`` build the usual responses.
 
 ``FakeLLM`` can also stream (``StreamingProvider``): ``stream`` takes the same next step and
 yields the reply's text a word at a time, then each tool call, then the response.
@@ -115,14 +116,18 @@ def calls(
     cost_usd: float | None = None,
     finish_reason: str = "tool_calls",
     model: str | None = None,
+    lost_attempts: int = 0,
 ) -> ModelResponse:
-    """A reply that asks for one or more tools."""
+    """A reply that asks for one or more tools. ``lost_attempts``: attempts the provider
+    says it sent before this reply and got nothing usable for (timeouts), so may have been
+    billed; the agent charges each at the call's reservation."""
     return ModelResponse(
         message=AssistantMessage(content=text, tool_calls=tuple(tool_calls)),
         usage=usage or Usage(),
         finish_reason=finish_reason,
         cost_usd=cost_usd,
         model=model,
+        lost_attempts=lost_attempts,
     )
 
 
@@ -133,15 +138,36 @@ def reply(
     cost_usd: float | None = None,
     finish_reason: str = "stop",
     model: str | None = None,
+    lost_attempts: int = 0,
 ) -> ModelResponse:
-    """A plain text reply with no tool calls."""
+    """A plain text reply with no tool calls. ``lost_attempts`` as for ``calls``."""
     return ModelResponse(
         message=AssistantMessage(content=text),
         usage=usage or Usage(),
         finish_reason=finish_reason,
         cost_usd=cost_usd,
         model=model,
+        lost_attempts=lost_attempts,
     )
 
 
-__all__ = ["FakeLLM", "ScriptExhausted", "Step", "call", "calls", "reply"]
+def refusal(
+    reason: str | None = "I can't help with that.",
+    *,
+    usage: Usage | None = None,
+    cost_usd: float | None = None,
+    model: str | None = None,
+) -> ModelResponse:
+    """A reply in which the model declines to answer, as a provider reports it:
+    ``finish_reason="refusal"``, the model's explanation (if any) in ``message.refusal``.
+    The agent ends the run with ``stop_reason="refused"``."""
+    return ModelResponse(
+        message=AssistantMessage(refusal=reason),
+        usage=usage or Usage(),
+        finish_reason="refusal",
+        cost_usd=cost_usd,
+        model=model,
+    )
+
+
+__all__ = ["FakeLLM", "ScriptExhausted", "Step", "call", "calls", "refusal", "reply"]

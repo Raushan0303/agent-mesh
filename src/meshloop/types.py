@@ -35,6 +35,13 @@ class StopReason(StrEnum):
     # paused: a call that changes the outside world was cut off (a crash or a timeout), so
     # nobody knows whether it took effect. Check, then continue with ``outcomes=``.
     OUTCOME_UNKNOWN = "outcome_unknown"
+    # the model declined to answer (a refusal), or the provider's content filter stopped the
+    # reply. Final, like ``error``, but a caller can tell "declined" from "broken".
+    REFUSED = "refused"
+    # not final, and not a pause either: the provider still failed after its own retries,
+    # in a way that may pass (an outage, a rate limit). The log stays open, and a later
+    # ``arun(run_id=...)`` calls the model again (``RunResult.finished`` is False).
+    PROVIDER_UNAVAILABLE = "provider_unavailable"
 
 
 def clean_text(text: str) -> str:

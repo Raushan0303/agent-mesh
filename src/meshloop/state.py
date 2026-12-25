@@ -9,7 +9,8 @@ stopped are in the same state by construction: there is no separate "replay mode
 * Data that came from the model never makes it raise. A tool call with arguments that do
   not parse is still a tool call; the tool reports the problem to the model.
 * A log that breaks the shape every run has (it starts with ``run_started``, nothing follows
-  ``run_finished``, results belong to calls of the current turn, and so on) raises
+  ``run_finished``, results belong to calls of the current turn, every call id is used once
+  in the run, a ``tool_started`` carries the key this run gives that call, and so on) raises
   ``LogError``. Such a log was edited, or written by something else, and continuing from it
   could repeat or skip work.
 """
@@ -36,6 +37,7 @@ from .events import (
     ToolStarted,
 )
 from .prompt import canonical_json
+from .tools import idempotency_key
 from .types import AssistantMessage, Message, ToolCall, ToolMessage, Usage, UserMessage
 
 
@@ -72,6 +74,15 @@ class Turn:
     def call(self, call_id: str) -> ToolCall | None:
         return next((c for c in self.calls if c.id == call_id), None)
 
+    def outputs(self, signature: str) -> tuple[str, ...]:
+        """The results of this reply's calls with ``signature``, in the order asked; a call
+        with no result yet is left out."""
+        return tuple(
+            result.output
+            for c in self.calls
+            if call_signature(c) == signature and (result := self.results.get(c.id)) is not None
+        )
+
 
 @dataclass
 class RunState:
@@ -82,6 +93,10 @@ class RunState:
     crash, and each attempt a provider reported as lost. A reply replaces its call's
     reservation, so nothing is counted twice. ``cost_known`` is False once any of those
     amounts is unknown.
+
+    Loops (CORE-8, CORE-M3): ``signatures`` counts the replies that asked for each call
+    signature (tool and arguments), once per reply however often the reply asks for it, and
+    ``signature_turns`` lists those replies' turn numbers. ``repeats`` uses both.
     """
 
     started: RunStarted | None = None
@@ -91,7 +106,9 @@ class RunState:
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
     outcome_requests: dict[str, OutcomeRequested] = field(default_factory=dict)
-    signatures: Counter[str] = field(default_factory=Counter)
+    signatures: Counter[str] = field(default_factory=Counter)  # replies asking for each one
+    signature_turns: dict[str, list[int]] = field(default_factory=dict)
+    call_ids: set[str] = field(default_factory=set)  # every call id the replies used
     usage: Usage = field(default_factory=Usage)  # summed over the replies that reported it
     usage_known: bool = True  # False once a reply came without token counts
     # The model call that has neither a reply nor a failure yet: in flight right now, or
@@ -169,7 +186,11 @@ class RunState:
                 if not event.cache_safe:
                     self.prefix_breaks += 1
                 for call in event.message.tool_calls:
-                    self.signatures[call_signature(call)] += 1
+                    self.call_ids.add(call.id)
+                # Once per reply: four dice rolled at once are one request, not a loop.
+                for signature in dict.fromkeys(map(call_signature, event.message.tool_calls)):
+                    self.signatures[signature] += 1
+                    self.signature_turns.setdefault(signature, []).append(event.turn)
             case ModelFailed():
                 self._charge_lost(event.lost_attempts, self.pending_request)
                 self.pending_request = None
@@ -223,6 +244,8 @@ class RunState:
                         f"{what} for turn {event.turn} while tool calls of turn "
                         f"{turn.number} have no result"
                     )
+                if isinstance(event, ModelResponded):
+                    self._check_call_ids(event)
             case ModelFailed():
                 request = self.pending_request
                 if request is None or request.turn != event.turn:
@@ -231,10 +254,8 @@ class RunState:
                     )
             case ToolStarted() | ToolFinished():
                 self._check_call(event.turn, event.call_id, event.type)
-                if isinstance(event, ToolStarted) and event.call_id in self.outcome_requests:
-                    raise LogError(
-                        f"tool_started for {event.call_id!r}, which is waiting for a person"
-                    )
+                if isinstance(event, ToolStarted):
+                    self._check_start(event)
             case ApprovalRequested():
                 self._check_call(event.turn, event.call.id, event.type)
             case OutcomeRequested():
@@ -256,13 +277,61 @@ class RunState:
         if call_id in turn.results:
             raise LogError(f"{kind} for {call_id!r}, which already has a result")
 
+    def _check_call_ids(self, event: ModelResponded) -> None:
+        """Results, approvals and outcome reports are keyed by call id, so a reply whose ids
+        are empty, repeated, or taken from an earlier turn could pin one call's result on
+        another. The agent renames such ids before it stores a reply (CORE-12)."""
+        seen: set[str] = set()
+        for call in event.message.tool_calls:
+            if not call.id:
+                raise LogError(f"model reply for turn {event.turn} has a tool call with no id")
+            if call.id in seen:
+                raise LogError(f"model reply for turn {event.turn} uses call id {call.id!r} twice")
+            if call.id in self.call_ids:
+                raise LogError(
+                    f"model reply for turn {event.turn} reuses call id {call.id!r} of an "
+                    "earlier turn"
+                )
+            seen.add(call.id)
+
+    def _check_start(self, event: ToolStarted) -> None:
+        """A ``tool_started`` must be the one this run writes for that call: the key is what
+        an outside system dedupes on, so a start under another key or another tool's name
+        (a flipped byte, a hand edit) would run the call again unprotected (CHAOS-3)."""
+        if event.call_id in self.outcome_requests:
+            raise LogError(f"tool_started for {event.call_id!r}, which is waiting for a person")
+        turn, started = self.last_turn, self.started
+        call = turn.call(event.call_id) if turn is not None else None
+        assert call is not None and started is not None  # checked by _check and _check_call
+        if event.name != call.name:
+            raise LogError(
+                f"tool_started for {event.call_id!r} names tool {event.name!r}, but the call "
+                f"is to {call.name!r}"
+            )
+        if event.idempotency_key != idempotency_key(started.run_id, event.call_id, started.nonce):
+            raise LogError(
+                f"tool_started for {event.call_id!r} has an idempotency key this run does not "
+                "give that call"
+            )
+
     @property
     def last_turn(self) -> Turn | None:
         return self.turns[-1] if self.turns else None
 
-    @property
-    def call_ids(self) -> set[str]:
-        return {c.id for t in self.turns for c in t.calls}
+    def repeats(self, call: ToolCall, limit: int) -> int | None:
+        """For a call of the last reply: how many replies have asked for it (same tool, same
+        arguments), this one included, when the ``limit`` replies before this one that asked
+        for it all got the same result. None when it was asked for fewer times, or when its
+        result changed: then the model is making progress (run the tests, edit, run them
+        again), not going round in a circle (CORE-M3)."""
+        signature = call_signature(call)
+        asked = self.signature_turns.get(signature, [])
+        current = self.last_turn.number if self.last_turn is not None else None
+        earlier = [n for n in asked if n != current]
+        if len(earlier) < limit:
+            return None
+        results = {self.turns[n - 1].outputs(signature) for n in earlier[-limit:]}
+        return len(asked) if len(results) == 1 else None
 
     def cut_off_calls(self) -> tuple[ToolCall, ...]:
         """Calls that were started but have no result: a crash or a timeout cut them off,
