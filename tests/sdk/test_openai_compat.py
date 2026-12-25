@@ -10,8 +10,10 @@ Nothing here touches the network or needs an API key:
 * FakeServer (below) stands in for the server, behind httpx.MockTransport. It answers from a
   script and records every request, so a test can check exactly what was sent, and how often.
 * sleep= records each retry wait instead of waiting, so retry tests take no time, and
-  rng=random.Random(0) makes the random jitter identical on every run.
+  rng=random.Random(0) makes the random jitter identical on every run. clock= (a FakeClock)
+  stands in for time itself, so deadlines of minutes are tested without waiting.
 * The `offline` fixture covers providers the SDK builds itself (resolve() takes no transport=).
+* sse() writes a streamed reply as the server-sent events a streaming server sends.
 
 A test marked xfail(strict=True) documents a bug in src/: it fails today and its reason says why.
 Once the bug is fixed the test passes, strict mode reports that, and the marker should go.
@@ -23,31 +25,69 @@ and a module-wide pytestmark would warn on each of them.
 from __future__ import annotations
 
 import asyncio
+import base64
 import gc
+import gzip
+import importlib.util
 import json
+import logging
 import math
+import os
 import random
+import sys
 import threading
+import traceback
+import tracemalloc
+import urllib.parse
+import warnings
 import weakref
-from collections.abc import Awaitable, Callable
+import zlib
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
+import httpcore
+import httpcore._async.http11 as httpcore_http11
 import httpx
 import pytest
 
-from meshloop import Agent, JsonlJournal, ModelResponded, RunResult, StopReason, tool
+from meshloop import (
+    Agent,
+    JsonlJournal,
+    ModelResponded,
+    Record,
+    RunResult,
+    StopReason,
+    ToolFinished,
+    tool,
+)
 from meshloop.errors import ConfigError, ProviderError
-from meshloop.providers import PRESETS, OpenAICompatible, Provider, openai_compat, resolve
-from meshloop.providers.openai_compat import parse_response, parse_retry_after
+from meshloop.providers import (
+    PRESETS,
+    OpenAICompatible,
+    Provider,
+    StreamingProvider,
+    openai_compat,
+    resolve,
+)
+from meshloop.providers.openai_compat import parse_response, parse_retry_after, retry_rule
+from meshloop.tools import Tool, ToolContext
 from meshloop.types import (
     AssistantMessage,
     ModelRequest,
     ModelResponse,
+    NamedToolChoice,
+    Price,
+    ProviderState,
+    ReasoningDelta,
+    ResponseFormat,
     SystemMessage,
+    TextDelta,
     ToolCall,
+    ToolCallDelta,
     ToolMessage,
     ToolSchema,
     Usage,
@@ -58,6 +98,7 @@ T = TypeVar("T")
 
 URL = "http://llm.test/v1"
 HELLO = ModelRequest(model="test-model", messages=(UserMessage(content="Say hello."),))
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="needs os.fork (POSIX only)")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -183,6 +224,70 @@ async def bounded(awaitable: Awaitable[T], seconds: float = 5.0) -> T:
     """Await with a deadline, so a bug that waits forever fails the test instead of hanging it."""
     async with asyncio.timeout(seconds):
         return await awaitable
+
+
+class FakeClock:
+    """A clock for clock=: time moves only when a test (or a fake server) moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def sse(*events: dict[str, Any] | str, done: bool = True) -> bytes:
+    """A streamed reply as server-sent events: each event a ``data:`` line and a blank line,
+    then ``data: [DONE]``. A str event is sent as written (a comment, an ``event:`` line)."""
+    lines = [e if isinstance(e, str) else f"data: {json.dumps(e)}\n\n" for e in events]
+    return ("".join(lines) + ("data: [DONE]\n\n" if done else "")).encode()
+
+
+def streamed(body: bytes | httpx.AsyncByteStream) -> httpx.Response:
+    """HTTP 200 with an event-stream body."""
+    headers = {"content-type": "text/event-stream"}
+    if isinstance(body, bytes):
+        return httpx.Response(200, headers=headers, content=body)
+    return httpx.Response(200, headers=headers, stream=body)
+
+
+def piece(**delta: Any) -> dict[str, Any]:
+    """One chunk of a streamed reply, carrying ``delta``."""
+    return {
+        "object": "chat.completion.chunk",
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+    }
+
+
+def finish(reason: str = "stop") -> dict[str, Any]:
+    return {"model": "test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+
+
+class Pieces(httpx.AsyncByteStream):
+    """A body sent in the given pieces, which then fails with ``then`` (a dropped
+    connection, say). It records how many pieces were pulled and whether it was closed."""
+
+    def __init__(self, *pieces: bytes, then: Exception | None = None) -> None:
+        self.pieces = pieces
+        self.then = then
+        self.pulled = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for part in self.pieces:
+            self.pulled += 1
+            yield part
+        if self.then is not None:
+            raise self.then
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def collect(provider: OpenAICompatible, request: ModelRequest = HELLO) -> list[Any]:
+    """Everything ``stream`` yields for ``request``: the pieces, then the response."""
+    return [item async for item in provider.stream(request)]
 
 
 @pytest.fixture
@@ -405,6 +510,202 @@ async def test_connect_and_read_timeouts_are_separate():
     assert (timeout["connect"], timeout["read"]) == (3.0, 90.0)
 
 
+PRICE_TOOL = ToolSchema(
+    name="get_price",
+    description="Price of one unit.",
+    parameters={"type": "object", "properties": {"item": {"type": "string"}}},
+)
+
+
+@pytest.mark.asyncio
+async def test_request_settings_go_on_the_wire_byte_for_byte():
+    """tool_choice, parallel_tool_calls, response_format, reasoning_effort and metadata, in OpenAI's names and shapes: a server reads exactly these bytes, and the same request is the same bytes on every attempt."""
+    request = ModelRequest(
+        model="test-model",
+        messages=HELLO.messages,
+        tools=(PRICE_TOOL,),
+        tool_choice=NamedToolChoice(name="get_price"),
+        parallel_tool_calls=False,
+        response_format=ResponseFormat(name="answer", json_schema={"type": "object"}),
+        reasoning_effort="low",
+        metadata={"team": "growth"},
+    )
+    server = FakeServer(ok())
+    provider, _ = make_provider(server)
+
+    await bounded(provider.complete(request))
+
+    assert server.requests[0].content == (
+        b'{"model":"test-model","messages":[{"role":"user","content":"Say hello."}],'
+        b'"tools":[{"type":"function","function":{"name":"get_price",'
+        b'"description":"Price of one unit.","parameters":{"type":"object",'
+        b'"properties":{"item":{"type":"string"}}}}}],'
+        b'"tool_choice":{"type":"function","function":{"name":"get_price"}},'
+        b'"parallel_tool_calls":false,'
+        b'"response_format":{"type":"json_schema","json_schema":{"name":"answer",'
+        b'"schema":{"type":"object"},"strict":true}},'
+        b'"reasoning_effort":"low","metadata":{"team":"growth"}}'
+    )
+    assert server.requests[0].headers.get_list("content-type") == ["application/json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["auto", "none", "required"])
+async def test_a_tool_choice_word_is_sent_as_a_string(choice: Any):
+    """'auto', 'none' and 'required' go as plain strings; only a named tool is an object."""
+    request = ModelRequest(
+        model="test-model", messages=HELLO.messages, tools=(PRICE_TOOL,), tool_choice=choice
+    )
+    server = FakeServer(ok())
+    provider, _ = make_provider(server)
+
+    await bounded(provider.complete(request))
+
+    assert server.payloads[0]["tool_choice"] == choice
+    assert "parallel_tool_calls" not in server.payloads[0]  # unset: the server's default
+
+
+@pytest.mark.asyncio
+async def test_tool_settings_without_tools_are_left_out():
+    """OpenAI refuses tool_choice and parallel_tool_calls in a request without tools, so a turn without tools sends neither."""
+    request = ModelRequest(
+        model="test-model",
+        messages=HELLO.messages,
+        tool_choice="required",
+        parallel_tool_calls=True,
+    )
+    server = FakeServer(ok())
+    provider, _ = make_provider(server)
+
+    await bounded(provider.complete(request))
+
+    assert server.payloads[0] == {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Say hello."}],
+    }
+
+
+AZURE = "https://res.openai.azure.com/openai/deployments/gpt4o?api-version=2024-10-21"
+
+
+@pytest.mark.asyncio
+async def test_a_query_in_base_url_stays_after_the_endpoint_path():
+    """PROV-15: Azure's base_url ends in ?api-version=...; the endpoint path goes before the query, where it was glued onto the query's value before."""
+    server = FakeServer(ok())
+    provider, _ = make_provider(server, base_url=AZURE)
+
+    await bounded(provider.complete(HELLO))
+
+    assert str(server.requests[0].url) == (
+        "https://res.openai.azure.com/openai/deployments/gpt4o/chat/completions"
+        "?api-version=2024-10-21"
+    )
+    assert repr(provider) == (
+        "OpenAICompatible(base_url='https://res.openai.azure.com/openai/deployments/gpt4o"
+        "?api-version=***')"
+    )  # a query can carry a key, so its values are never shown
+
+
+def test_a_base_url_with_a_fragment_is_refused():
+    """PROV-15: a fragment is never sent, so 'http://llm.test/v1#section' would quietly post somewhere else than it says."""
+    with pytest.raises(ConfigError, match="fragment"):
+        OpenAICompatible(base_url="http://llm.test/v1#section")
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        pytest.param({"x": object()}, id="not-json"),
+        pytest.param({"top_k_floor": math.inf}, id="infinity"),
+        pytest.param({"stream": True}, id="streaming-is-the-providers-choice"),
+    ],
+)
+def test_extra_body_that_cannot_be_sent_is_refused_up_front(extra_body: dict[str, Any]):
+    """PROV-8: extra_body goes into every request; one that can never be encoded (or would switch streaming on under complete()) is a ConfigError now, not a crash on every call."""
+    with pytest.raises(ConfigError, match="extra_body"):
+        OpenAICompatible(base_url=URL, extra_body=extra_body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            ToolSchema(
+                name="search",
+                description="Search near a place.",
+                parameters={"properties": {"radius": {"type": "number", "default": math.inf}}},
+            ),
+            id="an-infinite-default",
+        ),
+        pytest.param(
+            ToolSchema(name="read", description="Read caf\udce9.txt.", parameters={}),
+            id="a-lone-surrogate",
+        ),
+    ],
+)
+async def test_a_request_that_cannot_be_encoded_is_a_provider_error(schema: ToolSchema):
+    """PROV-8: a tool schema JSON cannot carry ends the call with a ProviderError that is not retryable, and nothing is sent; it used to escape complete() as a ValueError and crash every run."""
+    server = FakeServer()
+    provider, _ = make_provider(server)
+    request = ModelRequest(model="test-model", messages=HELLO.messages, tools=(schema,))
+
+    with pytest.raises(ProviderError, match="cannot be sent as JSON") as info:
+        await bounded(provider.complete(request))
+    with pytest.raises(ProviderError, match="cannot be sent as JSON"):
+        await bounded(collect(provider, request))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (False, 0)
+    assert server.requests == []
+
+
+def test_tls_settings_that_cannot_load_are_refused_up_front(monkeypatch: pytest.MonkeyPatch):
+    """PROV-8: SSL_CERT_FILE pointing nowhere is a ConfigError when the provider is made (httpx 0.27 skipped it silently; 0.28 raised from every call)."""
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent")
+
+    with pytest.raises(ConfigError, match="SSL_CERT_FILE"):
+        OpenAICompatible(base_url=URL)
+    OpenAICompatible(base_url=URL, transport=httpx.MockTransport(lambda request: ok()))  # no TLS
+
+
+def without_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        pytest.param("ftp://user:PROXYPASS@proxy.test:21", id="unknown-scheme"),
+        pytest.param(
+            "socks5://user:PROXYPASS@proxy.test:1080",
+            id="socks-without-socksio",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("socksio") is not None,
+                reason="socksio is installed, so httpx can use a SOCKS proxy",
+            ),
+        ),
+        # httpx reads the last "@" as the end of the password; the mask stopped at the first
+        pytest.param("ftp://user:pa@PROXYPASS@proxy.test:21", id="an-unencoded-at-sign"),
+        pytest.param("http://user:pa/PROXYPASS@proxy.test:8080", id="an-unencoded-slash"),
+    ],
+)
+def test_a_proxy_from_the_environment_that_cannot_work_is_refused_up_front(
+    monkeypatch: pytest.MonkeyPatch, proxy: str
+):
+    """PROV-8: a proxy variable httpx cannot use is a ConfigError when the provider is made, which names the variable and never shows the proxy's password."""
+    without_proxies(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+
+    with pytest.raises(ConfigError, match="HTTPS_PROXY") as info:
+        OpenAICompatible(base_url=URL)
+    assert "PROXYPASS" not in str(info.value)
+
+    monkeypatch.setenv("NO_PROXY", "*")  # no proxy at all: nothing to refuse
+    OpenAICompatible(base_url=URL)
+
+
 # ---------------------------------------------------------------------------------------------
 # 2. The API key: sent only when there is one, and never shown
 # ---------------------------------------------------------------------------------------------
@@ -463,17 +764,6 @@ def like_h11(request: httpx.Request) -> httpx.Response:
         if b"\n" in value or b"\r" in value:
             raise httpx.LocalProtocolError(f"Illegal header value {value!r}")
     return ok()
-
-
-@pytest.mark.asyncio
-async def test_a_malformed_key_never_leaks_into_an_error():
-    """A key pasted with a trailing newline makes the HTTP layer quote the header in its error; that text must not carry the key."""
-    server = FakeServer(like_h11, like_h11, like_h11)  # enough for the default 1 + 2 retries
-    try:
-        provider, _ = make_provider(server, api_key="sk-live-SECRET\n")
-        await bounded(provider.complete(HELLO))
-    except (ConfigError, ProviderError) as exc:  # refusing the key is fine, echoing it is not
-        assert "SECRET" not in str(exc)
 
 
 @pytest.mark.asyncio
@@ -568,6 +858,295 @@ async def test_a_key_the_server_echoes_back_is_redacted(
     assert "***" in message
 
 
+def traceback_text(exc: BaseException) -> str:
+    """The traceback a crash reporter records (Sentry; loguru with diagnose=True): every
+    frame, with the repr of every local variable in it."""
+    return "".join(traceback.TracebackException.from_exception(exc, capture_locals=True).format())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(
+            lambda: httpx.Response(
+                401, json={"error": {"message": f"Incorrect API key provided: {ECHOED_KEY}"}}
+            ),
+            id="http-error",
+        ),
+        pytest.param(
+            lambda: httpx.Response(200, json={"error": {"message": f"key {ECHOED_KEY} is out"}}),
+            id="200-error-body",
+        ),
+        pytest.param(
+            lambda: httpx.ConnectError(f"proxy refused 'Authorization: Bearer {ECHOED_KEY}'"),
+            id="transport-error",
+        ),
+        pytest.param(
+            lambda: streamed(sse({"error": {"message": f"bad key {ECHOED_KEY}"}})),
+            id="error-in-a-stream",
+        ),
+    ],
+)
+async def test_no_frame_of_the_traceback_holds_the_key(
+    reply: Callable[[], httpx.Response | Exception],
+):
+    """PROV-9: a traceback with locals shows every frame's variables. The key is redacted where each failure is made, so the raw message is in no frame, of complete() or of stream()."""
+    for call in (lambda p: p.complete(HELLO), lambda p: collect(p)):
+        server = FakeServer(*[reply() for _ in range(3)])
+        provider, _ = make_provider(server, api_key=ECHOED_KEY)
+
+        with pytest.raises(ProviderError) as info:
+            await bounded(call(provider))
+
+        text = traceback_text(info.value)
+        assert "QQQQ" not in text
+        assert "***" in text
+
+
+@pytest.mark.asyncio
+async def test_credentials_in_base_url_go_in_basic_auth_and_are_never_shown(
+    caplog: pytest.LogCaptureFixture,
+):
+    """PROV-10: 'http://user:PASSWORD123@host/v1' sends HTTP Basic auth to the URL without them; the password is in no repr, error, ConfigError or httpx log line."""
+    server = FakeServer(httpx.Response(500, text="boom"))
+    provider, _ = make_provider(
+        server, base_url="http://user:PASSWORD123@llm.test/v1", max_retries=0
+    )
+
+    with caplog.at_level(logging.INFO, logger="httpx"), pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    (request,) = server.requests
+    assert str(request.url) == "http://llm.test/v1/chat/completions"
+    expected = "Basic " + base64.b64encode(b"user:PASSWORD123").decode()
+    assert request.headers.get_list("authorization") == [expected]
+    assert any(record.name == "httpx" for record in caplog.records)  # httpx did log the call
+    with pytest.raises(ConfigError) as refused:
+        OpenAICompatible(base_url="http://user:PASSWORD123@llm.test:99999/v1")
+    for shown in (repr(provider), str(info.value), caplog.text, str(refused.value)):
+        assert "PASSWORD123" not in shown
+
+
+def test_credentials_in_base_url_and_an_api_key_are_refused():
+    """PROV-10: both go in the Authorization header and only one can; httpx used to let the URL's silently replace the key."""
+    with pytest.raises(ConfigError, match="api_key"):
+        OpenAICompatible(base_url="http://user:PASSWORD123@llm.test/v1", api_key="sk-test")
+
+
+@pytest.mark.asyncio
+async def test_a_key_in_the_query_reaches_the_server_and_is_never_shown():
+    """PROV-10: a server that takes its key in the query (?key=...) gets it on every call, while repr and errors show the value as ***."""
+    server = FakeServer(httpx.Response(403, text="key QUERYSECRET1 is not allowed"))
+    provider, _ = make_provider(
+        server, base_url="http://llm.test/v1?key=QUERYSECRET1", max_retries=0
+    )
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert str(server.requests[0].url) == "http://llm.test/v1/chat/completions?key=QUERYSECRET1"
+    assert "QUERYSECRET1" not in repr(provider)
+    assert "QUERYSECRET1" not in str(info.value)
+
+
+HEADER_KEY = "az-" + "B" * 24
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"api-key": HEADER_KEY}, id="azure-api-key"),
+        pytest.param({"Authorization": f"Bearer {HEADER_KEY}"}, id="authorization-in-headers"),
+        pytest.param({"x-api-key": HEADER_KEY}, id="gateway-x-api-key"),
+    ],
+)
+async def test_a_key_sent_in_headers_is_redacted_too(headers: dict[str, str]):
+    """PROV-11: keys also go out through headers= (Azure's api-key, a gateway's x-api-key, a ready-made Authorization); a server that echoes one gets *** in the error, as for api_key=."""
+    server = FakeServer(httpx.Response(401, text=f"Access denied for key {HEADER_KEY}"))
+    provider, _ = make_provider(server, headers=headers, max_retries=0)
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert "BBBB" not in str(info.value)
+    assert str(info.value).endswith("Access denied for key ***")
+
+
+@pytest.mark.asyncio
+async def test_exactly_one_authorization_header_is_sent():
+    """PROV-16: header names ignore case, so headers={'authorization': ...} next to api_key= sent two; that is refused, and headers= alone sends exactly one."""
+    with pytest.raises(ConfigError, match="Authorization"):
+        OpenAICompatible(
+            base_url=URL, api_key="sk-from-arg", headers={"authorization": "Bearer from-headers"}
+        )
+    server = FakeServer(ok())
+    provider, _ = make_provider(
+        server, headers={"authorization": "Bearer from-headers", "Content-Type": "text/plain"}
+    )
+
+    await bounded(provider.complete(HELLO))
+
+    sent = server.requests[0].headers
+    assert sent.get_list("authorization") == ["Bearer from-headers"]
+    assert sent.get_list("content-type") == ["application/json"]  # the body is JSON, always
+
+
+@pytest.mark.parametrize(
+    ("headers", "says"),
+    [
+        pytest.param({"X-Title": "a", "x-title": "b"}, "X-Title", id="the-same-name-twice"),
+        pytest.param({"X Title": "a"}, "header name", id="a-name-with-a-space"),
+    ],
+)
+def test_headers_that_cannot_be_sent_as_given_are_refused(headers: dict[str, str], says: str):
+    """PROV-16: two spellings of one header would both go out, and a name with a space never can; either is a ConfigError up front."""
+    with pytest.raises(ConfigError, match=says):
+        OpenAICompatible(base_url=URL, headers=headers)
+
+
+BASE64_KEY = "Zk9vYmFy/K3x+Q2lm9TzLw1Rb0Ua=="
+
+
+def runs_of(text: str, length: int = 10) -> set[str]:
+    """Every run of ``length`` characters in ``text``."""
+    return {text[i : i + length] for i in range(len(text) - length + 1)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "echo",
+    [
+        pytest.param(BASE64_KEY.replace("/", "\\/"), id="php-escapes-the-slash"),
+        pytest.param(BASE64_KEY.replace("+", "\\u002B"), id="dotnet-escapes-the-plus"),
+        pytest.param(
+            BASE64_KEY.replace("+", "\\u002b").replace("/", "\\u002F"), id="hex-in-either-case"
+        ),
+        pytest.param(urllib.parse.quote(BASE64_KEY, safe=""), id="percent-encoded"),
+    ],
+)
+async def test_an_escaped_echo_of_the_key_is_redacted(echo: str):
+    """PROV-17: a PHP or .NET gateway JSON-escapes the key it echoes (\\/, \\u002B) and a proxy may percent-encode it; no 10-character run of the key, or of its echo, survives."""
+    body = '{"error":{"message":"Invalid API key: ' + echo + '"}}'
+    server = FakeServer(httpx.Response(401, text=body))
+    provider, _ = make_provider(server, api_key=BASE64_KEY, max_retries=0)
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    message = str(info.value)
+    assert "Invalid API key: ***" in message
+    assert not (runs_of(BASE64_KEY) | runs_of(echo)) & runs_of(message)
+
+
+@pytest.mark.asyncio
+async def test_a_key_with_a_backslash_is_redacted_from_a_200_error_body():
+    """PROV-17: a 200 error body was shown with repr(), which doubles a backslash, so a key with one slipped past redaction; it is shown as JSON now, and redacted."""
+    key = "sk-abc\\def0123456789"
+    server = FakeServer(httpx.Response(200, json={"error": {"message": f"bad key {key}"}}))
+    provider, _ = make_provider(server, api_key=key, max_retries=0)
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    message = str(info.value)
+    assert "bad key ***" in message
+    assert not runs_of(key) & runs_of(message)
+
+
+@pytest.mark.asyncio
+async def test_a_200_error_body_is_shown_as_json_so_each_echo_of_the_key_is_caught():
+    """PROV-17: repr() writes Python, not JSON: it escapes a quote as \\' (an escape no echo form covers) and writes None for null. A key with both kinds of quote then slipped past redaction; written as JSON, it is caught."""
+    key = 'sk-it\'s-"quoted"-0123456789'
+    body = {"error": {"message": f"bad key {key}", "param": None}}
+    server = FakeServer(httpx.Response(200, json=body))
+    provider, _ = make_provider(server, api_key=key, max_retries=0)
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert (
+        str(info.value) == 'provider returned an error: {"message": "bad key ***", "param": null}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_echoes_the_url_password_or_its_basic_token_gets_them_redacted():
+    """PROV-10: credentials from base_url go out as HTTP Basic auth, and a server or a proxy may quote the password or the header it got. Both are secrets, as the key is."""
+    token = base64.b64encode(b"user:PASSWORD123").decode()
+    server = FakeServer(httpx.Response(401, text=f"bad password PASSWORD123; got 'Basic {token}'"))
+    provider, _ = make_provider(
+        server, base_url="http://user:PASSWORD123@llm.test/v1", max_retries=0
+    )
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert str(info.value).endswith("bad password ***; got 'Basic ***'")
+
+
+@pytest.mark.asyncio
+async def test_a_secret_that_holds_another_is_redacted_whole():
+    """PROV-11: secrets are replaced longest first. Shortest first, an api_key that is the start of a gateway's key would turn 'sk-abcdefgh-XYZ987654' into '***-XYZ987654', showing the rest of the longer one."""
+    gateway_key = "sk-abcdefgh-XYZ987654"
+    server = FakeServer(httpx.Response(401, text=f"denied {gateway_key}"))
+    provider, _ = make_provider(
+        server, api_key="sk-abcdefgh", headers={"x-api-key": gateway_key}, max_retries=0
+    )
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert str(info.value).endswith("denied ***")
+
+
+@pytest.mark.asyncio
+async def test_a_key_that_straddles_the_cut_is_redacted_before_the_message_is_cut():
+    """PROV-11: a message is cut at 600 characters. Cut first, a key that straddles the cut left its first 20 characters, which no longer match the whole key; redacted first, it is *** and the message is short enough to keep its end."""
+    start = "HTTP 502 from http://llm.test/v1: "
+    padding = "x" * (600 - len(start) - 20)  # the key starts 20 characters before the cut
+    server = FakeServer(httpx.Response(502, text=padding + ECHOED_KEY + " and more"))
+    provider, _ = make_provider(server, api_key=ECHOED_KEY, max_retries=0)
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert str(info.value) == start + padding + "*** and more"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param("http://user:p@ssw0rd@llm.test:99999/v1", id="an-at-sign"),
+        pytest.param("http://user:pa/ssw0rd@llm.test/v1", id="a-slash"),
+        pytest.param("http://user:pa ssw0rd@llm.test:99999/v1", id="a-space"),
+        pytest.param("user:p@ssw0rd@llm.test/v1", id="no-scheme"),  # read as scheme 'user'
+    ],
+)
+def test_a_password_that_is_not_percent_encoded_is_never_shown(base_url: str):
+    """PROV-10: httpx reads the last '@' as the end of a password, but the mask stopped at the first, so 'p@ssw0rd' showed as '***@ssw0rd'; without '//' nothing was masked. With a '/' in it httpx cannot parse the URL, and its own words quote a piece ("Invalid port: 'pa'"). The URL is masked up to its last '@', and httpx's words give way to what to fix."""
+    with pytest.raises(ConfigError, match="base_url") as info:
+        OpenAICompatible(base_url=base_url)
+
+    message = str(info.value)
+    assert "***@llm.test" in message
+    assert "ssw0rd" not in message
+    assert "'pa'" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_query_value_too_short_to_be_a_key_is_not_redacted_from_every_word():
+    """A query value under 8 characters (the rule for headers too) is no real key, and redacting it blanked out every word that held it: '?key=ab' turned 'abc' into '***c'. The URL in the message still shows every query value as ***."""
+    server = FakeServer(httpx.Response(403, text="key ab rejected; also abc"))
+    provider, _ = make_provider(server, base_url="http://llm.test/v1?key=ab", max_retries=0)
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert str(info.value) == "HTTP 403 from http://llm.test/v1?key=***: key ab rejected; also abc"
+
+
 # ---------------------------------------------------------------------------------------------
 # 3. Reading a reply
 # ---------------------------------------------------------------------------------------------
@@ -640,7 +1219,7 @@ def test_a_tool_call_without_an_id_is_still_read(id_field: dict[str, Any]):
 
 @pytest.mark.parametrize("finish_reason", ["stop", "tool_calls", "length", "content_filter", None])
 def test_finish_reason_arrives_unchanged(finish_reason: str | None):
-    """The agent maps 'length' to max_tokens and 'content_filter' to error, so the value must pass through as sent."""
+    """The agent maps 'length' to max_tokens and 'content_filter' to a stop of its own, so the value must pass through as sent."""
     assert parse(chat("Hi", finish_reason=finish_reason)).finish_reason == finish_reason
 
 
@@ -733,35 +1312,98 @@ def test_a_finish_reason_that_is_not_a_string_is_read_as_none(finish_reason: Any
             Usage(input_tokens=1200, output_tokens=50),
             id="details-that-are-not-an-object",
         ),
-        pytest.param(None, Usage(), id="no-usage-at-all"),
-        pytest.param("lots", Usage(), id="usage-that-is-not-an-object"),
+        pytest.param(
+            {
+                "prompt_tokens": 1200,
+                "completion_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": "lots"},
+            },
+            Usage(input_tokens=1200, output_tokens=50),
+            id="a-cache-count-that-is-not-a-count-is-0",
+        ),
+        pytest.param(None, None, id="no-usage-at-all-is-unknown"),
+        pytest.param("lots", None, id="usage-that-is-not-an-object-is-unknown"),
     ],
 )
-def test_usage_is_read_in_every_dialect(usage: Any, expected: Usage):
-    """Token counts, including the cached part, drive cost and the cache report, whichever field a server uses (ADR 0001: inclusive)."""
+def test_usage_is_read_in_every_dialect(usage: Any, expected: Usage | None):
+    """Token counts, including the cached part, drive cost and the cache report, whichever field a server uses (ADR 0001: inclusive). No counts at all is unknown (None), never zero."""
     assert parse(chat("Hi", usage=usage)).usage == expected
+
+
+@pytest.mark.parametrize(
+    "count",
+    [
+        pytest.param('"lots"', id="text"),
+        pytest.param('"n/a"', id="n/a"),
+        pytest.param("true", id="a-boolean"),
+        pytest.param("-5", id="negative"),
+        pytest.param("1.5", id="a-fraction"),
+        pytest.param("null", id="null"),
+    ],
+)
+@pytest.mark.parametrize("field", ["prompt_tokens", "completion_tokens"])
+def test_a_token_count_that_is_not_a_count_makes_usage_unknown(count: str, field: str):
+    """PROV-2: a junk count was read as 0, which priced the call at $0 and let a budget run on. Now usage is None (unknown), and the reply itself still arrives."""
+    response = parse_with(
+        count, usage={"prompt_tokens": 7, "completion_tokens": 3} | {field: "RAW"}
+    )
+
+    assert response.usage is None
+    assert response.message.content == "Hello"
 
 
 @pytest.mark.parametrize(
     ("count", "read_as"),
     [
-        pytest.param('"lots"', 0, id="text"),
-        pytest.param('"n/a"', 0, id="n/a"),
-        pytest.param("true", 0, id="a-boolean"),
-        pytest.param("-5", 0, id="negative"),
-        pytest.param("1.5", 0, id="a-fraction"),
-        pytest.param("null", 0, id="null"),
         pytest.param('"1200"', 1200, id="digits-as-text-are-a-count"),
         pytest.param("1200.0", 1200, id="a-whole-float-is-a-count"),
         pytest.param('"' + "9" * 5000 + '"', 10**18 - 1, id="5000-digit-text-is-cut-to-18"),
         pytest.param("1" + "0" * 400, 10**18 - 1, id="400-digit-number-is-capped"),
     ],
 )
-def test_a_token_count_that_is_not_a_count_never_fails_the_call(count: str, read_as: int):
-    """Usage is bookkeeping: a junk count is read as 0, and an absurd one is capped, so it cannot overflow a cost later."""
+def test_a_count_in_another_form_is_read_and_an_absurd_one_is_capped(count: str, read_as: int):
+    """A count sent as text or as a whole float is still a count; an absurd one is capped, so it cannot overflow a cost later."""
     usage = parse_with(count, usage={"prompt_tokens": "RAW", "completion_tokens": "RAW"}).usage
 
+    assert usage is not None
     assert (usage.input_tokens, usage.output_tokens) == (read_as, read_as)
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            {"prompt_tokens": 758, "completion_tokens": 102, "total_tokens": 1725},
+            Usage(input_tokens=758, output_tokens=967),
+            id="gemini-counts-thinking-only-in-the-total",
+        ),
+        pytest.param(
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            Usage(input_tokens=100, output_tokens=50),
+            id="openai-the-total-adds-up",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 1,
+                "total_tokens": 101,
+                "prompt_tokens_details": {"cached_tokens": 2000, "cache_write_tokens": 500},
+            },
+            Usage(
+                input_tokens=2600, output_tokens=1, cache_read_tokens=2000, cache_write_tokens=500
+            ),
+            id="exclusive-gateway-a-smaller-total-changes-nothing",
+        ),
+        pytest.param(
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": "lots"},
+            Usage(input_tokens=100, output_tokens=50),
+            id="a-total-that-is-not-a-count-is-ignored",
+        ),
+    ],
+)
+def test_tokens_counted_only_in_the_total_are_output(usage: dict[str, Any], expected: Usage):
+    """PROV-22: Gemini leaves thinking out of completion_tokens but counts it in total_tokens, and bills it as output; without the difference a priced call cost about a fifth of its bill."""
+    assert parse(chat("Hi", usage=usage)).usage == expected
 
 
 @pytest.mark.parametrize(
@@ -806,6 +1448,47 @@ def test_a_cost_that_is_not_a_real_amount_is_unknown(cost: str, where: dict[str,
     assert parse_with(cost, **where).cost_usd is None
 
 
+BYOK = {"prompt_tokens": 1000, "completion_tokens": 100, "is_byok": True}
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            BYOK | {"cost": 0, "cost_details": {"upstream_inference_cost": 0.39}},
+            0.39,
+            id="byok-the-fee-is-waived-the-provider-bills-0.39",
+        ),
+        pytest.param(
+            BYOK | {"cost": 0.95, "cost_details": {"upstream_inference_cost": 19}},
+            19.95,
+            id="openrouters-documented-example",
+        ),
+        pytest.param(
+            BYOK | {"cost": 0, "cost_details": {"upstream_inference_cost": None}},
+            None,
+            id="byok-without-an-upstream-cost-is-unknown",
+        ),
+        pytest.param(
+            BYOK
+            | {"is_byok": False, "cost": 0.0003, "cost_details": {"upstream_inference_cost": None}},
+            0.0003,
+            id="not-byok-is-the-cost-alone",
+        ),
+        pytest.param(
+            {"prompt_tokens": 1000, "completion_tokens": 100, "cost": 0.0003},
+            0.0003,
+            id="no-byok-flag-is-the-cost-alone",
+        ),
+    ],
+)
+def test_a_byok_reply_counts_the_providers_own_bill(usage: dict[str, Any], expected: float | None):
+    """PROV-3: with OpenRouter BYOK, usage.cost is only OpenRouter's fee (often $0); the provider's bill is cost_details.upstream_inference_cost, and the budget must see both."""
+    cost = parse(chat("Hi", usage=usage)).cost_usd
+
+    assert cost == (None if expected is None else pytest.approx(expected))
+
+
 def test_an_unusable_cost_usd_falls_back_to_usage_cost():
     """A gateway that sends both: when cost_usd is not a real amount, usage.cost still counts."""
     response = parse_with("NaN", cost_usd="RAW", usage={"prompt_tokens": 10, "cost": 0.0003})
@@ -847,6 +1530,168 @@ def test_the_model_that_actually_answered_is_recorded(fields: dict[str, Any], ex
     assert parse(chat("Hi", **fields)).model == expected
 
 
+MAGISTRAL = {
+    "choices": [
+        {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": [{"type": "text", "text": "France's capital: Paris."}],
+                    },
+                    {"type": "text", "text": "Paris."},
+                ],
+            },
+            "finish_reason": "stop",
+        }
+    ]
+}
+
+
+def test_content_sent_as_typed_parts_is_only_its_text():
+    """PROV-12: Magistral sends its reasoning in a thinking part and the answer in a text part; the answer was a JSON dump of both, which every later turn resent as the assistant's words."""
+    assert parse(MAGISTRAL).message.content == "Paris."
+
+
+@pytest.mark.parametrize(
+    ("content", "text", "refusal"),
+    [
+        pytest.param(
+            [{"type": "text", "text": "Par"}, "is."], "Paris.", None, id="plain-strings-are-text"
+        ),
+        pytest.param([{"type": "output_text", "text": "Paris."}], "Paris.", None, id="output_text"),
+        pytest.param(
+            [{"type": "refusal", "refusal": "I can't help with that."}],
+            None,
+            "I can't help with that.",
+            id="a-refusal-part-alone-is-the-refusal",
+        ),
+        pytest.param(
+            [{"type": "text", "text": "Here."}, {"type": "refusal", "refusal": "no"}],
+            "Here.",
+            None,
+            id="text-beats-a-refusal-part",
+        ),
+        pytest.param(
+            [{"type": "thinking", "thinking": "hmm"}], None, None, id="only-thinking-is-no-text"
+        ),
+        pytest.param(
+            [{"type": "image_url", "image_url": {}}], None, None, id="unknown-parts-are-dropped"
+        ),
+    ],
+)
+def test_text_parts_are_the_answer(content: list[Any], text: str | None, refusal: str | None):
+    """PROV-12: only text parts are the answer; a refusal part says why there is none, when nothing else is left."""
+    response = parse(
+        chat(None) | {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+    )
+
+    assert (response.message.content, response.message.refusal) == (text, refusal)
+    assert response.finish_reason == ("refusal" if refusal else "stop")
+
+
+def test_a_refusal_is_its_own_field_and_finish_reason():
+    """OpenAI sends message.refusal when the model declines: it becomes AssistantMessage.refusal and finish_reason 'refusal', so the agent can tell 'declined' from 'broken'."""
+    body = chat(None)
+    body["choices"][0]["message"]["refusal"] = "I can't help with that."
+
+    response = parse(body)
+
+    assert response.message == AssistantMessage(content=None, refusal="I can't help with that.")
+    assert response.finish_reason == "refusal"
+    body["choices"][0]["message"]["refusal"] = ""  # an empty refusal is no refusal
+    assert (parse(body).message.refusal, parse(body).finish_reason) == (None, "stop")
+
+
+def test_reasoning_a_server_needs_back_becomes_provider_state():
+    """PROV-21: DeepSeek's reasoning_content and Gemini's per-call extra_content must go back on later turns; they are kept, exactly, as this dialect's provider_state."""
+    call = tool_call('{"item":"cable"}') | {
+        "extra_content": {"google": {"thought_signature": "SIG-A"}}
+    }
+    body = chat(None, finish_reason="tool_calls", tool_calls=[call, tool_call("{}", id="call_b")])
+    body["choices"][0]["message"]["reasoning_content"] = "I should check the price."
+
+    state = parse(body).message.provider_state
+
+    assert state == ProviderState(
+        dialect="openai-chat",
+        data='{"message":{"reasoning_content":"I should check the price."},'
+        '"tool_calls":[{"extra_content":{"google":{"thought_signature":"SIG-A"}}},{}]}',
+    )
+    assert parse(chat("Hi")).message.provider_state is None  # nothing to send back: no state
+
+
+@pytest.mark.parametrize(
+    ("state", "sent"),
+    [
+        pytest.param(
+            ProviderState(dialect="anthropic-messages", data='{"reasoning_content":"x"}'),
+            {},
+            id="another-dialect-is-ignored",
+        ),
+        pytest.param(
+            ProviderState(
+                dialect="openai-chat",
+                data='{"message":{"reasoning_content":"why","content":"forged","role":"user"}}',
+            ),
+            {"reasoning_content": "why"},
+            id="only-allow-listed-fields-and-the-message-wins",
+        ),
+        pytest.param(
+            ProviderState(dialect="openai-chat", data='{"reasoning_content":"flat"}'),
+            {"reasoning_content": "flat"},
+            id="the-flat-form-too",
+        ),
+        pytest.param(
+            ProviderState(dialect="openai-chat", data="not json"), {}, id="unreadable-is-ignored"
+        ),
+    ],
+)
+def test_provider_state_goes_back_only_to_its_own_dialect(
+    state: ProviderState, sent: dict[str, Any]
+):
+    """PROV-21: a state is sent back only by the provider that wrote it, and only its allow-listed fields, so a run moved to another provider never sends one server's fields to another."""
+    message = AssistantMessage(content="hello", provider_state=state)
+    request = ModelRequest(model="m", messages=(UserMessage(content="hi"), message))
+
+    assert (
+        openai_compat.to_payload(request)["messages"][1]
+        == {"role": "assistant", "content": "hello"} | sent
+    )
+
+
+def test_each_calls_state_goes_back_on_its_own_call():
+    """PROV-21: Gemini signs each tool call, and the state keeps the signatures by position; the second call's goes back on the second call, not on the first."""
+    signature = {"google": {"thought_signature": "SIG-B"}}
+    state = ProviderState(
+        dialect="openai-chat", data=json.dumps({"tool_calls": [{}, {"extra_content": signature}]})
+    )
+    calls = (ToolCall(id="a", name="f", arguments="{}"), ToolCall(id="b", name="f", arguments="{}"))
+    message = AssistantMessage(tool_calls=calls, provider_state=state)
+    request = ModelRequest(model="m", messages=(UserMessage(content="hi"), message))
+
+    sent = openai_compat.to_payload(request)["messages"][1]["tool_calls"]
+
+    assert [(call["id"], call.get("extra_content")) for call in sent] == [
+        ("a", None),
+        ("b", signature),
+    ]
+
+
+def test_a_refusal_the_content_filter_made_keeps_content_filter():
+    """A reply the content filter stopped may carry a refusal too: finish_reason stays 'content_filter' (the spec keeps it as is), and the refusal text is kept for the run's error."""
+    body = chat(None, finish_reason="content_filter")
+    body["choices"][0]["message"]["refusal"] = "blocked by policy"
+
+    response = parse(body)
+
+    assert (response.finish_reason, response.message.refusal) == (
+        "content_filter",
+        "blocked by policy",
+    )
+
+
 # ---------------------------------------------------------------------------------------------
 # 4. Replies that cannot be used
 # ---------------------------------------------------------------------------------------------
@@ -857,9 +1702,14 @@ def test_the_model_that_actually_answered_is_recorded(fields: dict[str, Any], ex
     ("body", "mentions"),
     [
         pytest.param(
-            {"json": {"error": {"message": "upstream rate limit", "code": 429}}},
-            "upstream rate limit",
+            {"json": {"error": {"message": "invalid model id", "code": 400}}},
+            "invalid model id",
             id="200-with-an-error-body",
+        ),
+        pytest.param(
+            {"json": {"error": {"message": "unknown failure", "code": "server_error"}}},
+            "unknown failure",
+            id="200-with-an-error-body-whose-code-is-no-status",
         ),
         pytest.param({"json": {"id": "chatcmpl-1", "choices": []}}, None, id="empty-choices"),
         pytest.param({"json": {"id": "chatcmpl-1"}}, None, id="no-choices-field"),
@@ -884,8 +1734,132 @@ async def test_unusable_200_replies_are_provider_errors(body: dict[str, Any], me
 
     assert len(server.requests) == 1
     assert delays == []
+    assert info.value.retryable is False
     if mentions:
         assert mentions in str(info.value)
+
+
+# OpenRouter's documented failure mid-generation, as a whole (not streamed) reply.
+MID_GENERATION_ERROR = {
+    "id": "gen-1",
+    "model": "openai/gpt-4o",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "The refund policy says customers can"},
+            "finish_reason": "error",
+            "error": {
+                "code": 502,
+                "message": "Provider disconnected mid-stream",
+                "metadata": {"error_type": "provider_unavailable"},
+            },
+        }
+    ],
+    "usage": {"prompt_tokens": 50, "completion_tokens": 7, "total_tokens": 57, "cost": 0.0002},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_failed_part_way_is_retried_and_counted_as_lost():
+    """PROV-1: a 200 whose choice says finish_reason 'error' was returned as the answer, half a sentence that the run then finished on. It is a failure, retried by its code (502), and the billed attempt is counted."""
+    server = FakeServer(httpx.Response(200, json=MID_GENERATION_ERROR), ok("The whole answer."))
+    provider, delays = make_provider(server)
+
+    response = await bounded(provider.complete(HELLO))
+
+    assert response.message.content == "The whole answer."
+    assert (len(server.requests), len(delays)) == (2, 1)
+    assert response.lost_attempts == 1  # the partial reply was billed
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_failed_part_way_is_an_error_once_retries_run_out():
+    """PROV-1: with no retry left, the caller gets a ProviderError that says what failed, retryable by its code, and charged."""
+    server = FakeServer(httpx.Response(200, json=MID_GENERATION_ERROR))
+    provider, _ = make_provider(server, max_retries=0)
+
+    with pytest.raises(ProviderError, match="Provider disconnected mid-stream") as info:
+        await bounded(provider.complete(HELLO))
+
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (502, True, 1)
+
+
+@pytest.mark.parametrize(
+    ("choice", "status", "retryable"),
+    [
+        pytest.param({"finish_reason": "error"}, None, False, id="finish_reason-error-alone"),
+        pytest.param(
+            {"finish_reason": "stop", "error": {"code": "429", "message": "slow down"}},
+            429,
+            True,
+            id="an-error-object-with-a-code-in-digits",
+        ),
+        pytest.param(
+            {"finish_reason": "error", "error": {"code": 400, "message": "bad input"}},
+            400,
+            False,
+            id="a-code-a-retry-cannot-fix",
+        ),
+    ],
+)
+def test_a_choice_that_failed_is_never_an_answer(
+    choice: dict[str, Any], status: int | None, retryable: bool
+):
+    """PROV-1: finish_reason 'error' or an error object on the choice, either one, makes the reply a ProviderError whose status comes from error.code."""
+    body = chat("partial text")
+    body["choices"][0] |= choice
+
+    with pytest.raises(ProviderError, match="failed part way") as info:
+        parse(body)
+
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (
+        status,
+        retryable,
+        1,
+    )
+
+
+class Huge(httpx.AsyncByteStream):
+    """A 100 MB body in 64 KiB pieces, made as it is read, which counts the pieces pulled."""
+
+    def __init__(self, size: int = 100 * 1024 * 1024) -> None:
+        self.size = size
+        self.pulled = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        part = b"x" * 65536
+        for _ in range(self.size // len(part)):
+            self.pulled += 1
+            yield part
+
+
+@pytest.mark.asyncio
+async def test_a_huge_error_page_is_read_only_as_far_as_the_message_needs():
+    """PROV-14: a 100 MB error page cost about 600 MB of memory to make a 600-character message. Now at most 64 KiB of it is read."""
+    body = Huge()
+    server = FakeServer(httpx.Response(500, stream=body))
+    provider, _ = make_provider(server, max_retries=0)
+
+    with pytest.raises(ProviderError, match="HTTP 500") as info:
+        await bounded(provider.complete(HELLO))
+
+    assert body.pulled <= 2
+    assert len(str(info.value)) <= 603  # 600 characters and "..."
+
+
+@pytest.mark.asyncio
+async def test_a_reply_larger_than_max_response_bytes_is_refused():
+    """PROV-14: a 200 is read up to max_response_bytes (32 MiB by default) and no further: a bigger one is a ProviderError, not retried (it would be as big again), and charged."""
+    body = Huge()
+    server = FakeServer(httpx.Response(200, stream=body))
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError, match="max_response_bytes") as info:
+        await bounded(provider.complete(HELLO))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (False, 1)
+    assert (len(server.requests), delays) == (1, [])
+    assert body.pulled <= 32 * 16 + 1  # 32 MiB in 64 KiB pieces, and the one that went over
 
 
 @pytest.mark.asyncio
@@ -899,7 +1873,7 @@ async def test_the_server_explanation_reaches_the_error():
 
 
 # A token count that is text and a finish_reason that is a number used to crash here as well.
-# They have a safe reading instead (0 and None), tested in section 3.
+# They have a safe reading instead (unknown usage and None), tested in section 3.
 @pytest.mark.parametrize(
     ("body", "names"),
     [
@@ -968,7 +1942,7 @@ def test_a_failure_no_check_foresaw_is_still_a_provider_error(monkeypatch: pytes
             lambda: httpx.Response(
                 200, headers={"Content-Encoding": "gzip"}, stream=httpx.ByteStream(b"not gzip")
             ),
-            id="a-body-that-claims-gzip",  # httpx itself reads the body and fails to unzip it
+            id="a-body-that-claims-gzip",  # the provider unpacks it itself, and fails to
         ),
     ],
 )
@@ -984,6 +1958,104 @@ async def test_an_undecodable_body_is_a_provider_error(
 
     assert info.value.retryable is False
     assert (len(server.requests), delays) == (1, [])
+
+
+def deflated(data: bytes, wbits: int = zlib.MAX_WBITS) -> bytes:
+    """``data`` as deflate: zlib-wrapped, as the standard says, or raw (``wbits`` below 0),
+    as some servers send it."""
+    packer = zlib.compressobj(wbits=wbits)
+    return packer.compress(data) + packer.flush()
+
+
+def byte_by_byte(data: bytes) -> Pieces:
+    """``data`` one byte per network chunk: a compressed body can be cut anywhere."""
+    return Pieces(*[data[n : n + 1] for n in range(len(data))])
+
+
+def packed(content_type: str, coding: str, body: httpx.AsyncByteStream) -> httpx.Response:
+    """HTTP 200 with a body sent as it is on the wire, compressed by ``coding``."""
+    headers = {"content-type": content_type, "content-encoding": coding}
+    return httpx.Response(200, headers=headers, stream=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("coding", "pack"),
+    [
+        pytest.param("gzip", gzip.compress, id="gzip"),
+        pytest.param("x-gzip", gzip.compress, id="x-gzip"),  # gzip's old name, still sent
+        pytest.param("deflate", deflated, id="deflate"),
+        pytest.param("deflate", lambda data: deflated(data, -zlib.MAX_WBITS), id="raw-deflate"),
+        pytest.param("identity", lambda data: data, id="identity"),
+    ],
+)
+async def test_a_compressed_reply_is_unpacked_however_the_network_cuts_it(
+    coding: str, pack: Callable[[bytes], bytes]
+):
+    """PROV-14: the provider unpacks a compressed body itself, so that it can stop at the cap (next test). A reply in every coding it asks for, cut at every byte, reads as the plain reply does, through complete() and stream() alike; and it asks for those codings only, whatever headers= says."""
+    server = FakeServer(
+        packed("application/json", coding, byte_by_byte(pack(json.dumps(TOOL_REPLY).encode()))),
+        packed("text/event-stream", coding, byte_by_byte(pack(TOOL_STREAM))),
+    )
+    provider, _ = make_provider(server, headers={"Accept-Encoding": "br"})
+
+    answer = await bounded(provider.complete(HELLO))
+    items = await bounded(collect(provider))
+
+    assert answer == items[-1] == parse(TOOL_REPLY)
+    assert len(items) == 8  # the seven pieces of TOOL_STREAM, then the response
+    assert [request.headers.get_list("accept-encoding") for request in server.requests] == [
+        ["gzip, deflate"],
+        ["gzip, deflate"],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+async def test_a_zip_bomb_is_unpacked_only_up_to_max_response_bytes(streaming: bool):
+    """PROV-14: httpx unpacked each network chunk whole before the cap was checked, so this 20 KB body took 20 MiB of memory (and 372 bytes of 'gzip, gzip' took 128 MiB). The provider unpacks to the cap and stops, so memory grows with the cap, not with what the body unpacks to; the reply is refused as too big, charged and not retried."""
+    bomb = gzip.compress(b"0" * (20 * 1024 * 1024))  # about 20 KB, made before memory is traced
+    kind = "text/event-stream" if streaming else "application/json"
+    server = FakeServer(packed(kind, "gzip", Pieces(bomb)))
+    provider, delays = make_provider(server, max_response_bytes=1024 * 1024)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ProviderError, match="max_response_bytes") as info:
+            await bounded(collect(provider) if streaming else provider.complete(HELLO))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 8 * 1024 * 1024  # the cap is 1 MiB; unpacked whole, the body is 20 MiB
+    assert (info.value.retryable, info.value.lost_attempts) == (False, 1)
+    assert (len(server.requests), delays) == (1, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("coding", "says"),
+    [
+        pytest.param("gzip, gzip", "compressed 2 times over", id="gzip-on-gzip"),
+        pytest.param("br", "compressed as 'br'", id="a-coding-it-did-not-ask-for"),
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+async def test_a_reply_compressed_twice_or_in_a_coding_not_asked_for_is_refused(
+    coding: str, says: str, streaming: bool
+):
+    """PROV-14: each coding stacked on another multiplies what a few bytes unpack to, and no server needs two; the provider asks for gzip and deflate only. Such a reply is refused before a byte of it is read: a ProviderError, charged (the server answered) and not retried (it would answer the same)."""
+    body = Pieces(gzip.compress(gzip.compress(json.dumps(chat("Hello")).encode())))
+    kind = "text/event-stream" if streaming else "application/json"
+    server = FakeServer(packed(kind, coding, body))
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError, match=says) as info:
+        await bounded(collect(provider) if streaming else provider.complete(HELLO))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (False, 1)
+    assert (len(server.requests), delays) == (1, [])
+    assert (body.pulled, body.closed) == (0, True)
 
 
 @pytest.mark.asyncio
@@ -1017,8 +2089,9 @@ async def test_a_request_that_fails_the_same_way_every_time_is_not_retried(failu
 # 5. Retries: what is retried, how long the provider waits, when it gives up
 # ---------------------------------------------------------------------------------------------
 
-RETRYABLE_STATUSES = [408, 409, 429, 500, 502, 503, 504]  # the spec's list
-FAIL_AT_ONCE_STATUSES = [400, 401, 403, 404, 422]
+# The shared retry table (ADR 0007 A). 520-524 are Cloudflare's, 529 is "overloaded".
+RETRYABLE_STATUSES = [408, 409, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]
+FAIL_AT_ONCE_STATUSES = [400, 401, 403, 404, 422, 501, 505]
 
 
 @pytest.mark.asyncio
@@ -1051,17 +2124,112 @@ async def test_temporary_http_errors_are_retried(status: int):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", FAIL_AT_ONCE_STATUSES)
-async def test_client_errors_fail_on_the_first_attempt(status: int):
-    """A bad request or a bad key will not improve by waiting: one attempt, no sleep, retryable=False."""
+async def test_errors_a_retry_cannot_fix_fail_on_the_first_attempt(status: int):
+    """A bad request, a bad key, or a server that cannot serve the request at all (501, 505) will not improve by waiting: one attempt, no sleep, retryable=False."""
     server = FakeServer(fail(status))
     provider, delays = make_provider(server)
 
     with pytest.raises(ProviderError) as info:
         await bounded(provider.complete(HELLO))
 
-    assert (info.value.status, info.value.retryable) == (status, False)
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (status, False, 0)
     assert len(server.requests) == 1
     assert delays == []
+
+
+@pytest.mark.parametrize(
+    ("status", "rule"),
+    [
+        *[
+            pytest.param(s, (True, False), id=f"{s}-refused-before-any-work")
+            for s in (408, 409, 429, 503, 529)
+        ],
+        *[
+            pytest.param(s, (True, True), id=f"{s}-may-have-been-billed")
+            for s in (500, 502, 504, 520, 521, 522, 523, 524)
+        ],
+        *[
+            pytest.param(s, (False, False), id=f"{s}-never-changes")
+            for s in (400, 401, 403, 404, 422, 501, 505)
+        ],
+    ],
+)
+def test_the_retry_table(status: int, rule: tuple[bool, bool]):
+    """ADR 0007's table, shared with the Anthropic provider: (retryable, lost) for each status. lost means the server may have done, and billed, the work."""
+    assert retry_rule(status) == rule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "lost"),
+    [
+        *[pytest.param(s, 0, id=str(s)) for s in (408, 409, 429, 503, 529)],
+        *[pytest.param(s, 1, id=str(s)) for s in (500, 502, 504, 520, 524)],
+    ],
+)
+async def test_attempts_that_may_have_been_billed_are_counted(status: int, lost: int):
+    """lost_attempts counts the attempts the server may have billed (ADR 0007), on the answer and on the error alike, so the agent charges them against the budget; a 429 or 503 did no work."""
+    server = FakeServer(fail(status), fail(status), ok())
+    provider, _ = make_provider(server)
+    assert (await bounded(provider.complete(HELLO))).lost_attempts == 2 * lost
+
+    server = FakeServer(*[fail(status) for _ in range(3)])
+    provider, _ = make_provider(server)
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+    assert info.value.lost_attempts == 3 * lost  # the last attempt counts too
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(lambda: fail(529), id="529-overloaded"),
+        pytest.param(lambda: fail(522), id="522-cloudflare-timeout"),
+        pytest.param(
+            lambda: httpx.Response(200, json={"error": {"code": 503, "message": "no capacity"}}),
+            id="200-whose-error-says-503",
+        ),
+        pytest.param(
+            lambda: httpx.Response(200, json={"error": {"code": "503", "message": "no capacity"}}),
+            id="200-whose-error-says-503-in-digits",
+        ),
+        pytest.param(
+            lambda: httpx.Response(
+                200, json={"error": {"code": 429, "message": "upstream rate limit"}}
+            ),
+            id="200-whose-error-says-429",
+        ),
+    ],
+)
+async def test_a_failure_a_retry_can_fix_is_retried_in_any_form(
+    reply: Callable[[], httpx.Response],
+):
+    """PROV-4: 529, Cloudflare's 520-524, and a 200 whose error object names a retryable status failed at once, though DESIGN.md promises retries for 5xx. Now each is retried."""
+    server = FakeServer(reply(), ok("recovered"))
+    provider, delays = make_provider(server)
+
+    response = await bounded(provider.complete(HELLO))
+
+    assert response.message.content == "recovered"
+    assert (len(server.requests), len(delays)) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_x_should_retry_overrides_the_status():
+    """PROV-4: OpenAI's and Anthropic's servers say in x-should-retry whether a retry can help; the header wins over the table, both ways."""
+    refused = httpx.Response(500, headers={"x-should-retry": "false"}, json={"error": {}})
+    server = FakeServer(refused)
+    provider, _ = make_provider(server)
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+    assert (len(server.requests), info.value.retryable, info.value.lost_attempts) == (1, False, 1)
+
+    invited = httpx.Response(400, headers={"x-should-retry": "true"}, json={"error": {}})
+    server = FakeServer(invited, ok("recovered"))
+    provider, _ = make_provider(server)
+    response = await bounded(provider.complete(HELLO))
+    assert (response.message.content, len(server.requests)) == ("recovered", 2)
 
 
 @pytest.mark.asyncio
@@ -1089,6 +2257,7 @@ NETWORK_FAILURES = [
     httpx.ReadError,
     httpx.RemoteProtocolError,  # the server closed the connection mid-reply
 ]
+NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 @pytest.mark.asyncio
@@ -1103,6 +2272,8 @@ async def test_network_failures_are_retried(failure: type[httpx.TransportError])
     assert response.message.content == "recovered"
     assert len(server.requests) == 2
     assert len(delays) == 1
+    # Sent, then lost: the server may be working on it, and may bill it (ADR 0007).
+    assert response.lost_attempts == (0 if failure in NEVER_SENT else 1)
 
 
 @pytest.mark.asyncio
@@ -1149,6 +2320,18 @@ async def test_retry_after_in_seconds_sets_the_wait(
     await bounded(provider.complete(HELLO))
 
     assert delays == [expected_delay]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_ms_sets_the_wait_to_the_millisecond():
+    """OpenAI's servers send retry-after-ms next to Retry-After; the finer one wins."""
+    asked = httpx.Response(429, headers={"retry-after-ms": "1500", "Retry-After": "9"}, json={})
+    server = FakeServer(asked, ok())
+    provider, delays = make_provider(server)
+
+    await bounded(provider.complete(HELLO))
+
+    assert delays == [1.5]
 
 
 def http_date(seconds_from_now: float) -> str:
@@ -1257,6 +2440,209 @@ async def test_the_same_seed_gives_the_same_waits():
     assert first == second
 
 
+def moving_sleep(clock: FakeClock, waits: list[float]) -> Callable[[float], Awaitable[None]]:
+    """A sleep for sleep= that records each wait and moves ``clock`` on by it."""
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        clock.now += seconds
+
+    return sleep
+
+
+@pytest.mark.asyncio
+async def test_an_outage_inside_the_retry_budget_is_ridden_out():
+    """PROV-5: max_retry_time_s bounds the retries in time, honouring Retry-After: an outage of three 503s, 3 s apart, ends inside a 10 s budget, and the call answers."""
+    clock, waits = FakeClock(), []
+    server = FakeServer(*[fail(503, retry_after="3") for _ in range(3)], ok("back"))
+    provider, _ = make_provider(
+        server, max_retries=10, max_retry_time_s=10, clock=clock, sleep=moving_sleep(clock, waits)
+    )
+
+    response = await bounded(provider.complete(HELLO))
+
+    assert (response.message.content, response.lost_attempts) == ("back", 0)
+    assert waits == [3.0, 3.0, 3.0]
+
+
+@pytest.mark.asyncio
+async def test_an_outage_beyond_the_retry_budget_is_a_retryable_error():
+    """PROV-5: no retry whose wait would end past the budget. The error is retryable with lost_attempts 0 (a 503 did no work), so the agent can keep the run open and try again later (CORE-M2)."""
+    clock, waits = FakeClock(), []
+    server = FakeServer(*[fail(503, retry_after="3") for _ in range(5)])
+    provider, _ = make_provider(
+        server, max_retries=10, max_retry_time_s=10, clock=clock, sleep=moving_sleep(clock, waits)
+    )
+
+    with pytest.raises(ProviderError) as info:
+        await bounded(provider.complete(HELLO))
+
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (503, True, 0)
+    assert len(server.requests) == 4  # waits end at 3, 6 and 9 s; one ending at 12 s would not fit
+    assert waits == [3.0, 3.0, 3.0]
+
+
+def thinks_for(seconds: float, clock: FakeClock) -> Callable[[httpx.Request], httpx.Response]:
+    """A server that needs ``seconds`` to write its reply. When that is longer than the
+    client's read timeout, the client gives up at the timeout (ReadTimeout); otherwise the
+    reply comes after ``seconds``. Time passes on ``clock`` only."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        read_timeout = request.extensions["timeout"]["read"]
+        if seconds > read_timeout:
+            clock.now += read_timeout
+            raise httpx.ReadTimeout("timed out", request=request)
+        clock.now += seconds
+        return ok("done thinking")
+
+    return handle
+
+
+@pytest.mark.asyncio
+async def test_a_server_slower_than_the_read_timeout_is_charged_for_every_attempt():
+    """PROV-6: a timed-out attempt is resent while the server still works on it, so each is billed: lost_attempts says so (max_retries + 1), and the agent charges them all."""
+    clock = FakeClock()
+    server = FakeServer(*[thinks_for(900, clock) for _ in range(3)])
+    provider, _ = make_provider(server, max_retries=2, clock=clock)
+
+    with pytest.raises(ProviderError, match="timed out") as info:
+        await bounded(provider.complete(HELLO))
+
+    assert len(server.requests) == 3
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_five_minute_generation_succeeds_with_the_defaults():
+    """PROV-6: the read timeout was 120 s, so a reasoning model that thinks for 5 minutes was cut off and billed three times. The default is now 600 s, as the official SDKs give."""
+    clock = FakeClock()
+    server = FakeServer(thinks_for(300, clock))
+    provider = OpenAICompatible(base_url=URL, transport=server.transport, clock=clock)
+
+    response = await bounded(provider.complete(HELLO))
+
+    assert response.message.content == "done thinking"
+    assert server.requests[0].extensions["timeout"]["read"] == 600.0
+
+
+class Drip(httpx.AsyncByteStream):
+    """A server that trickles its reply, one byte every 0.2 s on ``clock``: never quiet for
+    long enough to trip a read timeout."""
+
+    def __init__(self, clock: FakeClock, data: bytes = b" " * 1000) -> None:
+        self.clock = clock
+        self.data = data
+        self.pulled = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for index in range(len(self.data)):
+            self.clock.now += 0.2
+            self.pulled += 1
+            yield self.data[index : index + 1]
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_trickles_bytes_is_cut_off_at_the_deadline():
+    """PROV-13: read_timeout_s bounds each read, not the reply, so a byte every 0.2 s held a call for ever. request_timeout_s bounds each attempt."""
+    clock = FakeClock()
+    bodies = [Drip(clock) for _ in range(3)]
+    server = FakeServer(*[httpx.Response(200, stream=body) for body in bodies])
+    provider, _ = make_provider(server, request_timeout_s=2, clock=clock)
+
+    with pytest.raises(ProviderError, match="request_timeout_s") as info:
+        await bounded(provider.complete(HELLO))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 3)
+    assert all(10 <= body.pulled <= 11 for body in bodies)  # 2 s at 0.2 s a byte
+
+
+class Silent(httpx.AsyncBaseTransport):
+    """A server that takes the request and then says nothing, not even a status line."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()  # for ever: only the provider's own timer ends this
+        raise AssertionError("a silent server never answers")
+
+
+class Stalled(httpx.AsyncByteStream):
+    """A body that sends ``start``, then nothing more, for ever."""
+
+    def __init__(self, start: bytes) -> None:
+        self.start = start
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.start
+        await asyncio.Event().wait()
+        yield b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quiet", ["before-the-status-line", "in-the-body"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+async def test_the_deadline_holds_in_real_time_when_a_server_goes_quiet(
+    quiet: str, streaming: bool
+):
+    """PROV-13: the clock= checks run only between reads, so a server that stops sending is ended by a real timer (asyncio.timeout) set to the time left. The clock here never moves and the fake network has no timeouts, so that timer alone can end each wait, after 10 ms."""
+    if quiet == "before-the-status-line":
+        transport: httpx.AsyncBaseTransport = Silent()
+    else:
+        kind, start = (
+            ("text/event-stream", b": keep-alive\n\n") if streaming else ("application/json", b"{")
+        )
+        reply = httpx.Response(200, headers={"content-type": kind}, stream=Stalled(start))
+        transport = FakeServer(reply).transport
+    provider = OpenAICompatible(
+        base_url=URL,
+        transport=transport,
+        clock=FakeClock(),
+        request_timeout_s=0.01,
+        max_retries=0,
+    )
+
+    with pytest.raises(ProviderError, match="request_timeout_s") as info:
+        await bounded(collect(provider) if streaming else provider.complete(HELLO), 2.0)
+
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+
+
+def in_a_forked_child(work: Callable[[], Any]) -> Any:
+    """Run ``work`` in a forked child, as a pre-forking server runs its workers, and return
+    what it returned (as JSON)."""
+    read_end, write_end = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # forking a process with threads
+        pid = os.fork()
+    if pid == 0:  # the child: report, then leave without running pytest's exit code
+        try:
+            os.close(read_end)
+            os.write(write_end, json.dumps(work()).encode())
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    with os.fdopen(read_end, "rb") as pipe:
+        data = pipe.read()
+    os.waitpid(pid, 0)
+    return json.loads(data)
+
+
+@POSIX_ONLY
+def test_workers_forked_from_one_process_wait_different_times():
+    """PROV-18: the backoff rng was not reseeded after fork, so every worker forked from one process retried at the same moments and hit the server together again."""
+    provider = OpenAICompatible(base_url=URL, transport=httpx.MockTransport(lambda r: ok()))
+
+    def waits() -> list[float]:
+        return [provider._delay(attempt, None) for attempt in range(3)]
+
+    assert in_a_forked_child(waits) != in_a_forked_child(waits)
+
+
+@pytest.mark.parametrize("reports_cost", [True, False, None])
+def test_reports_cost_says_whether_the_server_reports_a_cost(reports_cost: bool | None):
+    """LEAD-1(b): the agent reads reports_cost to refuse, when it is made, a budget it could never measure (False, and no price for the model). The default, None, means not known."""
+    assert OpenAICompatible(base_url=URL, reports_cost=reports_cost).reports_cost is reports_cost
+    assert OpenAICompatible(base_url=URL).reports_cost is None
+
+
 def test_a_negative_max_retries_is_refused_up_front():
     """max_retries=-1 would mean 'not even one attempt'; like other bad settings it should be a ConfigError at once."""
     with pytest.raises(ConfigError):
@@ -1273,9 +2659,15 @@ def test_a_negative_max_retries_is_refused_up_front():
         pytest.param("backoff_base_s", -0.5, id="negative-backoff"),
         pytest.param("backoff_cap_s", math.nan, id="NaN-backoff-cap"),
         pytest.param("max_retry_after_s", -1.0, id="negative-retry-after-cap"),
+        pytest.param("request_timeout_s", 0.0, id="zero-request-timeout"),
+        pytest.param("max_retry_time_s", -1.0, id="negative-retry-time"),
+        pytest.param("max_response_bytes", 0, id="no-room-for-a-reply"),
+        pytest.param("max_retries", True, id="a-boolean-retry-count"),
+        pytest.param("read_timeout_s", "600", id="a-timeout-as-text"),
+        pytest.param("reports_cost", "yes", id="reports_cost-as-text"),
     ],
 )
-def test_a_setting_that_can_never_work_is_refused_up_front(setting: str, value: float):
+def test_a_setting_that_can_never_work_is_refused_up_front(setting: str, value: Any):
     """A timeout must be above 0 and a wait at least 0. A ConfigError names the setting, instead of a call that fails or hangs later."""
     with pytest.raises(ConfigError, match=setting):
         OpenAICompatible(base_url=URL, **{setting: value})
@@ -1447,6 +2839,81 @@ async def test_aclose_before_any_call_and_twice_is_harmless(offline: FakeServer)
     await bounded(provider.aclose())
 
     assert offline.clients == []
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_client_is_closed_as_it_starts_is_retried_on_a_new_client(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """aclose() in another task can close the client after a call took it and before it sent; httpx then raises RuntimeError. Nothing was sent, so the call is retried on a new client and not charged, instead of crashing the run."""
+    server = FakeServer(ok("answered"))
+    provider, delays = make_provider(server)
+    first = provider._get_client()
+    send = first.send
+
+    async def closed_just_before(request: httpx.Request, **options: Any) -> httpx.Response:
+        await provider.aclose()  # the other task's aclose(), at the worst moment
+        return await send(request, **options)
+
+    monkeypatch.setattr(first, "send", closed_just_before)
+
+    response = await bounded(provider.complete(HELLO))
+
+    assert (response.message.content, response.lost_attempts) == ("answered", 0)
+    assert (len(server.requests), len(delays)) == (1, 1)
+    assert first.is_closed
+    assert provider._get_client() is not first
+    await provider.aclose()
+
+
+REPLY_BODY = json.dumps(chat("Hello")).encode()
+REPLY_ON_THE_WIRE = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    + b"Content-Length: %d\r\n\r\n" % len(REPLY_BODY)
+    + REPLY_BODY
+)
+
+
+class CountingBackend(httpcore.AsyncMockBackend):
+    """httpcore's in-memory network: each connection replays two HTTP/1.1 replies. It
+    counts the connections opened, which is what keep-alive saves."""
+
+    def __init__(self) -> None:
+        super().__init__([REPLY_ON_THE_WIRE, REPLY_ON_THE_WIRE])
+        self.connections = 0
+
+    async def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        self.connections += 1
+        return await super().connect_tcp(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("idle_s", "connections"),
+    [
+        pytest.param(6.0, 1, id="a-6-s-tool-call-reuses-the-connection"),
+        pytest.param(31.0, 2, id="after-30-s-idle-a-new-one"),
+    ],
+)
+async def test_a_connection_outlives_a_slow_tool_call(
+    monkeypatch: pytest.MonkeyPatch, idle_s: float, connections: int
+):
+    """PROV-19: httpx drops an idle connection after 5 s, so a turn whose tools ran longer paid a new TCP and TLS handshake for the next call. The provider keeps one for 30 s."""
+    clock = FakeClock()
+    monkeypatch.setattr(httpcore_http11, "time", SimpleNamespace(monotonic=clock))
+    without_proxies(monkeypatch)
+    monkeypatch.setenv("NO_PROXY", "*")
+    backend = CountingBackend()
+    provider = OpenAICompatible(base_url=URL, max_retries=0)  # httpx's own transport and pool
+    provider._get_client()._transport._pool._network_backend = backend
+    try:
+        await bounded(provider.complete(HELLO))
+        clock.now += idle_s  # the tools of the turn run
+        await bounded(provider.complete(HELLO))
+    finally:
+        await provider.aclose()
+
+    assert backend.connections == connections
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1868,3 +3335,686 @@ async def test_a_broken_escape_cannot_crash_the_run_or_its_log(tmp_path: Path):
     assert (result.stop_reason, result.answer) == (StopReason.ANSWER, "caf\\ud800")
     reopened = Agent("test-model", provider=provider, journal=JsonlJournal(tmp_path))
     assert await bounded(reopened.arun(run_id=result.run_id)) == result
+
+
+@pytest.mark.asyncio
+async def test_a_budget_stops_a_run_whose_server_reports_no_usage():
+    """PROV-2: a reply without usage was priced at $0, so budget_usd never tripped. Its cost is now unknown, and a budgeted run stops with 'error' after one call, before its tool runs."""
+    ran: list[str] = []
+
+    @tool
+    def get_stock(item: str) -> int:
+        """Units of an item in stock."""
+        ran.append(item)
+        return 3
+
+    call = tool_call('{"item":"cable"}', name="get_stock")
+    server = FakeServer(ok(None, tool_calls=[call], finish_reason="tool_calls"), ok("3 left."))
+    provider, _ = make_provider(server)
+    agent = Agent(
+        "test-model",
+        provider=provider,
+        tools=[get_stock],
+        prices={"test-model": Price(input=15, output=75)},
+        budget_usd=0.5,
+    )
+
+    result = await bounded(agent.arun("How many cables are in stock?"))
+
+    assert result.stop_reason is StopReason.ERROR
+    assert "unknown" in (result.error or "")
+    assert (len(server.requests), ran) == (1, [])
+    assert (result.usage, result.cost_usd) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_failed_part_way_never_becomes_the_answer():
+    """PROV-1: OpenRouter's mid-generation failure ended runs with the half sentence 'The refund policy says customers can' as their answer. Now the run has no answer, and its error says what failed."""
+    server = FakeServer(httpx.Response(200, json=MID_GENERATION_ERROR))
+    provider, _ = make_provider(server, max_retries=0)
+    agent = Agent("test-model", provider=provider)
+
+    result = await bounded(agent.arun("What is the refund policy?"))
+
+    assert not result.ok
+    assert result.answer is None
+    assert "Provider disconnected mid-stream" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_failed_for_good_ends_the_run_with_error():
+    """PROV-1: a failure whose code no retry can fix (400) ends the run with 'error'."""
+    body = json.loads(json.dumps(MID_GENERATION_ERROR))
+    body["choices"][0]["error"]["code"] = 400
+    server = FakeServer(httpx.Response(200, json=body))
+    provider, _ = make_provider(server)
+    agent = Agent("test-model", provider=provider)
+
+    result = await bounded(agent.arun("What is the refund policy?"))
+
+    assert (result.stop_reason, result.answer) == (StopReason.ERROR, None)
+    assert len(server.requests) == 1
+
+
+REASONING = "The user wants a price. I should call get_price for the cable."
+DEEPSEEK_REPLY = chat(
+    None,
+    finish_reason="tool_calls",
+    tool_calls=[tool_call('{"item":"cable"}', id="call_0")],
+    model="deepseek-reasoner",
+)
+DEEPSEEK_REPLY["choices"][0]["message"]["reasoning_content"] = REASONING
+
+
+@pytest.mark.asyncio
+async def test_deepseek_reasoning_goes_back_with_its_tool_call():
+    """PROV-21: DeepSeek's thinking mode needs the reasoning_content of a turn with tool calls sent back on the next call; it was dropped, so tool-using runs broke there. It now goes back as sent, and the prompt cache holds."""
+    server = FakeServer(httpx.Response(200, json=DEEPSEEK_REPLY), ok("A cable costs $4."))
+    provider, _ = make_provider(server)
+    agent = Agent("test-model", provider=provider, tools=[get_price])
+
+    result = await bounded(agent.arun("What does a cable cost?"))
+
+    assert (result.stop_reason, result.prefix_breaks) == (StopReason.ANSWER, 0)
+    assert server.payloads[1]["messages"][1] == {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_0",
+                "type": "function",
+                "function": {"name": "get_price", "arguments": '{"item":"cable"}'},
+            }
+        ],
+        "reasoning_content": REASONING,
+    }
+    assert f'"reasoning_content":"{REASONING}"'.encode() in server.requests[1].content
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_thought_signature_goes_back_on_its_tool_call():
+    """PROV-21: Gemini puts a thought signature in each tool call's extra_content and needs it back on the next call; it now goes back on the same call."""
+    signature = {"google": {"thought_signature": "c2lnbmF0dXJlLW9uZQ=="}}
+    call = tool_call('{"item":"cable"}', id="call_g") | {"extra_content": signature}
+    reply = ok(None, finish_reason="tool_calls", tool_calls=[call])
+    server = FakeServer(reply, ok("A cable costs $4."))
+    provider, _ = make_provider(server)
+    agent = Agent("test-model", provider=provider, tools=[get_price])
+
+    result = await bounded(agent.arun("What does a cable cost?"))
+
+    assert (result.stop_reason, result.prefix_breaks) == (StopReason.ANSWER, 0)
+    assert server.payloads[1]["messages"][1]["tool_calls"][0]["extra_content"] == signature
+
+
+@pytest.mark.asyncio
+async def test_reasoning_state_survives_a_crash_and_a_resume(tmp_path: Path):
+    """PROV-21: the state lives in the run's log, so a run resumed after a crash sends the very bytes a run that never crashed sends, and the prompt cache holds (prefix_breaks 0)."""
+    calm = FakeServer(httpx.Response(200, json=DEEPSEEK_REPLY), ok("A cable costs $4."))
+    provider, _ = make_provider(calm)
+    await bounded(Agent("test-model", provider=provider, tools=[get_price]).arun("Price a cable."))
+
+    def crash(run_id: str, record: Record) -> None:
+        if isinstance(record.event, ToolFinished):  # the tool's result is stored, then the end
+            raise RuntimeError("the process died")
+
+    server = FakeServer(httpx.Response(200, json=DEEPSEEK_REPLY), ok("A cable costs $4."))
+    provider, _ = make_provider(server)
+    crashing = Agent(
+        "test-model",
+        provider=provider,
+        tools=[get_price],
+        journal=JsonlJournal(tmp_path),
+        on_event=crash,
+    )
+    with pytest.raises(RuntimeError, match="the process died"):
+        await bounded(crashing.arun("Price a cable.", run_id="r1"))
+    resumed = Agent(
+        "test-model", provider=provider, tools=[get_price], journal=JsonlJournal(tmp_path)
+    )
+
+    result = await bounded(resumed.arun(run_id="r1"))
+
+    assert (result.stop_reason, result.prefix_breaks) == (StopReason.ANSWER, 0)
+    assert len(server.requests) == 2
+    assert server.requests[1].content == calm.requests[1].content
+
+
+class SchemaFromAServer(Tool):
+    """A tool whose schema comes from outside, as an MCP server's tools do. It overrides
+    ``schema``, so the checks in ``Tool.__init__`` never see what it holds: the provider
+    is the last guard."""
+
+    def __init__(self, schema: ToolSchema) -> None:
+        super().__init__(name=schema.name, description="A tool from a server.", parameters={})
+        self._from_server = schema
+
+    @property
+    def schema(self) -> ToolSchema:
+        return self._from_server
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
+        raise AssertionError("no request was sent, so the model cannot call this tool")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            ToolSchema(
+                name="search",
+                description="Search near a place.",
+                parameters={"properties": {"radius": {"type": "number", "default": math.nan}}},
+            ),
+            id="NaN-in-the-schema",
+        ),
+        pytest.param(
+            ToolSchema(name="read", description="Read caf\udce9.txt.", parameters={}),
+            id="a-lone-surrogate-in-the-description",
+        ),
+    ],
+)
+async def test_a_tool_schema_that_json_cannot_carry_ends_the_run_with_error(schema: ToolSchema):
+    """W1-MCP-b (asked for by the MCP module): a schema from a server with NaN in it, or text that is not valid Unicode, cannot be sent. The run ends with stop_reason 'error' and says why, instead of an exception out of arun."""
+    server = FakeServer()
+    provider, _ = make_provider(server)
+    agent = Agent("test-model", provider=provider, tools=[SchemaFromAServer(schema)])
+
+    result = await bounded(agent.arun("Find it."))
+
+    assert result.stop_reason is StopReason.ERROR
+    assert "cannot be sent as JSON" in (result.error or "")
+    assert server.requests == []
+
+
+# ---------------------------------------------------------------------------------------------
+# 9. Streaming: stream() shows the reply while it is written
+# ---------------------------------------------------------------------------------------------
+
+
+def call_piece(index: int | None = 0, **fields: Any) -> dict[str, Any]:
+    """A chunk with one piece of a tool call: ``fields`` holds id, name, arguments and
+    extra_content, as servers send them."""
+    function = {key: fields.pop(key) for key in ("name", "arguments") if key in fields}
+    raw: dict[str, Any] = {"function": function, **fields}
+    if index is not None:
+        raw["index"] = index
+    return piece(tool_calls=[raw])
+
+
+TOOL_STREAM = sse(
+    piece(role="assistant", content=""),
+    piece(reasoning_content="Check the "),
+    piece(reasoning_content="price."),
+    piece(content="Let me "),
+    piece(content="check."),
+    call_piece(id="call_abc", type="function", name="get_price", arguments=""),
+    call_piece(arguments='{"item":'),
+    call_piece(arguments='"cable"}'),
+    finish("tool_calls"),
+    {"choices": [], "model": "test-model", "usage": {"prompt_tokens": 12, "completion_tokens": 9}},
+)
+TOOL_REPLY = chat(
+    "Let me check.",
+    finish_reason="tool_calls",
+    tool_calls=[tool_call('{"item":"cable"}')],
+    usage={"prompt_tokens": 12, "completion_tokens": 9},
+)
+TOOL_REPLY["choices"][0]["message"]["reasoning_content"] = "Check the price."
+
+
+@pytest.mark.asyncio
+async def test_a_stream_shows_each_piece_then_the_same_response_complete_returns():
+    """The pieces arrive in order, then one ModelResponse equal to what complete() returns for the same reply, reasoning state included, so a streamed run logs exactly what a run without streaming logs."""
+    server = FakeServer(streamed(TOOL_STREAM))
+    provider, _ = make_provider(server)
+    whole = FakeServer(httpx.Response(200, json=TOOL_REPLY))
+    plain, _ = make_provider(whole)
+
+    items = await bounded(collect(provider))
+
+    assert isinstance(provider, StreamingProvider)
+    assert items[:-1] == [
+        ReasoningDelta(text="Check the "),
+        ReasoningDelta(text="price."),
+        TextDelta(text="Let me "),
+        TextDelta(text="check."),
+        ToolCallDelta(index=0, id="call_abc", name="get_price", arguments=""),
+        ToolCallDelta(index=0, arguments='{"item":'),
+        ToolCallDelta(index=0, arguments='"cable"}'),
+    ]
+    assert items[-1] == await bounded(plain.complete(HELLO))
+    assert items[-1].message.provider_state is not None  # reasoning_content, put back together
+    assert server.requests[0].content == whole.requests[0].content[:-1] + (
+        b',"stream":true,"stream_options":{"include_usage":true}}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_drops_after_a_piece_is_charged_and_not_retried():
+    """A retry would show the start of the reply twice, so a stream that broke after its first piece raises at once: lost_attempts 1 (the server did the work), and the connection is closed."""
+    body = Pieces(sse(piece(content="Hel"), done=False), then=httpx.ReadError("connection reset"))
+    server = FakeServer(streamed(body), ok("never sent"))
+    provider, delays = make_provider(server)
+    shown: list[Any] = []
+
+    with pytest.raises(ProviderError, match="broke") as info:
+        async for item in provider.stream(HELLO):
+            shown.append(item)
+
+    assert shown == [TextDelta(text="Hel")]
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+    assert (len(server.requests), delays) == (1, [])
+    assert body.closed
+
+
+@pytest.mark.asyncio
+async def test_a_stream_is_retried_until_its_first_piece():
+    """Before anything was shown, a failure is retried as complete() retries it. A drop after the server started counts as lost; a 503 does not."""
+    dropped = Pieces(
+        sse(piece(role="assistant"), done=False), then=httpx.RemoteProtocolError("peer closed")
+    )
+    server = FakeServer(
+        fail(503), streamed(dropped), streamed(sse(piece(content="Hello"), finish()))
+    )
+    provider, delays = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert items[:-1] == [TextDelta(text="Hello")]
+    assert items[-1].lost_attempts == 1
+    assert (len(server.requests), len(delays)) == (3, 2)
+    assert dropped.closed
+
+
+@pytest.mark.asyncio
+async def test_closing_a_stream_early_closes_the_connection():
+    """A caller that stops reading (aclose(), or a break out of async for) releases the connection at once, instead of leaving the server writing to it."""
+    body = Pieces(*[f"data: {json.dumps(piece(content=str(n)))}\n\n".encode() for n in range(100)])
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server)
+    pieces = provider.stream(HELLO)
+
+    first = await bounded(anext(pieces))
+    await bounded(pieces.aclose())
+
+    assert first == TextDelta(text="0")
+    assert body.closed
+    assert body.pulled < 100
+
+
+@pytest.mark.asyncio
+async def test_a_stream_without_a_usage_chunk_has_unknown_usage():
+    """A server that ignores stream_options sends no usage chunk: usage is None (unknown), never zeros."""
+    server = FakeServer(streamed(sse(piece(content="Hi"), finish())))
+    provider, _ = make_provider(server)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert (response.message.content, response.usage, response.finish_reason) == (
+        "Hi",
+        None,
+        "stop",
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_error_in_a_stream_is_a_provider_error():
+    """OpenRouter's documented failure mid-stream: a chunk with an error object and finish_reason 'error'. It raises a ProviderError with the status of its code, charged, and the text so far is no answer."""
+    failed = {
+        "error": {"code": 502, "message": "Provider disconnected mid-stream"},
+        "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}],
+    }
+    server = FakeServer(
+        streamed(sse(piece(content="The refund policy says customers can"), failed))
+    )
+    provider, _ = make_provider(server)
+
+    with pytest.raises(ProviderError, match="Provider disconnected mid-stream") as info:
+        await bounded(collect(provider))
+
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (502, True, 1)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_ignores_stream_true_still_gives_pieces_and_the_response():
+    """Some servers answer a stream request with one JSON body; it is shown as its pieces, then the same response."""
+    server = FakeServer(httpx.Response(200, json=TOOL_REPLY))
+    provider, _ = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert items == [
+        TextDelta(text="Let me check."),
+        ToolCallDelta(index=0, id="call_abc", name="get_price", arguments='{"item":"cable"}'),
+        parse(TOOL_REPLY),
+    ]
+
+
+HI_EVENTS = sse(piece(content="Hi"), finish())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b": OPENROUTER PROCESSING\n\n" + HI_EVENTS, id="comments-are-skipped"),
+        pytest.param(HI_EVENTS.replace(b"\n", b"\r\n"), id="CRLF-line-ends"),
+        pytest.param(HI_EVENTS.replace(b"\n", b"\r"), id="CR-line-ends"),
+        pytest.param(HI_EVENTS.rstrip(b"\n"), id="DONE-without-a-blank-line"),
+        pytest.param(sse(piece(content="Hi"), finish(), done=False), id="no-DONE-at-all"),
+        pytest.param(
+            b"event: message\nid: 7\nretry: 100\n" + HI_EVENTS, id="other-fields-are-ignored"
+        ),
+        pytest.param(HI_EVENTS.replace(b"data: ", b"data:"), id="no-space-after-the-colon"),
+    ],
+)
+async def test_the_event_stream_is_read_as_the_standard_writes_it(body: bytes):
+    """Servers differ in line ends, comments and fields; each form is read the same way (the WHATWG event-stream rules)."""
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert items[:-1] == [TextDelta(text="Hi")]
+    assert items[-1].message.content == "Hi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line_end", [b"\n", b"\r\n"], ids=["LF", "CRLF"])
+async def test_an_event_split_at_any_byte_is_read_whole(line_end: bytes):
+    """A network hands over bytes as it likes, a CRLF and a UTF-8 character cut in two included: one byte per chunk reads the same as one chunk."""
+    first = "data: " + json.dumps(piece(content="naïve ☃"), ensure_ascii=False) + "\n\n"
+    events = (first.encode() + sse(finish())).replace(b"\n", line_end)
+    body = Pieces(*[events[n : n + 1] for n in range(len(events))])
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert items[-1].message.content == "naïve ☃"
+
+
+@pytest.mark.asyncio
+async def test_a_unicode_line_separator_inside_a_string_does_not_cut_the_event():
+    """JSON may carry U+2028 unescaped; httpx's aiter_lines would split the event there and lose the chunk, so lines are split only at CR and LF."""
+    event = "data: " + json.dumps(piece(content="one\u2028two"), ensure_ascii=False) + "\n\n"
+    server = FakeServer(streamed(event.encode() + sse(finish())))
+    provider, _ = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert items[:-1] == [TextDelta(text="one\u2028two")]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_refusal_is_a_refusal():
+    """A refusal can be streamed too; it becomes message.refusal and finish_reason 'refusal', as in a whole reply."""
+    events = sse(piece(refusal="I can't "), piece(refusal="help with that."), finish())
+    server = FakeServer(streamed(events))
+    provider, _ = make_provider(server)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert (response.message.content, response.message.refusal) == (None, "I can't help with that.")
+    assert response.finish_reason == "refusal"
+
+
+class KeepAlive(httpx.AsyncByteStream):
+    """A stream that sends only keep-alive comments, one every 0.2 s on ``clock``, then,
+    after ``pieces`` of them, ``tail``: a server that holds a stream open without answering."""
+
+    def __init__(self, clock: FakeClock, pieces: int = 1000, tail: bytes = b"") -> None:
+        self.clock = clock
+        self.pieces = pieces
+        self.tail = tail
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(self.pieces):
+            self.clock.now += 0.2
+            yield b": keep-alive\n\n"
+        yield self.tail
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_never_starts_is_cut_off_at_the_deadline():
+    """PROV-13 for streams: keep-alive comments are bytes, so read_timeout_s never trips; request_timeout_s bounds the wait for the first piece."""
+    clock = FakeClock()
+    server = FakeServer(*[streamed(KeepAlive(clock)) for _ in range(3)])
+    provider, _ = make_provider(server, request_timeout_s=2, clock=clock)
+
+    with pytest.raises(ProviderError, match="request_timeout_s") as info:
+        await bounded(collect(provider))
+
+    assert len(server.requests) == 3
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 3)
+
+
+class SlowWriter(httpx.AsyncByteStream):
+    """A stream that shows a piece at once, then takes ``seconds`` on ``clock`` per piece."""
+
+    def __init__(self, clock: FakeClock, seconds: float) -> None:
+        self.clock = clock
+        self.seconds = seconds
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for text in ("A long", " answer", " indeed."):
+            yield f"data: {json.dumps(piece(content=text))}\n\n".encode()
+            self.clock.now += self.seconds
+        yield sse(finish())
+
+
+@pytest.mark.asyncio
+async def test_a_long_stream_is_not_cut_off_once_it_has_started():
+    """Once the first piece was shown, the reply is being written: a long answer is not cut at request_timeout_s (a cut could not be retried anyway)."""
+    clock = FakeClock()
+    server = FakeServer(streamed(SlowWriter(clock, seconds=10.0)))
+    provider, _ = make_provider(server, request_timeout_s=2, clock=clock)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert response.message.content == "A long answer indeed."
+
+
+@pytest.mark.asyncio
+async def test_a_stream_larger_than_max_response_bytes_is_refused():
+    """PROV-14 for streams: the whole stream counts against max_response_bytes, so an endless one cannot fill memory."""
+    server = FakeServer(streamed(sse(*[piece(content="x" * 100) for _ in range(20)])))
+    provider, _ = make_provider(server, max_response_bytes=1000)
+
+    with pytest.raises(ProviderError, match="max_response_bytes") as info:
+        await bounded(collect(provider))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (False, 1)
+
+
+@pytest.mark.asyncio
+async def test_parallel_tool_calls_are_put_together_by_index():
+    """Parallel calls arrive interleaved, each piece naming its call by index; each call's arguments are joined in order, and Gemini's per-call extra_content stays on its call."""
+    signature = {"google": {"thought_signature": "U0lHLUI="}}
+    events = sse(
+        call_piece(0, id="call_a", name="get_price", arguments=""),
+        call_piece(1, id="call_b", name="get_price", arguments="", extra_content=signature),
+        call_piece(0, arguments='{"item":"a"}'),
+        call_piece(1, arguments='{"item":"b"}'),
+        finish("tool_calls"),
+    )
+    server = FakeServer(streamed(events))
+    provider, _ = make_provider(server)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert response.message.tool_calls == (
+        ToolCall(id="call_a", name="get_price", arguments='{"item":"a"}'),
+        ToolCall(id="call_b", name="get_price", arguments='{"item":"b"}'),
+    )
+    assert response.message.provider_state == ProviderState(
+        dialect="openai-chat",
+        data='{"tool_calls":[{},{"extra_content":{"google":{"thought_signature":"U0lHLUI="}}}]}',
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            sse(
+                call_piece(0, id="call_a", name="get_price", arguments='{"item":"a"}'),
+                call_piece(0, id="call_b", name="get_price", arguments='{"item":"b"}'),
+                finish("tool_calls"),
+            ),
+            id="each-call-whole-at-index-0",
+        ),
+        pytest.param(
+            sse(
+                call_piece(None, id="call_a", name="get_price", arguments='{"item":'),
+                call_piece(None, arguments='"a"}'),
+                call_piece(None, id="call_b", name="get_price", arguments='{"item":"b"}'),
+                finish("tool_calls"),
+            ),
+            id="no-index-at-all",
+        ),
+    ],
+)
+async def test_tool_calls_without_a_usable_index_are_still_told_apart(events: bytes):
+    """Some servers send every call at index 0, or no index: a new id starts a new call, and a piece without one belongs to the latest call."""
+    server = FakeServer(streamed(events))
+    provider, _ = make_provider(server)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert [(call.id, call.arguments) for call in response.message.tool_calls] == [
+        ("call_a", '{"item":"a"}'),
+        ("call_b", '{"item":"b"}'),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(sse(), id="only-DONE"),
+        pytest.param(
+            sse({"choices": [], "model": "test-model", "usage": {"prompt_tokens": 5}}),
+            id="only-a-usage-chunk",
+        ),
+    ],
+)
+async def test_a_stream_without_any_choice_fails_as_complete_does(events: bytes):
+    """A stream that ended with no choice in it became an empty answer, and the run finished on it. It fails as complete() fails a reply without choices: the same error, charged, and not retried (the server would answer the same)."""
+    server = FakeServer(streamed(events), httpx.Response(200, json={"choices": []}))
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError) as streaming:
+        await bounded(collect(provider))
+    with pytest.raises(ProviderError) as whole:
+        await bounded(provider.complete(HELLO))
+
+    for error in (streaming.value, whole.value):
+        assert (str(error), error.retryable, error.lost_attempts) == (
+            "response has no choices",
+            False,
+            1,
+        )
+    assert (len(server.requests), delays) == (2, [])
+
+
+@pytest.mark.asyncio
+async def test_a_page_that_is_no_event_stream_fails_as_complete_does():
+    """A proxy's HTML page sent with status 200 holds no event: read as a stream, it 'ended before the reply was complete' and was retried as a dropped stream. It is read whole, as complete() reads it: not JSON, charged, not retried."""
+    page = {"headers": {"content-type": "text/html"}, "content": b"<html>busy</html>"}
+    server = FakeServer(httpx.Response(200, **page), httpx.Response(200, **page))
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError, match="not JSON: <html>busy</html>") as streaming:
+        await bounded(collect(provider))
+    with pytest.raises(ProviderError, match="not JSON: <html>busy</html>") as whole:
+        await bounded(provider.complete(HELLO))
+
+    for error in (streaming.value, whole.value):
+        assert (error.retryable, error.lost_attempts) == (False, 1)
+    assert (len(server.requests), delays) == (2, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "body", "first"),
+    [
+        pytest.param(
+            {"content-type": "text/plain"},
+            json.dumps(TOOL_REPLY).encode(),
+            TextDelta(text="Let me check."),
+            id="a-whole-reply-labelled-text",
+        ),
+        pytest.param(
+            {"content-type": "text/plain"},
+            TOOL_STREAM,
+            ReasoningDelta(text="Check the "),
+            id="events-labelled-text",
+        ),
+        pytest.param({}, TOOL_STREAM, ReasoningDelta(text="Check the "), id="no-content-type"),
+    ],
+)
+async def test_a_reply_with_the_wrong_content_type_is_read_by_what_it_holds(
+    headers: dict[str, str], body: bytes, first: Any
+):
+    """A server's label can be wrong. Events sent as text/plain, or with no content type, are read as events; a whole reply sent as text/plain is read whole. Either way the caller gets the pieces, then the response complete() returns for the same reply."""
+    server = FakeServer(httpx.Response(200, headers=headers, content=body))
+    provider, _ = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert (items[0], items[-1]) == (first, parse(TOOL_REPLY))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("choice", "status", "retryable"),
+    [
+        pytest.param(
+            {"finish_reason": "stop", "error": {"code": 502, "message": "upstream died"}},
+            502,
+            True,
+            id="an-error-object-on-the-choice",
+        ),
+        pytest.param({"finish_reason": "error"}, None, False, id="finish_reason-error-alone"),
+    ],
+)
+async def test_a_streamed_choice_that_failed_is_never_an_answer(
+    choice: dict[str, Any], status: int | None, retryable: bool
+):
+    """PROV-1 for streams: an error object on the streamed choice, or finish_reason 'error', ends the stream with the ProviderError complete() raises for the same reply, never with the text shown so far as the answer. Charged, and not retried, since a piece was shown."""
+    failed = {"model": "test-model", "choices": [{"index": 0, "delta": {}, **choice}]}
+    server = FakeServer(streamed(sse(piece(content="partial"), failed)))
+    provider, delays = make_provider(server)
+    shown: list[Any] = []
+
+    with pytest.raises(ProviderError, match="failed part way") as info:
+        async for item in provider.stream(HELLO):
+            shown.append(item)
+
+    assert shown == [TextDelta(text="partial")]
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (
+        status,
+        retryable,
+        1,
+    )
+    assert (len(server.requests), delays) == (1, [])
+
+
+@pytest.mark.asyncio
+async def test_the_connection_is_released_before_the_response_is_handed_over():
+    """A caller may act on the response before it resumes the stream (run the turn's tools in the loop body, say), so the connection goes back first: it is closed by the time the response arrives, not when the stream is next resumed or collected."""
+    body = Pieces(sse(piece(content="Hi"), finish()))
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server)
+    closed_on_arrival: list[bool] = []
+
+    async for item in provider.stream(HELLO):
+        if isinstance(item, ModelResponse):
+            closed_on_arrival.append(body.closed)
+
+    assert closed_on_arrival == [True]
