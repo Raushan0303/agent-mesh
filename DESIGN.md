@@ -537,6 +537,41 @@ when it is made, so an agent always acts on the rules its fingerprint records.
 The receiving system is the last line of defence. When it honours the idempotency key, even a
 retried send is delivered once.
 
+## MCP
+
+`meshloop.mcp.MCPClient` turns the tools of any MCP server into meshloop tools, over stdio or
+Streamable HTTP, in both protocol eras: 2026-07-28 (stateless, `server/discover`) and 2024-11-05 to
+2025-11-25 (`initialize`). It adds no dependency (asyncio and httpx only), and `import meshloop`
+does not load it. Each tool is an `MCPTool`, a `Tool` like any other: its name is
+`<server>__<tool>`, and a call takes the usual path (approval, timeout, output cap, the crash
+rules). Its schema is the server's `inputSchema` as written, with only a missing root
+`"type": "object"` added. A schema JSON cannot carry (NaN, an infinity, a lone surrogate), or one
+too deep or too long, leaves that one tool out: the server's other tools still work, and the model
+sees each schema only as the server wrote it.
+
+The server's annotations set the flags from the safe side. A tool has side effects unless
+`readOnlyHint` is true, needs approval unless `destructiveHint` is false, and is idempotent only for
+a server created with `trusted=True`. A `ToolPolicy` overrides any flag, per tool or for the whole
+server. As for every tool, the flags are passed to `Tool.__init__` and fixed from then on.
+
+Every failure says whether the request may have reached the server (`MCPConnectionError.sent`); an
+HTTP 5xx counts as reached whatever its body says, unless the body answers that very request. The
+client never sends again a `tools/call` that may have left. When no readable answer comes back (the
+connection broke, the answer cannot be read, or meshloop failed after sending), it cuts the call off
+by the rule every tool follows (`meshloop.tools.cut_off`). For a side effect that is
+`OutcomeUnknown`, so the run pauses with `outcome_unknown`, unless the tool is idempotent: then the
+agent runs it again under the same key. The same holds when the tool's `timeout_s` runs out after
+the request left. A cancelled run leaves the call open, as a crash does. The key travels in
+`_meta["meshloop/idempotency-key"]`; the attempt number does not, so every attempt is the very same
+request.
+
+A stdio server gets only the variables you pass plus a short allowlist, runs in its own process
+group, and is stopped with end of input, then SIGTERM, then SIGKILL; when it exits for any reason,
+what is left of its group is stopped too, so helpers it started do not outlive it. The client's
+errors (`MCPError` and its subclasses) are `MeshloopError`s, defined in `meshloop.errors` and
+imported from `meshloop.mcp`. [ADR 0002](adr/0002-mcp-client.md) has the options, the trade-offs and
+the limits.
+
 ## Usage and cost
 
 ADR 0001 (`adr/0001-usage-and-cost.md`) fixes what the numbers mean. `input_tokens` counts every
@@ -922,7 +957,7 @@ section).
 
 | Layer | Extension point |
 |---|---|
-| 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox` |
+| 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
 | 4 Context | building the request from the log (`prompt.build_request`), offloading through `ToolFinished.output` |
 | 5 Evals | final state checked outside the agent; `FakeLLM` for deterministic runs |
@@ -937,7 +972,8 @@ Proof for layer 8: "on_event is called at most once per event, even across a cra
 Each row of [PROOFS.md](PROOFS.md) is a claim and the tests behind it. `python scripts/proofs.py`
 writes the file only when every one of those tests passed, and CI runs `--check`, which fails when
 the file no longer matches the tests. No proof rests on a test that is skipped without the
-`anthropic` extra, so no claim depends on an optional install.
+`anthropic` extra. The MCP interop claim needs the official MCP SDK, which the `interop` group
+installs, so the CI step that runs `--check` installs that group.
 
 | Guarantee in this document | Proof row in PROOFS.md |
 |---|---|
@@ -966,6 +1002,9 @@ the file no longer matches the tests. No proof rests on a test that is skipped w
 | `on_event` is called at most once per event | on_event is called at most once per event, even across a crash |
 | No error message of OpenAICompatible holds its key ([Providers](#openai-compatible)) | no error message of OpenAICompatible holds its API key |
 | The examples in the package's page (`README-meshloop.md`) and in the docstring of `meshloop` run as written | the examples in the documents run as written |
+| MCP tools run in an agent as meshloop tools, over stdio and Streamable HTTP, in both protocol eras ([MCP](#mcp)) | The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools |
+| A side-effecting MCP call cut off by a dead connection or a timeout is never repeated ([MCP](#mcp)) | A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown |
+| The MCP client works with the official MCP Python SDK server ([MCP](#mcp)) | meshloop's MCP client works with the official MCP Python SDK server |
 
 These guarantees have tests, but no proof row yet:
 

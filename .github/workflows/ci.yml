@@ -1,8 +1,11 @@
 # Lint, test and package the SDK on every push and pull request.
 #
-# The SDK tests install the core dependencies only (httpx, pydantic) plus the test tools.
-# That is the proof that `meshloop` needs nothing else: the platform's packages in app/ are
-# never installed here.
+# The SDK tests install the core dependencies only (httpx, pydantic) plus the test tools,
+# except the test jobs named after what they add: "anthropic" adds the optional anthropic
+# extra (the lint job has it too, so mypy checks the Anthropic provider), and "interop" and
+# "interop-legacy" add the official MCP SDK and uvicorn, for meshloop.mcp's interop tests.
+# Every other job skips those tests, and that is the proof that `meshloop` needs nothing
+# else: the platform's packages in app/ are never installed here.
 name: ci
 
 on:
@@ -29,8 +32,8 @@ jobs:
       - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
       # With the anthropic extra: mypy checks the Anthropic provider against the SDK's types.
       - run: python -m pip install ".[anthropic]" --group dev
-      - run: ruff check src tests/sdk tests/conformance tests/nonet.py examples
-      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py examples
+      - run: ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
       - run: mypy  # strict, settings in pyproject.toml
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
       - run: python examples/journal_sqlite_bench.py --records 50 --runs 2
@@ -54,6 +57,14 @@ jobs:
           # real SDK. Every other job goes without it, skips those tests, and so proves that
           # meshloop needs nothing beyond its core dependencies.
           - { os: ubuntu-latest, python: "3.14", deps: anthropic }
+          # With the official MCP SDK (the interop group): meshloop.mcp's interop tests run
+          # against its server over stdio and Streamable HTTP, and skip everywhere else.
+          # Never with the lowest pins: mcp needs pydantic>=2.12. SDK 2.x brings
+          # opentelemetry-api (not the OpenTelemetry SDK), as the anthropic extra does.
+          - { os: ubuntu-latest, python: "3.14", deps: interop }
+          # With MCP SDK 1.x, which speaks only the legacy protocol: its interop tests skip
+          # wherever SDK 2.x is installed, so they run only here.
+          - { os: ubuntu-latest, python: "3.14", deps: interop-legacy }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -65,6 +76,10 @@ jobs:
         run: python -m pip install "httpx==0.27.0" "pydantic==2.7.0"
       - if: matrix.deps == 'anthropic'
         run: python -m pip install ".[anthropic]"
+      - if: matrix.deps == 'interop'
+        run: python -m pip install --group interop
+      - if: matrix.deps == 'interop-legacy'
+        run: python -m pip install "mcp>=1.26,<2" "uvicorn>=0.31.1"
       - run: python -m pytest tests/sdk tests/conformance -q -rs
 
   package:
@@ -96,7 +111,8 @@ jobs:
           /tmp/clean/bin/pip install dist/*.whl
           cd /tmp && /tmp/clean/bin/python -c "import meshloop; print(meshloop.__version__)"
       # After the package checks, so this install cannot change what was built. Without the
-      # anthropic extra: no claim may depend on an optional install.
-      - run: python -m pip install . --group dev
+      # anthropic extra: no claim may depend on it. With the interop group: the MCP interop
+      # claim needs the official MCP SDK.
+      - run: python -m pip install . --group dev --group interop
       # Fails when a proof test fails, or when PROOFS.md no longer matches the proof tests.
       - run: python scripts/proofs.py --check

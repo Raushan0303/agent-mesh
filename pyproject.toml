@@ -43,6 +43,13 @@ dev = [
     "ruff>=0.5.0",
     "mypy>=1.13",
 ]
+# The official MCP SDK and the server it runs on, for the interop tests in
+# tests/sdk/test_mcp.py, which skip without them. Test-only: meshloop.mcp itself needs
+# nothing beyond httpx. Never with the lowest pins: mcp needs pydantic>=2.12.
+interop = [
+    "mcp>=2.3",
+    "uvicorn>=0.31.1",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

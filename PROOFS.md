@@ -5,13 +5,15 @@ Each claim below is backed by tests that ran and passed, not by a description.
 `@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs
 `python scripts/proofs.py --check`, which fails when this file is out of date.
 
-25 claims, backed by 410 test cases. A test function
+28 claims, backed by 426 test cases. A test function
 with several cases (a parametrized test, or a test run once per journal) counts
 each case.
 
 | Claim | Evidence | Result |
 |---|---|---|
 | 30+ failure cases end in a defined stop reason; 0 hangs, 0 crashes | `tests/conformance/test_conformance.py::test_failure_case_ends_in_a_defined_stop_reason` (228 cases)<br>`tests/conformance/test_conformance.py::test_the_table_has_at_least_30_cases` | holds: 229 of 229 passed |
+| A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown | `tests/sdk/test_mcp.py::test_a_side_effect_cut_off_by_a_dead_server_pauses_the_run_and_never_repeats`<br>`tests/sdk/test_mcp.py::test_a_side_effect_that_times_out_pauses_the_run_and_is_cancelled_on_the_server`<br>`tests/sdk/test_mcp.py::test_a_side_effect_whose_http_stream_breaks_pauses_the_run`<br>`tests/sdk/test_mcp.py::test_a_side_effect_whose_session_ends_mid_call_pauses_the_run` | holds: 4 of 4 passed |
+| The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools | `tests/sdk/test_mcp.py::test_an_agent_runs_mcp_tools_over_every_transport_and_era` (4 cases) | holds: 4 of 4 passed |
 | a crash at any write resumes without repeating work the log records | `tests/sdk/test_agent.py::test_a_crash_at_any_write_resumes_without_repeating_logged_work` (36 cases)<br>`tests/sdk/test_durability.py::test_a_crash_right_after_a_reply_is_stored_never_asks_the_model_for_it_again`<br>`tests/sdk/test_durability.py::test_a_torn_last_record_is_dropped_and_its_step_worked_out_again` | holds: 38 of 38 passed |
 | a decision belongs to one run's log and can be repeated but never changed | `tests/sdk/test_agent.py::test_a_decision_can_be_repeated_but_never_changed` (4 cases)<br>`tests/sdk/test_agent.py::test_two_concurrent_paused_runs_never_share_an_approval` | holds: 5 of 5 passed |
 | a finished run is answered from its log, with no model or tool call | `tests/sdk/test_agent.py::test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing` (3 cases) | holds: 3 of 3 passed |
@@ -29,6 +31,7 @@ each case.
 | each request starts with the previous one byte for byte, and each break is counted | `tests/sdk/test_agent.py::test_every_request_extends_the_previous_one_byte_for_byte`<br>`tests/sdk/test_agent.py::test_only_appending_keeps_the_prompt_cache` (5 cases) | holds: 6 of 6 passed |
 | every version 1 golden log still loads and folds | `tests/sdk/test_journal_events.py::test_the_golden_shapes_logs_still_load_and_fold` (13 cases)<br>`tests/sdk/test_journal_events.py::test_the_golden_v1_log_still_loads` | holds: 14 of 14 passed |
 | kill -9 in the middle of appends leaves the SQLite log a clean prefix that holds every acknowledged record | `tests/sdk/test_journal_sqlite.py::test_kill_9_in_the_middle_of_appends_leaves_a_clean_prefix`<br>`tests/sdk/test_journal_sqlite.py::test_kill_9_inside_a_transaction_leaves_nothing_of_it` | holds: 2 of 2 passed |
+| meshloop's MCP client works with the official MCP Python SDK server | `tests/sdk/test_mcp.py::test_a_session_the_official_sdk_ends_mid_call_leaves_the_outcome_unknown`<br>`tests/sdk/test_mcp.py::test_a_side_effect_the_official_sdk_runs_past_its_timeout_has_an_unknown_outcome`<br>`tests/sdk/test_mcp.py::test_interop_with_the_official_sdk_server_over_stdio` (2 cases)<br>`tests/sdk/test_mcp.py::test_interop_with_the_official_sdk_server_over_streamable_http` (4 cases) | holds: 8 of 8 passed |
 | no error message of OpenAICompatible holds its API key | `tests/sdk/test_openai_compat.py::test_a_key_sent_in_headers_is_redacted_too` (3 cases)<br>`tests/sdk/test_openai_compat.py::test_a_key_the_server_echoes_back_is_redacted` (6 cases)<br>`tests/sdk/test_openai_compat.py::test_an_escaped_echo_of_the_key_is_redacted` (4 cases)<br>`tests/sdk/test_openai_compat.py::test_no_frame_of_the_traceback_holds_the_key` (4 cases) | holds: 17 of 17 passed |
 | no model call is sent before the log has stored its request | `tests/sdk/test_durability.py::test_no_model_call_is_sent_once_the_log_cannot_be_written`<br>`tests/sdk/test_durability.py::test_no_model_call_is_sent_while_a_real_log_cannot_store_it` | holds: 2 of 2 passed |
 | on_event is called at most once per event, even across a crash | `tests/sdk/test_durability.py::test_on_event_is_at_most_once_across_a_crash` | holds: 1 of 1 passed |

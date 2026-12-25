@@ -290,10 +290,10 @@ with a different setup, and `StorageError` for a full disk. [DESIGN.md](DESIGN.m
 
 ```bash
 python -m pip install --upgrade pip           # --group needs pip 25.1 or later
-python -m pip install -e ".[anthropic]" --group dev
+python -m pip install -e ".[anthropic]" --group dev --group interop
 python -m pytest -q tests/sdk tests/conformance
-ruff check src tests/sdk tests/conformance tests/nonet.py scripts/proofs.py
-ruff format --check src tests/sdk tests/conformance tests/nonet.py scripts/proofs.py
+ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
+ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
 mypy
 python scripts/proofs.py --check              # fails when PROOFS.md is out of date
 ```
@@ -303,6 +303,10 @@ mypy checks `AnthropicProvider` against the anthropic SDK's types, so it needs t
 import-not-found errors, from the `TYPE_CHECKING` imports in `anthropic.py`. An
 `ignore_missing_imports` setting is not the answer: it would turn the SDK's types into
 `Any`.
+
+The `interop` group installs the official MCP SDK, for the tests that run `meshloop.mcp`
+against its server. Without it those tests skip, and `python scripts/proofs.py --check` fails,
+because the MCP interop claim then has no passing test.
 
 The tests in `tests/sdk` and `tests/conformance` never use the network: `tests/nonet.py`
 fails a test at once when it tries to reach another machine through Python's sockets. A test

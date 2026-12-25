@@ -1026,13 +1026,12 @@ MCP_ERRORS = (
 
 
 def test_the_mcp_errors_are_one_tree_under_meshloop_error_and_stay_out_of_the_top_level():
-    """`except MeshloopError` catches every MCP failure. The classes are defined once, wherever they live (mcp/_errors.py, or errors.py with every other error once the merge moves them): each import path gives the very same class, and `import meshloop` exports none of them (ADR 0002)."""
+    """`except MeshloopError` catches every MCP failure. The classes are defined once, in errors.py with every other error: each import path gives the very same class, and `import meshloop` exports none of them (ADR 0002)."""
     for name in MCP_ERRORS:
         error = getattr(meshloop.mcp, name)
         assert issubclass(error, MCPError) and issubclass(error, MeshloopError)
         assert getattr(mcp_errors, name) is error  # the old import path still works
-        moved = getattr(meshloop_errors, name, None)
-        assert moved is None or moved is error  # never a second class of the same name
+        assert getattr(meshloop_errors, name) is error  # defined in errors.py, once
         assert name not in meshloop.__all__ and not hasattr(meshloop, name)
 
 
