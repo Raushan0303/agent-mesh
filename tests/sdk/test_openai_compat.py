@@ -4168,3 +4168,107 @@ async def test_the_connection_is_released_before_the_response_is_handed_over():
             closed_on_arrival.append(body.closed)
 
     assert closed_on_arrival == [True]
+
+
+# ---------------------------------------------------------------------------------------------
+# 10. InferRoute end to end: its preset, its cost, the model it routed to (H4)
+# ---------------------------------------------------------------------------------------------
+
+
+def routing(model: str, provider: str, stop_reason: str) -> dict[str, Any]:
+    """InferRoute's x_routing block (app/gateway/openai_format.py): who answered, and why."""
+    return {
+        "provider": provider,
+        "model": model,  # the model that actually answered
+        "requested_model": "auto",
+        "complexity": "simple",
+        "tier": "fast",
+        "cache_status": "miss",
+        "strategy": "cost",
+        "latency_ms": 212.4,
+        "ab_variant": None,
+        "cost_status": "priced",
+        "stop_reason": stop_reason,
+        "dropped_params": [],
+    }
+
+
+def usage_block(prompt: int, completion: int) -> dict[str, Any]:
+    """InferRoute's usage: prompt_tokens counts the cached tokens too."""
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_run_through_the_inferroute_preset_logs_the_routed_model_and_its_cost(
+    env: pytest.MonkeyPatch, offline: FakeServer
+):
+    """H4 (harness.md:377-395): InferRoute sends each reply's cost (cost_usd) and the model it routed to, so its preset says reports_cost=True. Agent("inferroute/auto", budget_usd=...) builds without prices, each model_responded holds the model that answered and the cost InferRoute reported, and the run's cost is their sum."""
+    call = tool_call('{"item": "cable"}')
+    offline.add(
+        ok(
+            None,
+            tool_calls=[call],
+            finish_reason="tool_calls",
+            model="llama-3.1-8b-instant",
+            usage=usage_block(120, 9),
+            cost_usd=0.000042,
+            x_routing=routing("llama-3.1-8b-instant", "groq", "tool_use"),
+        ),
+        ok(
+            "A cable costs $4.",
+            model="claude-haiku-5-5",
+            usage=usage_block(160, 7),
+            cost_usd=0.00021,
+            x_routing=routing("claude-haiku-5-5", "anthropic", "end_turn"),
+        ),
+    )
+    agent = Agent("inferroute/auto", tools=[get_price], budget_usd=0.01)
+
+    result = await bounded(agent.arun("What does a cable cost?"))
+
+    assert getattr(agent.provider, "reports_cost", None) is True
+    assert (result.stop_reason, result.answer) == (StopReason.ANSWER, "A cable costs $4.")
+    responded = [e for e in result.events if isinstance(e, ModelResponded)]
+    assert [(e.model, e.cost_usd) for e in responded] == [
+        ("llama-3.1-8b-instant", 0.000042),
+        ("claude-haiku-5-5", 0.00021),
+    ]
+    assert result.cost_usd == pytest.approx(0.000252)
+    assert [payload["model"] for payload in offline.payloads] == ["auto", "auto"]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_run_through_inferroute_takes_its_model_and_cost_from_the_usage_chunk(
+    env: pytest.MonkeyPatch, offline: FakeServer
+):
+    """InferRoute streams the model a reply started with in every chunk, and the model that finished it (after a mid-reply fallback), the usage and the cost only in the last chunk, which it sends when stream_options.include_usage asks for it (app/gateway/streaming.py). The log holds that last chunk's model and cost."""
+    started = {**piece(content="A cable "), "model": "llama-3.1-8b-instant"}
+    rest = {**piece(content="costs $4."), "model": "llama-3.1-8b-instant"}
+    closing = {**finish(), "model": "llama-3.1-8b-instant"}
+    last = {
+        "object": "chat.completion.chunk",
+        "model": "llama-3.1-8b-instant",
+        "choices": [],
+        "usage": usage_block(150, 8),
+        "cost_usd": 0.00019,
+        "x_routing": {
+            **routing("claude-haiku-5-5", "anthropic", "end_turn"),
+            "fallback_from": "llama-3.1-8b-instant",
+        },
+    }
+    offline.add(streamed(sse(started, rest, closing, last)))
+    shown: list[Any] = []
+    agent = Agent("inferroute/auto", budget_usd=0.01, on_delta=lambda run, turn, d: shown.append(d))
+
+    result = await bounded(agent.arun("What does a cable cost?"))
+
+    (responded,) = [e for e in result.events if isinstance(e, ModelResponded)]
+    assert (responded.model, responded.cost_usd) == ("claude-haiku-5-5", 0.00019)
+    assert result.answer == "A cable costs $4."
+    assert offline.payloads[0]["stream_options"] == {"include_usage": True}
+    assert shown == [TextDelta(text="A cable "), TextDelta(text="costs $4.")]

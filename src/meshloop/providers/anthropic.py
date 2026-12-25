@@ -22,9 +22,11 @@ Choices, and why:
   after a server-side fallback the blocks the API says to leave out are left out.
 * Prompt caching is on (``cache="5m"``): a breakpoint on the last system block, which
   caches the tools and the system prompt, and the top-level automatic one, which moves
-  with the conversation. Both have the same lifetime, so price cache writes at that
-  lifetime's rate (``Price.cache_write``: for Claude Opus 5.5, $5 per million tokens for
-  ``"5m"`` and $8 for ``"1h"``).
+  with the conversation. Both have the same lifetime (``cache_ttl``), so price cache writes
+  at that lifetime's rate (``Price.cache_write``: for Claude Opus 5.5, $5 per million tokens
+  for ``"5m"`` and $8 for ``"1h"``). A later call of a conversation that reads nothing from
+  the cache, though its tools and system prompt are long enough to be cached, logs one
+  warning per model: something in them changes between calls, or the entry expired.
 * No error message holds a credential: the key, a sign-in token (``ant auth login``, a
   ``credentials=`` provider), which only the failed request itself carries, or a password
   in a URL. No SDK exception is chained to a ``ProviderError``, so a traceback that shows
@@ -39,6 +41,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import math
 import random
 import re
@@ -123,6 +126,44 @@ _MIN_SECRET = 8
 # The shape of Anthropic's keys and tokens (sk-ant-api03-..., sk-ant-oat01-...), in any
 # encoding: the last guard, for a credential meshloop never saw, such as one a proxy quotes.
 _TOKEN_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-+/=%\\]{8,}")
+# The shortest prefix each model caches, in tokens (Anthropic's prompt caching docs, read in
+# November 2026). A shorter one is not cached, silently: no error, and no cache counts.
+_CACHE_MINIMUM = {
+    **dict.fromkeys(
+        (
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ),
+        512,
+    ),
+    **dict.fromkeys(
+        (
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "claude-opus-4",
+            "claude-sonnet-4",
+        ),
+        1024,
+    ),
+    **dict.fromkeys(("claude-opus-4-7", "claude-mythos-preview", "claude-3-5-haiku"), 2048),
+    **dict.fromkeys(("claude-opus-4-6", "claude-opus-4-5", "claude-haiku-4-5"), 4096),
+}
+_DATED = re.compile(r"[-@]\d{8}$")  # claude-sonnet-4-5-20250929, claude-haiku-4-5@20251001
+# The size of the tools and the system prompt, in tokens, is estimated from their length.
+_CHARS_PER_TOKEN = 4
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +275,8 @@ class AnthropicProvider:
         self.max_retry_after_s = _seconds_setting("max_retry_after_s", max_retry_after_s)
         self._sleep = sleep
         self._rng = rng or random.Random()
+        self._cache_warned: set[str] = set()  # models already warned about a cache miss
+        self._cache_warned_lock = threading.Lock()
 
         _sdk()  # a missing package is a ConfigError, before anything else is made
         import httpx2  # the SDK's HTTP library, there whenever the SDK is
@@ -292,6 +335,13 @@ class AnthropicProvider:
 
     def __repr__(self) -> str:  # never show a credential: base_url is the shown form
         return f"AnthropicProvider(base_url={self.base_url!r}, cache={self.cache!r})"
+
+    @property
+    def cache_ttl(self) -> Literal["5m", "1h"] | None:
+        """How long the cache entries this provider writes live, or None when it caches
+        nothing. Every breakpoint has this lifetime, so the agent checks it against the
+        cache-write price it was given (1.25x input for ``"5m"``, 2x for ``"1h"``)."""
+        return None if self.cache == "off" else self.cache
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         """The reply to ``request``. It is streamed too (see the module docstring), but
@@ -358,7 +408,9 @@ class AnthropicProvider:
                         await stream.close()
             if failure is None:
                 if reply.finished:
-                    yield reply.response(lost)
+                    response = reply.response(lost)
+                    self._check_cache(request, params, response)
+                    yield response
                     return
                 failure = _Failure(
                     ProviderError("the reply stream ended before the reply did", retryable=True),
@@ -450,6 +502,48 @@ class AnthropicProvider:
         # message, the attempt may be billed.
         text = f"the Anthropic SDK failed ({type(exc).__name__}): {exc}"
         return _Failure(ProviderError(self._safe(text, sent)), lost=reply.started)
+
+    def _check_cache(
+        self, request: ModelRequest, params: dict[str, Any], response: ModelResponse
+    ) -> None:
+        """Warn, once per model, when a later call of a conversation read nothing from the
+        cache although its tools and system prompt are long enough to be cached: the call
+        before wrote them, so a change in them (a date, an id, a list in another order) or
+        an expired entry made this call pay for them again. A prefix below the model's
+        minimum is never cached, so it is no reason to warn; nor is a reply that another
+        model wrote (a fallback), whose cache is that model's own."""
+        usage = response.usage
+        if self.cache == "off" or usage is None or usage.cache_read_tokens > 0:
+            return
+        if not any(isinstance(m, AssistantMessage) for m in request.messages):
+            return  # the first call of a conversation: nothing could be cached for it yet
+        if any(part.model != request.model for part in response.usage_by_model):
+            return
+        minimum = _CACHE_MINIMUM.get(_DATED.sub("", request.model))
+        if minimum is None or usage.input_tokens < minimum:
+            return
+        size = sum(len(block["text"]) for block in params.get("system", ()))
+        if "tools" in params:
+            size += len(json.dumps(params["tools"], ensure_ascii=False))
+        tokens = size // _CHARS_PER_TOKEN
+        if tokens < minimum:
+            return
+        with self._cache_warned_lock:
+            if request.model in self._cache_warned:
+                return
+            self._cache_warned.add(request.model)
+        logger.warning(
+            "prompt cache: a later call of a conversation with model %r read nothing from the "
+            "cache (cache_read_input_tokens 0). Its tools and system prompt, about %d tokens "
+            "by their length, are above the model's minimum of %d, so the call before cached "
+            "them: something in them changes between calls (a date, an id, a list in another "
+            "order), or the entry expired (cache=%r) between the calls. This call paid for "
+            "them in full again. Shown once per model.",
+            request.model,
+            tokens,
+            minimum,
+            self.cache,
+        )
 
     def _wait(self, attempt: int, failure: _Failure) -> float | None:
         """Seconds to wait before the next attempt, or None when there is none."""
