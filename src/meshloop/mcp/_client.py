@@ -50,7 +50,7 @@ from ..errors import ConfigError
 from ..tools import DEFAULT_MAX_OUTPUT_CHARS, ToolFailure
 from ..types import clean_text
 from . import _jsonrpc as jsonrpc
-from ._checks import is_seconds, is_whole
+from ._checks import is_seconds, is_whole, shown
 from ._errors import (
     MCPConnectionError,
     MCPError,
@@ -172,6 +172,11 @@ class MCPClient:
         self._include = None if include is None else frozenset(_names(include, "include"))
         self._exclude = frozenset(_names(exclude, "exclude"))
         self._rename = dict(rename or {})
+        # Keys name MCP tools, as include and exclude do: checked here, so that tools() can
+        # sort them and show them when one names no tool.
+        for label, mapping in (("policies", self._policies), ("rename", self._rename)):
+            if not all(isinstance(key, str) and key for key in mapping):
+                raise ConfigError(f"the keys of {label} must be MCP tool names: non-empty strings")
         for mcp_name, new in self._rename.items():
             if not isinstance(new, str) or not _NAME.fullmatch(new):
                 raise ConfigError(f"rename[{mcp_name!r}] must be 1-64 letters, digits, '_' or '-'")
@@ -377,11 +382,13 @@ class MCPClient:
         failure returns normally, with ``is_error=True``. ``timeout_s`` defaults to
         ``call_timeout_s``.
 
-        Raises ``ValueError``, before anything is sent, for a call that cannot be made:
-        arguments JSON cannot carry (NaN, Infinity, an object that is not a JSON type), a
-        value no ``x-mcp-header`` can carry, or a ``timeout_s`` that is not a positive
-        number of seconds.
+        Raises ``ValueError``, before anything is sent, for a call that cannot be made: a
+        ``name`` that is not a string, arguments JSON cannot carry (NaN, Infinity, an object
+        that is not a JSON type), a value no ``x-mcp-header`` can carry, or a ``timeout_s``
+        that is not a positive number of seconds.
         """
+        if not isinstance(name, str):
+            raise ValueError(f"name must be the MCP name of a tool, not a {type(name).__name__}")
         if timeout_s is not None and not is_seconds(timeout_s):
             raise ValueError("timeout_s must be a positive number of seconds, or None")
         args = dict(arguments or {})
@@ -924,9 +931,9 @@ class MCPClient:
         self.instructions = clean_text(instructions) if isinstance(instructions, str) else None
 
     def _incompatible(self, supported: Sequence[str]) -> MCPProtocolError:
-        shown = [self._redact(clean_text(str(v)))[:40] for v in list(supported)[:10]]
+        theirs = [self._redact(clean_text(str(v)))[:40] for v in list(supported)[:10]]
         return MCPProtocolError(
-            f"the MCP server {self.name!r} speaks protocol versions {shown}, and this client "
+            f"the MCP server {self.name!r} speaks protocol versions {theirs}, and this client "
             f"speaks {list(self._modern + self._legacy)}: none in common"
         )
 
@@ -977,7 +984,8 @@ def _checked_versions(versions: Sequence[str]) -> tuple[tuple[str, ...], tuple[s
     chosen = [versions] if isinstance(versions, str) else list(versions)
     unknown = [v for v in chosen if v not in SUPPORTED_VERSIONS]
     if not chosen or unknown:
-        raise ConfigError(f"versions must be some of {list(SUPPORTED_VERSIONS)}; got {chosen!r}")
+        got = "[" + ", ".join(shown(v) for v in chosen) + "]"
+        raise ConfigError(f"versions must be some of {list(SUPPORTED_VERSIONS)}; got {got}")
     modern = tuple(v for v in MODERN_VERSIONS if v in chosen)
     legacy = tuple(v for v in LEGACY_VERSIONS if v in chosen)
     return modern, legacy

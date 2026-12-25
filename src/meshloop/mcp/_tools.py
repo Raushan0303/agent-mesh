@@ -21,7 +21,6 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -30,9 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigError
 from ..events import ToolErrorKind
-from ..tools import Tool, ToolContext, ToolFailure, _cut_off, cap
+from ..tools import Tool, ToolContext, ToolFailure, cap, cut_off
 from ..types import clean_text
 from . import _jsonrpc as jsonrpc
+from ._checks import is_seconds, shown
 from ._errors import MCPConnectionError, MCPError, MCPRemoteError
 from ._http import _TCHAR, header_value
 
@@ -97,15 +97,16 @@ class ToolPolicy:
         for name in ("read_only", "requires_approval", "idempotent"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
-                raise ConfigError(f"ToolPolicy.{name} must be True, False or None, not {value!r}")
+                raise ConfigError(
+                    f"ToolPolicy.{name} must be True, False or None, not {shown(value)}"
+                )
         timeout = self.timeout_s
-        if timeout is not None and (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, int | float)
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
-            raise ConfigError(f"ToolPolicy.timeout_s must be a positive number, not {timeout!r}")
+        # is_seconds, not math.isfinite: an int too large for a float (10**400) is refused
+        # too, where math.isfinite would raise OverflowError.
+        if timeout is not None and not is_seconds(timeout):
+            raise ConfigError(
+                f"ToolPolicy.timeout_s must be a positive number, not {shown(timeout)}"
+            )
         if self.read_only and (self.requires_approval or self.idempotent):
             raise ConfigError(
                 "ToolPolicy(read_only=True) cannot also be requires_approval=True or "
@@ -190,8 +191,8 @@ def tool_name(prefix: str, mcp_name: str) -> str:
 def check_prefix(prefix: str) -> str:
     if not isinstance(prefix, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", prefix):
         raise ConfigError(
-            f"MCP server name {prefix!r} must be 1-32 letters, digits, '_' or '-': it is the "
-            "prefix of every tool name the model sees, as in github__create_issue"
+            f"MCP server name {shown(prefix)} must be 1-32 letters, digits, '_' or '-': it is "
+            "the prefix of every tool name the model sees, as in github__create_issue"
         )
     return prefix
 
@@ -224,9 +225,10 @@ def _checked_schema(schema: Any, max_chars: int) -> dict[str, Any]:
     passed to the model as the server wrote it; only a missing root ``"type"`` is added.
 
     It goes into every request to the model's API, so it must be strict JSON that UTF-8
-    can encode. A ``NaN`` or an infinity (``1e400`` reads as one) or a lone surrogate (a
-    broken ``\\ud800`` escape) would make the provider fail on every call of every run
-    that has the tool, so such a tool is left out instead.
+    can encode, as the server wrote it. A ``NaN`` or an infinity (``1e400`` reads as one)
+    is a ``ConfigError`` in ``Tool.__init__``, which would fail ``tools()`` for every tool
+    of the server. A lone surrogate (a broken ``\\ud800`` escape) would be escaped there,
+    into text that no longer names what the server expects. Such a tool is left out instead.
     """
     if not isinstance(schema, dict):
         raise Rejected("its inputSchema is not a JSON object")
@@ -242,7 +244,7 @@ def _checked_schema(schema: Any, max_chars: int) -> dict[str, Any]:
     except ValueError:  # NaN or an infinity; UnicodeEncodeError (a lone surrogate) is one too
         raise Rejected(
             "its inputSchema holds a value JSON cannot carry (NaN, an infinity, or a broken "
-            "\\u escape), which would break every request to the model"
+            "\\u escape), so it cannot reach the model as the server wrote it"
         ) from None
     if len(text) > max_chars:
         raise Rejected(f"its inputSchema is {len(text)} characters, more than {max_chars}")
@@ -451,7 +453,12 @@ class MCPTool(Tool):
     unknown outcome, and the run pauses instead of repeating it).
 
     The schema and flags are a snapshot from ``tools()``: they are part of each run's
-    fingerprint, so they never change under a run.
+    fingerprint, so they never change under a run. The flags are passed to ``Tool.__init__``
+    and fixed there, as for every tool: assigning one raises ``AttributeError``, and a
+    subclass that defines one itself is a ``ConfigError``. To change a flag, use a
+    ``ToolPolicy``. The description and schema pass ``Tool.__init__``'s own checks too
+    (strict JSON, text UTF-8 can encode); the client has already left out a tool whose
+    schema would fail them.
     """
 
     def __init__(
@@ -484,8 +491,15 @@ class MCPTool(Tool):
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
         """Call the tool on the server. A failure the server reports, and one that surely
         happened before the request left, are errors the model reads (secrets redacted). A
-        request that may have reached the server and got no readable answer is cut off:
-        unknown outcome for a side effect, an error for a read-only tool."""
+        request that may have reached the server and got no readable answer (the connection
+        broke, the answer cannot be read, or code of meshloop's failed after sending) is cut
+        off, by the rule every tool follows (``meshloop.tools.cut_off``): for a side effect
+        it raises ``meshloop.OutcomeUnknown``, so the agent stores no result and pauses the
+        run (or runs an idempotent tool again under the same key); for a read-only tool it
+        is an error the model reads. The same holds when the tool's ``timeout_s`` runs out
+        after the request left: the Toolbox cuts the call off by that rule (ADR 0007 J). A
+        cancel of the run is never caught here: it reaches the agent as a cancel, so the
+        call stays open in the log, as after a crash."""
         try:
             jsonrpc.encode({"arguments": args})
         except ValueError:
@@ -498,6 +512,8 @@ class MCPTool(Tool):
             result = await self.client._call(
                 self.mcp_name,
                 args,
+                # The key only, not ctx.attempt: each attempt of a call sends the very same
+                # request, so a server that drops repeats by key sees one request (ADR 0002).
                 meta={IDEMPOTENCY_META_KEY: ctx.idempotency_key},
                 headers=headers,
                 timeout_s=None,  # the Toolbox enforces this tool's timeout_s
@@ -513,11 +529,11 @@ class MCPTool(Tool):
                     "exception",
                     f"the call was not made, the MCP server {server!r} could not be reached: {exc}",
                 ) from None
-            raise _cut_off(self, "exception", _lost_text(server, exc)) from None
+            raise cut_off(self, "exception", _lost_text(server, exc)) from None
         except MCPError as exc:  # an answer that cannot be read, or a timeout
-            raise _cut_off(self, "exception", _lost_text(server, exc)) from None
+            raise cut_off(self, "exception", _lost_text(server, exc)) from None
         except Exception as exc:  # a bug after the request may have left: do not guess
-            raise _cut_off(
+            raise cut_off(
                 self,
                 "exception",
                 f"the call to the MCP server {server!r} failed inside meshloop "

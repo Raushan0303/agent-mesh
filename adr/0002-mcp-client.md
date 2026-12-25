@@ -2,6 +2,8 @@
 
 - Status: proposed
 - Date: 2026-12-24
+- Revised: 2026-12-25, for the fix round's shapes (ADR 0007): public `cut_off`,
+  `OutcomeUnknown`, fixed tool flags, strict schema checks, `ToolContext.attempt`
 
 ## Context
 
@@ -85,6 +87,12 @@ tool or for the whole server. A hint that is not `true` or `false` counts as abs
 flags go into the fingerprint, so a server that changes its hints cannot change the rules of
 a run that already started: resuming it raises `ReplayError`.
 
+The flags are passed to `Tool.__init__` once, when `tools()` makes each `MCPTool`, and are
+fixed there as for every tool (ADR 0007, CORE-6): assigning one later raises
+`AttributeError`, and a subclass of `MCPTool` that defines one itself is a `ConfigError`. So
+within a process too, an agent always acts on the flags its fingerprint records. A
+`ToolPolicy` is the one way to change a flag.
+
 The three hints are not trusted equally, and the reason is what a wrong hint can do:
 
 - `idempotentHint` is the only hint that lets meshloop repeat a side effect with no person
@@ -130,6 +138,26 @@ it only reads (`tools/list`, `server/discover`, `ping`). A `tools/call` that may
 never repeated by the client. The agent decides from the tool's flags. A side effect pauses
 the run, an idempotent one runs again with the same key, and a read-only one runs again.
 
+The decision is the same rule every tool follows (ADR 0007 J). `MCPTool` raises
+`meshloop.tools.cut_off(...)` for a call that may have reached the server and got no
+readable answer: the connection broke, the answer could not be read, or meshloop's own code
+failed after the request left. For a side effect that is `meshloop.OutcomeUnknown`, so the
+run stores no result; for a read-only tool it is a failure the model reads. A call the
+client knows never left is a plain failure (`ToolFailure`), even for a side effect: nothing
+happened, so there is nothing to check. When the tool's own `timeout_s` runs out after the
+request left, the Toolbox cuts the call off by the same rule: `OutcomeUnknown` for a side
+effect, a timeout the model reads for a read-only tool. A cancel of the run's task is never
+turned into a result, for any tool: it reaches the agent as a cancel, the call stays open in
+the log, and the next run treats it as a call cut off by a crash (a read-only call is made
+again, a side effect pauses the run). A caller of `MCPTool.invoke` outside a run sees the
+cancel too. The model reads each failure with its kind: `bad_arguments` for a refusal with
+`-32602` (invalid params) and for arguments JSON cannot carry, `timeout` when the tool's
+`timeout_s` ran out, and `exception` for the rest, an answer that cannot be read included.
+Before the agent runs a cut-off
+idempotent call again in the same process, it waits (0.5 s, then twice as long each time up
+to 30 s, less up to half of it as jitter), because the server may still be working on the
+last attempt.
+
 A session that expired (404 on a legacy session) did not process the request, so the client
 renews the session once and sends the request again. Requests that fail at the same moment
 share one renewal.
@@ -137,6 +165,14 @@ share one renewal.
 Each call carries its idempotency key in `_meta["meshloop/idempotency-key"]`. This is not in
 the specification. It is a valid, unreserved `_meta` key, and a server can use it to drop a
 repeat. Servers that do not know it ignore it, as the official SDK does.
+
+`ToolContext.attempt` (1 for a call's first start, 2 for its first re-run) is not sent. Every
+attempt of a call sends the very same `tools/call`: the same arguments and the same `_meta`.
+A server that drops repeats by key may also check that a repeat matches the first request
+(as Stripe does with the parameters of an idempotent request), and a number that changes on
+each attempt could make it refuse the very retry the key exists for. A server learns nothing
+from the number that the key does not already tell it. If a server needs it, it can be
+added as a second `_meta` key later; that would be a new convention (question 3).
 
 A call that times out, or whose caller is cancelled, is stopped on the client, and the server
 is told to stop it: `notifications/cancelled` on stdio and legacy HTTP, a closed response
@@ -155,7 +191,8 @@ Every tool is `<server>__<tool>`, inside `^[a-zA-Z0-9_-]{1,64}$`. Other characte
 A name still too long is cut and ends in 8 hex digits of the SHA-256 of the MCP name, so
 it is the same in every process. Two tools that would share a name raise `ConfigError`, and
 `rename=` settles it. Names in `include`, `exclude`, `policies` or `rename` must exist on the
-server, because a misspelled policy must not silently not apply.
+server, because a misspelled policy must not silently not apply. That they are strings at
+all is checked when the client is made.
 
 ### Lifecycle and secrets
 
@@ -185,6 +222,15 @@ server, because a misspelled policy must not silently not apply.
 - stdio servers get only the variables you pass in `env`, plus a short allowlist (`PATH`,
   `HOME`, the locale...). This is how the official SDKs do it, so an `OPENAI_API_KEY` in our
   environment never reaches a third-party server.
+- Settings are checked when the object is made, before any process starts or any request
+  is sent. A value that cannot work is a `ConfigError` there; a container of the wrong kind
+  (`env=5`) fails there too, as Python fails it. Only whether a name exists on the server
+  waits for `tools()`. The checks cover what `Stdio` hands the operating system, as the
+  system checks it: a NUL in the command, an argument, a variable or `cwd`, or a lone
+  surrogate there on POSIX (Windows takes one), would otherwise fail only when the server
+  starts, and not as a `ConfigError`. A lone surrogate in a URL is refused everywhere. A
+  message that shows the refused value names its type instead when Python will not write
+  it out (an int of 4,301 digits or more).
 - stderr is read all the time, so a full pipe never blocks a server. Only the last 64 KiB
   are kept, in a ring buffer. It is never logged and never shown to the model. It appears
   only in the error `connect()` raises, and in `client.stderr`.
@@ -209,9 +255,17 @@ server, because a misspelled policy must not silently not apply.
   wait to be written. A server that asks and never reads gets one warning per connection in the log.
 - `NaN` and `Infinity` are not JSON, but Python's `json` writes them, so small servers send
   them. They are read as floats, as `json` reads them, and an answer that holds one reaches
-  the caller. A tool whose `inputSchema` holds one (or `1e400`, which reads as an infinity,
-  or a lone surrogate from a broken `\ud800` escape) is left out with a reason: it would
-  make every request to the model fail.
+  the caller. A tool whose `inputSchema` holds one (or `1e400`, which reads as an infinity)
+  is left out with a reason. `Tool.__init__` refuses such a schema for every tool too (ADR
+  0007, TOOLS-5: strict JSON), but with a `ConfigError`, which would make `tools()` fail for
+  all of a server's tools because of one. So the client checks first and leaves out only
+  that tool. A lone surrogate in an `inputSchema` (a broken `\ud800` escape) leaves the tool
+  out as well. There the client is stricter than `Tool.__init__`, which turns one into a
+  visible escape (SURF-12): in a schema, the escaped text would stand in for a parameter
+  name or a value the server expects, so the model's arguments would not match. A schema
+  the client keeps passes `Tool.__init__`'s checks unchanged, and a lone surrogate in a
+  description becomes the same visible escape (the text `\ud800`) any tool's description
+  gets, once.
 
 ### Measured
 
@@ -244,8 +298,12 @@ input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
   crash rules.** The default is safe for honest servers. For servers you do not trust,
   `ToolPolicy(read_only=False)` is one line, but you have to remember it.
 - **The idempotency key is a convention.** It helps only servers that read it.
-- **`meshloop.mcp` imports a private helper**, `meshloop.tools._cut_off`, so that MCP calls
-  follow exactly the crash rules of every other tool. Making it public is a shared change.
+- **`meshloop.mcp` leans on a few names of the core's modules that are not in
+  `meshloop.__all__`**: `meshloop.tools.cut_off` (public since the fix round, made for this
+  use), `tools.cap` and `tools.DEFAULT_MAX_OUTPUT_CHARS` (so an MCP result and a local
+  result are cut at the same length, with the same note), and
+  `providers.openai_compat.parse_retry_after` (one reading of `Retry-After` in the
+  package). Each is pinned by a test in `test_mcp.py`, so a change to one shows there.
 
 ## Limits: what is not handled yet
 
@@ -287,21 +345,28 @@ Questions for the owner:
 1. Accept C, a dual-era client on asyncio and httpx, over wrapping the official SDK?
 2. Should `readOnlyHint` also count only with `trusted=True`? That is stricter than the brief.
    Then every tool of an untrusted server is a side effect, with a `tool_started` record and
-   a pause when it is cut off.
-3. Keep the `_meta` key `meshloop/idempotency-key`, or use a reverse-DNS prefix?
+   a pause when it is cut off. (The wave-L plan's default is yes, built with the MCP pins in
+   L-T4; until then the rule above holds.)
+3. Keep the `_meta` key `meshloop/idempotency-key`, or use a reverse-DNS prefix? (And send
+   no attempt number, as above?)
 
 ## Consequences
 
 - `meshloop.mcp` is a subpackage. It is not imported by `import meshloop`, so programs that
   use no MCP pay nothing for it.
-- Its errors (`MCPError` and four subclasses) are `MeshloopError`s. A tool call that an agent
-  makes never raises one: it becomes a result the model reads, or an unknown outcome the run
-  pauses on.
+- Its errors (`MCPError` and four subclasses) are `MeshloopError`s, in the one error tree.
+  The merge that brings in this module (slot M2) moves their definitions from
+  `meshloop/mcp/_errors.py` to `meshloop/errors.py`, with every other error. Either way they
+  are imported from `meshloop.mcp`, and the path `meshloop.mcp._errors` keeps giving the
+  same classes. They are not exported from `meshloop` itself, because no core module raises
+  them. A tool call that an agent makes never raises one: it becomes a result the model
+  reads, or an unknown outcome the run pauses on.
 - Tests: a stdlib-only test server (`tests/sdk/data/mcp_server.py`) runs both eras and the
   faults (crashes, silence, junk on stdout, floods on stderr, ignored signals, start
   failures). An `httpx.MockTransport` fake covers Streamable HTTP. The interop tests run the
   official SDK's server over stdio and over loopback HTTP, and they skip when `mcp` 2.x is
   not installed. Two more run a legacy-only MCP SDK 1.x server over HTTP when 1.x is
   installed instead, and check that every session it opened, the probe's included, is
-  ended. A CI job with `mcp` and `uvicorn` installed would keep the interop tests
-  running.
+  ended. The `interop` dependency group (`mcp` and `uvicorn`) keeps them running in CI: one
+  test job installs that group, and one installs SDK 1.x for the legacy-only tests. `mcp`
+  needs pydantic 2.12, so neither ever enters the lowest-pins job.

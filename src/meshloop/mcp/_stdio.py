@@ -38,7 +38,7 @@ from typing import Any
 
 from ..errors import ConfigError
 from . import _jsonrpc as jsonrpc
-from ._checks import is_seconds, is_whole
+from ._checks import is_seconds, is_whole, shown
 from ._errors import MCPConnectionError, MCPError, MCPProtocolError
 
 logger = logging.getLogger("meshloop.mcp")
@@ -106,18 +106,27 @@ class Stdio:
         max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
         shutdown_timeout_s: float = 2.0,
     ) -> None:
-        if not isinstance(command, str) or not command.strip() or "\0" in command:
+        # What is handed to the operating system is checked here, as the operating system
+        # will check it (_os_text): otherwise a NUL, or on POSIX a lone surrogate, would fail
+        # only when the server starts, and not as a ConfigError.
+        if not isinstance(command, str) or not command.strip():
             raise ConfigError("Stdio needs a command: the program that runs the MCP server")
-        if not all(isinstance(a, str) and "\0" not in a for a in args):
-            raise ConfigError("Stdio args must be strings without NUL characters")
+        if not _os_text(command):
+            raise ConfigError(f"Stdio's command must be text the system can take ({_OS_TEXT})")
+        if not all(isinstance(a, str) and _os_text(a) for a in args):
+            raise ConfigError(f"Stdio args must be strings the system can take ({_OS_TEXT})")
         self.command = command
         self.args = tuple(args)
         self.env = _checked_env(env or {})
         # One name is one name: tuple("PATH") would be ("P", "A", "T", "H"), so that PATH
         # would silently not be inherited.
         self.inherit_env = (inherit_env,) if isinstance(inherit_env, str) else tuple(inherit_env)
-        if not all(isinstance(n, str) for n in self.inherit_env):
-            raise ConfigError("Stdio inherit_env must name environment variables (strings)")
+        if not all(isinstance(n, str) and _os_text(n) for n in self.inherit_env):
+            raise ConfigError(
+                f"Stdio inherit_env must name environment variables: strings ({_OS_TEXT})"
+            )
+        if cwd is not None and not _os_text(cwd):
+            raise ConfigError(f"Stdio cwd must be None or a path (str, os.PathLike; {_OS_TEXT})")
         self.cwd = cwd
         if not (is_whole(max_message_bytes, 1024) and is_whole(max_stderr_bytes, 0)):
             raise ConfigError(
@@ -131,9 +140,9 @@ class Stdio:
         self.shutdown_timeout_s = shutdown_timeout_s
 
     def __repr__(self) -> str:
-        shown = ", ".join(repr(part) for part in (self.command, *self.args))
+        parts = ", ".join(repr(part) for part in (self.command, *self.args))
         names = ", ".join(sorted(self.env))
-        return f"Stdio({shown}" + (f", env=<{names}>" if names else "") + ")"
+        return f"Stdio({parts}" + (f", env=<{names}>" if names else "") + ")"
 
     def secrets(self) -> list[str]:
         """The values that must never appear in an error: the ones passed in ``env``."""
@@ -149,14 +158,28 @@ class Stdio:
         return env
 
 
+_OS_TEXT = "no NUL character, no lone surrogate"
+
+
+def _os_text(value: str | os.PathLike[str]) -> bool:
+    """Whether the operating system can take ``value`` as a program, an argument, a variable
+    or a path. It is encoded as Popen encodes it on POSIX (``os.fsencode``), which refuses
+    what is no text or path, and there a lone surrogate such as ``"\\ud800"`` (Windows takes
+    one: its system calls take UTF-16). Every system refuses a NUL."""
+    try:
+        return b"\0" not in os.fsencode(value)
+    except (TypeError, ValueError):  # UnicodeEncodeError is a ValueError
+        return False
+
+
 def _checked_env(env: Mapping[str, str]) -> dict[str, str]:
     checked: dict[str, str] = {}
     for name, value in env.items():
-        if not isinstance(name, str) or not name or "=" in name or "\0" in name:
-            raise ConfigError(f"env has a bad variable name {name!r}")
-        if not isinstance(value, str) or "\0" in value:
+        if not isinstance(name, str) or not name or "=" in name or not _os_text(name):
+            raise ConfigError(f"env has a bad variable name {shown(name)}")
+        if not isinstance(value, str) or not _os_text(value):
             # The value is never shown: it may be a secret.
-            raise ConfigError(f"env[{name!r}] must be a string without NUL characters")
+            raise ConfigError(f"env[{name!r}] must be a string the system can take ({_OS_TEXT})")
         checked[name] = value
     return checked
 

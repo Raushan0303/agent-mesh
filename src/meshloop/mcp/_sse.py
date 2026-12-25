@@ -107,9 +107,13 @@ class Parser:
         elif field == "id":
             if "\0" not in value:
                 self._id = value
-        elif field == "retry" and value.isascii() and value.isdigit():
-            if len(value) <= _MAX_RETRY_DIGITS:
-                self.retry_ms = int(value)
+        elif (
+            field == "retry"
+            and value.isascii()
+            and value.isdigit()
+            and len(value) <= _MAX_RETRY_DIGITS
+        ):
+            self.retry_ms = int(value)
 
     def _dispatch(self, events: list[Event]) -> None:
         self.last_id = self._id

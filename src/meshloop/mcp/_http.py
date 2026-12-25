@@ -44,7 +44,7 @@ from ..providers.openai_compat import parse_retry_after
 from ..types import clean_text
 from . import _jsonrpc as jsonrpc
 from . import _sse as sse
-from ._checks import is_seconds, is_whole
+from ._checks import is_seconds, is_whole, shown
 from ._errors import MCPConnectionError, MCPProtocolError
 from ._stdio import DEFAULT_MAX_MESSAGE_BYTES
 
@@ -145,7 +145,8 @@ class StreamableHTTP:
 def _checked_url(url: str) -> str:
     try:
         parsed = httpx.URL(url.strip())
-    except (httpx.InvalidURL, TypeError, AttributeError):
+    # ValueError: httpx encodes the path and query as UTF-8, which a lone surrogate is not
+    except (httpx.InvalidURL, TypeError, AttributeError, ValueError):
         raise ConfigError("the MCP server URL is not a valid URL") from None
     if parsed.scheme not in ("http", "https") or not parsed.host:
         raise ConfigError("the MCP server URL must be an http:// or https:// address with a host")
@@ -156,7 +157,7 @@ def _checked_headers(headers: Mapping[str, str]) -> dict[str, str]:
     checked: dict[str, str] = {}
     for name, value in headers.items():
         if not isinstance(name, str) or not name or not set(name) <= _TCHAR:
-            raise ConfigError(f"{name!r} is not a valid HTTP header name")
+            raise ConfigError(f"{shown(name)} is not a valid HTTP header name")
         if not isinstance(value, str) or not all(c == "\t" or " " <= c <= "~" for c in value):
             # The value is never shown: it may be a key.
             raise ConfigError(

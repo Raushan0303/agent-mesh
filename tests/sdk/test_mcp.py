@@ -23,34 +23,44 @@ import base64
 import contextlib
 import importlib.metadata
 import importlib.util
+import inspect
 import json
 import logging
 import math
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+import meshloop
+import meshloop.mcp
 from meshloop import (
     Agent,
     ConfigError,
     JsonlJournal,
     MemoryJournal,
+    MeshloopError,
+    OutcomeUnknown,
     ReplayError,
     StopReason,
+    Tool,
     Toolbox,
     ToolCall,
     ToolContext,
     ToolStarted,
 )
+from meshloop import errors as meshloop_errors
 from meshloop.mcp import (
     IDEMPOTENCY_META_KEY,
     LEGACY_VERSIONS,
@@ -62,10 +72,12 @@ from meshloop.mcp import (
     MCPProtocolError,
     MCPRemoteError,
     MCPTimeoutError,
+    MCPTool,
     Stdio,
     StreamableHTTP,
     ToolPolicy,
 )
+from meshloop.mcp import _errors as mcp_errors
 from meshloop.mcp import _http as mcp_http
 from meshloop.mcp import _jsonrpc as jsonrpc
 from meshloop.mcp import _sse as sse
@@ -81,11 +93,16 @@ from meshloop.mcp._tools import (
 )
 from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import ToolFailure, idempotency_key
+from meshloop.types import clean_text
 
 DATA = Path(__file__).parent / "data"
 SERVER = DATA / "mcp_server.py"
 TIMEOUT_S = 20.0  # a process start takes well under a second; this only turns a hang into a failure
 POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals and process groups")
+# A lone surrogate reaches the system on Windows (UTF-16 holds one), so Stdio takes it there.
+NO_LONE_SURROGATES = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows file names and arguments may hold a lone surrogate"
+)
 
 _spec = importlib.util.spec_from_file_location("mcp_test_server", SERVER)
 assert _spec is not None and _spec.loader is not None
@@ -98,8 +115,8 @@ HEADLINE = (
     "agent as meshloop tools"
 )
 CUT_OFF = (
-    "A side-effecting MCP call cut off by a dead connection or a timeout is never repeated: "
-    "the run pauses with outcome_unknown"
+    "A side-effecting MCP call that is not idempotent, cut off by a dead connection or a "
+    "timeout, is never repeated: the run pauses with outcome_unknown"
 )
 INTEROP = "meshloop's MCP client works with the official MCP Python SDK server"
 
@@ -251,6 +268,11 @@ def test_sse_keeps_ids_and_retry_and_drops_an_event_the_stream_cut_off():
     assert events(parser, b"id: has\0nul\nretry: 12a\nevent: other\ndata: y\n\n") == [
         sse.Event("other", "y", "prime")
     ]
+    assert parser.retry_ms == 1500  # "12a" is not a number of milliseconds
+    events(parser, b"retry: 9999999999\n\n")  # ten digits: past the bound, ignored
+    assert parser.retry_ms == 1500
+    events(parser, b"retry: 999999999\n\n")  # nine digits: taken
+    assert parser.retry_ms == 999_999_999
 
 
 def test_sse_refuses_a_line_or_an_event_past_the_bound():
@@ -333,7 +355,7 @@ def test_a_schema_nested_too_deeply_is_rejected_before_it_reaches_the_fingerprin
     ],
 )
 def test_a_schema_json_cannot_carry_is_rejected_before_it_reaches_the_model(raw_schema):
-    """The schema goes into every model request: an infinity, a NaN or a lone surrogate there would break every call, so the tool is left out."""
+    """The schema goes into every model request as the server wrote it. An infinity or a NaN cannot go there (Tool.__init__ refuses it), and a lone surrogate only as an escape that no longer names what the server expects, so the tool is left out."""
     schema = json.loads(raw_schema)  # what decode() hands over: Python's json reads all four
     with pytest.raises(Rejected, match="JSON cannot carry"):
         definition({"name": "pick", "inputSchema": schema})
@@ -358,6 +380,191 @@ def test_a_missing_description_falls_back_to_the_title_and_a_long_one_is_cut():
     assert (
         cut.description.startswith("word word") and "[truncated: showing 100 of" in cut.description
     )
+
+
+def adapted(raw: dict[str, Any], **settings: Any) -> MCPTool:
+    """One tools/list entry made into an MCPTool the way tools() makes one, with no server
+    running: the client's own checks and limits first, then every check Tool.__init__ makes."""
+    owner = MCPClient("s", stdio(), **settings)
+    definitions, rejected = owner._read([raw])
+    assert not rejected, rejected
+    return owner._adapt(definitions[0])
+
+
+def nested(levels: int) -> dict[str, Any]:
+    node: dict[str, Any] = {"type": "object"}
+    for _ in range(levels):
+        node = {"type": "object", "properties": {"a": node}}
+    return node
+
+
+# inputSchemas that real servers send. Each must reach the model exactly as the server wrote it.
+VALID_SCHEMAS = [
+    pytest.param(  # what the official Python SDK generates from type hints (pydantic)
+        {
+            "$defs": {
+                "Address": {
+                    "properties": {
+                        "city": {"title": "City", "type": "string"},
+                        "zip": {
+                            "anyOf": [{"type": "string"}, {"type": "null"}],
+                            "default": None,
+                            "title": "Zip",
+                        },
+                    },
+                    "required": ["city"],
+                    "title": "Address",
+                    "type": "object",
+                }
+            },
+            "properties": {
+                "to": {"$ref": "#/$defs/Address"},
+                "tags": {"items": {"type": "string"}, "title": "Tags", "type": "array"},
+                "priority": {"default": 3, "maximum": 5, "minimum": 1, "type": "integer"},
+            },
+            "required": ["to"],
+            "title": "send_letterArguments",
+            "type": "object",
+        },
+        id="python-sdk",
+    ),
+    pytest.param(  # what the TypeScript SDK generates (zod)
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Where to write"},
+                "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "append"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+            "$schema": "http://json-schema.org/draft-07/schema#",
+        },
+        id="typescript-sdk",
+    ),
+    pytest.param(
+        {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "minimum": -(2**63), "maximum": 2**64 - 1},
+                "huge": {"type": "integer", "default": 10**30},
+                "ratio": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1.7976931348623157e308,
+                    "multipleOf": 0.01,
+                    "default": -0.0,
+                },
+                "pick": {"enum": [1, "a", None, True, 2.5]},
+                "fixed": {"const": {"nested": [1, 2, {"deep": False}]}},
+            },
+        },
+        id="numbers-at-their-limits",
+    ),
+    pytest.param(
+        {
+            "type": "object",
+            "description": "Suche: Caf\u00e9, \u641c\u7d22, \u0628\u062d\u062b, \U0001f680, a\u2028b",
+            "properties": {
+                "q": {"type": "string", "title": "Requ\u00eate", "examples": ["na\u00efve"]}
+            },
+        },
+        id="any-unicode",
+    ),
+    pytest.param(
+        {
+            "type": "object",
+            "properties": {
+                "when": {"type": "string", "format": "date-time"},
+                "code": {"type": "string", "pattern": "^\\d{3}-\\d{4}$", "maxLength": 8},
+                "point": {
+                    "type": "array",
+                    "prefixItems": [{"type": "number"}, {"type": "number"}],
+                    "items": False,
+                },
+                "either": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                "both": {"allOf": [{"type": "object"}, {"required": ["a"]}]},
+                "set": {"not": {"type": "null"}},
+                "cond": {"if": {"type": "string"}, "then": {"minLength": 1}, "else": {}},
+                "map": {
+                    "type": "object",
+                    "patternProperties": {"^x-": {"type": "string"}},
+                    "propertyNames": {"maxLength": 20},
+                },
+            },
+            "dependentRequired": {"code": ["when"]},
+            "x-vendor": {"anything": [1, 2, 3]},
+        },
+        id="json-schema-2020-12-words",
+    ),
+    pytest.param({"properties": {"q": {"type": "string"}}}, id="no-root-type"),
+    pytest.param({}, id="empty"),
+    pytest.param(nested(31), id="as-deep-as-the-client-allows"),
+]
+
+
+@pytest.mark.parametrize("schema", VALID_SCHEMAS)
+def test_valid_mcp_schemas_pass_the_checks_every_tool_gets_and_reach_the_model_unchanged(schema):
+    """TOOLS-5 and SURF-12: Tool.__init__ cleans a tool's text and refuses a schema that is not strict JSON. A schema a real server sends passes both, and the model sees it exactly as the server wrote it (with "type": "object" added only when absent)."""
+    tool = adapted({"name": "t", "description": "Write a letter.", "inputSchema": schema})
+    expected = schema if "type" in schema else {"type": "object", **schema}
+    assert tool.parameters == expected and tool.schema.parameters == expected
+    assert json.loads(json.dumps(tool.schema.parameters, allow_nan=False)) == expected
+    # == ignores the order of keys. The JSON text a request carries does not: same text.
+    text = json.dumps(expected, allow_nan=False)
+    assert json.dumps(tool.parameters, allow_nan=False) == text
+    assert json.dumps(tool.schema.parameters, allow_nan=False) == text
+    assert tool.description == "Write a letter."
+
+
+def test_a_lone_surrogate_in_a_description_is_escaped_once_as_every_tool_escapes_it():
+    """SURF-12: a description goes into every request and the log, so a broken \\ud800 escape becomes visible text, the same text Tool.__init__ makes of it, and not escaped twice."""
+    raw = json.loads(b'{"name": "t", "description": "bad \\ud800 escape", "inputSchema": {}}')
+    tool = adapted(raw)
+    assert tool.description == clean_text("bad \ud800 escape") == "bad \\ud800 escape"
+    assert tool.schema.description.encode("utf-8") == b"bad \\ud800 escape"
+
+
+def test_an_mcp_tools_flags_are_fixed_when_it_is_made():
+    """CORE-6: the flags come from the annotations and policies once, through Tool.__init__. Assigning one later raises, and a subclass cannot set one itself, so a run always acts on the flags its fingerprint records."""
+    raw = {
+        "name": "send",
+        "description": "Send.",
+        "inputSchema": {},
+        "annotations": {"destructiveHint": False, "idempotentHint": True},
+    }
+    tool = adapted(raw, trusted=True)
+    flags = ("side_effect", "requires_approval", "idempotent")
+    assert tuple(getattr(tool, flag) for flag in flags) == (True, False, True)
+    for flag in flags:
+        with pytest.raises(AttributeError):
+            setattr(tool, flag, not getattr(tool, flag))
+    assert tuple(getattr(tool, flag) for flag in flags) == (True, False, True)
+
+    class AlwaysApproved(MCPTool):
+        requires_approval = True  # type: ignore[assignment]
+
+    owner = MCPClient("s", stdio())
+    [found], _ = owner._read([raw])
+    with pytest.raises(ConfigError, match="requires_approval"):
+        AlwaysApproved(
+            owner,
+            found,
+            name="s__send",
+            side_effect=True,
+            requires_approval=False,
+            idempotent=False,
+            timeout_s=1.0,
+            max_output_chars=100,
+        )
+
+
+def test_mcp_results_are_capped_by_default_at_the_length_every_tool_is():
+    """MCPClient(max_output_chars=...) defaults to Tool's own default (tools.DEFAULT_MAX_OUTPUT_CHARS), so a long MCP result and a long local result are cut at the same length."""
+    default = inspect.signature(MCPClient).parameters["max_output_chars"].default
+    assert default == inspect.signature(Tool.__init__).parameters["max_output_chars"].default
+    raw = {"name": "t", "description": "T.", "inputSchema": {}}
+    assert adapted(raw).max_output_chars == default
+    assert adapted(raw, max_output_chars=100).max_output_chars == 100
 
 
 @pytest.mark.parametrize(
@@ -459,9 +666,15 @@ def test_a_tool_policy_checks_its_fields_and_merges_over_a_base():
         {"timeout_s": 0},
         {"timeout_s": float("inf")},
         {"timeout_s": True},
+        {"timeout_s": 10**400},  # too large for a float, so math.isfinite cannot take it
+        {"timeout_s": 10**5000},  # and too long for Python to write out in the message
+        {"read_only": 10**5000},
     ):
         with pytest.raises(ConfigError):
             ToolPolicy(**bad)
+    with pytest.raises(ConfigError, match=r"not a value too long to show \(type int\)"):
+        ToolPolicy(timeout_s=10**5000)
+    assert ToolPolicy(timeout_s=10**300).timeout_s == 10**300  # a float holds it: a timeout
     with pytest.raises(ConfigError, match="read_only=True"):
         ToolPolicy(read_only=True).over(ToolPolicy(idempotent=True))
 
@@ -649,6 +862,18 @@ def test_the_model_reads_every_content_block_as_text_and_media_by_name_only():
             id="bool-connect-timeout",
         ),
         pytest.param(lambda: Stdio("x", shutdown_timeout_s=float("nan")), id="nan-shutdown"),
+        # An int too large for a float is no number of seconds either (as for Tool's timeout_s).
+        pytest.param(lambda: MCPClient("ok", stdio(), call_timeout_s=10**400), id="huge-timeout"),
+        pytest.param(lambda: MCPClient("ok", stdio(), backoff_s=10**400), id="huge-backoff"),
+        pytest.param(lambda: Stdio("x", shutdown_timeout_s=10**400), id="huge-shutdown"),
+        pytest.param(
+            lambda: StreamableHTTP("http://h/mcp", connect_timeout_s=10**400),
+            id="huge-connect-timeout",
+        ),
+        pytest.param(
+            lambda: MCPClient("ok", stdio(), policy=ToolPolicy(timeout_s=10**400)),
+            id="huge-policy-timeout",
+        ),
         pytest.param(lambda: Stdio("x", max_message_bytes="big"), id="size-not-a-number"),
         pytest.param(
             lambda: StreamableHTTP("http://h/mcp", connect_timeout_s="1"), id="timeout-not-a-number"
@@ -665,12 +890,90 @@ def test_the_model_reads_every_content_block_as_text_and_media_by_name_only():
         pytest.param(
             lambda: StreamableHTTP("http://h/mcp", headers={"Bad Name": "x"}), id="bad-header-name"
         ),
+        # A message that shows a refused value still raises the ConfigError for an int Python
+        # will not write out (4,301 digits and more).
+        pytest.param(lambda: MCPClient(10**5000, stdio()), id="huge-int-name"),
+        pytest.param(lambda: MCPClient("ok", stdio(), versions=[10**5000]), id="huge-int-version"),
+        pytest.param(lambda: Stdio("x", env={10**5000: "a"}), id="huge-int-env-name"),
+        pytest.param(
+            lambda: StreamableHTTP("http://h/mcp", headers={10**5000: "a"}),
+            id="huge-int-header-name",
+        ),
+        pytest.param(lambda: MCPClient("ok", stdio(), rename={10**5000: 5}), id="huge-int-rename"),
+        # The keys of policies and rename are tool names, as include's are: checked when the
+        # client is made, not only once tools() compares them with the server's names.
+        pytest.param(
+            lambda: MCPClient("ok", stdio(), rename={5: "ok"}), id="rename-key-not-a-name"
+        ),
+        pytest.param(
+            lambda: MCPClient("ok", stdio(), policies={10**5000: ToolPolicy()}),
+            id="huge-int-policy-key",
+        ),
+        pytest.param(
+            lambda: MCPClient("ok", stdio(), policies={5: ToolPolicy(), "a": ToolPolicy()}),
+            id="policy-keys-of-two-types",
+        ),
+        pytest.param(lambda: MCPClient("ok", stdio(), policies={"": ToolPolicy()}), id="empty-key"),
+        # What Stdio hands the operating system is checked as the system checks it, when the
+        # object is made: a NUL or a lone surrogate would fail only when the server starts.
+        pytest.param(lambda: Stdio("x\0y"), id="nul-in-command"),
+        pytest.param(lambda: Stdio("x", cwd=5), id="cwd-not-a-path"),
+        pytest.param(lambda: Stdio("x", cwd="/tmp/a\0b"), id="nul-in-cwd"),
+        pytest.param(lambda: Stdio("x\ud800"), id="surrogate-in-command", marks=NO_LONE_SURROGATES),
+        pytest.param(
+            lambda: Stdio("x", "a\ud800"), id="surrogate-in-arg", marks=NO_LONE_SURROGATES
+        ),
+        pytest.param(
+            lambda: Stdio("x", env={"A\ud800": "1"}),
+            id="surrogate-in-env-name",
+            marks=NO_LONE_SURROGATES,
+        ),
+        pytest.param(
+            lambda: Stdio("x", env={"A": "x\ud800"}),
+            id="surrogate-in-env-value",
+            marks=NO_LONE_SURROGATES,
+        ),
+        pytest.param(
+            lambda: Stdio("x", inherit_env=["A\ud800"]),
+            id="surrogate-in-inherit-env",
+            marks=NO_LONE_SURROGATES,
+        ),
+        pytest.param(
+            lambda: Stdio("x", cwd="/tmp/a\ud800"), id="surrogate-in-cwd", marks=NO_LONE_SURROGATES
+        ),
+        pytest.param(lambda: StreamableHTTP("http://h/mcp\ud800"), id="surrogate-in-url-path"),
+        pytest.param(lambda: StreamableHTTP("http://h/mcp?k=\ud800"), id="surrogate-in-url-query"),
     ],
 )
 def test_settings_that_cannot_work_are_config_errors(make):
     """Raised when the object is made, before any process starts or any request is sent."""
     with pytest.raises(ConfigError):
         make()
+
+
+def test_a_refused_value_too_long_to_write_out_is_named_by_its_type():
+    """The message of each such ConfigError names the value it refuses. For an int Python will not write out, it names the type instead of failing to write the message."""
+    for make in (
+        lambda: MCPClient(10**5000, stdio()),
+        lambda: MCPClient("ok", stdio(), versions=["2026-07-28", 10**5000]),
+        lambda: Stdio("x", env={10**5000: "a"}),
+        lambda: StreamableHTTP("http://h/mcp", headers={10**5000: "a"}),
+    ):
+        with pytest.raises(ConfigError, match=r"a value too long to show \(type int\)"):
+            make()
+    with pytest.raises(ConfigError, match=r"got \['2026-07-28', '1999-01-01'\]$"):
+        MCPClient("ok", stdio(), versions=["2026-07-28", "1999-01-01"])
+
+
+def test_stdio_takes_any_text_and_path_the_system_can_take():
+    """The checks refuse only what the operating system would refuse. Other text, such as a non-ASCII argument or variable, and a path given as a str, as bytes or as a Path, are kept as given."""
+    config = Stdio(
+        "x", "h\u00e9llo", env={"N\u00c4ME": "v\u00e4lue"}, inherit_env=["PATH"], cwd=Path("/tmp")
+    )
+    assert config.args == ("h\u00e9llo",) and config.env == {"N\u00c4ME": "v\u00e4lue"}
+    assert config.cwd == Path("/tmp")
+    assert Stdio("x", cwd=b"/tmp").cwd == b"/tmp"
+    assert Stdio("x", cwd="/tmp").cwd == "/tmp"
 
 
 def test_inherit_env_takes_one_name_as_one_name():
@@ -711,6 +1014,41 @@ def test_repr_never_shows_env_values_header_values_or_the_url_path():
     for secret in ("ghp_supersecret", "sk-live-1234", "abcdefghijklmnopqrstuvwxyz", "sk-12345678"):
         assert secret not in shown
     assert "GITHUB_TOKEN" in shown and "Authorization" in shown and "mcp.example.com" in shown
+
+
+MCP_ERRORS = (
+    "MCPError",
+    "MCPRemoteError",
+    "MCPConnectionError",
+    "MCPTimeoutError",
+    "MCPProtocolError",
+)
+
+
+def test_the_mcp_errors_are_one_tree_under_meshloop_error_and_stay_out_of_the_top_level():
+    """`except MeshloopError` catches every MCP failure. The classes are defined once, wherever they live (mcp/_errors.py, or errors.py with every other error once the merge moves them): each import path gives the very same class, and `import meshloop` exports none of them (ADR 0002)."""
+    for name in MCP_ERRORS:
+        error = getattr(meshloop.mcp, name)
+        assert issubclass(error, MCPError) and issubclass(error, MeshloopError)
+        assert getattr(mcp_errors, name) is error  # the old import path still works
+        moved = getattr(meshloop_errors, name, None)
+        assert moved is None or moved is error  # never a second class of the same name
+        assert name not in meshloop.__all__ and not hasattr(meshloop, name)
+
+
+def test_importing_meshloop_does_not_import_the_mcp_client():
+    """A program that uses no MCP pays nothing for it: `import meshloop` never loads meshloop.mcp, even with the MCP errors in errors.py."""
+    src = str(Path(meshloop.__file__).resolve().parents[1])
+    probe = "import sys, meshloop; print(sorted(m for m in sys.modules if m.startswith('meshloop.mcp')))"
+    done = subprocess.run(
+        [sys.executable, "-c", probe],
+        env={**os.environ, "PYTHONPATH": src},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert done.stdout.strip() == "[]"
 
 
 # ---------------------------------------------------------------------------------------
@@ -1341,7 +1679,7 @@ async def test_call_tool_refuses_what_it_cannot_send_before_sending_it(tmp_path)
     async with asyncio.timeout(TIMEOUT_S), client("--log", str(log)) as server:
         with pytest.raises(ValueError, match="cannot be sent"):
             await server.call_tool("send_email", {"to": float("nan"), "body": "x"})
-        for bad in (0, -1, True, float("inf"), "5"):
+        for bad in (0, -1, True, float("inf"), "5", 10**400):
             with pytest.raises(ValueError, match="timeout_s"):
                 await server.call_tool("send_email", {"to": "a", "body": "b"}, timeout_s=bad)
     assert not executions(log)
@@ -1626,6 +1964,20 @@ async def test_a_tool_name_that_is_not_header_safe_goes_in_base64():
 
 
 @pytest.mark.asyncio
+async def test_call_tool_refuses_a_name_that_is_not_a_string_before_sending_it():
+    """An MCP tool's name is a string. Any other name is a ValueError that says so, even one Python cannot write out, and no tools/call reaches the server."""
+    fake = FakeHTTP("modern")
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        for name in (5, 10**5000, None, b"echo"):
+            with pytest.raises(ValueError, match="name must be the MCP name of a tool"):
+                await server.call_tool(name, {"text": "x"})
+            with pytest.raises(ValueError, match="name must be the MCP name of a tool"):
+                await server.call_tool(name, {"text": float("nan")})
+        assert (await server.call_tool("echo", {"text": "x"})).text == "x"
+    assert [body["params"]["name"] for _, body in fake.posted("tools/call")] == ["echo"]
+
+
+@pytest.mark.asyncio
 async def test_x_mcp_header_parameters_are_mirrored_and_a_broken_one_rejects_its_tool():
     """Mcp-Param-Region carries the region; a tool with an invalid annotation is left out, not the server."""
     fake = FakeHTTP("modern")
@@ -1851,6 +2203,35 @@ async def test_a_429_is_tried_again_even_when_its_body_holds_a_json_rpc_error():
 
 
 @pytest.mark.asyncio
+async def test_a_retry_after_reaches_the_error_in_seconds_and_the_wait_is_bounded():
+    """The wait a server asks for (seconds, or an HTTP date: providers.openai_compat.parse_retry_after reads it) reaches MCPConnectionError.retry_after; the client waits at most 10 s of it."""
+
+    async def refused(header: str) -> MCPConnectionError:
+        fake = FakeHTTP("modern")
+
+        def busy(body, request):
+            fake.calls.append(body["params"])
+            return httpx.Response(503, headers={"retry-after": header})
+
+        fake.overrides["tools/call"] = busy
+        async with fake.client() as server:
+            with pytest.raises(MCPConnectionError) as caught:
+                await server.call_tool("send_email", {"to": "a", "body": "b"})
+        assert caught.value.sent and caught.value.status == 503 and len(fake.calls) == 1
+        return caught.value
+
+    in_an_hour = format_datetime(datetime.now(UTC) + timedelta(hours=1), usegmt=True)
+    async with asyncio.timeout(TIMEOUT_S):
+        assert (await refused("7")).retry_after == 7.0
+        assert (await refused("Wed, 21 Oct 2015 07:28:00 GMT")).retry_after == 0.0
+        assert (await refused("soon")).retry_after is None
+        later = (await refused(in_an_hour)).retry_after
+    assert later is not None and 3500 < later <= 3600
+    owner = FakeHTTP().client()
+    assert owner._backoff(0, 7.0) == 7.0 and owner._backoff(0, later) == 10.0
+
+
+@pytest.mark.asyncio
 async def test_a_token_the_server_names_without_its_scheme_is_redacted():
     """A server that says "token sk-... has expired": the bearer token alone is a secret too, in the error and in what the model reads."""
     token = "sk-live-0123456789abcdefXYZ"
@@ -1897,7 +2278,7 @@ async def test_the_text_of_an_is_error_result_is_redacted_before_the_model_reads
 
 @pytest.mark.asyncio
 async def test_a_tool_whose_schema_json_cannot_carry_is_left_out_and_the_rest_reach_the_model():
-    """1e400 reads as an infinity and a broken escape as a lone surrogate: either would make every model request fail, so only those tools are left out."""
+    """1e400 reads as an infinity and a broken escape as a lone surrogate: neither schema can reach the model as the server wrote it, so only those tools are left out, and the rest work."""
     raw = (
         b'{"jsonrpc":"2.0","id":__ID__,"result":{"resultType":"complete","tools":['
         b'{"name":"pick","description":"P.","inputSchema":{"type":"object","properties":'
@@ -2613,8 +2994,10 @@ async def test_a_read_only_call_cut_off_by_a_dead_server_is_an_error_and_the_run
 
 
 @pytest.mark.asyncio
-async def test_a_trusted_idempotent_tool_cut_off_is_run_again_with_the_same_key(tmp_path):
-    """trusted=True makes idempotentHint count: a cut-off call runs again, with the same idempotency key, a bounded number of times."""
+async def test_a_trusted_idempotent_tool_cut_off_is_run_again_with_the_same_key(
+    tmp_path, monkeypatch
+):
+    """trusted=True makes idempotentHint count: a cut-off call runs again, with the same idempotency key, a bounded number of times. The agent waits before each re-run (the server may still be at work on the last one), and every attempt sends the server the same request."""
     log = tmp_path / "log.jsonl"
     tools_json = test_server.tool_list()
     for t in tools_json:
@@ -2622,6 +3005,20 @@ async def test_a_trusted_idempotent_tool_cut_off_is_run_again_with_the_same_key(
             t["annotations"] = {"destructiveHint": False, "idempotentHint": True}
     definitions = tmp_path / "tools.json"
     definitions.write_text(json.dumps(tools_json))
+    waits: list[float] = []
+
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("meshloop.agent._sleep", no_wait)
+    attempts: list[int] = []
+    invoke = MCPTool.invoke
+
+    async def counted(self: MCPTool, args: dict[str, Any], ctx: ToolContext) -> Any:
+        attempts.append(ctx.attempt)
+        return await invoke(self, args, ctx)
+
+    monkeypatch.setattr(MCPTool, "invoke", counted)
     async with asyncio.timeout(TIMEOUT_S):
         async with client("--tools", str(definitions)) as untrusted:
             assert not {t.mcp_name: t for t in await untrusted.tools()}["crash"].idempotent
@@ -2637,6 +3034,374 @@ async def test_a_trusted_idempotent_tool_cut_off_is_run_again_with_the_same_key(
     keys = {r["meta"][IDEMPOTENCY_META_KEY] for r in runs}
     started = {e.idempotency_key for e in result.events if isinstance(e, ToolStarted)}
     assert keys == started and len(keys) == 1
+    assert attempts == [1, 2, 3] and len(waits) == 2 and all(w > 0 for w in waits)
+    # ctx.attempt is not sent: the server gets the very same arguments and _meta each time.
+    assert len({json.dumps([r["args"], r["meta"]], sort_keys=True) for r in runs}) == 1
+
+
+def breaks_after_the_server_took_it(fake: FakeHTTP) -> Callable[..., httpx.Response]:
+    """An answer whose stream breaks once the server has the call: it may have run."""
+
+    def breaks(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        fake.calls.append(body["params"])
+
+        async def stream() -> AsyncIterator[bytes]:
+            progress = {"progressToken": 1, "progress": 1}
+            yield sse_bytes(
+                {"jsonrpc": "2.0", "method": "notifications/progress", "params": progress}
+            )
+            raise httpx.ReadError("connection reset by peer")
+
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream())
+
+    return breaks
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_side_effect_whose_request_may_have_arrived_raises_outcome_unknown():
+    """ADR 0007 J: when a call may have reached the server and no answer can be read, MCPTool raises meshloop.OutcomeUnknown for a side effect, so the run stores no result and pauses. For a read-only tool it is a plain failure the model reads, and so is a call that surely never left."""
+    fake = FakeHTTP("modern", stream=True)
+    fake.overrides["tools/call:send_email"] = breaks_after_the_server_took_it(fake)
+    fake.overrides["tools/call:echo"] = breaks_after_the_server_took_it(fake)
+    fake.overrides["tools/call:delete_file"] = lambda body, request: httpx.Response(401)
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        tools = {t.mcp_name: t for t in await server.tools()}
+        with pytest.raises(OutcomeUnknown) as unknown:
+            await tools["send_email"].invoke({"to": "a@b.c", "body": "hi"}, ctx("c1"))
+        with pytest.raises(ToolFailure) as read_only:
+            await tools["echo"].invoke({"text": "x"}, ctx("c2"))
+        with pytest.raises(ToolFailure) as never_left:
+            await tools["delete_file"].invoke({"path": "/x"}, ctx("c3"))
+    assert "got no readable answer" in str(unknown.value)
+    assert not isinstance(read_only.value, OutcomeUnknown)
+    assert not isinstance(never_left.value, OutcomeUnknown)
+    assert str(never_left.value).startswith("the call was not made")
+    assert [c["name"] for c in fake.calls] == ["send_email", "echo"]  # delete_file never ran
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "detail"),
+    [
+        pytest.param({"content": "not a list"}, "content is not a list", id="content-not-a-list"),
+        pytest.param(
+            {"content": [], "isError": "no"}, "isError is not true or false", id="iserror-not-bool"
+        ),
+        pytest.param({"resultType": "partial"}, "unknown resultType", id="unknown-result-type"),
+        pytest.param("not an object", "not an object", id="result-not-object"),
+    ],
+)
+async def test_an_answer_to_an_mcp_side_effect_that_cannot_be_read_is_an_unknown_outcome(
+    result, detail
+):
+    """The server took the call and answered, but the answer cannot be read (MCPProtocolError), so nobody knows whether the side effect happened: OutcomeUnknown, and the run pauses instead of telling the model the call failed. A read-only tool's unreadable answer is a failure the model reads, of kind "exception" as for a lost connection: the server did answer, so it is no timeout."""
+    fake = FakeHTTP("modern")
+
+    def unreadable(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        fake.calls.append(body["params"])
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    fake.overrides["tools/call:send_email"] = unreadable
+    fake.overrides["tools/call:echo"] = unreadable
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        tools = await server.tools()
+        by_name = {t.mcp_name: t for t in tools}
+        with pytest.raises(OutcomeUnknown) as unknown:
+            await by_name["send_email"].invoke({"to": "a@b.c", "body": "hi"}, ctx("c1"))
+        with pytest.raises(ToolFailure) as read_only:
+            await by_name["echo"].invoke({"text": "x"}, ctx("c2"))
+        llm = FakeLLM(calls(call("web__send_email", {"to": "a@b.c", "body": "hi"}, id="c3")))
+        run = await Agent("fake", provider=llm, tools=tools).arun("Email a@b.c")
+        read = await Toolbox([by_name["echo"]]).run(
+            ToolCall(id="c4", name="web__echo", arguments='{"text": "x"}'), ctx("c4")
+        )
+    for failure in (unknown.value, read_only.value):
+        assert "got no readable answer" in str(failure) and detail in str(failure)
+        assert failure.kind == "exception"
+    assert not isinstance(read_only.value, OutcomeUnknown)
+    assert run.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert [c.id for c in run.unknown_outcomes] == ["c3"]
+    assert (read.unknown, read.error) == (False, "exception")
+    assert read.output.startswith(
+        "Error (exception): the request to the MCP server 'web' got no readable answer"
+    )
+    assert [c["name"] for c in fake.calls] == ["send_email", "echo", "send_email", "echo"]
+
+
+@pytest.mark.asyncio
+async def test_a_meshloop_bug_after_an_mcp_request_left_is_an_unknown_outcome_for_a_side_effect(
+    monkeypatch,
+):
+    """meshloop's own code fails once the request has left (here: reading the result). It cannot say whether the server acted, and it does not guess: a side effect's outcome is unknown, with the bug kept as the cause; a read-only tool's is a failure the model reads."""
+
+    def broken(result: dict[str, Any]) -> CallResult:
+        raise RuntimeError("a bug in meshloop")
+
+    monkeypatch.setattr("meshloop.mcp._client._call_result", broken)
+    fake = FakeHTTP("modern")
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        tools = {t.mcp_name: t for t in await server.tools()}
+        with pytest.raises(OutcomeUnknown) as unknown:
+            await tools["send_email"].invoke({"to": "a@b.c", "body": "hi"}, ctx("c1"))
+        with pytest.raises(ToolFailure) as read_only:
+            await tools["echo"].invoke({"text": "x"}, ctx("c2"))
+    for failure in (unknown.value, read_only.value):
+        assert "failed inside meshloop (RuntimeError)" in str(failure)
+        assert isinstance(failure.__cause__, RuntimeError)
+        assert failure.kind == "exception"
+    assert not isinstance(read_only.value, OutcomeUnknown)
+    assert [c["name"] for c in fake.calls] == ["send_email", "echo"]  # both reached the server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "code", "kind"),
+    [
+        pytest.param("echo", jsonrpc.INVALID_PARAMS, "bad_arguments", id="invalid-params"),
+        pytest.param(
+            "send_email", jsonrpc.INVALID_PARAMS, "bad_arguments", id="invalid-params-side-effect"
+        ),
+        pytest.param("send_email", -32603, "exception", id="internal-error-side-effect"),
+        pytest.param("echo", -32000, "exception", id="server-error"),
+    ],
+)
+async def test_a_refused_mcp_call_is_a_failure_the_model_reads_whose_kind_says_whose_fault(
+    name, code, kind
+):
+    """The server answered the call with a JSON-RPC error: it did not act, so even a side effect's failure is one the model reads, never an unknown outcome. Invalid params (-32602) is bad_arguments, so the model knows to fix its arguments; any other refusal is an exception."""
+    fake = FakeHTTP("modern")
+
+    def refuses(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        fake.calls.append(body["params"])
+        return FakeHTTP.error(200, body["id"], code, "no, thank you")
+
+    fake.overrides[f"tools/call:{name}"] = refuses
+    args = {"to": "a@b.c", "body": "hi"} if name == "send_email" else {"text": "x"}
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        tool = {t.mcp_name: t for t in await server.tools()}[name]
+        outcome = await Toolbox([tool]).run(
+            ToolCall(id="c1", name=f"web__{name}", arguments=json.dumps(args)), ctx("c1")
+        )
+    assert (outcome.unknown, outcome.error) == (False, kind)
+    assert outcome.output.startswith(f"Error ({kind}): the MCP server 'web' refused the call: ")
+    assert "no, thank you" in outcome.output and [c["name"] for c in fake.calls] == [name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["send_email", "echo"], ids=["side-effect", "read-only"])
+async def test_arguments_json_cannot_carry_are_bad_arguments_and_nothing_is_sent(name):
+    """A caller of MCPTool.invoke outside a run may pass NaN (a run's arguments come from JSON, which has none). The call cannot be made, so it is not: the failure is bad_arguments, never an unknown outcome, even for a side effect."""
+    fake = FakeHTTP("modern")
+    args = {"to": math.nan, "body": "hi"} if name == "send_email" else {"text": math.inf}
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        tool = {t.mcp_name: t for t in await server.tools()}[name]
+        with pytest.raises(ToolFailure) as caught:
+            await tool.invoke(args, ctx("c1"))
+    assert caught.value.kind == "bad_arguments" and not isinstance(caught.value, OutcomeUnknown)
+    assert "NaN or Infinity" in str(caught.value) and not fake.posted("tools/call")
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_side_effect_that_outlives_its_timeout_after_sending_has_an_unknown_outcome():
+    """The tool's timeout_s runs out after the server took the call (ADR 0007 J, "a timeout after sending"): a side effect's outcome is unknown, so no result is stored; a read-only tool's is a timeout the model reads."""
+    fake = FakeHTTP("modern")
+
+    async def hangs(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        fake.calls.append(body["params"])
+        await asyncio.sleep(TIMEOUT_S)
+        raise AssertionError("the call was not cut off")
+
+    fake.overrides["tools/call:send_email"] = hangs
+    fake.overrides["tools/call:echo"] = hangs
+    async with asyncio.timeout(TIMEOUT_S), fake.client(policy=ToolPolicy(timeout_s=0.2)) as server:
+        tools = {t.mcp_name: t for t in await server.tools()}
+        box = Toolbox([tools["send_email"], tools["echo"]])
+        email = await box.run(
+            ToolCall(id="c1", name="web__send_email", arguments='{"to": "a@b.c", "body": "hi"}'),
+            ctx("c1"),
+        )
+        echo = await box.run(
+            ToolCall(id="c2", name="web__echo", arguments='{"text": "x"}'), ctx("c2")
+        )
+    assert (email.unknown, email.error) == (True, "timeout")
+    assert (echo.unknown, echo.error) == (False, "timeout")
+    assert [c["name"] for c in fake.calls] == ["send_email", "echo"]
+
+
+async def cancel_while_out(
+    server: MCPClient,
+    name: str,
+    args: dict[str, Any],
+    *,
+    took_it: Callable[[], bool],
+    told_to_stop: Callable[[], bool],
+    runs: Path,
+) -> tuple[list[str], Any]:
+    """An agent calls ``name``; its task is cancelled once the server has the call, and, once
+    the server has been told to stop, the run is continued. Returns the event types the log
+    holds after the cancel, and the result of the run continued."""
+    journal = JsonlJournal(runs)
+    async with asyncio.timeout(TIMEOUT_S), server:
+        llm = FakeLLM(calls(call(name, args, id="c1")))
+        agent = Agent("fake", provider=llm, tools=await server.tools(), journal=journal)
+        task = asyncio.create_task(agent.arun("Do it.", run_id="r1"))
+        await eventually(took_it)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await eventually(told_to_stop)
+        types = [r.event.type for r in await journal.load("r1")]
+        again = await agent.arun(run_id="r1")
+    assert llm.calls_made == 1  # the run continued asks the model nothing
+    return types, again
+
+
+@pytest.mark.asyncio
+async def test_a_run_cancelled_while_a_stdio_side_effect_is_out_leaves_the_call_open(tmp_path):
+    """The run's task is cancelled while the server works on a side effect. MCPTool turns no CancelledError into a result: the cancel reaches the agent as a cancel, the log keeps the call open (tool_started, no tool_finished), the server is told to stop (notifications/cancelled), and the run continued pauses with outcome_unknown instead of sending the call again."""
+    log = tmp_path / "log.jsonl"
+    types, again = await cancel_while_out(
+        client("--log", str(log)),
+        "test__slow_write",
+        {"seconds": 30},
+        took_it=lambda: bool(executions(log)),
+        told_to_stop=lambda: any("stopped" in r for r in read_log(log)),
+        runs=tmp_path / "runs",
+    )
+    assert types[-1] == "tool_started", types  # no tool_finished: the call stays open
+    assert again.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert [c.id for c in again.unknown_outcomes] == ["c1"]
+    assert [r["tool"] for r in executions(log)] == ["slow_write"]  # sent once, never again
+
+
+def an_answer_that_never_comes(
+    fake: FakeHTTP, arrived: asyncio.Event, closed: asyncio.Event
+) -> Callable[..., httpx.Response]:
+    """An event stream the server opens for the call and never writes to: ``arrived`` is set
+    once the client reads it, ``closed`` once the client has closed it."""
+
+    def hangs(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        fake.calls.append(body["params"])
+
+        async def stream() -> AsyncIterator[bytes]:
+            try:
+                arrived.set()
+                await asyncio.Event().wait()
+                yield b""
+            finally:
+                closed.set()
+
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream())
+
+    return hangs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("era", ["modern", "legacy"])
+async def test_a_run_cancelled_while_an_http_side_effect_is_out_leaves_the_call_open(era, tmp_path):
+    """The same over Streamable HTTP: the log keeps the call open, the client closes the response stream (how 2026-07-28 cancels; the legacy era is sent notifications/cancelled too), and the run continued pauses with outcome_unknown."""
+    fake = FakeHTTP(era, stream=True)
+    arrived, closed = asyncio.Event(), asyncio.Event()
+    fake.overrides["tools/call:send_email"] = an_answer_that_never_comes(fake, arrived, closed)
+
+    def told_to_stop() -> bool:
+        cancelled = fake.posted_notifications("notifications/cancelled")
+        return closed.is_set() and (era == "modern" or bool(cancelled))
+
+    types, again = await cancel_while_out(
+        fake.client(),
+        "web__send_email",
+        {"to": "a@b.c", "body": "hi"},
+        took_it=arrived.is_set,
+        told_to_stop=told_to_stop,
+        runs=tmp_path / "runs",
+    )
+    assert types[-1] == "tool_started", types  # no tool_finished: the call stays open
+    assert again.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert [c.id for c in again.unknown_outcomes] == ["c1"]
+    assert [c["name"] for c in fake.calls] == ["send_email"]  # sent once, never again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("era", ["modern", "legacy"])
+async def test_a_run_cancelled_while_a_read_only_mcp_call_is_out_makes_the_call_again(
+    era, tmp_path
+):
+    """A cancel is not turned into a result for a read-only tool either: the log stores no result for the call (no tool_finished), and the run continued makes the call again, then answers. A cancel caught and cut off by MCPTool would have stored a failure, which the run continued would read instead."""
+    fake = FakeHTTP(era, stream=True)
+    arrived, closed = asyncio.Event(), asyncio.Event()
+    hangs = an_answer_that_never_comes(fake, arrived, closed)
+
+    def first_hangs(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        if not arrived.is_set():
+            return hangs(body, request)
+        fake.calls.append(body["params"])
+        return fake.answer(body, {"content": [{"type": "text", "text": "back"}]})
+
+    def told_to_stop() -> bool:
+        cancelled = fake.posted_notifications("notifications/cancelled")
+        return closed.is_set() and (era == "modern" or bool(cancelled))
+
+    fake.overrides["tools/call:echo"] = first_hangs
+    journal = JsonlJournal(tmp_path / "runs")
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        llm = FakeLLM(calls(call("web__echo", {"text": "back"}, id="c1")), reply("Done."))
+        agent = Agent("fake", provider=llm, tools=await server.tools(), journal=journal)
+        task = asyncio.create_task(agent.arun("Echo it.", run_id="r1"))
+        await eventually(arrived.is_set)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await eventually(told_to_stop)
+        types = [r.event.type for r in await journal.load("r1")]
+        again = await agent.arun(run_id="r1")
+    assert "tool_finished" not in types, types  # the cancel stored no result
+    outputs = {
+        m.tool_call_id: m.content for m in again.messages if getattr(m, "role", "") == "tool"
+    }
+    assert again.stop_reason is StopReason.ANSWER and outputs == {"c1": "back"}
+    assert [c["name"] for c in fake.calls] == ["echo", "echo"] and llm.calls_made == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["send_email", "echo"], ids=["side-effect", "read-only"])
+async def test_a_cancelled_mcp_call_ends_cancelled_for_whoever_awaits_it(name):
+    """Outside an agent too, a cancel stays a cancel: the task awaiting MCPTool.invoke ends cancelled, not with a failure or an unknown outcome, and the call's response stream is closed."""
+    fake = FakeHTTP("modern", stream=True)
+    arrived, closed = asyncio.Event(), asyncio.Event()
+    fake.overrides[f"tools/call:{name}"] = an_answer_that_never_comes(fake, arrived, closed)
+    args = {"to": "a@b.c", "body": "hi"} if name == "send_email" else {"text": "x"}
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        tool = {t.mcp_name: t for t in await server.tools()}[name]
+        task = asyncio.create_task(tool.invoke(args, ctx("c1")))
+        await eventually(arrived.is_set)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await eventually(closed.is_set)
+    assert task.cancelled() and [c["name"] for c in fake.calls] == [name]
+
+
+@pytest.mark.asyncio
+async def test_a_long_mcp_result_is_cut_to_the_tools_cap_exactly_as_a_local_tools_is():
+    """A server can answer with any amount of text; the run stores, and the model reads, at most max_output_chars of it, cut with the same note as a local tool's result."""
+    fake = FakeHTTP("modern")
+    async with asyncio.timeout(TIMEOUT_S), fake.client(max_output_chars=100) as server:
+        echo = {t.mcp_name: t for t in await server.tools()}["echo"]
+        remote = await Toolbox([echo]).run(
+            ToolCall(id="c1", name="web__echo", arguments=json.dumps({"text": "x" * 500})), ctx()
+        )
+
+    @meshloop.tool(max_output_chars=100)
+    def long_text() -> str:
+        """Return 500 characters."""
+        return "x" * 500
+
+    local = await Toolbox([long_text]).run(
+        ToolCall(id="c2", name="long_text", arguments="{}"), ctx("c2")
+    )
+    assert remote.error is None and remote.output == local.output
+    assert remote.output.startswith("x" * 100) and len(remote.output) < 200
 
 
 @pytest.mark.asyncio
@@ -2792,11 +3557,13 @@ def on_loopback(app: Any) -> Iterator[str]:
 def official_http_server(tmp_path: Path, *, json_response: bool) -> Iterator[tuple[str, Any]]:
     """The official server on loopback: its URL, and the module that holds its state."""
     module = load_module(official_server_file(tmp_path))
-    try:
-        with on_loopback(module.server.streamable_http_app(json_response=json_response)) as url:
+    with on_loopback(module.server.streamable_http_app(json_response=json_response)) as url:
+        try:
             yield url, module
-    finally:
-        module.RELEASE.set()  # a send_email still running returns, so the server can stop
+        finally:
+            # Before the server stops: a send_email still running returns, so uvicorn's
+            # graceful shutdown does not wait for it (thread.join would give up after 30 s).
+            module.RELEASE.set()
 
 
 @pytest.mark.asyncio
@@ -2847,6 +3614,30 @@ async def test_a_session_the_official_sdk_ends_mid_call_leaves_the_outcome_unkno
             outcome = await running
     assert ended.status_code == 200 and module.SENT == ["boss@example.com"]
     assert outcome.unknown and "refused" not in outcome.output
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(INTEROP)
+async def test_a_side_effect_the_official_sdk_runs_past_its_timeout_has_an_unknown_outcome(
+    tmp_path,
+):
+    """The official SDK (modern, JSON mode) lets a tool run on once the client gives up. send_email acts at once and stays busy past its timeout: the email went out, and the outcome is unknown, never a failure the model would retry."""
+    with official_http_server(tmp_path, json_response=True) as (url, module):
+        async with (
+            asyncio.timeout(60),
+            MCPClient(
+                "official",
+                StreamableHTTP(url),
+                versions=MODERN_VERSIONS,
+                policies={"send_email": ToolPolicy(timeout_s=1.0)},
+            ) as server,
+        ):
+            send = {t.mcp_name: t for t in await server.tools()}["send_email"]
+            outcome = await Toolbox([send]).run(
+                ToolCall(id="c1", name=send.name, arguments='{"to": "boss@example.com"}'), ctx()
+            )
+    assert module.SENT == ["boss@example.com"]
+    assert (outcome.unknown, outcome.error) == (True, "timeout")
 
 
 def sessions_seen(app: Any, opened: set[str], ended: set[str]) -> Any:
