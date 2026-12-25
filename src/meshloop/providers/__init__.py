@@ -12,17 +12,28 @@ There are two ways to say which server runs a model:
   gateway. Presets do not apply then: the model string is sent exactly as written and only
   ``api_key=`` is sent. So ``"openai/gpt-oss-20b"`` on a local vLLM stays
   ``"openai/gpt-oss-20b"``, and it needs no ``OPENAI_API_KEY``.
+
+``"anthropic/<model>"`` (with no ``base_url=``) is Claude through Anthropic's own Messages
+API: an ``AnthropicProvider``, which needs the optional extra
+(``pip install 'meshloop[anthropic]'``). Its key is ``api_key=``, else
+``ANTHROPIC_API_KEY``, else whatever the ``anthropic`` SDK finds (``ant auth login``);
+``MESHLOOP_ANTHROPIC_BASE_URL`` can move it, as for the presets. A ``client=`` option
+brings its own key and address, so then neither variable is read. ``import meshloop`` never
+imports the SDK: ``AnthropicProvider`` is loaded the first time it is asked for.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigError
 from .base import Provider, StreamingProvider
 from .openai_compat import OpenAICompatible
+
+if TYPE_CHECKING:
+    from .anthropic import AnthropicProvider
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,16 +61,27 @@ def resolve(
 ) -> tuple[Provider, str]:
     """A provider for ``model`` and the model name to send it (see the module docstring).
 
-    ``options`` go to ``OpenAICompatible`` as they are, such as ``read_timeout_s=600`` or
-    ``max_retries=4``; ``max_tokens_param=`` replaces a preset's own field. An option the
-    provider does not take raises ``TypeError``.
+    ``options`` go to the provider as they are: to ``OpenAICompatible``, such as
+    ``read_timeout_s=600`` or ``max_retries=4`` (``max_tokens_param=`` replaces a preset's
+    own field), or for ``"anthropic/..."`` to ``AnthropicProvider``, such as
+    ``cache="1h"`` or ``fallbacks="default"``. An option the provider does not take raises
+    ``TypeError``.
     """
     if base_url is not None:
         return OpenAICompatible(base_url=base_url, api_key=api_key, **options), model
     prefix, _, rest = model.partition("/")
+    if prefix == "anthropic" and rest:
+        from .anthropic import AnthropicProvider
+
+        if options.get("client") is not None:
+            # The client carries its own key and address, so neither variable is read.
+            return AnthropicProvider(api_key=api_key, **options), rest
+        key = api_key or os.environ.get("ANTHROPIC_API_KEY") or None
+        url = os.environ.get("MESHLOOP_ANTHROPIC_BASE_URL") or None
+        return AnthropicProvider(api_key=key, base_url=url, **options), rest
     preset = PRESETS.get(prefix) if rest else None
     if preset is None:
-        known = ", ".join(sorted(PRESETS))
+        known = ", ".join(sorted([*PRESETS, "anthropic"]))
         raise ConfigError(
             f"cannot tell which server runs model {model!r}. Write it as 'provider/model' "
             f"(providers: {known}), pass base_url= for any OpenAI-compatible server, "
@@ -75,4 +97,22 @@ def resolve(
     return OpenAICompatible(base_url=url, api_key=key, **settings), rest
 
 
-__all__ = ["PRESETS", "OpenAICompatible", "Preset", "Provider", "StreamingProvider", "resolve"]
+def __getattr__(name: str) -> Any:
+    """``AnthropicProvider``, imported the first time it is asked for, so that ``import
+    meshloop`` loads nothing of the Anthropic provider (its SDK is an optional extra)."""
+    if name == "AnthropicProvider":
+        from .anthropic import AnthropicProvider
+
+        return AnthropicProvider
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "PRESETS",
+    "AnthropicProvider",
+    "OpenAICompatible",
+    "Preset",
+    "Provider",
+    "StreamingProvider",
+    "resolve",
+]
