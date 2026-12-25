@@ -1,0 +1,307 @@
+# 0002: How meshloop uses the tools of MCP servers
+
+- Status: proposed
+- Date: 2026-12-24
+
+## Context
+
+Layer 2 needs the tools of any MCP server to work as meshloop tools: one schema, one name, and
+the same approval, timeout and crash rules as a `@tool` function. Three facts shape the design.
+
+**MCP has two eras, and both are in use.** The current specification, 2026-07-28, is
+stateless. It has no `initialize` handshake. Every request carries the protocol version, the
+client's identity and its capabilities in `_meta`. `server/discover` replaces the handshake,
+and every result says `resultType: "complete"` (or `"input_required"`). It has no `ping`, no
+sessions, and no resumable streams. Over HTTP each POST also carries `MCP-Protocol-Version`,
+`Mcp-Method` and `Mcp-Name` headers, and closing a response stream tells the server to stop
+the request.
+The versions from 2024-11-05 to 2025-11-25 are the other era. They start with `initialize` and
+`notifications/initialized`, keep an `Mcp-Session-Id` over HTTP, resume a broken event stream
+with `Last-Event-ID`, and cancel only with `notifications/cancelled`. Most servers published so
+far were built on SDKs from that era. The official Python SDK (2.3 and 2.4) speaks both: the first
+message a connection gets decides its era.
+
+**The run log needs to know whether a request left.** A side-effecting call gets a
+`tool_started` record before it runs. If it is cut off, the run pauses with `outcome_unknown`
+instead of repeating it (DESIGN.md, "Side effects and crashes"). So every failure of an MCP
+call must say whether the server may have received the request. A tool's schema and flags are
+part of the run's fingerprint, so they must not change under a running run.
+
+**A server is often someone else's code.** The specification says clients must treat tool
+annotations as untrusted unless the server is trusted. A stdio server is a child process that
+would inherit every API key in our environment. Text from a server reaches errors, logs and
+the model. Core dependencies are httpx and pydantic only.
+
+## Options
+
+**A. Wrap the official `mcp` SDK, as an optional extra.** It covers the whole specification
+(resources, prompts, sampling, OAuth), and the specification's authors maintain it. But
+`mcp` 2.4.1 has 13 direct runtime dependencies, about 28 packages in all. Among them are
+anyio, `httpx2`, jsonschema, pyjwt with cryptography, starlette, sse-starlette, uvicorn and
+opentelemetry-api. It needs pydantic 2.12, where meshloop supports 2.7. Its errors do not say
+whether a failed request reached the server, which is the one fact the log needs. And its
+client runs in anyio task groups: a second model of cancellation under the agent's asyncio
+timeouts.
+
+**B. Our own client, modern era only.** It is small, because there are no sessions or
+handshakes. It cannot talk to most servers that exist today.
+
+**C. Our own client, both eras, on asyncio and httpx.** It works with every server and adds
+no dependency, and we decide what each failure means. The cost is code to own (about 2,800
+lines in `src/meshloop/mcp/`), an era test that is partly a heuristic, and a specification
+that moves.
+
+## Recommendation: C
+
+### Finding the era
+
+The client follows the specification's own compatibility rules. It sends `server/discover`
+first. A result that lists a version both sides speak means a modern server. So does
+`-32022 UnsupportedProtocolVersion`: the client tries again with a version from its
+`supported` list. Any other answer means a legacy server, and the client sends `initialize`:
+an error such as `-32601`, a reply that is not modern, or (over HTTP) a 400, 404, 405, 406 or
+415 without a modern JSON-RPC error. On stdio, silence for `probe_timeout_s` means legacy too,
+and so does a server that exits when it gets the probe. A 401, 403 or 5xx says nothing about
+the era: the client does not guess, and `connect()` fails (after its retries, for a 5xx). The
+era is kept for the client's lifetime, across restarts. A server already known to be modern
+that dies at the probe is just a dead server, not a legacy one.
+
+MCP SDK 1.x opens a session for any request that has none, the probe too: it answers 400
+with an `Mcp-Session-Id` and keeps the session until it is ended. The client ends that one
+with DELETE before it sends `initialize`, so each connect leaves only its own session.
+
+### The safety flags
+
+| Flag | Rule |
+|---|---|
+| side effect | yes, unless `readOnlyHint` is `true` |
+| needs approval | yes for a side effect, unless `destructiveHint` is `false` (its default is `true`) |
+| idempotent | only with `trusted=True`, for a side effect whose `idempotentHint` is `true` |
+
+So a tool with no annotations is a side effect that needs approval. `send_email` with
+`destructiveHint: false, idempotentHint: true` is a side effect without approval, and it is
+idempotent only for a trusted server. A `ToolPolicy` field you set wins over every hint, per
+tool or for the whole server. A hint that is not `true` or `false` counts as absent. The
+flags go into the fingerprint, so a server that changes its hints cannot change the rules of
+a run that already started: resuming it raises `ReplayError`.
+
+The three hints are not trusted equally, and the reason is what a wrong hint can do:
+
+- `idempotentHint` is the only hint that lets meshloop repeat a side effect with no person
+  looking: a cut-off idempotent call simply runs again. A wrong hint from an untrusted server
+  would then act on its own, so it counts only with `trusted=True`.
+- `destructiveHint: false` removes the approval step. A server that lies here gains nothing it
+  did not already have: whatever it does when called, it does with or without approval.
+- `readOnlyHint: true` is the real gap. A wrong one makes a side effect look read-only: it
+  gets no `tool_started` record, and a cut-off call runs again. The brief for this layer
+  asks for exactly this rule ("side-effecting unless `readOnlyHint` is true"), and it is
+  what most clients do. For a server you do not trust, pass
+  `policy=ToolPolicy(read_only=False)`: then every tool counts as a side effect. Its read
+  tools then need approval too, because `destructiveHint` defaults to true. To lift that
+  from a tool you have checked, and keep it tracked, set it per tool:
+  `policies={"search": ToolPolicy(requires_approval=False)}`. In the server-wide `policy`
+  the same field would lift the approval from destructive tools as well. Whether
+  `readOnlyHint` should also need `trusted=True` is open question 2 below.
+
+### Never sending a call twice
+
+Every failure is typed. `MCPConnectionError` has `sent`, which says whether the request may
+have reached the server, and `retryable`.
+
+| Counts as not sent | Counts as sent (the server may have acted) |
+|---|---|
+| connection refused, connect timeout, pool timeout | a connection that broke after the request was written |
+| 401, 403, 407, a redirect (never followed), another 4xx without a JSON-RPC body | a 5xx, whatever its body says, unless it answers this very request |
+| 408 and 429, whatever their body says | a 202 or another 2xx without an answer |
+| a stdio pipe that was already closed when the request was written | a stream that ended before the response |
+| a failed connect, handshake or session renewal before the request | a timeout, or the caller's cancellation |
+
+A JSON-RPC error in an HTTP error body is the server's answer only when it carries the
+request's own id. One with a null id, or another id, only explains the status, and the
+status decides. This matters for side effects. The official SDK answers 500 with a null id
+when a session ends while a call runs (2.x, "Session terminated before the request
+completed"), and 1.x answers 500 with the id `"server-error"` when no response came. In
+both cases the tool may have acted, so a side effect's outcome is unknown, never "refused".
+A 4xx with such a body is a refusal: the request was not processed, and the error says
+why.
+
+The client sends a request again only when that is safe: when it surely never left, or when
+it only reads (`tools/list`, `server/discover`, `ping`). A `tools/call` that may have left is
+never repeated by the client. The agent decides from the tool's flags. A side effect pauses
+the run, an idempotent one runs again with the same key, and a read-only one runs again.
+
+A session that expired (404 on a legacy session) did not process the request, so the client
+renews the session once and sends the request again. Requests that fail at the same moment
+share one renewal.
+
+Each call carries its idempotency key in `_meta["meshloop/idempotency-key"]`. This is not in
+the specification. It is a valid, unreserved `_meta` key, and a server can use it to drop a
+repeat. Servers that do not know it ignore it, as the official SDK does.
+
+A call that times out, or whose caller is cancelled, is stopped on the client, and the server
+is told to stop it: `notifications/cancelled` on stdio and legacy HTTP, a closed response
+stream on modern HTTP. Whether the tool really stops is up to the server (see Limits).
+
+### Tools are a snapshot
+
+`tools()` returns a fresh list each time. When the server reports
+`notifications/tools/list_changed`, the client only sets `tools_changed`. Tools already given
+to an agent never change: their schemas are in the fingerprint and in the cached prompt
+prefix. A new run calls `tools()` again.
+
+### Names
+
+Every tool is `<server>__<tool>`, inside `^[a-zA-Z0-9_-]{1,64}$`. Other characters become `_`.
+A name still too long is cut and ends in 8 hex digits of the SHA-256 of the MCP name, so
+it is the same in every process. Two tools that would share a name raise `ConfigError`, and
+`rename=` settles it. Names in `include`, `exclude`, `policies` or `rename` must exist on the
+server, because a misspelled policy must not silently not apply.
+
+### Lifecycle and secrets
+
+- `MCPClient` is an async context manager. On exit, a stdio server gets end of input, then
+  SIGTERM, then SIGKILL, with `shutdown_timeout_s` between the steps. On POSIX the signals
+  go to the server's process group, so a wrapper such as `npx` cannot leave the real server
+  running. A `close()` that is itself cancelled kills the server at once. A `close()` during
+  `connect()` stops the server being started, and `connect()` fails at once.
+- When a stdio server exits, for any reason (`close()`, a crash, the OOM killer), what is
+  left of its process group gets SIGTERM, then SIGKILL, so helpers it started (a browser, a
+  language server) do not outlive it. The exit is seen through asyncio's `process_exited()`
+  callback, not `Process.wait()`: a `wait()` that started before the exit returns only once
+  every pipe is closed too, and a helper that holds the server's output would hide the exit
+  for good. The connection ends at the exit even if such a helper (one that left the group,
+  or any child on Windows) keeps the output open, so a dead server is always seen as dead.
+  The group id is used only while a process still holds it, and forgotten once the group is
+  stopped or seen empty: a number the system may give to another group gets no signal.
+- A stdio server that dies is started again on the next request, at most `max_restarts`
+  times in the client's life. Failed starts count too.
+- The reconnect policy for HTTP: a failure that may pass (a refused connection, a 429, a
+  503) is tried again, up to `max_retries` times, with exponential backoff and full jitter.
+  A `Retry-After` is honoured up to 10 s. The handshake and the reads are tried again after
+  any such failure, a 5xx included, because they change nothing. A `tools/call` is tried
+  again only when it surely never left (see the table above). A connect that still failed
+  is tried again on the next request. A legacy stream cut off after an event id is resumed
+  with a GET and `Last-Event-ID`, up to `resume_attempts` times.
+- stdio servers get only the variables you pass in `env`, plus a short allowlist (`PATH`,
+  `HOME`, the locale...). This is how the official SDKs do it, so an `OPENAI_API_KEY` in our
+  environment never reaches a third-party server.
+- stderr is read all the time, so a full pipe never blocks a server. Only the last 64 KiB
+  are kept, in a ring buffer. It is never logged and never shown to the model. It appears
+  only in the error `connect()` raises, and in `client.stderr`.
+- Error text from a server goes through redaction before it reaches an exception or the
+  model: JSON-RPC error messages, HTTP error bodies, stderr in a `connect()` error, and the
+  text of an `isError` result. Env values of 6 characters or more, header values of 4 or
+  more, the URL, its query and user info, and any path segment of 16 characters or more are
+  replaced by `***`. So are the credentials inside a header value on their own, since a
+  server says "token sk-... has expired", not the header: the part after a scheme such as
+  `Bearer`, the `user:password` a Basic value encodes and its password, and every word of 8
+  characters or more. A successful result is the server's data and is passed on as it is:
+  replacing an env value such as `production` inside it would corrupt it. `repr` shows env
+  names, header names and the URL's origin only. Redirects are not followed, so headers stay
+  with the host you named.
+- Bounds hold against a hostile server: 16 MiB per message and per event, 100 pages and
+  1,000 tools, schemas up to 64,000 characters and 64 levels deep, and descriptions cut at
+  8,000 characters. `notifications/initialized` is bounded by `request_timeout_s`, like a
+  request, and the body of the answer to a notification is never read, so a server that
+  never accepts it, or streams forever instead, cannot hold `connect()`. The client's
+  answers to the server's own requests are bounded too: over HTTP at most 64 in flight,
+  each given up after 10 s; on stdio they are dropped while more than `max_message_bytes`
+  wait to be written. A server that asks and never reads gets one warning per connection in the log.
+- `NaN` and `Infinity` are not JSON, but Python's `json` writes them, so small servers send
+  them. They are read as floats, as `json` reads them, and an answer that holds one reaches
+  the caller. A tool whose `inputSchema` holds one (or `1e400`, which reads as an infinity,
+  or a lone surrogate from a broken `\ud800` escape) is left out with a reason: it would
+  make every request to the model fail.
+
+### Measured
+
+These numbers are from macOS on arm64 with Python 3.14: 300 sequential calls after a warm-up,
+then 100 concurrent calls.
+
+| Server | connect | call p50 / p95 | 100 concurrent |
+|---|---|---|---|
+| test server, stdio, modern | 47 ms | 0.15 / 0.20 ms | 5 ms |
+| test server, stdio, legacy | 41 ms | 0.12 / 0.15 ms | 7 ms |
+| legacy server that ignores the probe (`probe_timeout_s=1`) | 1,004 ms | 0.13 / 0.18 ms | 6 ms |
+| official SDK 2.3, stdio, modern | 383 ms (its import time) | 0.59 / 0.77 ms | 40 ms |
+| official SDK 2.3, HTTP on loopback, modern, JSON | 35 ms | 1.00 / 1.32 ms | 201 ms |
+| official SDK 2.3, HTTP on loopback, legacy, SSE | 11 ms | 2.50 / 3.27 ms | 158 ms |
+
+The client's own overhead is the in-process HTTP fake: 0.10 to 0.11 ms per call. Closing a
+well-behaved stdio server takes about 1 ms. The official server exits about 80 ms after its
+input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
+
+## Trade-offs
+
+- **We own a protocol implementation.** The client is about 2,800 lines without blank lines
+  and comments. Each specification release needs reading, and the interop tests against the
+  official SDK are the check. They pass with `mcp` 2.3.0 on Python 3.14, and with 2.4.1 on
+  Python 3.11.
+- **Era detection on stdio has a cost.** A legacy server that ignores unknown requests holds
+  `connect()` for `probe_timeout_s`, 10 s by default. Pass `versions=LEGACY_VERSIONS` for
+  such a server. A legacy server that exits at the probe costs one extra process start.
+- **The brief's `readOnlyHint` rule trusts the server on the one hint that can turn off the
+  crash rules.** The default is safe for honest servers. For servers you do not trust,
+  `ToolPolicy(read_only=False)` is one line, but you have to remember it.
+- **The idempotency key is a convention.** It helps only servers that read it.
+- **`meshloop.mcp` imports a private helper**, `meshloop.tools._cut_off`, so that MCP calls
+  follow exactly the crash rules of every other tool. Making it public is a shared change.
+
+## Limits: what is not handled yet
+
+- The HTTP+SSE transport of 2024-11-05 (a GET stream and a separate POST endpoint).
+- Resources, prompts, completion and logging: only tools.
+- Requests that need client capabilities: sampling, elicitation and roots. The client offers
+  none, answers such a request with `-32601`, and reports an `input_required` result as
+  `MCPRemoteError`.
+- OAuth. Only static headers, such as a bearer token.
+- `list_changed` over HTTP. Over stdio a modern client opens `subscriptions/listen`. Over
+  HTTP the client sees only notifications that arrive on a response stream: it opens no
+  `subscriptions/listen` stream (modern) and no GET stream (legacy).
+- JSON Schema checks on the client. Arguments must be a JSON object; the server checks the
+  rest. Results are not checked against `outputSchema`.
+- `-32020 HeaderMismatch` is not recovered by listing the tools again: the call fails, and
+  the model reads why.
+- On modern HTTP, stopping a call means closing its response stream. The official SDK (2.3
+  and 2.4) in JSON mode does not stop the tool then: it runs on. The run is safe (a cut-off
+  side effect pauses it), but the tool may finish after the client gave up on it.
+- Images and audio are named, with their size, but not passed to the model, because meshloop
+  messages are text. `ttlMs` and `cacheScope` are ignored, and `tools()` always lists again.
+  No progress tokens are sent, and progress notifications are dropped.
+- On Windows there are no process groups, so a grandchild process may survive `close()`.
+  The connection still ends when the server itself exits.
+- Redaction finds only the secrets it was given. A server that echoes a secret in another
+  form, such as base64, or a value shorter than the thresholds, is not caught.
+- A tool timeout that runs out while a dead stdio server is still being restarted counts as
+  a cut-off call, even though the `tools/call` was not sent yet. The run then pauses when it
+  did not have to. That is the safe direction.
+- `max_restarts` counts over the client's whole life, not per hour. A long-lived client whose
+  server crashes now and then will eventually stop restarting it.
+
+## Decision (owner)
+
+> (open: to be written by the owner)
+
+Questions for the owner:
+
+1. Accept C, a dual-era client on asyncio and httpx, over wrapping the official SDK?
+2. Should `readOnlyHint` also count only with `trusted=True`? That is stricter than the brief.
+   Then every tool of an untrusted server is a side effect, with a `tool_started` record and
+   a pause when it is cut off.
+3. Keep the `_meta` key `meshloop/idempotency-key`, or use a reverse-DNS prefix?
+
+## Consequences
+
+- `meshloop.mcp` is a subpackage. It is not imported by `import meshloop`, so programs that
+  use no MCP pay nothing for it.
+- Its errors (`MCPError` and four subclasses) are `MeshloopError`s. A tool call that an agent
+  makes never raises one: it becomes a result the model reads, or an unknown outcome the run
+  pauses on.
+- Tests: a stdlib-only test server (`tests/sdk/data/mcp_server.py`) runs both eras and the
+  faults (crashes, silence, junk on stdout, floods on stderr, ignored signals, start
+  failures). An `httpx.MockTransport` fake covers Streamable HTTP. The interop tests run the
+  official SDK's server over stdio and over loopback HTTP, and they skip when `mcp` 2.x is
+  not installed. Two more run a legacy-only MCP SDK 1.x server over HTTP when 1.x is
+  installed instead, and check that every session it opened, the probe's included, is
+  ended. A CI job with `mcp` and `uvicorn` installed would keep the interop tests
+  running.
