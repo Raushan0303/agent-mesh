@@ -9,24 +9,28 @@ A run's trace is computed from its log, like everything else in meshloop. One pu
 
 Both run the same fold over the same records, so with the same settings they emit the same
 spans. A proof test checks this through the OpenTelemetry SDK, across a pause and a resume in a
-new process. Every time comes from the log: a record's ``at``, a reply's ``latency_ms`` and a
-tool's ``duration_ms``. The clock is never read when spans are sent, so an export a year later
-gives the same trace.
+new process. Every time comes from the log: a record's ``at``, a model request's record, a
+reply's ``latency_ms`` and a tool's ``duration_ms``. The clock is never read when spans are
+sent, so an export a year later gives the same trace.
 
 The spans follow the OpenTelemetry GenAI semantic conventions, as of semantic conventions
 1.41.0 (``SCHEMA_URL``). All the spans of a run are in one trace, and its id is derived from
 the run id and the run's nonce (``run_trace_id``)::
 
-    invoke_agent        segment 1: the run, until it pauses or finishes
-      chat <model>          one per model reply
+    invoke_agent        segment 1: the run, until it pauses, its provider fails, or it ends
+      chat <model>          one per model request: answered, failed, or cut off
       execute_tool <tool>   one per tool result, and one per attempt that was cut off
     invoke_agent        segment 2: the run after a person answered
       ...
 
 A pause (``needs_approval``, ``outcome_unknown``) ends a segment, and the resume starts the
-next one in the same trace, however many hours and processes later. Approval and outcome
-requests, decisions and reports are events on the segment spans. ``adr/0004-opentelemetry.md``
-explains why.
+next one in the same trace, however many hours and processes later. So does a model call that
+failed in a way that may pass (``provider_unavailable``): the run stays open until a later
+``arun`` asks again. Approval and outcome requests, decisions and reports, and cancel requests
+are events on the segment spans. Money is read from the SDK's own fold (``RunState``), never
+summed here: a segment's ``meshloop.usage.cost_usd`` is what the run spent during it, the
+reservations of model calls with no reply included, so a run's segments add up to its
+``RunResult.cost_usd``. ``adr/0004-opentelemetry.md`` explains why.
 
 Message content is recorded only with ``capture_content=True``: prompts, replies, tool
 arguments and results, and error texts. Each content attribute is then cut to
@@ -57,14 +61,17 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
-from .agent import CANCELLED_INSIDE, Hooks
+from .agent import CANCELLED_INSIDE, MODEL_ATTEMPTS, Hooks
 from .errors import ConfigError, LogError
 from .events import (
     ApprovalDecided,
     ApprovalRequested,
+    CancelRequested,
     Event,
+    ModelFailed,
+    ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
@@ -82,6 +89,7 @@ from .types import (
     StopReason,
     SystemMessage,
     ToolMessage,
+    Usage,
     UserMessage,
     clean_text,
 )
@@ -115,8 +123,11 @@ DURATION_BUCKETS: tuple[float, ...] = (
     0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92
 )  # fmt: skip
 
-# A run that stops for one of these did not do its job: its last segment has status ERROR,
-# with the stop reason as error.type. A pause, a cancel by the caller and an answer do not.
+# A run that stops for one of these did not do its job: the segment it ends has status ERROR,
+# with the stop reason as error.type. A refusal is one (the run gave no answer; error.type
+# tells it from a failure), and so is a provider outage, whose segment ends while the run stays
+# open. A pause, a cancel by the caller and an answer are not. A test walks every StopReason,
+# so one added later cannot go unclassified (rule R4).
 FAILED_STOPS = frozenset(
     {
         StopReason.ERROR,
@@ -124,6 +135,8 @@ FAILED_STOPS = frozenset(
         StopReason.MAX_TOKENS,
         StopReason.BUDGET,
         StopReason.LOOP_DETECTED,
+        StopReason.REFUSED,
+        StopReason.PROVIDER_UNAVAILABLE,
     }
 )
 # Tool results that did not come from running the tool: they get a span, but no duration.
@@ -132,11 +145,14 @@ _NOT_RUN = frozenset({"denied", "blocked"})
 # toolbox found it (a result, a timeout, an exception, arguments it refused), or a person
 # denied it (only a tool that needs approval is asked about). An unknown tool, and a call a
 # before_tool hook blocked (hooks run before the name is looked up), may carry any name. So
-# may the agent's own record of a task that ended without a result (CANCELLED_INSIDE).
+# may the agent's own record of a task that ended without a result (CANCELLED_INSIDE), and
+# its bad_arguments result for the last call of a reply the output-token limit cut off,
+# which it never runs (see _Trace._cut_by_limit).
 _KNOWN_TOOL: frozenset[str | None] = frozenset(
     {None, "timeout", "exception", "bad_arguments", "denied"}
 )
 _CUT_OFF = "cut_off"  # error.type of an attempt a crash or a timeout cut off
+_PROVIDER_ERROR = "provider_error"  # error.type of a failed model call with no HTTP status
 _LABEL_CHARS = 256  # names, ids and finish reasons from a model or a server are cut to this
 _MAX_NS = 2**63  # times are nanoseconds in 64 bits: up to the year 2262
 _MAX_SECONDS = _MAX_NS / 1e9
@@ -169,6 +185,12 @@ _CONTINUED = "meshloop.run.continued"
 _STOP_REASON = "meshloop.run.stop_reason"
 _TURN = "meshloop.turn"
 _COST = "meshloop.usage.cost_usd"
+# The part of a segment's cost that is reservations: model calls with no reply (ADR 0007 A).
+# Named after RunState.reserved_usd, which it is read from, and kept next to cost_usd, of which
+# it is a part, so one namespace holds the money.
+_RESERVED = "meshloop.usage.reserved_usd"
+_LOST = "meshloop.model.lost_attempts"  # model attempts that may be billed and left no reply
+_RETRYABLE = "meshloop.model.retryable"  # a failed model call that trying again may fix
 _CACHE_SAFE = "meshloop.prompt.cache_safe"
 _ATTEMPT = "meshloop.tool.attempt"
 _APPROVED = "meshloop.approval.approved"
@@ -179,6 +201,7 @@ APPROVAL_REQUESTED = "meshloop.approval.requested"
 APPROVAL_DECIDED = "meshloop.approval.decided"
 OUTCOME_REQUESTED = "meshloop.outcome.requested"
 OUTCOME_REPORTED = "meshloop.outcome.reported"
+CANCEL_REQUESTED = "meshloop.cancel.requested"
 
 _log = logging.getLogger("meshloop.otel")
 
@@ -566,40 +589,51 @@ _Op = _Open | _Leaf | _Mark | _Close
 
 @dataclass(slots=True)
 class _Totals:
-    """Usage and cost of the model calls under one segment's span."""
+    """Token counts of the replies under one segment's span. Unknown, and then left out,
+    once one of them came without counts (``usage`` None): a sum without it would pass for
+    the whole. Money is not summed here: a segment reads it from the fold (``_Money``)."""
 
     calls: int = 0
+    known: bool = True
     input: int = 0
     output: int = 0
     cache_read: int = 0
     cache_write: int = 0
-    cost: float = 0.0
-    cost_known: bool = True
 
-    def add(self, event: ModelResponded) -> None:
+    def add(self, usage: Usage | None) -> None:
         self.calls += 1
-        self.input += event.usage.input_tokens
-        self.output += event.usage.output_tokens
-        self.cache_read += event.usage.cache_read_tokens
-        self.cache_write += event.usage.cache_write_tokens
-        cost = _cost(event)
-        if cost is None:
-            self.cost_known = False
-        else:
-            self.cost += cost
+        if usage is None:
+            self.known = False
+            return
+        self.input += usage.input_tokens
+        self.output += usage.output_tokens
+        self.cache_read += usage.cache_read_tokens
+        self.cache_write += usage.cache_write_tokens
 
     def attributes(self) -> Attributes:
-        if not self.calls:
+        if not self.calls or not self.known:
             return {}
-        attributes: Attributes = {
+        return {
             _INPUT_TOKENS: self.input,
             _OUTPUT_TOKENS: self.output,
             _CACHE_READ_TOKENS: self.cache_read,
             _CACHE_WRITE_TOKENS: self.cache_write,
         }
-        if self.cost_known:
-            attributes[_COST] = self.cost
-        return attributes
+
+
+@dataclass(frozen=True, slots=True)
+class _Money:
+    """What the SDK's fold says a run has spent at one point in its log (rule R5: readers
+    take money from ``RunState``, never from sums of their own): ``cost_usd``, the part of it
+    that is reservations (``reserved_usd``), and whether the cost is known (``cost_known``)."""
+
+    cost: float = 0.0
+    reserved: float = 0.0
+    known: bool = True
+
+    @classmethod
+    def of(cls, state: RunState) -> _Money:
+        return cls(state.cost_usd, state.reserved_usd, state.cost_known)
 
 
 def _cost(event: ModelResponded) -> float | None:
@@ -607,14 +641,17 @@ def _cost(event: ModelResponded) -> float | None:
     return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
 
 
-def _time_ns(record: Record) -> int:
-    """When the record was written, in nanoseconds. ``LogError`` when it has no usable time:
-    a span cannot be placed without one, and a reader never guesses."""
+def _time_ns(record: Record) -> int | None:
+    """When the record was written, in nanoseconds, or None when it says nothing: ``at`` is
+    optional in the log (the agent always writes it; a log from before it, or from another
+    writer, may not). ``LogError`` for a time no clock gives: no span can be placed there."""
     at = record.at
-    if at is None or not math.isfinite(at) or not 0 <= at < _MAX_SECONDS:
+    if at is None:
+        return None
+    if not math.isfinite(at) or not 0 <= at < _MAX_SECONDS:
         raise LogError(
-            f"record {record.seq} ({record.event.type}) has no usable timestamp, so its "
-            "spans cannot be placed in time"
+            f"record {record.seq} ({record.event.type}) has a timestamp no clock gives "
+            f"({at}), so its spans cannot be placed in time"
         )
     return round(at * 1e9)
 
@@ -628,14 +665,20 @@ def _span_ns(milliseconds: float, record: Record, field_name: str) -> int:
     return round(nanoseconds)
 
 
+# The prefix providers.resolve reads besides its presets: "anthropic/<model>" is Claude
+# through Anthropic's own Messages API (providers.AnthropicProvider), not a preset.
+_ANTHROPIC = "anthropic"
+
+
 def _split_model(model: str) -> tuple[str | None, str]:
-    """(preset, model as sent) for an agent's model string, as ``providers.resolve`` splits
-    it. With a preset the model is sent without its prefix: ``"groq/llama-3.3-70b-versatile"``
-    goes to Groq as ``"llama-3.3-70b-versatile"``. Any other string is sent as written. The
-    log holds only the string, not whether the agent was given ``provider=`` or
-    ``base_url=`` (which send it as written): ``provider_name=`` says so."""
+    """(provider, model as sent) for an agent's model string, as ``providers.resolve`` splits
+    it. With a preset or ``anthropic/``, the model is sent without its prefix:
+    ``"groq/llama-3.3-70b-versatile"`` goes to Groq as ``"llama-3.3-70b-versatile"``, and
+    ``"anthropic/claude-sonnet-5"`` to Anthropic as ``"claude-sonnet-5"``. Any other string is
+    sent as written. The log holds only the string, not whether the agent was given
+    ``provider=`` or ``base_url=`` (which send it as written): ``provider_name=`` says so."""
     prefix, _, rest = model.partition("/")
-    if rest and prefix in PRESETS:
+    if rest and (prefix in PRESETS or prefix == _ANTHROPIC):
         return prefix, rest
     return None, model
 
@@ -648,9 +691,13 @@ class _Trace:
     folds, to rebuild the state of a run from records another process already traced.
 
     A segment starts with the run, or with the first record after a pause, and ends with
-    ``run_finished`` or with the last approval or outcome request of a pause. The last request
+    ``run_finished``, with the last approval or outcome request of a pause, or with a model
+    failure that leaves the run open (``provider_unavailable``). The last request of a pause
     is known at once when no later call of the turn could still be asked about; otherwise it
     is known at the next record that is not a request (or at ``finish``).
+
+    ``_record`` has a case for every event type, and mypy checks that none is missing: a
+    reader classifies every event (rule R4).
     """
 
     def __init__(self, run_id: str, settings: _Settings) -> None:
@@ -667,7 +714,12 @@ class _Trace:
         self.pause: StopReason | None = None  # while pausing: the reason the segment will end
         self.emitting = False  # this object emitted the current segment's _Open
         self.end_ns = 0  # the latest time in the current segment
-        self.totals = _Totals()  # usage of the calls emitted under the current segment
+        self.clock_ns = 0  # the latest time any record gave: where one without a time goes
+        self.totals = _Totals()  # tokens of the replies emitted under the current segment
+        self.base = _Money()  # what the run had spent when the current segment began
+        self.lost = 0  # model attempts lost under the current segment
+        self.request_ns = 0  # when the model call in flight was requested
+        self.request_timed = False  # that request's record had a time of its own
         self.starts: dict[str, list[int]] = {}  # this turn: call id -> its tool_started times
         self.cut_off: set[tuple[str, int]] = set()  # (call id, attempt) given a cut-off span
         self._system: tuple[str | None, bool] | None = None  # see _system_instructions
@@ -678,30 +730,40 @@ class _Trace:
 
     def apply(self, record: Record, *, emit: bool) -> list[_Op]:
         """Fold one record. ``LogError`` when it cannot follow the records before it (a gap,
-        no timestamp, a shape no run could write); the state is then left as it was."""
+        a time no clock gives, a shape no run could write); the state is then left as it was.
+
+        A record without a time of its own is placed at the latest time the log gave before
+        it: records are written in order, so it happened no earlier. It ends no span with a
+        duration, since its own end is unknown."""
         expected = len(self.state.events)
         if record.seq != expected:
             raise LogError(f"run {self.run_id!r}: record {expected} has seq {record.seq}")
-        at = _time_ns(record)
+        own = _time_ns(record)
+        timed = own is not None
+        at = own if own is not None else self.clock_ns
         event = record.event
         if isinstance(event, RunStarted) and event.run_id != self.run_id:
             raise LogError(f"the log of run {self.run_id!r} starts run {event.run_id!r}")
-        start = _start_ns(event, at, record)
+        pending = self.state.pending_request  # the model call in the air before this record
+        start = self._start_ns(event, at, record, timed=timed, pending=pending)
         sent: tuple[str | None, bool] | None = None  # what a model call was sent, encoded
-        if emit and self.settings.capture_content and isinstance(event, ModelResponded):
+        model_call = isinstance(event, ModelResponded | ModelFailed)
+        if emit and self.settings.capture_content and model_call:
             sent = _json_newest(_sent_newest_first(self.state), self.settings.max_content_chars)
+        before = _Money.of(self.state)
         self.state.apply(event)
+        self.clock_ns = max(self.clock_ns, at)
         ops: list[_Op] = []
         if self.phase == "pausing" and not self._continues_pause(event):
-            ops += self._close(self.pause)
+            ops += self._close(self.pause, money=before)  # it ended at the record before
         if isinstance(event, RunStarted):
             self._begin(event)
         if self.phase == "none":
-            ops += self._open(start, emit=emit, continued=False)
+            ops += self._open(start, before, emit=emit, continued=False)
         elif emit and not self.emitting:  # a segment this process did not see begin
-            ops += self._open(start, emit=True, continued=True)
+            ops += self._open(start, before, emit=True, continued=True)
         self.end_ns = max(self.end_ns, at)
-        ops += self._record(event, at, start, emit=emit, sent=sent)
+        ops += self._record(event, at, start, pending, emit=emit, sent=sent, timed=timed)
         ops += self._maybe_end(event)
         return ops if emit else []
 
@@ -710,6 +772,29 @@ class _Trace:
         if self.phase == "none":
             return []
         return self._close(self.pause if self.phase == "pausing" else None)
+
+    def _start_ns(
+        self, event: Event, at: int, record: Record, *, timed: bool, pending: ModelRequested | None
+    ) -> int:
+        """When the work a record reports began. A model call began at its request, when the
+        log holds one with a time. Without one (older logs have no requests, and a request
+        may have no time), a reply's call began ``latency_ms`` before the reply, and a
+        failure, which has no latency, is an instant at its own record. A tool ran for
+        ``duration_ms`` before its result. Every other record is an instant, and so is the
+        work a record without a time of its own reports. A duration no clock can hold is
+        refused either way."""
+        match event:
+            case ModelResponded():
+                latency = _span_ns(event.latency_ms, record, "latency_ms")
+                if pending is not None and self.request_timed:
+                    return self.request_ns
+                return max(0, at - latency) if timed else at
+            case ModelFailed():
+                return self.request_ns if pending is not None and self.request_timed else at
+            case ToolFinished(reported=False):
+                duration = _span_ns(event.duration_ms, record, "duration_ms")
+                return max(0, at - duration) if timed else at
+        return at
 
     # ---- segments -----------------------------------------------------------------------
 
@@ -733,12 +818,13 @@ class _Trace:
             self._system = _json_newest([_text_part(system)], limit) if system else (None, False)
         return self._system
 
-    def _open(self, start: int, *, emit: bool, continued: bool) -> list[_Op]:
+    def _open(self, start: int, before: _Money, *, emit: bool, continued: bool) -> list[_Op]:
+        """Begin a segment at ``start``; ``before`` is what the run had spent until then."""
         if not continued:
             self.segment += 1
             self.end_ns = start
         self.phase, self.pause, self.emitting = "open", None, emit
-        self.totals = _Totals()
+        self.totals, self.base, self.lost = _Totals(), before, 0
         if not emit:
             return []
         attributes = self._common("invoke_agent")
@@ -757,37 +843,63 @@ class _Trace:
             attributes.update(content.attributes)
         return [_Open(name, start, attributes)]
 
-    def _close(self, pause: StopReason | None, finished: RunFinished | None = None) -> list[_Op]:
+    def _close(
+        self,
+        stop: StopReason | None,
+        *,
+        finished: RunFinished | None = None,
+        failure: ModelFailed | None = None,
+        money: _Money | None = None,
+    ) -> list[_Op]:
+        """End the open segment. ``stop``: why (None when the log does not say, as at the end
+        of a log that stops while the run works). ``money``: what the run had spent at the
+        segment's end, when that is not the state after this record.
+
+        The segment's cost is the fold's ``cost_usd`` at its end minus at its start, and its
+        reservations the same for ``reserved_usd``: the money of the stretch as the SDK
+        counts it, so the segments of a run add up to ``RunResult.cost_usd``. Both are left
+        out while the fold cannot tell the cost (``cost_known`` False)."""
         emitting = self.emitting
         self.phase, self.pause, self.emitting = "none", None, False
         if not emitting:  # its span lives in the process that began it
             return []
         attributes = self.totals.attributes()
-        stop = finished.stop_reason if finished is not None else pause
+        spent = money if money is not None else _Money.of(self.state)
+        if spent.known:
+            attributes[_COST] = spent.cost - self.base.cost
+            attributes[_RESERVED] = spent.reserved - self.base.reserved
+        if self.lost:
+            attributes[_LOST] = self.lost
         error: str | None = None
         description: str | None = None
         if stop is not None:
             attributes[_STOP_REASON] = stop.value
-            if finished is not None and stop in FAILED_STOPS:
+            if stop in FAILED_STOPS:
                 error = attributes[_ERROR_TYPE] = stop.value
-        if finished is not None and self.settings.capture_content:
-            content = _Content(self.settings.max_content_chars)
-            if finished.answer is not None:
+        if self.settings.capture_content:
+            limit = self.settings.max_content_chars
+            if finished is not None and finished.answer is not None:
+                content = _Content(limit)
                 output = {
                     "role": "assistant",
                     "parts": [_text_part(finished.answer)],
                     "finish_reason": finished.stop_reason.value,
                 }
                 content.items(_OUTPUT_MESSAGES, [output])
-            attributes.update(content.attributes)
-            if error is not None and finished.error:
-                description = _cut(finished.error, self.settings.max_content_chars)[0]
+                attributes.update(content.attributes)
+            text = finished.error if finished is not None else None
+            if failure is not None:
+                text = failure.error
+            if error is not None and text:
+                description = _cut(text, limit)[0]
         return [_Close(self.end_ns, attributes, error, description)]
 
     def _maybe_end(self, event: Event) -> list[_Op]:
         match event:
             case RunFinished():
-                return self._close(None, finished=event)
+                return self._close(event.stop_reason, finished=event)
+            case ModelFailed() if self._outage(event):
+                return self._close(StopReason.PROVIDER_UNAVAILABLE, failure=event)
             case ApprovalRequested():
                 if self._all_approvals_asked(event.call.id):
                     return self._close(StopReason.NEEDS_APPROVAL)
@@ -797,6 +909,13 @@ class _Trace:
                     return self._close(StopReason.OUTCOME_UNKNOWN)
                 self.phase, self.pause = "pausing", StopReason.OUTCOME_UNKNOWN
         return []
+
+    def _outage(self, event: ModelFailed) -> bool:
+        """The agent's own rule (``agent._outage``): a failure that may pass, while the
+        breaker still allows another request for the turn (fewer than ``MODEL_ATTEMPTS``),
+        leaves the run open. The agent then writes nothing more until a later ``arun`` asks
+        the model again, so the segment ends here, as at a pause."""
+        return event.retryable and self.state.unanswered_requests < MODEL_ATTEMPTS
 
     def _continues_pause(self, event: Event) -> bool:
         """True when ``event`` is one more request of the pause that is being written."""
@@ -834,11 +953,23 @@ class _Trace:
     # ---- records --------------------------------------------------------------------------
 
     def _record(
-        self, event: Event, at: int, start: int, *, emit: bool, sent: tuple[str | None, bool] | None
+        self,
+        event: Event,
+        at: int,
+        start: int,
+        pending: ModelRequested | None,
+        *,
+        emit: bool,
+        sent: tuple[str | None, bool] | None,
+        timed: bool,
     ) -> list[_Op]:
-        """The spans and events one record causes, after updating what later records need."""
+        """The spans and events one record causes, after updating what later records need.
+        ``pending``: the model request that was in the air before this record."""
         cut: list[str] = []  # calls whose last attempt this record shows was cut off
+        lost: ModelRequested | None = None  # a model request this record shows was cut off
         match event:
+            case ModelRequested():
+                lost = pending  # asked again: the last request got no reply and no failure
             case ModelResponded():
                 self.starts.clear()  # attempts are per turn
                 self.cut_off.clear()
@@ -852,10 +983,14 @@ class _Trace:
                 # call a crash cut off): that attempt never finished.
                 cut.append(event.call_id)
             case RunFinished():
+                lost = pending  # the run ended with a model call in the air
                 turn = self.state.last_turn
-                pending = turn.pending if turn is not None else ()
-                cut += [c.id for c in pending if c.id in self.starts]
+                calls = turn.pending if turn is not None else ()
+                cut += [c.id for c in calls if c.id in self.starts]
         ops: list[_Op] = []
+        if lost is not None and emit:
+            self.lost += 1
+            ops.append(self._lost_request(lost))
         for call_id in cut:
             attempt = len(self.starts.get(call_id, ()))
             if attempt and (call_id, attempt) not in self.cut_off:
@@ -864,14 +999,27 @@ class _Trace:
                     ops.append(self._cut_off_span(call_id, attempt))
         if isinstance(event, ToolStarted):
             self.starts.setdefault(event.call_id, []).append(at)
+        elif isinstance(event, ModelRequested):
+            self.request_ns, self.request_timed = at, timed
         if not emit:
             return ops
         match event:
+            case RunStarted() | RunFinished():
+                pass  # a segment begins and ends in apply
+            case ModelRequested() | ToolStarted():
+                pass  # its span waits for the result, a failure, or proof of a cut-off
             case ModelResponded():
-                self.totals.add(event)
-                ops.append(self._chat(event, start, at, sent))
+                self.totals.add(event.usage)
+                self.lost += event.lost_attempts
+                ops.append(self._chat(event, start, at, sent, timed=timed))
+            case ModelFailed():
+                self.lost += event.lost_attempts
+                # Its length runs from the request, so without the request's time it is
+                # unknown: a span, but no duration point (a 0 s point would be made up).
+                measured = timed and self.request_timed
+                ops.append(self._failed(event, start, at, sent, timed=measured))
             case ToolFinished(reported=False):
-                ops.append(self._tool(event, start, at))
+                ops.append(self._tool(event, start, at, timed=timed))
             case ToolFinished():
                 ops.append(self._mark(OUTCOME_REPORTED, at, event.call_id, result=event.output))
             case ApprovalRequested():
@@ -881,6 +1029,12 @@ class _Trace:
             case ApprovalDecided():
                 decided: Attributes = {_APPROVED: event.approved}
                 ops.append(self._mark(APPROVAL_DECIDED, at, event.call_id, extra=decided))
+            case CancelRequested():
+                turn = self.state.last_turn
+                where: Attributes = {_TURN: turn.number} if turn is not None else {}
+                ops.append(_Mark(CANCEL_REQUESTED, at, where))
+            case _:
+                assert_never(event)
         return ops
 
     def _common(self, operation: str) -> Attributes:
@@ -899,21 +1053,30 @@ class _Trace:
         return call.name, call.arguments, turn.number
 
     def _chat(
-        self, event: ModelResponded, start: int, at: int, sent: tuple[str | None, bool] | None
+        self,
+        event: ModelResponded,
+        start: int,
+        at: int,
+        sent: tuple[str | None, bool] | None,
+        *,
+        timed: bool,
     ) -> _Leaf:
-        usage = event.usage
         attributes = self._common("chat")
         attributes.update(
-            {
-                _REQUEST_MODEL: self.model,
-                _INPUT_TOKENS: usage.input_tokens,
-                _OUTPUT_TOKENS: usage.output_tokens,
-                _CACHE_READ_TOKENS: usage.cache_read_tokens,
-                _CACHE_WRITE_TOKENS: usage.cache_write_tokens,
-                _TURN: event.turn,
-                _CACHE_SAFE: event.cache_safe,
-            }
+            {_REQUEST_MODEL: self.model, _TURN: event.turn, _CACHE_SAFE: event.cache_safe}
         )
+        usage = event.usage
+        tokens: tuple[int, int] | None = None
+        if usage is not None:  # None: the provider reported no counts, which is not zero
+            attributes.update(
+                {
+                    _INPUT_TOKENS: usage.input_tokens,
+                    _OUTPUT_TOKENS: usage.output_tokens,
+                    _CACHE_READ_TOKENS: usage.cache_read_tokens,
+                    _CACHE_WRITE_TOKENS: usage.cache_write_tokens,
+                }
+            )
+            tokens = (usage.input_tokens, usage.output_tokens)
         if event.model:
             attributes[_RESPONSE_MODEL] = _label(event.model)
         if event.finish_reason:
@@ -921,6 +1084,8 @@ class _Trace:
         cost = _cost(event)
         if cost is not None:
             attributes[_COST] = cost
+        if event.lost_attempts:
+            attributes[_LOST] = event.lost_attempts
         if sent is not None:  # content was asked for
             content = _Content(self.settings.max_content_chars)
             content.put(_SYSTEM, *self._system_instructions())
@@ -938,9 +1103,63 @@ class _Trace:
             start,
             at,
             attributes,
-            measured=True,
-            tokens=(usage.input_tokens, usage.output_tokens),
+            measured=timed,
+            tokens=tokens,
         )
+
+    def _failed(
+        self,
+        event: ModelFailed,
+        start: int,
+        at: int,
+        sent: tuple[str | None, bool] | None,
+        *,
+        timed: bool,
+    ) -> _Leaf:
+        """A model call that failed after the provider's own retries: status ERROR, the HTTP
+        status as error.type (``provider_error`` without one), whether trying again may help,
+        and how many attempts may have been billed. The error text is content."""
+        status = event.status
+        error = str(status) if status is not None and 100 <= status <= 999 else _PROVIDER_ERROR
+        attributes = self._common("chat")
+        attributes.update(
+            {
+                _REQUEST_MODEL: self.model,
+                _TURN: event.turn,
+                _RETRYABLE: event.retryable,
+                _LOST: event.lost_attempts,
+                _ERROR_TYPE: error,
+            }
+        )
+        description = None
+        if sent is not None:  # content was asked for
+            content = _Content(self.settings.max_content_chars)
+            content.put(_SYSTEM, *self._system_instructions())
+            content.put(_INPUT_MESSAGES, *sent)
+            attributes.update(content.attributes)
+            description = _cut(event.error, self.settings.max_content_chars)[0]
+        return _Leaf(
+            f"chat {self.model}",
+            "client",
+            start,
+            at,
+            attributes,
+            error=error,
+            description=description,
+            measured=timed,
+        )
+
+    def _lost_request(self, request: ModelRequested) -> _Leaf:
+        """A zero-length chat span at the time a model request was written, for a request
+        that got neither a reply nor a failure: a crash cut it off (the call was asked for
+        again), or the run ended while it was in the air. The log says when it was sent, not
+        what became of it, so the fold counts its reservation as spent: one lost attempt."""
+        attributes = self._common("chat")
+        attributes.update(
+            {_REQUEST_MODEL: self.model, _TURN: request.turn, _LOST: 1, _ERROR_TYPE: _CUT_OFF}
+        )
+        at = self.request_ns
+        return _Leaf(f"chat {self.model}", "client", at, at, attributes, error=_CUT_OFF)
 
     def _tool_attributes(self, call_id: str, name: str, turn: int) -> Attributes:
         attributes = self._common("execute_tool")
@@ -962,10 +1181,27 @@ class _Trace:
         proven = event.call_id in self.starts or (
             event.error in _KNOWN_TOOL
             and not (event.error == "exception" and event.output == CANCELLED_INSIDE)
+            and not (event.error == "bad_arguments" and self._cut_by_limit(event.call_id))
         )
         return f"execute_tool {_label(name)}" if proven else "execute_tool"
 
-    def _tool(self, event: ToolFinished, start: int, at: int) -> _Leaf:
+    def _cut_by_limit(self, call_id: str) -> bool:
+        """The call is the last one of a reply that the output-token limit cut off
+        (finish_reason "length"): its name and arguments may be cut short. The agent does not
+        run such a call, and records a bad_arguments result for it whatever its name is, so
+        that result proves no tool. This is read from the log, so a log written before the
+        agent did so reads the same way: a bad_arguments result for that call came from the
+        toolbox then, and its span is named ``execute_tool`` all the same (the tool's name
+        stays in ``gen_ai.tool.name``)."""
+        turn = self.state.last_turn
+        return (
+            turn is not None
+            and turn.response.finish_reason == "length"
+            and bool(turn.calls)
+            and turn.calls[-1].id == call_id
+        )
+
+    def _tool(self, event: ToolFinished, start: int, at: int, *, timed: bool) -> _Leaf:
         name, arguments, turn = self._call(event.call_id)
         attributes = self._tool_attributes(event.call_id, name, turn)
         attempts = len(self.starts.get(event.call_id, ()))
@@ -990,7 +1226,7 @@ class _Trace:
             attributes,
             error=event.error,
             description=description,
-            measured=event.error not in _NOT_RUN,
+            measured=timed and event.error not in _NOT_RUN,
         )
 
     def _cut_off_span(self, call_id: str, attempt: int) -> _Leaf:
@@ -1032,17 +1268,6 @@ class _Trace:
                 content.text(_TOOL_RESULT, result)
             attributes.update(content.attributes)
         return _Mark(name, at, attributes)
-
-
-def _start_ns(event: Event, at: int, record: Record) -> int:
-    """When the work a record reports began: a reply's call took ``latency_ms`` and a tool's
-    run ``duration_ms``, both ending when the record was written. Others are instants."""
-    match event:
-        case ModelResponded():
-            return max(0, at - _span_ns(event.latency_ms, record, "latency_ms"))
-        case ToolFinished(reported=False):
-            return max(0, at - _span_ns(event.duration_ms, record, "duration_ms"))
-    return at
 
 
 # ---- OpenTelemetry: the only code that calls the API ----------------------------------------
@@ -1188,30 +1413,35 @@ class OpenTelemetryHooks(Hooks):
       as ``export_run``, so an export of the run's log (with the same settings) gives the same
       spans, provided each record reached a hook. What happens when one did not is below.
     * Times come from the log, never from the clock.
-    * No span stays open while a run waits for a person: a pause ends its segment. (When the
-      log cannot yet tell whether a pause is complete, the segment ends at the run's next
-      record or at ``close()``; see the ADR.)
+    * No span stays open while a run waits for a person or for its provider: a pause ends
+      its segment, and so does a model failure that leaves the run open
+      (``provider_unavailable``). (When the log cannot yet tell whether a pause is complete,
+      the segment ends at the run's next record or at ``close()``; see the ADR.)
     * A run resumed in another process continues the same trace. Pass the agent's journal as
       ``journal=`` so this hook can read the records it did not see. Without one, such a run
       gets no spans here, and a warning says so.
     * A record delivered twice (the hook given twice to one agent) is traced once. When a run
-      went on without this hook (another process drove it, an earlier hook raised, or the task
-      was cancelled while a record was written), the hook ends the segment it had open at the
-      time of the last record it saw, with the pause it was in, and reads the rest of the run
-      from ``journal=``. It never sends spans for a record that did not reach it, since
-      another process may have sent them: such a record has no spans.
+      went on without this hook (another process drove it, or a process stopped between
+      storing a record and showing it to the hooks: ``Hooks.on_event`` is at most once), the
+      hook ends the segment it had open at the time of the last record it saw, with the
+      pause it was in, and reads the rest of the run from ``journal=``. It never sends spans
+      for a record that did not reach it, since another process may have sent them: such a
+      record has no spans. (An earlier hook that raises an exception does not keep a record
+      from this one, and neither does a cancel while a record is written: the agent shows
+      the record to every observer either way.)
     * ``on_event`` never raises for a telemetry failure: it logs it to the ``meshloop.otel``
       logger and the run goes on, because telemetry must not stop the work it watches.
       Cancellation still propagates.
     * Memory: ``max_runs`` is the most runs this hook traces at once, and each holds the run's
       whole ``RunState``. Set it above the number of runs in flight. A finished run is dropped
-      at once, and with ``journal=`` so is a run whose pause the log shows complete; without
-      one, every paused run stays. Past ``max_runs``, a run that waits for a person is let go
-      first: its segment is already complete in time. Letting go of a run in flight ends its
-      segment early, and a warning says so (the 1st, 2nd, 4th... time, with the count, so a
-      ``max_runs`` set too low cannot flood the log). Besides, the hook keeps a note of the last
-      record of up to ``max_runs`` runs it let go, and of up to ``max_runs`` it does not trace,
-      to recognise a repeat and to warn once per run. A note never pushes out a run.
+      at once, and with ``journal=`` so is a run whose pause the log shows complete, or whose
+      provider failed; without one, every such run stays. Past ``max_runs``, a run that waits
+      (for a person or a provider) is let go first: its segment is already complete in time.
+      Letting go of a run in flight ends its segment early, and a warning says so (the 1st,
+      2nd, 4th... time, with the count, so a ``max_runs`` set too low cannot flood the log).
+      Besides, the hook keeps a note of the last record of up to ``max_runs`` runs it let go,
+      and of up to ``max_runs`` it does not trace, to recognise a repeat and to warn once per
+      run. A note never pushes out a run.
     * One hook per journal. A hook can serve many agents, runs and threads, but it tells runs
       apart by run id, which is unique only within one journal. When two runs with one id
       reach the hook, it warns and stops tracing that id rather than mix them.
@@ -1573,8 +1803,9 @@ def export_run(
     ``records`` is the run's log as ``await journal.load(run_id)`` returns it. The spans are
     the ones ``OpenTelemetryHooks`` with the same settings emits for the run, at the times the
     log records. So exporting twice, or a year later, gives the same trace. A log that ends
-    while the run is working or paused gives the spans of what it holds: its last segment
-    ends at its last record.
+    while the run is working, paused, or waiting for its provider gives the spans of what it
+    holds: its last segment ends at its last record. Every log the agent writes exports, and
+    so does one whose records leave out ``at`` (see ``_Trace.apply``).
 
     The settings mean what they mean for ``OpenTelemetryHooks``. No metrics are recorded: a
     measurement has no time of its own, so an export would count old work as new.
