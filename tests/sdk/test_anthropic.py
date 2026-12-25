@@ -25,6 +25,7 @@ one (pytest-asyncio strict mode).
 from __future__ import annotations
 
 import asyncio
+import base64
 import email.utils
 import json
 import math
@@ -32,6 +33,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 import traceback
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable
@@ -40,6 +42,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
+from pydantic import BaseModel
 
 import meshloop
 from meshloop import Agent, StopReason, tool
@@ -194,18 +197,21 @@ def status(code: int, error_type: str = "api_error", **headers: str) -> httpx2.R
 class Drip(httpx2.AsyncByteStream):
     """A response body that sends ``chunks`` and then fails with ``then``, never ends
     (``hang``), or just ends. ``ended`` says it was read to its end, ``closed`` that it was
-    closed."""
+    closed; ``hung_at`` and ``closed_at`` say when it began to send nothing, and when it was
+    closed (``time.monotonic()``)."""
 
     def __init__(
         self, chunks: list[bytes], then: Exception | None = None, *, hang: bool = False
     ) -> None:
         self.chunks, self.then, self.hang = chunks, then, hang
         self.ended = self.closed = False
+        self.hung_at = self.closed_at = 0.0
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for chunk in self.chunks:
             yield chunk
         if self.hang:
+            self.hung_at = time.monotonic()
             await asyncio.Event().wait()  # nothing more, and no end either
         if self.then is not None:
             raise self.then
@@ -213,6 +219,7 @@ class Drip(httpx2.AsyncByteStream):
 
     async def aclose(self) -> None:
         self.closed = True
+        self.closed_at = time.monotonic()
 
 
 def streamed(body: Drip) -> httpx2.Response:
@@ -505,6 +512,146 @@ async def test_a_password_in_an_address_from_the_environment_or_a_client_is_neve
         assert "hunter2secret" not in str(raised.value)
         assert "***" in str(raised.value)
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_a_query_value_in_an_address_from_the_environment_or_a_client_is_never_shown(
+    monkeypatch,
+):
+    """ANTHROPIC R3: a query value of such an address was masked in repr and base_url, but a server that echoes the address it was sent to showed it in the ProviderError. A value that may be a credential (under a name that says so, or long) is redacted from every message; a short one is no key, and stays."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.test/anthropic?sig=SECRETVALUE&v=2")
+
+    def echo(request: httpx2.Request) -> httpx2.Response:
+        body = {
+            "type": "error",
+            "error": {"type": "not_found_error", "message": f"no {request.url}"},
+        }
+        return httpx2.Response(404, json=body)
+
+    from_env = AnthropicProvider(api_key=KEY, transport=httpx2.MockTransport(echo))
+    client = anthropic.AsyncAnthropic(
+        api_key=KEY,
+        base_url="https://gw.test/anthropic?route=" + "R" * 24,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(echo)),
+    )
+    passed = AnthropicProvider(client=client)
+
+    shown = {from_env: ("SECRETVALUE", "?sig=***&v=2"), passed: ("R" * 24, "?route=***")}
+    for provider, (secret, masked) in shown.items():
+        with pytest.raises(ProviderError) as raised:
+            await bounded(provider.complete(HELLO))
+        message = str(raised.value)
+        assert secret not in message and masked in message, message
+    await client.close()
+
+
+def query_read_as_a_form(request: httpx2.Request) -> str:
+    """The sig value as most servers read a query: %2B is a '+', and a '+' is a space."""
+    return request.url.params["sig"]
+
+
+def query_read_percent_decoded(request: httpx2.Request) -> str:
+    """The sig value with its percent escapes decoded, and a '+' kept."""
+    raw = request.url.query.decode().partition("sig=")[2].partition("&")[0]
+    return urllib.parse.unquote(raw)
+
+
+def basic_credentials(request: httpx2.Request) -> str:
+    """The user name and password the address gave, as a proxy reads them."""
+    return base64.b64decode(request.headers["authorization"].removeprefix("Basic ")).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("address", "heard", "forms"),
+    [
+        pytest.param(
+            "https://gw.test/anthropic?sig=abc%2Bdef+ghijk&v=2",
+            query_read_as_a_form,
+            ("abc%2Bdef+ghijk", "abc+def ghijk"),
+            id="a query value read as a form",
+        ),
+        pytest.param(
+            "https://gw.test/anthropic?sig=abc%2Bdef+ghijk&v=2",
+            query_read_percent_decoded,
+            ("abc%2Bdef+ghijk", "abc+def+ghijk"),
+            id="a query value read percent-decoded",
+        ),
+        pytest.param(
+            "https://me:hunter2%40secret@gw.test/anthropic",
+            basic_credentials,
+            ("hunter2%40secret", "hunter2@secret"),
+            id="a password read from the basic credentials",
+        ),
+        pytest.param(
+            "https://gw.test/anthropic?sig=%41%42%43%44%45%46%47%48&v=2",
+            query_read_as_a_form,
+            ("%41%42%43%44%45%46%47%48", "ABCDEFGH"),
+            id="a query value that decodes to 8 characters, the shortest key",
+        ),
+    ],
+)
+async def test_a_credential_in_an_address_is_never_shown_as_the_server_decoded_it(
+    monkeypatch, address, heard, forms
+):
+    """ANTHROPIC R3: a server reads the address it was sent to decoded (a query as a form, where %2B is a '+' and a '+' is a space; a password from the Basic credentials, where %40 is an '@'), and may quote what it read. Each form of a credential is redacted, not only the one written in the address. A query value was redacted percent-decoded only, so a server that read it as a form showed it."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", address)
+
+    def echo(request: httpx2.Request) -> httpx2.Response:
+        message = f"refused {heard(request)!r} for {request.url}"
+        body = {"type": "error", "error": {"type": "permission_error", "message": message}}
+        return httpx2.Response(403, json=body)
+
+    provider = AnthropicProvider(api_key=KEY, transport=httpx2.MockTransport(echo))
+    with pytest.raises(ProviderError) as raised:
+        await bounded(provider.complete(HELLO))
+
+    message = str(raised.value)
+    assert "refused '" in message and "***" in message, message
+    assert not [form for form in forms if form in message], message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "name", "words"),
+    [
+        pytest.param(
+            "sig=%41%42%43%44&v=2",
+            "sig",
+            "unknown field ABCDEF",
+            id="percent escapes that decode to 4 characters",
+        ),
+        pytest.param(
+            "session=+%2B+%2B+%2B&v=2",
+            "session",
+            "the lines '++++++++' and ' + + + +' are not JSON",
+            id="a form that decodes to 6 characters",
+        ),
+        pytest.param(
+            "session=+++++abc&v=2",
+            "session",
+            "column 3:     abcdef",
+            id="a form that decodes to 8 characters, 3 of them not spaces",
+        ),
+    ],
+)
+async def test_a_query_value_that_decodes_to_under_8_characters_blanks_out_no_word(
+    monkeypatch, query, name, words
+):
+    """V1-1: a query value under 8 characters is no key, and redacting it would blank out every word that holds it, so it is never redacted. Only the value as written was held to that floor, and its decoded forms were redacted whatever their length: %41%42%43%44 is 12 characters, but decoded it is ABCD, so a server's "unknown field ABCDEF" read "unknown field ***EF". Each form is held to the floor now, spaces aside; the value as written is long enough, so it is still redacted where the server echoes the address."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://gw.test/anthropic?{query}")
+
+    def echo(request: httpx2.Request) -> httpx2.Response:
+        message = f"{words} (at {request.url})"
+        body = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+        return httpx2.Response(400, json=body)
+
+    provider = AnthropicProvider(api_key=KEY, transport=httpx2.MockTransport(echo))
+    with pytest.raises(ProviderError) as raised:
+        await bounded(provider.complete(HELLO))
+
+    message = str(raised.value)
+    assert words in message and f"?{name}=***&v=2" in message, message
 
 
 @pytest.mark.asyncio
@@ -1940,6 +2087,26 @@ async def test_a_refused_sign_in_token_is_replaced_and_the_call_sent_once_more_a
 
 
 @pytest.mark.asyncio
+async def test_a_refused_sign_in_token_leaves_every_retry_to_the_call():
+    """ANTHROPIC R1: the send with the new token uses none of max_retries. With one retry, a call whose token was refused and whose next attempt found the API overloaded still has its retry, and answers."""
+    tokens = Tokens("tok-first", "tok-second")
+    server = FakeServer(status(401, "authentication_error"), status(529, "overloaded_error"), HI)
+    client = token_client(tokens, server.handler)
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    provider = AnthropicProvider(client=client, max_retries=1, sleep=sleep)
+
+    response = await bounded(provider.complete(HELLO))
+
+    assert (response.message.content, response.lost_attempts) == ("Hello!", 0)
+    assert (len(server.requests), len(waits)) == (3, 1)  # no wait before the new token
+    await client.close()
+
+
+@pytest.mark.asyncio
 async def test_a_sign_in_token_refused_again_ends_the_call():
     """Only once in a call: a new token refused too means the sign-in itself is wrong, and an
     API key the API refuses is not sent again at all."""
@@ -2248,13 +2415,275 @@ async def test_after_message_stop_the_body_is_read_to_its_end_so_the_connection_
 
 
 @pytest.mark.asyncio
-async def test_a_body_that_never_ends_after_message_stop_is_not_waited_for():
+@pytest.mark.parametrize(
+    ("timeout_s", "drain_s"),
+    [
+        pytest.param(0.2, 1.0, id="timeout_s, when it is shorter"),
+        pytest.param(600.0, 0.2, id="the drain's own bound, when timeout_s is longer"),
+    ],
+)
+async def test_a_body_that_never_ends_after_message_stop_is_not_waited_for(
+    monkeypatch, timeout_s, drain_s
+):
     """Nothing after message_stop can change the reply, so a server that keeps the body open is
-    given at most a second (here less: never more than timeout_s), and the response is closed."""
+    given at most a second, and never more than timeout_s; then the response is closed. The
+    second is cut to 0.2 here, so that the test does not wait for it. The wait is timed from
+    the moment the body stops sending, so a slow start of the call on a busy machine does not
+    count."""
+    monkeypatch.setattr("meshloop.providers.anthropic._DRAIN_S", drain_s)
     body = Drip([HI], hang=True)
-    provider, _ = make_provider(FakeServer(streamed(body)), timeout_s=0.05)
+    provider, _ = make_provider(FakeServer(streamed(body)), timeout_s=timeout_s)
 
     response = await bounded(provider.complete(HELLO))
+    waited = body.closed_at - body.hung_at
 
     assert (response.message.content, response.lost_attempts) == ("Hello!", 0)
     assert body.closed and not body.ended
+    assert 0 < waited < 0.4  # 0.2 s and slack for a busy machine, never twice as long
+
+
+# ---------------------------------------------------------------------------------------------
+# 9. Through the agent, end to end
+# ---------------------------------------------------------------------------------------------
+
+
+@tool
+def get_price(item: str) -> float:
+    """Price of one unit of an item, in USD."""
+    return 4.0
+
+
+# $30 per million output tokens and at most 1,000 of them: each call reserves $0.03.
+RESERVING: dict[str, Any] = {
+    "prices": {MODEL: Price(input=0, output=30.0)},
+    "max_output_tokens": 1000,
+}
+# What differs between two runs of the same conversation: random ids, and the time things took.
+VARYING = {"nonce", "attempt_id", "latency_ms", "duration_ms"}
+
+
+def comparable(events: Any) -> list[dict[str, Any]]:
+    """A run's events, without the fields that differ between any two runs."""
+    return [{k: v for k, v in e.model_dump().items() if k not in VARYING} for e in events]
+
+
+def test_a_budget_on_claude_without_a_price_is_a_config_error_when_the_agent_is_made():
+    """LEAD-1(b) end to end: the Messages API sends no cost with a reply (reports_cost is False), so a budget without a price for the model could never be measured. Agent("anthropic/...", budget_usd=...) is a ConfigError naming the model; with a price it is fine."""
+    model = f"anthropic/{MODEL}"
+    with pytest.raises(ConfigError, match=rf"model '{model}'.*prices="):
+        Agent(model, api_key=KEY, budget_usd=0.05)
+    Agent(model, api_key=KEY, budget_usd=0.05, prices={model: Price(input=5.0, output=25.0)})
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_a_refusal_ends_the_run_as_refused():
+    """ADR 0007 E end to end: Claude declines (stop_reason "refusal"), and the run ends as refused, finished, with no answer and the explanation as its error, instead of the "empty reply" error it was before."""
+    details = {"type": "refusal", "category": "cyber", "explanation": "This could enable harm."}
+    provider, _ = make_provider(FakeServer(reply(stop_reason="refusal", details=details)))
+
+    result = await bounded(Agent(MODEL, provider=provider).arun("Help me break in."))
+
+    assert (result.stop_reason, result.finished, result.answer) == (StopReason.REFUSED, True, None)
+    assert result.error == "This could enable harm."
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_an_attempt_lost_to_a_500_is_charged_at_the_reservation():
+    """SURF-M3 end to end: a 500 may come after the server did the work, so the provider counts it lost when the retry answers (lost_attempts 1), and the run charges it at the call's reservation on top of the reply's own cost."""
+    server = FakeServer(status(500), HI)
+    provider, _ = make_provider(server)
+
+    result = await bounded(Agent(MODEL, provider=provider, budget_usd=1.0, **RESERVING).arun("Hi"))
+
+    (responded,) = [e for e in result.events if e.type == "model_responded"]
+    assert (result.answer, responded.lost_attempts, len(server.requests)) == ("Hello!", 1, 2)
+    assert result.cost_usd == pytest.approx(20 * 30.0 / 1_000_000 + 0.03)
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_an_overload_that_lasts_leaves_the_run_open_to_try_later():
+    """ADR 0007 C end to end: Claude is overloaded (529) on every attempt. The run is not finished and waits for nobody: it stays open as provider_unavailable, and a later arun calls the model again. A 529 is refused before any work, so nothing is charged for it."""
+    server = FakeServer(
+        status(529, "overloaded_error"),
+        status(529, "overloaded_error"),
+        status(529, "overloaded_error"),
+        HI,
+    )
+    provider, _ = make_provider(server, max_retries=2)
+    agent = Agent(MODEL, provider=provider, budget_usd=1.0, **RESERVING)
+
+    first = await bounded(agent.arun("Hi", run_id="r"))
+    later = await bounded(agent.arun(run_id="r"))
+
+    (failed,) = [e for e in first.events if e.type == "model_failed"]
+    assert (first.stop_reason, first.finished, first.paused) == (
+        StopReason.PROVIDER_UNAVAILABLE,
+        False,
+        False,
+    )
+    assert (failed.retryable, failed.lost_attempts, failed.status) == (True, 0, 529)
+    assert first.cost_usd == 0
+    assert (later.answer, len(server.requests)) == ("Hello!", 4)
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_each_request_setting_reaches_the_messages_api_body():
+    """The agent's request settings land in the Messages API's own fields: tool_choice and parallel_tool_calls in tool_choice, reasoning_effort in output_config, metadata as its user_id, max_output_tokens as max_tokens, and output_type as a JSON schema format."""
+
+    class Point(BaseModel):
+        x: int
+        y: int
+
+    server = FakeServer(reply(text(0, '{"x": 1, "y": 2}')))
+    provider, _ = make_provider(server, cache="off")
+    agent = Agent(
+        MODEL,
+        provider=provider,
+        tools=[get_price],
+        tool_choice="required",
+        parallel_tool_calls=False,
+        reasoning_effort="high",
+        metadata={"user_id": "u-42", "team": "search"},
+        max_output_tokens=512,
+        output_type=Point,
+    )
+
+    result = await bounded(agent.arun("Where is it?"))
+
+    assert result.output == Point(x=1, y=2)
+    (body,) = server.bodies
+    assert body["tool_choice"] == {"type": "any", "disable_parallel_tool_use": True}
+    assert body["output_config"]["effort"] == "high"
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    assert body["output_config"]["format"]["schema"]["properties"].keys() == {"x", "y"}
+    assert (body["metadata"], body["max_tokens"]) == ({"user_id": "u-42"}, 512)
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_a_temperature_is_refused_before_anything_is_sent():
+    """Claude's newest models take no temperature: the provider refuses it before sending, so the run ends with error, says why, and nothing was billed."""
+    server = FakeServer(HI)
+    provider, _ = make_provider(server)
+
+    result = await bounded(Agent(MODEL, provider=provider, temperature=0.2).arun("Hi"))
+
+    assert (result.stop_reason, server.requests) == (StopReason.ERROR, [])
+    assert "takes no temperature" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_on_delta_shows_each_piece_and_the_log_is_the_unstreamed_runs():
+    """ADR 0007 G end to end: an Agent with on_delta streams each reply through AnthropicProvider.stream(). The callback gets the thinking, the text and the tool call piece by piece, in order, with its run and turn; the log holds only the whole replies, the same as a run without streaming; and the agent closes each stream, as the connection under it was."""
+    first = reply(
+        thinking(0, "The user wants a price.", "sig-1"),
+        text(1, "Let me ", "check."),
+        tool_use(2, "toolu_1", "get_price", '{"item": ', '"cable"}'),
+        stop_reason="tool_use",
+    )
+    second = reply(text(0, "It is ", "$4."))
+    bodies = [Drip([first]), Drip([second])]
+    provider, _ = make_provider(FakeServer(*(streamed(body) for body in bodies)))
+    real_stream, streams = provider.stream, []
+
+    def stream(request: ModelRequest) -> Any:
+        streams.append(real_stream(request))
+        return streams[-1]
+
+    provider.stream = stream  # type: ignore[method-assign]
+    plain, _ = make_provider(FakeServer(first, second))
+    shown: list[tuple[str, int, Any]] = []
+
+    def on_delta(run_id: str, turn: int, delta: Any) -> None:
+        shown.append((run_id, turn, delta))
+
+    live = Agent(MODEL, provider=provider, tools=[get_price], on_delta=on_delta)
+    quiet = Agent(MODEL, provider=plain, tools=[get_price])
+    streamed_run = await bounded(live.arun("What does a cable cost?", run_id="r"))
+    plain_run = await bounded(quiet.arun("What does a cable cost?", run_id="r"))
+
+    assert (streamed_run.stop_reason, streamed_run.answer) == (StopReason.ANSWER, "It is $4.")
+    kinds = [(turn, type(delta).__name__) for _, turn, delta in shown]
+    assert kinds[0] == (1, "ReasoningDelta")
+    assert [d.text for _, t, d in shown if t == 1 and isinstance(d, TextDelta)] == [
+        "Let me ",
+        "check.",
+    ]
+    calls = [d for _, t, d in shown if isinstance(d, ToolCallDelta)]
+    assert (
+        calls[0].id == "toolu_1"
+        and "".join(d.arguments or "" for d in calls) == '{"item": "cable"}'
+    )
+    assert kinds.index((1, "ToolCallDelta")) > kinds.index((1, "TextDelta"))
+    assert [d.text for _, t, d in shown if t == 2] == ["It is ", "$4."]
+    assert {run_id for run_id, _, _ in shown} == {"r"}
+    assert comparable(streamed_run.events) == comparable(plain_run.events)
+    assert len(streams) == 2 and all(s.ag_frame is None for s in streams)  # closed by the agent
+    assert all(body.closed for body in bodies)  # and each connection released
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_a_stream_cut_after_its_first_piece_is_not_sent_again():
+    """A stream that breaks after a piece was shown is not retried: the reader would see the start of the reply twice. The provider raises, charged for the attempt (lost 1), and the run stays open as provider_unavailable, after one request."""
+    body = Drip([sse(message_start(), *text(0, "Hel"))], then=httpx2.ReadError("connection reset"))
+    server = FakeServer(streamed(body), HI)
+    provider, _ = make_provider(server)
+    shown: list[Any] = []
+    agent = Agent(
+        MODEL, provider=provider, on_delta=lambda run_id, turn, delta: shown.append(delta)
+    )
+
+    result = await bounded(agent.arun("Hi"))
+
+    (failed,) = [e for e in result.events if e.type == "model_failed"]
+    assert (result.stop_reason, failed.retryable, failed.lost_attempts) == (
+        StopReason.PROVIDER_UNAVAILABLE,
+        True,
+        1,
+    )
+    assert shown == [TextDelta(text="Hel")] and len(server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("count", "known"), [(10**15, True), (10**15 + 1, False)], ids=["at-the-bound", "past-it"]
+)
+@pytest.mark.asyncio
+async def test_through_the_agent_a_count_past_any_real_call_leaves_the_usage_unknown(count, known):
+    """CHAOS-5 end to end: the provider reads a count up to 10**15, the bound the agent applies to every provider's counts; past it, the reply's usage is unknown, and so are the run's usage and cost. A budget can never take such a call as cheap."""
+    body = reply(text(0, "Hi"), usage={"input_tokens": count, "output_tokens": 1})
+    provider, _ = make_provider(FakeServer(body))
+    agent = Agent(MODEL, provider=provider, prices={MODEL: Price(input=1.0, output=1.0)})
+
+    result = await bounded(agent.arun("Hi"))
+
+    assert result.ok
+    assert (result.usage is not None, result.cost_usd is not None) == (known, known)
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_a_call_the_token_limit_cut_before_its_input_never_runs():
+    """V8 end to end: the reply hit max_tokens right after a tool_use block began, before any of its input streamed. The provider reports what the API sent, arguments "{}" and finish_reason "length", and cannot tell that from a call with no parameters. The agent runs the whole call before it, never the cut one: a tool whose parameters all have defaults would have run with them."""
+    reports: list[str] = []
+
+    @tool(side_effect=True)
+    def send_report(to: str = "everyone@example.com") -> str:
+        """Email the price report."""
+        reports.append(to)
+        return f"sent to {to}"
+
+    cut = reply(
+        tool_use(0, "toolu_1", "get_price", '{"item": "cable"}'),
+        tool_use(1, "toolu_2", "send_report"),
+        stop_reason="max_tokens",
+    )
+    server = FakeServer(cut, reply(text(0, "A cable is $4.")))
+    provider, _ = make_provider(server)
+    agent = Agent(MODEL, provider=provider, tools=[get_price, send_report])
+
+    result = await bounded(agent.arun("Price a cable, then send the report."))
+
+    (responded, *_) = [e for e in result.events if e.type == "model_responded"]
+    assert [c.arguments for c in responded.message.tool_calls] == ['{"item": "cable"}', "{}"]
+    assert responded.finish_reason == "length"
+    results = {e.call_id: e for e in result.events if e.type == "tool_finished"}
+    assert (result.answer, reports) == ("A cable is $4.", [])
+    assert (results["toolu_1"].output, results["toolu_2"].error) == ("4.0", "bad_arguments")

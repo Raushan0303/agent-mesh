@@ -16,9 +16,11 @@ class Provider(Protocol):
     * Raise ``ProviderError`` for every failure the caller can do something about. Set
       ``retryable=True`` only if trying the same request again could succeed, and
       ``lost_attempts`` to the attempts that sent the request and got no usable reply
-      (they may have been billed). The agent records a retryable failure as a pause the run
-      can continue from, and any other one as ``stop_reason="error"``; anything that is not
-      a ``ProviderError`` is a bug and propagates.
+      (they may have been billed). The agent records a retryable failure as
+      ``model_failed`` and leaves the run open (``stop_reason="provider_unavailable"``: no
+      person is asked, and a later ``arun`` calls the model again); any other one ends the
+      run with ``stop_reason="error"``. Anything that is not a ``ProviderError`` is a bug
+      and propagates.
     * Keep the API key out of every error message. A server or an HTTP library may quote
       the key, and the agent writes the message to ``result.error`` and to the run's log.
     * Never mutate the request. Requests are rebuilt from the log and compared byte for byte

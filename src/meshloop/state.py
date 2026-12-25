@@ -223,7 +223,9 @@ class RunState:
             self._lost_cost += count * request.reserved_usd
 
     def _check(self, event: Event) -> None:
-        """Refuse an event that cannot follow the ones before it."""
+        """Refuse an event that cannot follow the ones before it. It changes nothing, so the
+        agent asks it before it stores an event as well (``_Run.append``): an event refused
+        after it was stored would leave a log that could never be folded again."""
         if self.started is None and not isinstance(event, RunStarted):
             raise LogError(f"the log starts with {event.type}, not run_started")
         if self.started is not None and isinstance(event, RunStarted):

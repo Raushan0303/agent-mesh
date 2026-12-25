@@ -50,6 +50,7 @@ from typing import Annotated, Any, Generic, ParamSpec, TypeVar, cast, overload
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, create_model
 from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerationError
+from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError, to_jsonable_python
 
 from .errors import ConfigError
@@ -1584,7 +1585,12 @@ def _field(
     aliased: bool,
 ) -> tuple[Any, Any]:
     """One pydantic field definition: the type, and the default (with a description, and
-    the parameter's name as the alias of a field renamed by ``_field_name``)."""
+    the parameter's name as the alias of a field renamed by ``_field_name``).
+
+    A default that is a ``Field()`` of its own keeps its default and constraints: the
+    description and alias go in the type, and pydantic merges the two, the parameter's own
+    ``Field()`` last. Wrapped in a second ``Field()`` instead, the first would become the
+    default value itself, and its constraints would be lost."""
     if hint is inspect.Parameter.empty:
         raise ConfigError(
             f"tool {tool_name!r}: parameter {pname!r} needs a type hint, "
@@ -1596,7 +1602,12 @@ def _field(
         extras["description"] = description
     if aliased:
         extras["alias"] = pname
-    return _refuse_bools(hint), Field(default, **extras) if extras else default
+    hint = _refuse_bools(hint)
+    if not extras:
+        return hint, default
+    if isinstance(default, FieldInfo):
+        return _ANNOTATED[hint, Field(**extras)], default
+    return hint, Field(default, **extras)
 
 
 class _NoBool(BeforeValidator):

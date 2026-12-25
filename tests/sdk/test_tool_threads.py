@@ -30,7 +30,8 @@ from typing import Any
 
 import pytest
 
-from meshloop import Agent, JsonlJournal, StopReason, ToolFinished, tool
+from meshloop import Agent, JsonlJournal, OutcomeRequested, StopReason, ToolFinished, tool
+from meshloop import agent as agent_module
 from meshloop import tools as tools_module
 from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import (
@@ -207,6 +208,49 @@ async def test_an_async_tool_whose_result_could_not_be_drained_in_time_was_cut_o
     ]
 
 
+@pytest.mark.parametrize(
+    ("settings", "unknown"),
+    [
+        pytest.param({}, False, id="read-only"),
+        pytest.param({"side_effect": True}, True, id="side effect"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_sync_tool_whose_result_could_not_be_drained_in_time_was_cut_off(
+    pool, fetch, registry, settings, unknown, caplog
+):
+    """TOOLS N1, the same for a sync tool: its own code runs in the call's first job on a tool thread, and an awaitable it returns is finished on the event loop. A generator that gives is drained in a second job. With every thread taken by then, the drain waits out the deadline in the queue, but the tool's code ran: the call was cut off, unknown for a side effect, not a call that could not start."""
+    pool(size=1, limit=1)
+    caplog.set_level(logging.WARNING, logger="meshloop.tools")
+    sent: list[str] = []
+
+    def rows() -> Iterator[str]:
+        yield "row 1"
+        yield "row 2"
+
+    async def rows_once_the_thread_is_taken() -> Iterator[str]:
+        await run(fetch, {"url": "a"}, "c1")  # meanwhile a hung call takes the only thread
+        return rows()
+
+    def send_report(to: str) -> Any:
+        """Email a report, then list the rows that went into it."""
+        sent.append(to)
+        return rows_once_the_thread_is_taken()
+
+    t = FunctionTool(send_report, timeout_s=0.3, **settings)
+    outcome = await run(t, {"to": "boss@example.com"}, "c2")
+    assert sent == ["boss@example.com"]
+    assert (outcome.error, outcome.unknown) == ("timeout", unknown)
+    assert outcome.output.startswith("Error (timeout): the tool did not finish within 0.3 s")
+    assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
+    assert registry == {}  # the drain never started, so no thread of the call runs on
+    busy = [r.getMessage() for r in caplog.records if "were busy" in r.getMessage()]
+    assert busy == [
+        "tool 'send_report' (run run-1, call c2) ran, but its result could not be collected "
+        "within 0.3 s: all 1 tool threads were busy, 1 of them with calls past their timeout"
+    ]
+
+
 @pytest.mark.asyncio
 async def test_a_run_whose_side_effect_never_started_goes_on_without_a_person(pool, fetch):
     """The same case, through the agent: the model reads the timeout and answers, instead of the run pausing with outcome_unknown over a call that never ran."""
@@ -228,6 +272,50 @@ async def test_a_run_whose_side_effect_never_started_goes_on_without_a_person(po
     assert result.stop_reason is StopReason.ANSWER
     finished = [(e.call_id, e.error) for e in result.events if isinstance(e, ToolFinished)]
     assert finished == [("c1", "timeout"), ("c2", "timeout")]
+
+
+@pytest.mark.parametrize(
+    "drain",
+    [
+        pytest.param("queued", id="its drain waited for a thread until the deadline"),
+        pytest.param("slow", id="its rows were still coming at the deadline"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_run_whose_side_effect_ran_but_whose_result_was_not_drained_in_time_pauses(
+    pool, fetch, registry, release, drain
+):
+    """TOOLS request 5, through the agent: an async tool emails a report and returns a generator of its rows, which a tool thread drains. The drain did not end by the deadline, because a hung call had the only thread, or because the rows came slowly. The email had gone, so a timeout result would let the model send the report again under a new key. The run pauses for a person instead: the call gets no result, and the model is not asked again. A drain still running is in the in-flight registry, and the person is told so."""
+    pool(size=1, limit=1)
+    sent: list[str] = []
+
+    def rows() -> Iterator[str]:
+        if drain == "slow":
+            release.wait(timeout=5)
+        yield "row 1"
+
+    @tool(side_effect=True, timeout_s=0.05)
+    async def send_report(to: str) -> Iterator[str]:
+        """Email a report, then list the rows that went into it."""
+        sent.append(to)
+        return rows()
+
+    hung = [calls(call("fetch", {"url": "a"}, id="c1"))] if drain == "queued" else []
+    llm = FakeLLM(*hung, calls(call("send_report", {"to": "boss@example.com"}, id="c2")))
+    agent = Agent("fake", provider=llm, tools=[fetch, send_report])
+    async with asyncio.timeout(5):
+        result = await agent.arun("Email the report.", run_id="r")
+    assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert [c.id for c in result.unknown_outcomes] == ["c2"]
+    finished = [e.call_id for e in result.events if isinstance(e, ToolFinished)]
+    assert finished == ["c1" for _ in hung]  # the hung fetch timed out; the email has no result
+    assert sent == ["boss@example.com"] and llm.calls_made == len(hung) + 1
+    (asked,) = [e for e in result.events if isinstance(e, OutcomeRequested)]
+    left_running = [(entry.call_id, entry.done()) for entry in registry.values()]
+    if drain == "slow":
+        assert left_running == [("c2", False)] and "still running" in (asked.note or "")
+    else:
+        assert left_running == [] and asked.note is None
 
 
 @pytest.mark.asyncio
@@ -532,32 +620,33 @@ def test_a_forked_child_runs_sync_tools_on_threads_of_its_own(pool, registry):
     assert report == "usb-c: in stock; the parent's record: None; its own: True"
 
 
+class Leaseless:
+    """A journal with only load and append, as one written for a database may be: the agent
+    then keeps a run from being driven twice by a guard of its own, by run id."""
+
+    def __init__(self, inner: JsonlJournal) -> None:
+        self.inner = inner
+
+    async def load(self, run_id: str) -> Any:
+        return await self.inner.load(run_id)
+
+    async def append(self, run_id: str, record: Any) -> None:
+        await self.inner.append(run_id, record)
+
+
 @needs_fork
 @pytest.mark.parametrize(
-    "stand_in",
-    [
-        pytest.param(True, id="the test resets the journal's pool"),
-        pytest.param(
-            False,
-            id="the journal resets its own pool",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="JOURNAL-3, the journal half of CHAOS-8: until the journal's own fork "
-                "handler merges, a forked child's journal waits on pool threads it did not "
-                "inherit. When this case passes, delete the stand_in parameter and its stand-in.",
-            ),
-        ),
-    ],
+    "leased", [True, False], ids=["the journal's lease", "the agent's guard for a leaseless one"]
 )
-def test_a_forked_child_runs_an_agent_with_a_journal_and_a_sync_tool(pool, tmp_path, stand_in):
-    """A server that has run agents with a JsonlJournal and sync tools forks a worker (CHAOS-8). The worker's run must answer, and not wait forever on threads it did not inherit. The tools' pool is the tools' part of that; the journal's pool is JOURNAL-3's, for which the first case stands in until it merges."""
+def test_a_forked_child_runs_an_agent_with_a_journal_and_a_sync_tool(pool, tmp_path, leased):
+    """A server that has run agents with a JsonlJournal and sync tools forks a worker (CHAOS-8). The worker's run must answer, and not wait forever on threads it did not inherit, or on a lock that some thread of the parent held at the fork. Each part starts the child afresh: the journal its threads and locks (JOURNAL-3), the tools their pool and records (TOOLS-12), and the agent the guard it keeps for a journal without a lease, and its lock (CORE-2). The three fork handlers run together here, as they do in a real worker."""
     pool()
     journal = JsonlJournal(tmp_path)
+    store = journal if leased else Leaseless(journal)
 
     def agent() -> Agent:
         llm = FakeLLM(calls(call("lookup", {"sku": "usb-c"})), reply("It is in stock."))
-        return Agent("fake", provider=llm, tools=[lookup], journal=journal)
+        return Agent("fake", provider=llm, tools=[lookup], journal=store)
 
     async def first_run() -> StopReason:
         async with asyncio.timeout(5):
@@ -566,9 +655,15 @@ def test_a_forked_child_runs_an_agent_with_a_journal_and_a_sync_tool(pool, tmp_p
     assert asyncio.run(first_run()) is StopReason.ANSWER  # the journal and the pool have threads
 
     def in_child() -> str:
-        if stand_in:
-            journal._executor = None  # what JOURNAL-3's fork handler does
         result = asyncio.run(agent().arun("and now?", run_id="child"))
         return f"{result.stop_reason.value}: {result.answer}"
 
-    assert in_forked_child(in_child, timeout_s=1.5) == "answer: It is in stock."
+    locks = (
+        journal._guard,
+        tools_module._tool_pool_lock,
+        tools_module._in_flight_lock,
+        agent_module._local_leases_lock,
+        agent_module._warned_lock,
+    )
+    with held_by_another_thread(*locks):
+        assert in_forked_child(in_child, timeout_s=1.5) == "answer: It is in stock."

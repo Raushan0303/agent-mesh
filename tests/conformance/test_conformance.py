@@ -508,6 +508,25 @@ def refuse(attempt: int) -> httpx.Response:
     raise httpx.ConnectError("connection refused")
 
 
+def time_out(attempt: int) -> httpx.Response:
+    """Every attempt reaches the server, but its reply never comes in time: the server may
+    have done the work (and billed it) each time."""
+    raise httpx.ReadTimeout("the reply did not come in time")
+
+
+# OpenRouter's mid-generation failure: a 200 whose choice failed part way, with the code
+# of what failed upstream.
+FAILED_PART_WAY = {
+    "choices": [
+        {
+            "message": {"role": "assistant", "content": "The refund policy says customers can"},
+            "finish_reason": "error",
+            "error": {"code": 502, "message": "Provider disconnected mid-stream"},
+        }
+    ]
+}
+
+
 def http_model(answer: Callable[[int], httpx.Response]) -> Callable[[], Provider]:
     """The real OpenAICompatible provider, talking to a fake server. ``answer(n)`` is the
     server's response to HTTP attempt n (1, 2, 3...; retries count). Up to 2 retries."""
@@ -622,6 +641,17 @@ def http_attempts(count: int) -> Check:
     def check(o: Outcome) -> None:
         assert PROBE.http_attempts == count
         assert len(PROBE.sleeps) == count - 1, "one backoff wait between two attempts"
+
+    return check
+
+
+def lost_attempts_are(count: int) -> Check:
+    """The failed call is recorded as one that may pass, with ``count`` attempts the server
+    may have done the work for: each is charged at the call's reservation (ADR 0007 A)."""
+
+    def check(o: Outcome) -> None:
+        (failed,) = [e for e in o.result.events if isinstance(e, ModelFailed)]
+        assert (failed.retryable, failed.lost_attempts) == (True, count)
 
     return check
 
@@ -993,6 +1023,18 @@ CASES: list[Case] = [
         ),
         tool_errors=("bad_arguments",),
         ran=(),
+        checks=(tool_says("output-token limit"),),
+    ),
+    Case(
+        "cut-off-right-after-a-whole-tool-call",
+        "the last call of a 'length' reply never runs, even when its arguments read as whole",
+        script=(
+            calls(call("add", {"a": 1, "b": 2}), call("add", "{}"), finish_reason="length"),
+            reply("1 + 2 = 3; the second sum was cut off."),
+        ),
+        tool_errors=(None, "bad_arguments"),
+        ran=("add",),
+        checks=(tool_says("output-token limit"),),
     ),
     Case(
         "reply-with-text-and-tool-calls",
@@ -1356,7 +1398,15 @@ CASES: list[Case] = [
         provider=http_model(lambda n: httpx.Response(503, text="overloaded")),
         expect=StopReason.PROVIDER_UNAVAILABLE,
         turns=0,
-        checks=(http_attempts(3), stop_says("HTTP 503")),
+        checks=(http_attempts(3), stop_says("HTTP 503"), lost_attempts_are(0)),
+    ),
+    Case(
+        "http-read-timeout-on-every-attempt",
+        "a reply that never comes in time is retried, each attempt charged, then the run waits",
+        provider=http_model(time_out),
+        expect=StopReason.PROVIDER_UNAVAILABLE,
+        turns=0,
+        checks=(http_attempts(3), stop_says("timed out"), lost_attempts_are(3)),
     ),
     Case(
         "http-429-then-success",
@@ -1374,17 +1424,81 @@ CASES: list[Case] = [
         provider=http_model(refuse),
         expect=StopReason.PROVIDER_UNAVAILABLE,
         turns=0,
-        checks=(http_attempts(3), stop_says("could not reach")),
+        checks=(http_attempts(3), stop_says("could not reach"), lost_attempts_are(0)),
     ),
     Case(
         "http-200-with-an-error-body",
-        "a gateway that answers 200 with an error object is a failure, not a reply",
+        "a 200 with an error object and no code is a failure that no retry is known to fix",
         provider=http_model(
             lambda n: httpx.Response(200, json={"error": {"message": "overloaded"}})
         ),
         expect=StopReason.ERROR,
         turns=0,
         checks=(http_attempts(1), stop_says("overloaded")),
+    ),
+    Case(
+        "http-200-with-an-error-code-that-may-pass",
+        "a 200 whose error object says 503 is retried by that code, then the run waits, open",
+        provider=http_model(
+            lambda n: httpx.Response(200, json={"error": {"message": "overloaded", "code": 503}})
+        ),
+        expect=StopReason.PROVIDER_UNAVAILABLE,
+        turns=0,
+        checks=(http_attempts(3), stop_says("overloaded"), lost_attempts_are(0)),
+    ),
+    Case(
+        "http-200-that-failed-part-way",
+        "a reply that failed part way (code 502) is never the answer: retried, charged, open",
+        provider=http_model(lambda n: httpx.Response(200, json=FAILED_PART_WAY)),
+        expect=StopReason.PROVIDER_UNAVAILABLE,
+        turns=0,
+        checks=(http_attempts(3), stop_says("failed part way"), lost_attempts_are(3)),
+    ),
+    Case(
+        "http-200-refusal",
+        "a server's refusal (message.refusal) ends the run REFUSED, its words the reason",
+        provider=http_model(
+            lambda n: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "refusal": "I can't help with that request.",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+                },
+            )
+        ),
+        expect=StopReason.REFUSED,
+        turns=1,
+        checks=(http_attempts(1), stop_says("I can't help with that request.")),
+    ),
+    Case(
+        "http-200-content-filter",
+        "a reply a server's content filter stopped ends the run REFUSED, never an answer",
+        provider=http_model(
+            lambda n: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "[removed]"},
+                            "finish_reason": "content_filter",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+                },
+            )
+        ),
+        expect=StopReason.REFUSED,
+        turns=1,
+        checks=(http_attempts(1), stop_says("content filter")),
     ),
     Case(
         "http-200-without-choices",

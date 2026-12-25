@@ -157,7 +157,13 @@ class Journal(Protocol):
         ...
 
     async def append(self, run_id: str, record: Record) -> None:
-        """Store one record. Must be durable when it returns."""
+        """Store one record, at ``record.seq``. Must be durable when it returns.
+
+        The same event again at a seq already taken is a harmless repeat (a retried write)
+        and stores nothing; a different event there raises ``LogError``. When ``append``
+        raises, the record may or may not be stored, so the caller writes nothing more for
+        the run until it has called ``load()`` again.
+        """
         ...
 
 
@@ -748,11 +754,14 @@ class JsonlJournal:
         The open and the note in ``_held`` happen under ``_FORK_LOCK``, which ``fork()``
         takes too. A child forked in between would have a copy that the journal does not
         know of, and a lock taken on the file after the fork would be the child's as well.
+        No other lock is taken inside it: a thread that forks while it holds ``_guard`` (a
+        signal handler that forks runs in the main thread, which holds ``_guard`` now and
+        then) would wait for ``_FORK_LOCK`` while this thread waited for ``_guard``. A
+        set's ``add`` needs no lock of its own.
         """
         with _FORK_LOCK:
             fd = os.open(path, flags | _FILE_FLAGS, 0o600)
-            with self._guard:
-                self._held.add(fd)
+            self._held.add(fd)
         try:
             _check_open(path, fd, write=write)
         except BaseException:
@@ -796,17 +805,26 @@ class JsonlJournal:
         file (Linux NFS), an exclusive lock needs a file open for writing. Nothing is ever
         written through the pin (each write opens the log, with a write's checks), so a
         log this process may only read is pinned open for reading, and its run can still
-        be leased and read. No pin where the file system cannot lock files.
+        be leased and read. Where such a log cannot be locked open for reading (EBADF, as
+        on Linux NFS), it is not pinned: this process cannot write it anyway, and the lock
+        file holds the lease. No pin where the file system cannot lock files.
         """
+        read_only = False
         try:
             try:
                 fd = self._open_held(path, os.O_RDWR, write=False)
             except PermissionError:  # a log this process may read but not write
                 fd = self._open_held(path, os.O_RDONLY, write=False)
+                read_only = True
         except FileNotFoundError:
             return None  # the lease's first write pins it
         try:
-            locked = _lock_if_possible(fd)
+            try:
+                locked = _lock_if_possible(fd)
+            except OSError as exc:
+                if not (read_only and exc.errno == errno.EBADF):
+                    raise
+                locked = None  # an exclusive lock needs it open for writing here
             if locked is False:
                 raise _busy(run_id, f"another process, which holds {path}")
         except BaseException:

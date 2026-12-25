@@ -116,6 +116,11 @@ DENIED = (
     "Do not try it again; carry on without it or explain what you could not do."
 )
 CANCELLED_INSIDE = "Error (exception): the tool's task was cancelled before it returned a result."
+CUT_BY_LIMIT = (
+    "Error (bad_arguments): the output-token limit cut the reply off while this call was "
+    "being written, so its arguments may be incomplete, and it did not run. Make the call "
+    "again, whole, if it is still needed."
+)
 # How many times an idempotent call that keeps being cut off is started before a person has
 # to look at it. Each start is a ToolStarted event, so the count survives crashes.
 IDEMPOTENT_ATTEMPTS = 3
@@ -582,7 +587,8 @@ class Agent:
         Each event is appended at the next ``seq`` and the run's state moves on only once
         the journal has stored it. After a write fails, this call writes nothing more: the
         journal may or may not hold the record, so only a new ``arun``, which reads the log
-        again, carries on.
+        again, carries on. An event that cannot follow the log (a meshloop bug) raises
+        ``LogError`` before it is written, so the log can still be read and continued.
 
         Raises ``RunBusyError`` if another caller is driving this run right now, and
         ``ValueError`` for a ``run_id`` that UTF-8 cannot encode.
@@ -716,10 +722,12 @@ class Agent:
             # A call the log says was sent for approval still needs it, whatever the tool's
             # flag says now; the fingerprint also refuses a resume after the flags changed.
             repeated = self._repeated_side_effects(turn)
+            cut = _cut_by_limit(state)  # never runs, so nobody is asked about it
             undecided = tuple(
                 c
                 for c in turn.pending
-                if (self._needs_approval(c) or c.id in state.requested or c.id in repeated)
+                if c.id != cut
+                and (self._needs_approval(c) or c.id in state.requested or c.id in repeated)
                 and c.id not in state.decisions
             )
             if undecided:
@@ -1016,7 +1024,7 @@ class Agent:
             entry, ended = await self._left_running(call, ctx, wait=not asked)
             if entry is not None and ended is not None:
                 if not ended.unknown:
-                    await self._record(run, call, action.turn, ended, ctx)
+                    await self._record(run, call, action.turn, ended, _of_last_start(run, ctx))
                     entry.forget()
                     continue
                 entry.forget()  # its thread has ended, and how is still unknown
@@ -1055,9 +1063,13 @@ class Agent:
         ready: list[ToolCall] = []
         skipped: list[ToolFinished] = []
         held: list[tuple[ToolCall, str]] = []
+        cut = _cut_by_limit(run.state)
         for call in action.calls:
             if run.state.decisions.get(call.id) is False:
                 skipped.append(_tool_result(turn, call, DENIED, "denied"))
+                continue
+            if call.id == cut:
+                skipped.append(_tool_result(turn, call, CUT_BY_LIMIT, "bad_arguments"))
                 continue
             reason = await self._blocked(call, run.context(call, turn))
             if reason and call.id in run.state.started_calls:
@@ -1100,7 +1112,7 @@ class Agent:
                     return
                 if entry is not None and ended is not None:
                     if not ended.unknown:  # the attempt left running ended: that is the result
-                        await self._record(run, call, turn, ended, ctx, errors)
+                        await self._record(run, call, turn, ended, _of_last_start(run, ctx), errors)
                         entry.forget()
                         return
                     entry.forget()
@@ -1429,8 +1441,10 @@ class _Run:
     async def append(self, event: Event, *, hook_errors: list[Exception] | None = None) -> None:
         """Store ``event`` at the next seq, then move the state on and show it to the
         observers. With ``hook_errors``, an exception from an observer is kept there instead
-        of raised. After a write that failed, every later one raises at once: whether the
-        journal holds that record is unknown, so only a new ``arun`` goes on (CORE-7)."""
+        of raised. An event the fold refuses raises ``LogError`` before it is written:
+        stored, it would leave a log that no ``arun`` or ``aget`` could read again. After a
+        write that failed, every later one raises at once: whether the journal holds that
+        record is unknown, so only a new ``arun`` goes on (CORE-7)."""
         async with self._lock:  # concurrent tool calls append one at a time, in seq order
             if self._failed_write is not None:
                 raise _RunUnusable(
@@ -1438,6 +1452,15 @@ class _Run:
                     "arun writes nothing more. Call arun again: it reads the log back and "
                     "carries on from what was stored."
                 ) from self._failed_write
+            try:
+                self.state._check(event)  # changes nothing; _commit applies it once stored
+            except LogError as refused:
+                raise LogError(
+                    f"run {self.run_id!r}: {event.type} cannot follow the log ({refused}), so "
+                    f"it was not stored at seq {self._seq}. The log is as it was, and can "
+                    "still be read and continued. This is a meshloop bug; please report it "
+                    "with the run's log."
+                ) from refused
             record = Record(seq=self._seq, at=time.time(), event=event)
             write = asyncio.ensure_future(self.agent.journal.append(self.run_id, record))
             try:
@@ -1592,6 +1615,35 @@ def _declined(turn: Turn) -> Finish | None:
     if response.finish_reason == "refusal" or said:
         return Finish(StopReason.REFUSED, error=said or "the model declined to answer")
     return None
+
+
+def _of_last_start(run: _Run, ctx: ToolContext) -> ToolContext:
+    """``ctx`` for the attempt that already started and whose outcome is being recorded (one
+    left running in this process): its ``attempt`` is that start's number, as a hook that
+    sees an outcome is always shown, not the number the next start would have."""
+    return dataclasses.replace(ctx, attempt=max(run.state.attempts[ctx.call_id], 1))
+
+
+def _cut_by_limit(state: RunState) -> str | None:
+    """The id of the call that the output-token limit may have cut short in the last reply:
+    its last one, when the reply ended with finish_reason "length" (V8). Its arguments can
+    still read as whole JSON (a call cut before any of its input came reads "{}", which a
+    tool whose parameters all have defaults would run with), so it never runs, and nobody is
+    asked to approve it. The calls before it were written in full.
+
+    A log written before this rule may have acted on that call already: started it, asked a
+    person to approve it, or recorded a decision. Then the log decides, as for any call: a
+    call that started is cut off (run again under its key, or a person says what it did),
+    and one sent for approval waits for its decision and runs as approved. Passing over an
+    old request would leave it pending beside the call's result, and a decision a person
+    then gave for it could make the log unreadable."""
+    turn = state.last_turn
+    if turn is None or turn.response.finish_reason != "length" or not turn.calls:
+        return None
+    last = turn.calls[-1].id
+    if last in state.started_calls or last in state.requested or last in state.decisions:
+        return None
+    return last
 
 
 def _outage(state: RunState) -> bool:

@@ -112,6 +112,14 @@ _ERROR_STATUS = {
 }
 # Header names whose values are credentials, so never shown in an error message.
 _SECRET_HEADER = re.compile(r"auth|key|token|secret|cookie", re.IGNORECASE)
+# A query value of the address may be a credential too: one under such a name, or one long
+# enough to be nothing else. A value under 8 characters is no real key, and redacting it
+# would blank out every word that holds it (the rule of the OpenAI-compatible provider).
+# The floor holds for each form a value is redacted in, decoded ones too (_url_secrets).
+_SECRET_QUERY = re.compile(
+    r"auth|key|token|secret|pass|pwd|cookie|session|sig|credential", re.IGNORECASE
+)
+_MIN_SECRET = 8
 # The shape of Anthropic's keys and tokens (sk-ant-api03-..., sk-ant-oat01-...), in any
 # encoding: the last guard, for a credential meshloop never saw, such as one a proxy quotes.
 _TOKEN_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-+/=%\\]{8,}")
@@ -380,7 +388,8 @@ class AnthropicProvider:
         end closes its connection, so draining it lets the next call reuse the connection.
         Nothing after ``message_stop`` can change the reply, so whatever comes is ignored,
         a failure (a connection dropped before the body's end) loses nothing, and a server
-        that never ends the body is waited for no more than a second."""
+        that never ends the body is waited for no more than a second, or ``timeout_s`` when
+        that is shorter."""
         with contextlib.suppress(Exception):
             async with asyncio.timeout(min(_DRAIN_S, self.timeout_s)):
                 async for _ in stream:
@@ -1113,16 +1122,29 @@ def _sent_credentials(exc: BaseException) -> list[str]:
 
 
 def _url_secrets(url: str) -> list[str]:
-    """The credentials a URL holds: its password, and its user name when there is no
-    password (a token sent as the user name), as written and decoded."""
+    """The credentials a URL holds: its password, its user name when there is no password
+    (a token sent as the user name), and each query value that may be one (see
+    ``_SECRET_QUERY``), as written and decoded. A server may echo the address it was sent
+    to, or what it read from it, so they are redacted from messages, not only masked where
+    the address is shown. A query value is read decoded in two ways: percent escapes alone,
+    or as a form, where a ``+`` is also a space (how most servers read a query). A form
+    under ``_MIN_SECRET`` characters, spaces aside, is left out, as a value written that
+    short is: ``%41%42%43`` is ``ABC`` decoded, no key, and redacting that would blank out
+    every word that holds it."""
     try:
-        netloc = urllib.parse.urlsplit(url).netloc
+        parts = urllib.parse.urlsplit(url)
     except ValueError:
         return []
-    userinfo = netloc.rpartition("@")[0]
+    userinfo = parts.netloc.rpartition("@")[0]
     user, has_password, password = userinfo.partition(":")
     found = [userinfo, password] if has_password else [userinfo, user]
-    return [form for part in found if part for form in (part, urllib.parse.unquote(part))]
+    secrets = [form for part in found if part for form in (part, urllib.parse.unquote(part))]
+    for item in parts.query.split("&"):
+        name, _, value = item.partition("=")
+        if len(value) >= _MIN_SECRET and (_SECRET_QUERY.search(name) or len(value) >= 20):
+            forms = (value, urllib.parse.unquote(value), urllib.parse.unquote_plus(value))
+            secrets += [form for form in forms if len(form.strip()) >= _MIN_SECRET]
+    return secrets
 
 
 def _shown_url(url: str) -> str:

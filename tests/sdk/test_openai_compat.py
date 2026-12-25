@@ -689,6 +689,11 @@ def without_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
         # httpx reads the last "@" as the end of the password; the mask stopped at the first
         pytest.param("ftp://user:pa@PROXYPASS@proxy.test:21", id="an-unencoded-at-sign"),
         pytest.param("http://user:pa/PROXYPASS@proxy.test:8080", id="an-unencoded-slash"),
+        # an "@" inside a query value ended the mask there, and the rest of the value showed
+        pytest.param("ftp://proxy.test:21/?token=abc@PROXYPASS", id="an-at-sign-in-the-query"),
+        # a query value inside the stretch masked up to the last "@" (also in httpx's own
+        # words, which quote the URL): masked one after the other, the rest of it showed
+        pytest.param("ftp://proxy.test:21/?w=x&PROXYPASS@foo", id="a-query-inside-the-mask"),
     ],
 )
 def test_a_proxy_from_the_environment_that_cannot_work_is_refused_up_front(
@@ -746,6 +751,21 @@ async def test_extra_headers_are_sent_with_the_json_content_type():
     assert headers["http-referer"] == "https://example.test"
     assert headers["x-title"] == "meshloop tests"
     assert headers["content-type"] == "application/json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+async def test_a_reply_is_asked_for_only_in_codings_the_provider_unpacks(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+):
+    """OPENAI R3 (b): httpx asks for every coding it can decode, br and zstd too once brotli or zstandard is installed, but the provider unpacks only gzip and deflate, with a bound (a zip bomb). Each request asks for those two alone, whatever httpx would ask for."""
+    monkeypatch.setattr(httpx._client, "ACCEPT_ENCODING", "gzip, deflate, br, zstd")
+    server = FakeServer(streamed(sse(piece(content="Hi"), finish())) if streaming else ok())
+    provider, _ = make_provider(server)
+
+    await bounded(collect(provider) if streaming else provider.complete(HELLO))
+
+    assert server.requests[0].headers["accept-encoding"] == "gzip, deflate"
 
 
 def test_repr_never_shows_the_key():
@@ -1122,6 +1142,9 @@ async def test_a_key_that_straddles_the_cut_is_redacted_before_the_message_is_cu
         pytest.param("http://user:pa/ssw0rd@llm.test/v1", id="a-slash"),
         pytest.param("http://user:pa ssw0rd@llm.test:99999/v1", id="a-space"),
         pytest.param("user:p@ssw0rd@llm.test/v1", id="no-scheme"),  # read as scheme 'user'
+        # '?w=x' reads as a query value inside the password: two masks, one inside the
+        # other, showed the password's rest between them unless they are merged
+        pytest.param("http://user:p?w=x&ssw0rd@llm.test/v1", id="a-query-inside-it"),
     ],
 )
 def test_a_password_that_is_not_percent_encoded_is_never_shown(base_url: str):
@@ -1133,6 +1156,21 @@ def test_a_password_that_is_not_percent_encoded_is_never_shown(base_url: str):
     assert "***@llm.test" in message
     assert "ssw0rd" not in message
     assert "'pa'" not in message
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        pytest.param("http://llm.test/v1?key=abc@SECRETTAIL#top", id="refused-for-a-fragment"),
+        pytest.param("http://llm.test:99999/v1?key=abc@SECRETTAIL", id="refused-for-its-port"),
+    ],
+)
+def test_a_query_value_that_holds_an_at_sign_is_never_shown(base_url: str):
+    """OPENAI R2: the mask of a URL that may hold credentials ends at its last '@', and the query values were masked after that. With the '@' inside a query value, the start of the value went into the first mask and its rest showed: 'http://***@SECRETTAIL#top'. Both are now found in the URL as given."""
+    with pytest.raises(ConfigError, match="base_url") as info:
+        OpenAICompatible(base_url=base_url)
+
+    assert "SECRETTAIL" not in str(info.value)
 
 
 @pytest.mark.asyncio
@@ -3369,13 +3407,14 @@ async def test_a_budget_stops_a_run_whose_server_reports_no_usage():
 
 @pytest.mark.asyncio
 async def test_a_reply_that_failed_part_way_never_becomes_the_answer():
-    """PROV-1: OpenRouter's mid-generation failure ended runs with the half sentence 'The refund policy says customers can' as their answer. Now the run has no answer, and its error says what failed."""
+    """PROV-1: OpenRouter's mid-generation failure ended runs with the half sentence 'The refund policy says customers can' as their answer. Now the run has no answer, and its error says what failed. Its code (502) is one a retry can fix, so the run is left open as provider_unavailable (ADR 0007 C): a later arun asks the model again."""
     server = FakeServer(httpx.Response(200, json=MID_GENERATION_ERROR))
     provider, _ = make_provider(server, max_retries=0)
     agent = Agent("test-model", provider=provider)
 
     result = await bounded(agent.arun("What is the refund policy?"))
 
+    assert (result.stop_reason, result.finished) == (StopReason.PROVIDER_UNAVAILABLE, False)
     assert not result.ok
     assert result.answer is None
     assert "Provider disconnected mid-stream" in (result.error or "")
@@ -3589,6 +3628,68 @@ async def test_a_stream_shows_each_piece_then_the_same_response_complete_returns
     assert server.requests[0].content == whole.requests[0].content[:-1] + (
         b',"stream":true,"stream_options":{"include_usage":true}}'
     )
+
+
+ANSWER_STREAM = sse(
+    piece(role="assistant", content=""),
+    piece(content="A cable "),
+    piece(content="costs $4."),
+    finish("stop"),
+    {"choices": [], "model": "test-model", "usage": {"prompt_tokens": 30, "completion_tokens": 5}},
+)
+ANSWER_REPLY = chat("A cable costs $4.", usage={"prompt_tokens": 30, "completion_tokens": 5})
+# What differs between two runs of the same conversation: random ids, and the time things took.
+VARYING = {"nonce", "attempt_id", "latency_ms", "duration_ms"}
+
+
+def comparable(events: Any) -> list[dict[str, Any]]:
+    """A run's events, without the fields that differ between any two runs."""
+    return [{k: v for k, v in e.model_dump().items() if k not in VARYING} for e in events]
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_on_delta_shows_each_piece_and_the_log_is_the_unstreamed_runs():
+    """ADR 0007 G end to end: an Agent with on_delta streams each reply through OpenAICompatible.stream(). The callback gets every piece in order, with its run and turn; the log holds only the whole replies, the same as a run without streaming, since deltas are never stored; and the agent closes each stream, as the connection under it was."""
+    bodies = [Pieces(TOOL_STREAM), Pieces(ANSWER_STREAM)]
+    server = FakeServer(*(streamed(body) for body in bodies))
+    provider, _ = make_provider(server)
+    real_stream, streams = provider.stream, []
+
+    def stream(request: ModelRequest) -> Any:
+        streams.append(real_stream(request))
+        return streams[-1]
+
+    provider.stream = stream  # type: ignore[method-assign]
+    whole = FakeServer(httpx.Response(200, json=TOOL_REPLY), httpx.Response(200, json=ANSWER_REPLY))
+    plain, _ = make_provider(whole)
+    shown: list[tuple[str, int, Any]] = []
+
+    def on_delta(run_id: str, turn: int, delta: Any) -> None:
+        shown.append((run_id, turn, delta))
+
+    live = Agent("test-model", provider=provider, tools=[get_price], on_delta=on_delta)
+    quiet = Agent("test-model", provider=plain, tools=[get_price])
+    streamed_run = await bounded(live.arun("What does a cable cost?", run_id="r"))
+    plain_run = await bounded(quiet.arun("What does a cable cost?", run_id="r"))
+
+    assert (streamed_run.stop_reason, streamed_run.answer) == (
+        StopReason.ANSWER,
+        "A cable costs $4.",
+    )
+    assert shown == [
+        ("r", 1, ReasoningDelta(text="Check the ")),
+        ("r", 1, ReasoningDelta(text="price.")),
+        ("r", 1, TextDelta(text="Let me ")),
+        ("r", 1, TextDelta(text="check.")),
+        ("r", 1, ToolCallDelta(index=0, id="call_abc", name="get_price", arguments="")),
+        ("r", 1, ToolCallDelta(index=0, arguments='{"item":')),
+        ("r", 1, ToolCallDelta(index=0, arguments='"cable"}')),
+        ("r", 2, TextDelta(text="A cable ")),
+        ("r", 2, TextDelta(text="costs $4.")),
+    ]
+    assert comparable(streamed_run.events) == comparable(plain_run.events)
+    assert len(streams) == 2 and all(s.ag_frame is None for s in streams)  # closed by the agent
+    assert all(body.closed for body in bodies)  # and each connection released
 
 
 @pytest.mark.asyncio
@@ -3831,6 +3932,23 @@ async def test_a_stream_larger_than_max_response_bytes_is_refused():
 
 
 @pytest.mark.asyncio
+async def test_a_whole_json_reply_to_a_stream_request_is_capped_too():
+    """OPENAI R3 (c): a server that ignores "stream": true sends the whole reply as JSON, which is read as complete() reads one: up to max_response_bytes and no further, then a ProviderError, charged and not retried."""
+    body = Huge(size=4 * 1024 * 1024)
+    server = FakeServer(
+        httpx.Response(200, headers={"content-type": "application/json"}, stream=body)
+    )
+    provider, delays = make_provider(server, max_response_bytes=1024 * 1024)
+
+    with pytest.raises(ProviderError, match="max_response_bytes") as info:
+        await bounded(collect(provider))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (False, 1)
+    assert (len(server.requests), delays) == (1, [])
+    assert body.pulled <= 16 + 1  # 1 MiB in 64 KiB pieces, and the one that went over
+
+
+@pytest.mark.asyncio
 async def test_parallel_tool_calls_are_put_together_by_index():
     """Parallel calls arrive interleaved, each piece naming its call by index; each call's arguments are joined in order, and Gemini's per-call extra_content stays on its call."""
     signature = {"google": {"thought_signature": "U0lHLUI="}}
@@ -3940,6 +4058,20 @@ async def test_a_page_that_is_no_event_stream_fails_as_complete_does():
 
 
 @pytest.mark.asyncio
+async def test_a_body_labelled_as_an_event_stream_that_holds_no_event_is_a_stream_cut_off():
+    """OPENAI R4 (a), as the stream() docstring now says: only a reply that is not labelled text/event-stream is read whole when it holds no event. One labelled so is taken at its word: with no event in it, it is a stream cut off, retried, and each attempt is charged."""
+    whole = json.dumps(TOOL_REPLY).encode()
+    server = FakeServer(*[streamed(whole) for _ in range(3)])
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError, match="ended before the reply was complete") as info:
+        await bounded(collect(provider))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 3)
+    assert (len(server.requests), len(delays)) == (3, 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "body", "first"),
     [
@@ -3968,6 +4100,24 @@ async def test_a_reply_with_the_wrong_content_type_is_read_by_what_it_holds(
     items = await bounded(collect(provider))
 
     assert (items[0], items[-1]) == (first, parse(TOOL_REPLY))
+
+
+@pytest.mark.asyncio
+async def test_events_labelled_text_are_an_event_stream_from_the_first_event_on():
+    """OPENAI R3 (a): a body with another content type is kept until its first event, in case it holds none and must be read whole. From the first event on it is an event stream: a server that ends one with its finish_reason and no [DONE] gives the reply, as it does with the right label, and is never read whole as JSON."""
+    server = FakeServer(
+        httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            content=sse(piece(content="Hi"), finish(), done=False),
+        )
+    )
+    provider, _ = make_provider(server)
+
+    items = await bounded(collect(provider))
+
+    assert items[0] == TextDelta(text="Hi")
+    assert (items[-1].message.content, items[-1].finish_reason) == ("Hi", "stop")
 
 
 @pytest.mark.asyncio

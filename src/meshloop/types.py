@@ -337,7 +337,10 @@ class ReasoningDelta(Frozen):
 
 class ToolCallDelta(Frozen):
     """A piece of a tool call, as it streams in. The first piece of each call carries its
-    id and name; later pieces add to its arguments text."""
+    id and name; later pieces add to its arguments text. A piece with an id starts a call
+    at its index: a new id at an index already used replaces the call there (as after a
+    server-side fallback), so a display that adds the pieces up must start that call
+    afresh."""
 
     type: Literal["tool_call"] = "tool_call"
     index: int = Field(ge=0)  # the call's position in the reply

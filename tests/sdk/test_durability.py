@@ -23,7 +23,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 import meshloop.agent
+import meshloop.journal
 import meshloop.tools
 from meshloop import (
     Agent,
@@ -152,21 +158,39 @@ def noop() -> str:
 
 @pytest.fixture
 def registry(monkeypatch):
-    """An in-flight registry (meshloop.tools.in_flight) of this test's own."""
+    """An in-flight registry (meshloop.tools.in_flight) of this test's own. The tool runner
+    records into it a side-effecting sync call whose deadline passes, or whose run is
+    cancelled, while its thread runs on (ADR 0007 I), and settles the record when the thread
+    ends: a record one test leaves behind never reaches another."""
     records: dict = {}
     monkeypatch.setattr(meshloop.tools, "_in_flight", records)
     return records
 
 
-def left_running(ctx: ToolContext, name: str):
-    """What the tool runner records for a side-effecting sync call whose deadline passes
-    while its thread runs on (ADR 0007 I). The base's runner does not record it yet, so a
-    tool in these tests records itself, and settles the record when it ends."""
-    return meshloop.tools._track(ctx.idempotency_key, ctx.call_id, name)
+class SeenAttempts(Hooks):
+    """Keeps the attempt number each result was shown to after_tool with."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, int]] = []
+
+    def after_tool(self, call, result, ctx):
+        self.seen.append((call.id, ctx.attempt))
 
 
-def settled(output: str) -> ToolOutcome:
-    return ToolOutcome(output=output, error=None, duration_ms=1.0)
+def watch_in_flight(monkeypatch) -> tuple[threading.Event, list]:
+    """Set an event when the agent first asks the registry about a call, and keep each
+    record it got back with whether that record's thread had ended by then."""
+    looked, seen = threading.Event(), []
+    real_in_flight = meshloop.agent.in_flight
+
+    def watched(key):
+        entry = real_in_flight(key)
+        seen.append((entry, entry.done() if entry is not None else None))
+        looked.set()
+        return entry
+
+    monkeypatch.setattr(meshloop.agent, "in_flight", watched)
+    return looked, seen
 
 
 @pytest.fixture
@@ -1034,6 +1058,115 @@ async def test_a_resume_without_a_budget_still_stops_when_the_logged_one_cannot_
     assert resumed.cost_usd is None and paid == [5] and llm.calls_made == 1
 
 
+def cut_by_the_limit(*tool_calls: ToolCall) -> ModelResponded:
+    """Turn 1's reply, ended by the output-token limit (finish_reason "length"), as code from
+    before V8 stored it: its last call may be incomplete, and was acted on all the same."""
+    return responded(1, *tool_calls).model_copy(update={"finish_reason": "length"})
+
+
+@pytest.mark.parametrize(
+    ("rules", "ends_as"),
+    [
+        pytest.param({"idempotent": True}, StopReason.ANSWER, id="idempotent: run again"),
+        pytest.param({"side_effect": True}, StopReason.OUTCOME_UNKNOWN, id="a person says"),
+    ],
+)
+async def test_a_cut_call_that_an_older_log_had_started_is_a_cut_off_call_like_any_other(
+    rules, ends_as
+):
+    """V8: the last call of a reply the output-token limit cut off never runs; it gets a result saying it did not run. A log written before that rule may hold the start of such a call, and then the process died inside it, so the charge may have gone through. Told that it did not run, the model could charge again under a new key. What the log did stands: the call was cut off, so an idempotent charge runs again under the key it started with, and any other side effect waits for a person."""
+    keys: list[str] = []
+
+    @tool(name="charge", **rules)
+    def charge(cents: int, ctx: ToolContext) -> str:
+        """Charge the customer's card."""
+        keys.append(ctx.idempotency_key)
+        return "ch_1"
+
+    journal = MemoryJournal()
+    llm = FakeLLM(reply("Charged."))
+    agent = Agent("fake", provider=llm, tools=[charge], journal=journal)
+    c1 = ToolCall(id="c1", name="charge", arguments='{"cents": 500}')
+    key = idempotency_key("r", "c1")  # start() writes no nonce
+    started = ToolStarted(turn=1, call_id="c1", name="charge", idempotency_key=key)
+    async with asyncio.timeout(TIMEOUT_S):
+        for seq, event in enumerate([start(agent.fingerprint), cut_by_the_limit(c1), started]):
+            await journal.append("r", Record(seq=seq, event=event))  # the log the crash left
+        resumed = await agent.arun(run_id="r")
+    results = [
+        (e.call_id, e.output, e.error) for e in resumed.events if isinstance(e, ToolFinished)
+    ]
+    starts = [e.idempotency_key for e in resumed.events if isinstance(e, ToolStarted)]
+    assert resumed.stop_reason is ends_as
+    if ends_as is StopReason.ANSWER:
+        assert results == [("c1", "ch_1", None)]
+        assert keys == [key] and starts == [key, key]
+    else:
+        assert results == [] and [c.id for c in resumed.unknown_outcomes] == ["c1"]
+        assert keys == [] and llm.calls_made == 0
+
+
+SEND_REPORT = ToolCall(id="c2", name="send_report", arguments="{}")
+
+
+@pytest.mark.parametrize(
+    ("logged", "approvals", "sent", "error"),
+    [
+        pytest.param(
+            [ApprovalRequested(turn=1, call=SEND_REPORT)],
+            {"c2": True},
+            ["everyone@example.com"],
+            None,
+            id="sent for approval, then approved: it runs as the person saw it",
+        ),
+        pytest.param(
+            [ApprovalRequested(turn=1, call=SEND_REPORT)],
+            {"c2": False},
+            [],
+            "denied",
+            id="sent for approval, then denied",
+        ),
+        pytest.param(
+            [ApprovalDecided(call_id="c2", approved=True)],
+            None,
+            ["everyone@example.com"],
+            None,
+            id="approved by the approve callback, then the process died",
+        ),
+    ],
+)
+async def test_an_older_logs_approval_for_a_cut_call_still_decides_it(
+    logged, approvals, sent, error
+):
+    """V8 asks nobody to approve the call that the output-token limit cut off, since it never runs. A run paused before that rule may be waiting for a person to approve such a call. When today's code passed the request over, the resumed run went on without that person, and its next pause still listed the call, beside the result saying it did not run. Approving it as that pause showed then stored a decision for a call of an earlier turn, which the log cannot be read with: every later arun and aget raised LogError. What the log did stands: the run waits for the person, and runs the call as they decided."""
+    reports: list[str] = []
+
+    @tool(side_effect=True, requires_approval=True)
+    def send_report(to: str = "everyone@example.com") -> str:
+        """Email the price report."""
+        reports.append(to)
+        return f"sent to {to}"
+
+    journal = MemoryJournal()
+    llm = FakeLLM(reply("Done."))
+    agent = Agent("fake", provider=llm, tools=[send_report], journal=journal)
+    log = [start(agent.fingerprint), cut_by_the_limit(SEND_REPORT), *logged]
+    async with asyncio.timeout(TIMEOUT_S):
+        for seq, event in enumerate(log):
+            await journal.append("r", Record(seq=seq, event=event))  # the log the old code left
+        if approvals is not None:
+            waiting = await agent.arun(run_id="r")  # a retry job, say, without the person
+            assert waiting.stop_reason is StopReason.NEEDS_APPROVAL
+            assert [c.id for c in waiting.pending_approvals] == ["c2"]
+            assert (reports, llm.calls_made, len(waiting.events)) == ([], 0, len(log))
+            done = await agent.arun(run_id="r", approvals=approvals)
+        else:
+            done = await agent.arun(run_id="r")
+    (finished,) = [e for e in done.events if isinstance(e, ToolFinished)]
+    assert done.stop_reason is StopReason.ANSWER and llm.calls_made == 1
+    assert reports == sent and finished.error == error
+
+
 # ---------------------------------------------------------------------------------------------
 # 5. Calls cut off in the middle
 # ---------------------------------------------------------------------------------------------
@@ -1351,18 +1484,21 @@ async def test_a_cut_off_call_is_reported_before_a_budget_ends_the_run(
 # ---------------------------------------------------------------------------------------------
 
 
+async def test_a_new_record_for_a_key_replaces_the_old_one_and_outlives_its_forget(registry):
+    """ADR 0007 I: the runner records an attempt at its deadline by the call's key, and a record already there for that key gives way to it (the simulations these tests used before the runner recorded anything were such records: the runner's took their place, and the agent waited on the runner's). Once replaced, the old record's settle and forget leave the new one alone, or the agent would lose sight of a thread that still runs."""
+    old = meshloop.tools._track("k", "c1", "send_email")
+    new = meshloop.tools._track("k", "c1", "send_email")
+    assert in_flight("k") is new
+    old._settle(ToolOutcome(output="sent", error=None, duration_ms=1.0))
+    old.forget()
+    assert in_flight("k") is new and not new.done()
+
+
 async def test_an_idempotent_call_left_running_is_waited_for_and_never_started_twice(
     registry, monkeypatch
 ):
-    """CORE-4, TOOLS-18 (the sync story): a sync charge passes its timeout while its thread runs on. Starting it again at once would put two requests with one key in flight: Stripe answers the second with 409, the model retries under a new key, and the card is charged twice. Before a re-run the agent waits for the attempt left running, up to the tool's timeout, and that attempt's own outcome becomes the call's result: one start, one execution at a time, one charge. The bank answers a moment after that wait begins, so an agent that only glanced at the call would have asked a person for nothing: nobody is asked."""
-    looked = threading.Event()
-    real_in_flight = meshloop.agent.in_flight
-
-    def watched(key):
-        looked.set()  # the agent is deciding whether to start the call again
-        return real_in_flight(key)
-
-    monkeypatch.setattr(meshloop.agent, "in_flight", watched)
+    """CORE-4, TOOLS-18 (the sync story): a sync charge passes its timeout while its thread runs on. Starting it again at once would put two requests with one key in flight: Stripe answers the second with 409, the model retries under a new key, and the card is charged twice. Before a re-run the agent waits for the attempt left running, up to the tool's timeout, and that attempt's own outcome becomes the call's result: one start, one execution at a time, one charge. The bank answers a moment after that wait begins, so an agent that only glanced at the call would have asked a person for nothing: nobody is asked. The record waited on is the runner's own, still running when the agent asked."""
+    looked, seen = watch_in_flight(monkeypatch)
     charges: list[str] = []
     running, peak = [0], [0]
     count = threading.Lock()
@@ -1370,7 +1506,6 @@ async def test_an_idempotent_call_left_running_is_waited_for_and_never_started_t
     @tool(idempotent=True, timeout_s=0.2)
     def charge(cents: int, ctx: ToolContext) -> str:
         """Charge the customer's card."""
-        entry = left_running(ctx, "charge")
         with count:
             running[0] += 1
             peak[0] = max(peak[0], running[0])
@@ -1379,18 +1514,22 @@ async def test_an_idempotent_call_left_running_is_waited_for_and_never_started_t
         charges.append(ctx.idempotency_key)
         with count:
             running[0] -= 1
-        entry._settle(settled("ch_1"))
         return "ch_1"
 
     llm = FakeLLM(calls(call("charge", {"cents": 500}, id="c1")), reply("Charged $5."))
+    hook = SeenAttempts()
+    agent = Agent("fake", provider=llm, tools=[charge], hooks=[hook])
     async with asyncio.timeout(TIMEOUT_S):
-        done = await Agent("fake", provider=llm, tools=[charge]).arun("charge 5", run_id="r")
+        done = await agent.arun("charge 5", run_id="r")
     (finished,) = [e for e in done.events if isinstance(e, ToolFinished)]
     assert done.stop_reason is StopReason.ANSWER
     assert (finished.output, finished.reported) == ("ch_1", False)  # the thread's own outcome
     assert not any(isinstance(e, OutcomeRequested) for e in done.events)  # nobody was asked
     assert sum(isinstance(e, ToolStarted) for e in done.events) == 1
     assert len(charges) == 1 and peak[0] == 1
+    assert hook.seen == [("c1", 1)]  # the outcome of attempt 1, the only one that started
+    ((entry, ended_then),) = seen
+    assert (entry.call_id, entry.name, ended_then) == ("c1", "charge", False)
     assert in_flight(charges[0]) is None  # forgotten once its outcome is in the log
 
 
@@ -1406,7 +1545,6 @@ async def test_an_idempotent_call_still_running_after_the_wait_pauses_and_never_
     @tool(idempotent=True, timeout_s=0.05)
     def charge(cents: int, ctx: ToolContext) -> str:
         """Charge the customer's card."""
-        entry = left_running(ctx, "charge")
         with count:
             running[0] += 1
             peak[0] = max(peak[0], running[0])
@@ -1414,7 +1552,6 @@ async def test_an_idempotent_call_still_running_after_the_wait_pauses_and_never_
         release.wait(2)  # the bank answers long after the call's deadline
         with count:
             running[0] -= 1
-        entry._settle(settled("ch_1"))
         return "ch_1"
 
     llm = FakeLLM(calls(call("charge", {"cents": 500}, id="c1")), reply("Charged $5."))
@@ -1423,9 +1560,11 @@ async def test_an_idempotent_call_still_running_after_the_wait_pauses_and_never_
         async with asyncio.timeout(TIMEOUT_S):
             paused = await agent.arun("charge 5", run_id="r")
             while_paused = (peak[0], list(attempts))
-            release.set()
             (started,) = [e for e in paused.events if isinstance(e, ToolStarted)]
-            assert await in_flight(started.idempotency_key).wait(1) is not None  # it ends
+            entry = in_flight(started.idempotency_key)
+            assert entry is not None and not entry.done()  # the runner's record, still running
+            release.set()
+            assert await entry.wait(1) is not None  # it ends
             done = await agent.arun(run_id="r")
     finally:
         release.set()
@@ -1441,6 +1580,45 @@ async def test_an_idempotent_call_still_running_after_the_wait_pauses_and_never_
     assert in_flight(started.idempotency_key) is None
 
 
+async def test_an_idempotent_attempt_that_ends_unknown_runs_again_only_once_its_thread_ended(
+    registry, back_offs, monkeypatch
+):
+    """ADR 0007 I: an idempotent sync charge passes its timeout, and its thread then ends, while the agent waits for it, in a way that says nothing (the connection reset after the request may have left). That attempt counts as cut off, as one that never ended would: the charge runs again under the same key, which the payment API drops if the first one took. It runs again only after the first thread ended, so two attempts never overlap, and nobody is asked."""
+    looked, _ = watch_in_flight(monkeypatch)
+    keys: list[str] = []
+    running, peak = [0], [0]
+    count = threading.Lock()
+
+    @tool(idempotent=True, timeout_s=0.2)
+    def charge(cents: int, ctx: ToolContext) -> str:
+        """Charge the customer's card."""
+        with count:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        keys.append(ctx.idempotency_key)
+        try:
+            if len(keys) == 1:
+                looked.wait(2)  # the bank's answer is lost, after the call's deadline
+                raise ConnectionResetError("connection reset by peer")
+            return "ch_1"
+        finally:
+            with count:
+                running[0] -= 1
+
+    llm = FakeLLM(calls(call("charge", {"cents": 500}, id="c1")), reply("Charged $5."))
+    async with asyncio.timeout(TIMEOUT_S):
+        done = await Agent("fake", provider=llm, tools=[charge]).arun("charge 5", run_id="r")
+    (finished,) = [e for e in done.events if isinstance(e, ToolFinished)]
+    starts = [e for e in done.events if isinstance(e, ToolStarted)]
+    assert done.stop_reason is StopReason.ANSWER
+    assert (finished.output, finished.reported) == ("ch_1", False)
+    assert len(starts) == 2 and len({s.idempotency_key for s in starts}) == 1 == len(set(keys))
+    assert peak[0] == 1  # the second attempt started after the first thread had ended
+    assert len(back_offs) == 1  # with the usual wait before a re-run
+    assert not any(isinstance(e, OutcomeRequested) for e in done.events)
+    assert in_flight(keys[0]) is None
+
+
 async def test_a_send_still_running_takes_no_report_and_its_own_outcome_is_kept(registry):
     """CHAOS-15, TOOLS-4: a sync email tool passes its timeout, but Python cannot stop its thread, and the email is still on its way. Telling the model "it did not finish" would make it send again under a new key, so the run pauses instead, and the note says the call is still running here. A person who checks at once sees nothing yet, and their "Not sent" report is refused while the thread runs: taking it would have the model send again. Once the thread ends, the report is not needed: the call's own outcome is recorded, and the email goes out once."""
     release = threading.Event()
@@ -1449,10 +1627,8 @@ async def test_a_send_still_running_takes_no_report_and_its_own_outcome_is_kept(
     @tool(side_effect=True, timeout_s=0.05)
     def send_email(to: str, ctx: ToolContext) -> str:
         """Send an email."""
-        entry = left_running(ctx, "send_email")
         release.wait(2)  # the mail server is slow
         sent.append(to)
-        entry._settle(settled("sent"))
         return "sent"
 
     llm = FakeLLM(calls(call("send_email", {"to": "a@example.com"}, id="c1")), reply("Sent once."))
@@ -1461,11 +1637,14 @@ async def test_a_send_still_running_takes_no_report_and_its_own_outcome_is_kept(
     try:
         async with asyncio.timeout(TIMEOUT_S):
             paused = await agent.arun("email a", run_id="r")
+            (started,) = [e for e in paused.events if isinstance(e, ToolStarted)]
+            entry = in_flight(started.idempotency_key)
+            assert entry is not None and not entry.done()
+            assert (entry.call_id, entry.name) == ("c1", "send_email")
             with pytest.raises(ValueError, match="still running in this process"):
                 await agent.arun(run_id="r", outcomes=report)
             release.set()
-            (started,) = [e for e in paused.events if isinstance(e, ToolStarted)]
-            assert await in_flight(started.idempotency_key).wait(1) is not None  # it ends
+            assert await entry.wait(1) is not None  # it ends
             done = await agent.arun(run_id="r", outcomes=report)
     finally:
         release.set()
@@ -1480,28 +1659,113 @@ async def test_a_send_still_running_takes_no_report_and_its_own_outcome_is_kept(
     assert (finished.output, finished.reported) == ("sent", False)  # not the person's report
     assert ToolMessage(tool_call_id="c1", content="sent") in llm.requests[-1].messages
     assert llm.calls_made == 2  # the model never asked to send it again
+    assert in_flight(started.idempotency_key) is None
+
+
+async def test_a_send_running_when_its_run_is_cancelled_is_found_by_the_next_arun(registry):
+    """ADR 0007 I: the task driving a run is cancelled (a request handler gives up) while a sync email tool runs. Python cannot stop the thread, so the email may still go out, and the runner records the attempt as left running. The next arun finds it there, waits for it, and records how it ended as the call's result: nobody is asked, and nothing is sent twice."""
+    began, release = threading.Event(), threading.Event()
+    sent: list[str] = []
+
+    @tool(side_effect=True, timeout_s=2)
+    def send_email(to: str) -> str:
+        """Send an email."""
+        began.set()
+        release.wait(2)  # the mail server is slow
+        sent.append(to)
+        return "sent"
+
+    llm = FakeLLM(calls(call("send_email", {"to": "a@example.com"}, id="c1")), reply("Sent once."))
+    hook = SeenAttempts()
+    agent = Agent("fake", provider=llm, tools=[send_email], hooks=[hook])
+    try:
+        async with asyncio.timeout(TIMEOUT_S):
+            task = asyncio.create_task(agent.arun("email a", run_id="r"))
+            assert await asyncio.to_thread(began.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            seen = await agent.aget("r")
+            assert seen is not None
+            (started,) = [e for e in seen.events if isinstance(e, ToolStarted)]
+            entry = in_flight(started.idempotency_key)
+            assert entry is not None and not entry.done() and entry.call_id == "c1"
+            release.set()
+            done = await agent.arun(run_id="r")
+    finally:
+        release.set()
+    (finished,) = [e for e in done.events if isinstance(e, ToolFinished)]
+    assert done.stop_reason is StopReason.ANSWER and sent == ["a@example.com"]
+    assert (finished.output, finished.reported) == ("sent", False)
+    assert not any(isinstance(e, OutcomeRequested) for e in done.events)
+    assert sum(isinstance(e, ToolStarted) for e in done.events) == 1
+    assert hook.seen == [("c1", 1)]  # the outcome of attempt 1, the only one that started
+    assert in_flight(started.idempotency_key) is None
+
+
+class FailingAfterTool(Hooks):
+    """An after_tool that notes it ran, then raises."""
+
+    def __init__(self, name: str, ran: list[str]) -> None:
+        self.name, self.ran = name, ran
+
+    def after_tool(self, call, result, ctx):
+        self.ran.append(self.name)
+        raise RuntimeError(f"the {self.name} hook failed")
+
+
+async def test_hook_errors_on_the_outcome_of_a_thread_left_running_raise_the_first_and_log_the_rest(
+    registry, caplog
+):
+    """CORE-tools N1: the outcome of an attempt left running is recorded on its own, outside any batch of calls. Every after_tool still sees it, once it is stored; then the first hook's exception is raised, and a later one is logged, not lost (CORE-10). The run goes on from its log."""
+    began, release = threading.Event(), threading.Event()
+    ran: list[str] = []
+
+    @tool(side_effect=True, timeout_s=2)
+    def send_email(to: str) -> str:
+        """Send an email."""
+        began.set()
+        release.wait(2)  # the mail server is slow
+        return "sent"
+
+    llm = FakeLLM(calls(call("send_email", {"to": "a@example.com"}, id="c1")), reply("Sent once."))
+    hooks = [FailingAfterTool("first", ran), FailingAfterTool("second", ran)]
+    agent = Agent("fake", provider=llm, tools=[send_email], hooks=hooks)
+    caplog.set_level(logging.WARNING, logger="meshloop.agent")
+    try:
+        async with asyncio.timeout(TIMEOUT_S):
+            task = asyncio.create_task(agent.arun("email a", run_id="r"))
+            assert await asyncio.to_thread(began.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            with pytest.raises(RuntimeError, match="the first hook failed"):
+                await agent.arun(run_id="r")  # waits for the thread, and records its outcome
+            stored = await agent.aget("r")
+            done = await agent.arun(run_id="r")
+    finally:
+        release.set()
+    assert ran == ["first", "second"]
+    assert stored is not None
+    (finished,) = [e for e in stored.events if isinstance(e, ToolFinished)]
+    assert (finished.call_id, finished.output) == ("c1", "sent")
+    later = [r for r in caplog.records if "after an earlier hook had raised" in r.getMessage()]
+    assert [str(r.exc_info[1]) for r in later] == ["the second hook failed"]
+    assert done.stop_reason is StopReason.ANSWER and llm.calls_made == 2
 
 
 async def test_a_thread_that_ends_still_unknown_is_asked_about_and_its_note_hides_url_secrets(
     registry, monkeypatch
 ):
     """ADR 0007 I: a send left running past its timeout ends while the agent waits for it, but how it ended says nothing (the connection reset after the request may have left). The run pauses for a person, and the note says what the thread ended with, with the URL's password and query values redacted as a result's would be, since the note is stored too. The entry is forgotten, so the person's report is taken."""
-    looked = threading.Event()
-    real_in_flight = meshloop.agent.in_flight
-
-    def watched(key):
-        looked.set()  # the agent is checking on the call left running
-        return real_in_flight(key)
-
-    monkeypatch.setattr(meshloop.agent, "in_flight", watched)
+    looked, _ = watch_in_flight(monkeypatch)
     reset = "https://bot:hunter2@mail.example/send?token=s3cr3t: connection reset by peer"
 
-    @tool(side_effect=True, timeout_s=0.05)
+    @tool(side_effect=True, timeout_s=0.2)
     def send_email(to: str, ctx: ToolContext) -> str:
         """Send an email."""
-        entry = left_running(ctx, "send_email")
         looked.wait(2)  # the mail server answers only after the call's deadline
-        entry._settle(ToolOutcome(f"Error (exception): {reset}", "exception", 60.0, unknown=True))
         raise ConnectionResetError(reset)
 
     llm = FakeLLM(calls(call("send_email", {"to": "a@example.com"}, id="c1")), reply("Not sent."))
@@ -1530,10 +1794,7 @@ async def test_a_thread_that_ends_unknown_after_the_pause_takes_the_report_and_i
     @tool(side_effect=True, timeout_s=0.05)
     def send_email(to: str, ctx: ToolContext) -> str:
         """Send an email."""
-        entry = left_running(ctx, "send_email")
         release.wait(2)  # the mail server is slow, then the connection resets
-        reset = "ConnectionResetError: connection reset by peer"
-        entry._settle(ToolOutcome(f"Error (exception): {reset}", "exception", 60.0, unknown=True))
         raise ConnectionResetError("connection reset by peer")
 
     llm = FakeLLM(calls(call("send_email", {"to": "a@example.com"}, id="c1")), reply("Sent."))
@@ -1550,7 +1811,8 @@ async def test_a_thread_that_ends_unknown_after_the_pause_takes_the_report_and_i
         release.set()
     (asked,) = [e for e in paused.events if isinstance(e, OutcomeRequested)]
     assert "still running in this process" in (asked.note or "")
-    assert ended is not None and ended.unknown
+    assert ended is not None and ended.unknown  # the runner settled it from the real error
+    assert "connection reset by peer" in ended.output
     (finished,) = [e for e in done.events if isinstance(e, ToolFinished)]
     assert (finished.output, finished.reported) == (report["c1"], True)
     assert done.stop_reason is StopReason.ANSWER
@@ -1848,7 +2110,7 @@ async def test_two_run_ids_never_share_a_log(tmp_path):
 
 
 async def test_hung_sync_tools_cannot_starve_the_journal(tmp_path, monkeypatch):
-    """Sync tools that pass their timeout keep their threads (Python cannot stop a thread). With asyncio's default thread pool shrunk to two threads and both of them stuck, the journal still writes and the run finishes, because the hung tools ran on the tools' own threads (meshloop-tool) and every fsync on the journal's own (meshloop-journal). CORE-16: the stuck default pool is filled explicitly, and the threads are checked, so moving either onto the default pool fails this test."""
+    """Sync tools that pass their timeout keep their threads (Python cannot stop a thread). With asyncio's default thread pool shrunk to two threads and both of them stuck, the journal still writes and the run finishes, because the hung tools ran on the tools' own threads (meshloop-tool-<n>) and every sync on the journal's own (meshloop-journal_<n>). CORE-16: the stuck default pool is filled explicitly, and the threads are checked, so moving either onto the default pool fails this test. A sync is a plain fsync, or F_FULLFSYNC on macOS, where the journal empties the drive's cache too (JOURNAL-5): both are watched, so the check holds on every platform."""
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
     release = threading.Event()
@@ -1862,6 +2124,16 @@ async def test_hung_sync_tools_cannot_starve_the_journal(tmp_path, monkeypatch):
         real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", watched_fsync)
+    full_fsync = getattr(fcntl, "F_FULLFSYNC", None)  # macOS only
+    if full_fsync is not None:
+        real_fcntl = fcntl.fcntl
+
+        def watched_fcntl(fd: int, command: int, *args: object) -> object:
+            if command == full_fsync:
+                sync_threads.append(threading.current_thread().name)
+            return real_fcntl(fd, command, *args)
+
+        monkeypatch.setattr(fcntl, "fcntl", watched_fcntl)
 
     @tool(timeout_s=0.05)
     def fetch(url: str) -> str:
@@ -1880,8 +2152,9 @@ async def test_hung_sync_tools_cannot_starve_the_journal(tmp_path, monkeypatch):
         release.set()
         await asyncio.gather(*stuck)
     assert len(tool_threads) == 2
-    assert all(name.startswith("meshloop-tool") for name in tool_threads), tool_threads
-    assert sync_threads and all(name.startswith("meshloop-journal") for name in sync_threads)
+    assert all(re.fullmatch(r"meshloop-tool-\d+", name) for name in tool_threads), tool_threads
+    assert sync_threads, "the journal synced nothing that was watched"
+    assert all(re.fullmatch(r"meshloop-journal_\d+", name) for name in sync_threads), sync_threads
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2042,6 +2315,50 @@ async def test_a_log_that_breaks_the_shape_of_a_run_is_refused(events, says):
             await agent.arun(run_id="r")
         with pytest.raises(LogError, match=says):
             await agent.aget("r")
+
+
+@pytest.mark.parametrize(("events", "says"), BROKEN_LOGS)
+async def test_an_event_the_log_cannot_take_is_refused_before_it_is_stored(events, says):
+    """V1-2: the agent stored each event first and folded it after, so an event the fold refused stayed in the log, and no arun or aget could read that log again. Each event is now checked against the log before it is written: one that cannot follow raises LogError, nothing is stored, and the run's state is as it was. Here the agent itself writes the event that breaks each log above."""
+    agent = Agent("fake", provider=FakeLLM(), tools=[noop], journal=MemoryJournal())
+    *before, refused = [start(agent.fingerprint) if e == "start" else e for e in events]
+    async with asyncio.timeout(TIMEOUT_S):
+        for seq, event in enumerate(before):
+            await agent.journal.append("r", Record(seq=seq, event=event))
+        run = await meshloop.agent._Run.open(agent, "r")
+        with pytest.raises(LogError, match=says) as raised:
+            await run.append(refused)
+        stored = [record.event for record in await agent.journal.load("r")]
+        result = await agent.aget("r")
+    assert f"was not stored at seq {len(before)}" in str(raised.value)
+    assert stored == before and run.state.events == before
+    assert (result is None) == (not before)
+
+
+async def test_a_decision_the_log_cannot_take_leaves_the_run_readable_and_open():
+    """V1-2: a decision is checked twice, by arun before it is written (approvals= naming a call nobody asked about is a ValueError) and by the fold when it is applied. Where the two disagreed, as they did for the cut call of an old log (I-7), the decision was stored and then refused, and from then on every arun and aget raised LogError: the run could not even be read, and the payment it waits for could never be approved. Here a stand-in for such a gap lets a decision for an unknown call through. It raises before anything is stored, the run still waits for its approval, and the right decision continues it."""
+    paid: list[int] = []
+    journal = MemoryJournal()
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(call("pay", {"amount": 5}, id="c1")), reply("Paid.")),
+        tools=[make_pay(paid, requires_approval=True)],
+        journal=journal,
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        paused = await agent.arun("pay 5", run_id="r")
+        before = await journal.load("r")
+        with pytest.MonkeyPatch.context() as gap:
+            gap.setattr(meshloop.agent._Run, "_check_approvals", lambda run, a: list(a.items()))
+            with pytest.raises(LogError, match="not a current call"):
+                await agent.arun(run_id="r", approvals={"c9": True})
+        after = await journal.load("r")
+        waiting = await agent.aget("r")
+        done = await agent.arun(run_id="r", approvals={"c1": True})
+    assert paused.paused and after == before
+    assert waiting.stop_reason is StopReason.NEEDS_APPROVAL
+    assert [c.id for c in waiting.pending_approvals] == ["c1"]
+    assert done.stop_reason is StopReason.ANSWER and paid == [5]
 
 
 async def test_records_out_of_order_or_from_another_run_are_refused():
@@ -2274,6 +2591,92 @@ async def test_a_result_that_cannot_be_written_raises_with_its_cause():
     cause = raised.value.__cause__
     assert isinstance(cause, OSError) and cause.errno == errno.ENOSPC
     assert raised.value.__suppress_context__  # the ExceptionGroup is not shown as context
+
+
+class DiskFills:
+    """The os module as journal.py sees it, on a disk that fills up while a line holding
+    ``marker`` is written: part of the line goes out (a short write, as a nearly full disk
+    gives), then every write fails with ENOSPC until ``freed()``. The real JsonlJournal does
+    the rest: it takes back the part that went out, and raises StorageError."""
+
+    def __init__(self, marker: bytes) -> None:
+        self.marker, self.full, self.refused = marker, False, 0
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
+
+    def write(self, fd: int, data) -> int:
+        if self.full:
+            self.refused += 1
+            raise OSError(errno.ENOSPC, "No space left on device")
+        data = bytes(data)
+        if self.marker in data:
+            self.full = True
+            return os.write(fd, data[: len(data) // 2])
+        return os.write(fd, data)
+
+    def freed(self) -> None:
+        self.marker, self.full = b"\0", False
+
+
+async def test_a_full_disk_under_a_real_log_raises_storage_error_and_the_run_resumes_cleanly(
+    tmp_path, monkeypatch
+):
+    """CHAOS-9 and CORE-7 on a real JsonlJournal: the disk fills up while the first of two results is written. The journal takes back the part of the line that reached the disk and raises StorageError, with the OSError as its cause and the task group the tools ran in hidden. The other result is not written at a seq whose fate is unknown: the arun writes nothing more. Once there is space again, a new arun reads the log back and finishes, and the log holds each seq once, on lines that are all whole."""
+    disk = DiskFills(b'"type":"tool_finished"')
+    monkeypatch.setattr(meshloop.journal, "os", disk)
+
+    @tool
+    async def lookup(item: str) -> str:
+        """Price of one item."""
+        return f"{item}: $4"
+
+    journal = JsonlJournal(tmp_path)
+    llm = FakeLLM(
+        calls(call("lookup", {"item": "a"}, id="ca"), call("lookup", {"item": "b"}, id="cb")),
+        reply("Both are $4."),
+    )
+    agent = Agent("fake", provider=llm, tools=[lookup], journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        with pytest.raises(StorageError) as raised:
+            await agent.arun("price a and b", run_id="r")
+        refused, kept = disk.refused, await JsonlJournal(tmp_path).load("r")
+        disk.freed()
+        resumed = await agent.arun(run_id="r")
+        records = await JsonlJournal(tmp_path).load("r")
+    cause = raised.value.__cause__
+    assert isinstance(cause, OSError) and cause.errno == errno.ENOSPC
+    assert raised.value.__suppress_context__  # the ExceptionGroup is not shown as context
+    assert refused == 1  # the second result was never sent to the disk
+    assert event_types(kept) == ["run_started", "model_requested", "model_responded"]
+    assert resumed.stop_reason is StopReason.ANSWER
+    assert [r.seq for r in records] == list(range(len(records)))
+    assert len(journal.path("r").read_bytes().splitlines()) == len(records)  # none torn
+
+
+async def test_no_model_call_is_sent_while_a_real_log_cannot_store_it(tmp_path, monkeypatch):
+    """CORE-3 and JOURNAL-12 on a real JsonlJournal: the disk is full when a model call is to be written down. arun raises StorageError, the OSError its cause, and sends nothing, however often it is retried. Once there is space again, arun continues the run, and the call is sent once."""
+    disk = DiskFills(b'"type":"model_requested"')
+    monkeypatch.setattr(meshloop.journal, "os", disk)
+    llm = FakeLLM(reply("hi"))
+    agent = Agent("fake", provider=llm, journal=JsonlJournal(tmp_path))
+    async with asyncio.timeout(TIMEOUT_S):
+        causes = []
+        for attempt in range(3):
+            with pytest.raises(StorageError) as raised:
+                await agent.arun("go" if attempt == 0 else None, run_id="r")
+            causes.append(raised.value.__cause__)
+        disk.freed()
+        done = await agent.arun(run_id="r")
+    assert all(isinstance(c, OSError) and c.errno == errno.ENOSPC for c in causes), causes
+    assert done.stop_reason is StopReason.ANSWER and done.answer == "hi"
+    assert llm.calls_made == 1
+    assert [e.type for e in done.events] == [
+        "run_started",
+        "model_requested",
+        "model_responded",
+        "run_finished",
+    ]
 
 
 async def test_a_model_call_that_crashes_on_every_resume_ends_after_five_requests():

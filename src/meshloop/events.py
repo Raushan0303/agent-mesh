@@ -80,7 +80,8 @@ class ModelResponded(Frozen):
     finish_reason: str | None
     model: str | None
     latency_ms: float
-    prefix_hash: str  # sha256 of the system prompt and tool schemas as sent
+    # sha256 of the system prompt, the tool schemas and the reply-shaping settings, as sent
+    prefix_hash: str
     cache_safe: bool  # this request began with the previous request, byte for byte
     # Attempts within the call, before the one that answered, that may have been billed
     # (``ModelResponse.lost_attempts``). Each counts at the call's reservation.
@@ -94,7 +95,8 @@ class ModelFailed(Frozen):
     ``stop_reason="provider_unavailable"``, and ``arun(run_id=...)`` tries again later.
     Not retryable (a bad key, a request the server refuses): the run finishes with
     ``error``. ``lost_attempts`` counts the attempts that may have been billed, the last
-    one included.
+    one included. ``status`` is the HTTP status of the failed attempt, when it had one; the
+    agent records None for any value that is not a three-digit status.
     """
 
     type: Literal["model_failed"] = "model_failed"

@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import meshloop.agent
 from meshloop import (
     Agent,
     OutcomeUnknown,
@@ -32,6 +33,20 @@ from meshloop import (
 )
 from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import FunctionTool
+
+
+@pytest.fixture(autouse=True)
+def back_offs(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The waits the agent makes before it runs a call again (``meshloop.agent._sleep``, 0.25
+    to 0.5 s the first time), recorded instead of slept, so no test here waits for real.
+    test_durability.py checks the waits themselves."""
+    waits: list[float] = []
+
+    async def recorded(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(meshloop.agent, "_sleep", recorded)
+    return waits
 
 
 async def drive(agent: Agent, *args: Any, **kwargs: Any) -> RunResult:
@@ -87,7 +102,9 @@ def charge_card_for(api: PaymentAPI, **flags: Any) -> FunctionTool[..., str]:
 
 
 @pytest.mark.asyncio
-async def test_an_idempotent_charge_whose_reply_was_lost_is_made_again_under_the_same_key():
+async def test_an_idempotent_charge_whose_reply_was_lost_is_made_again_under_the_same_key(
+    back_offs: list[float],
+):
     """The payment API made the charge, then the client's read timed out. That was an ordinary error: the model read it and charged again, as a new call under a new key, and the customer paid twice. The request may have landed, so the outcome is unknown, and an idempotent tool runs again under the same key: the server sees one charge."""
     api = PaymentAPI(lost=1)
     llm = FakeLLM(calls(call("charge_card", {"cents": 500}, id="c1")), reply("Charged $5."))
@@ -98,6 +115,7 @@ async def test_an_idempotent_charge_whose_reply_was_lost_is_made_again_under_the
     assert (api.keys_seen, api.ledger) == ([key, key], {key: 500})
     assert finished(result) == [("c1", "charged 500 cents")]
     assert (last_tool_result(llm), llm.calls_made) == ("charged 500 cents", 2)
+    assert len(back_offs) == 1  # it waited before the second attempt, as a retry must
 
 
 @pytest.mark.asyncio
@@ -126,7 +144,7 @@ async def test_a_charge_whose_reply_was_lost_waits_for_a_person_and_is_never_sen
 )
 @pytest.mark.asyncio
 async def test_a_tool_that_raises_outcome_unknown_is_treated_as_a_call_cut_off(
-    flags, stop_reason, attempts
+    flags, stop_reason, attempts, back_offs
 ):
     """A tool knows best when its request may have landed: a connection dropped mid-reply, a 409 idempotency_key_in_use. It had no way to say so: OutcomeUnknown is that way, and the agent treats it like any call cut off."""
     keys: list[str] = []
@@ -143,6 +161,7 @@ async def test_a_tool_that_raises_outcome_unknown_is_treated_as_a_call_cut_off(
     result = await drive(agent, "order a usb-c cable", run_id="r1")
     assert result.stop_reason is stop_reason
     assert (len(keys), len(set(keys))) == (attempts, 1)
+    assert len(back_offs) == attempts - 1  # a wait before each attempt after the first
 
 
 @pytest.mark.asyncio

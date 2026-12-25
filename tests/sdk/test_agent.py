@@ -904,6 +904,41 @@ async def test_results_are_logged_as_they_finish_but_sent_back_in_the_order_aske
     assert sent == returned == ["c1", "c2", "c3"]
 
 
+async def test_the_last_call_of_a_reply_the_token_limit_cut_off_never_runs():
+    """V8: the output-token limit cut a reply off just after a call to send_report began, before any of its arguments came, so the call reads "{}": whole JSON, which a tool whose parameters all have defaults would run, sending the report to everyone. The last call of a reply that ended with finish_reason "length" never runs, and nobody is asked to approve it: the model reads that it was cut off and may make it again. The calls before it were written in full, and run."""
+    reports: list[str] = []
+
+    @tool
+    def get_price(item: str) -> float:
+        """Price of one unit of an item, in USD."""
+        return 4.0
+
+    @tool(side_effect=True, requires_approval=True)
+    def send_report(to: str = "everyone@example.com") -> str:
+        """Email the price report."""
+        reports.append(to)
+        return f"sent to {to}"
+
+    llm = FakeLLM(
+        calls(
+            call("get_price", {"item": "cable"}, id="c1"),
+            call("send_report", "{}", id="c2"),
+            finish_reason="length",
+        ),
+        reply("A cable is $4. I ran out of room before the report."),
+    )
+    agent = Agent("fake", provider=llm, tools=[get_price, send_report])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Price a cable, then send the report.")
+
+    results = {e.call_id: e for e in result.events if isinstance(e, ToolFinished)}
+    assert result.stop_reason is StopReason.ANSWER and reports == []
+    assert (results["c1"].output, results["c1"].error) == ("4.0", None)
+    assert results["c2"].error == "bad_arguments"
+    assert "output-token limit" in results["c2"].output
+    assert not any(isinstance(e, ApprovalRequested) for e in result.events)
+
+
 # ---------------------------------------------------------------------------------------------
 # 7b. Repeated calls: a loop is a call whose result stopped changing
 # ---------------------------------------------------------------------------------------------
@@ -979,6 +1014,29 @@ async def test_copies_of_one_side_effect_in_one_reply_wait_for_a_person():
     assert [c.id for c in paused.pending_approvals] == copies
     assert sent_while_paused == []
     assert done.stop_reason is StopReason.ANSWER and sent == ["a@example.com"]
+
+
+async def test_copies_of_one_idempotent_side_effect_in_one_reply_all_run_without_asking():
+    """CORE-8, the default until the owner decides: the rule above is for side effects that are not idempotent, as the spec says. Identical copies of an idempotent call in one reply all run, and no approval is asked, although each copy has its own idempotency key (a key belongs to a call, not to its arguments), so the receiver does not drop the repeats either. Pinned, so that changing this default is a decision and not an accident."""
+    charged: list[str] = []
+
+    @tool(idempotent=True)
+    def charge_card(cents: int, ctx: ToolContext) -> str:
+        """Charge the customer's card. The payment API drops a repeat of a key."""
+        charged.append(ctx.idempotency_key)
+        return f"charged {cents} cents"
+
+    llm = FakeLLM(
+        calls(*[call("charge_card", {"cents": 500}, id=f"p{i}") for i in range(3)]),
+        reply("Charged."),
+    )
+    agent = Agent("fake", provider=llm, tools=[charge_card])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Charge $5.")
+
+    assert result.stop_reason is StopReason.ANSWER
+    assert not any(isinstance(e, ApprovalRequested) for e in result.events)
+    assert len(charged) == 3 and len(set(charged)) == 3  # three keys, so three charges
 
 
 class Repo:

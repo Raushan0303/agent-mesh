@@ -42,17 +42,28 @@ class Preset:
     key_env: str | None  # None: the server needs no key (a local vLLM or Ollama)
     key_required: bool
     max_tokens_param: str = "max_tokens"  # the request field for the output-token limit
+    # Whether the server reports each reply's cost (OpenAICompatible's reports_cost): None
+    # when it is not known. False makes a budget without a price a ConfigError (LEAD-1(b)).
+    reports_cost: bool | None = None
 
 
 PRESETS: dict[str, Preset] = {
     # OpenAI's reasoning models (o1, o3, o4-mini, gpt-5) refuse max_tokens, and every
     # OpenAI chat model reads max_completion_tokens.
-    "openai": Preset("https://api.openai.com/v1", "OPENAI_API_KEY", True, "max_completion_tokens"),
-    "groq": Preset("https://api.groq.com/openai/v1", "GROQ_API_KEY", True),
-    "openrouter": Preset("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", True),
+    "openai": Preset(
+        "https://api.openai.com/v1",
+        "OPENAI_API_KEY",
+        True,
+        "max_completion_tokens",
+        reports_cost=False,
+    ),
+    "groq": Preset("https://api.groq.com/openai/v1", "GROQ_API_KEY", True, reports_cost=False),
+    "openrouter": Preset(
+        "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", True, reports_cost=True
+    ),
     "inferroute": Preset("http://localhost:8070/v1", "INFERROUTE_API_KEY", False),
-    "vllm": Preset("http://localhost:8000/v1", "VLLM_API_KEY", False),
-    "ollama": Preset("http://localhost:11434/v1", None, False),
+    "vllm": Preset("http://localhost:8000/v1", "VLLM_API_KEY", False, reports_cost=False),
+    "ollama": Preset("http://localhost:11434/v1", None, False, reports_cost=False),
 }
 
 
@@ -62,10 +73,10 @@ def resolve(
     """A provider for ``model`` and the model name to send it (see the module docstring).
 
     ``options`` go to the provider as they are: to ``OpenAICompatible``, such as
-    ``read_timeout_s=600`` or ``max_retries=4`` (``max_tokens_param=`` replaces a preset's
-    own field), or for ``"anthropic/..."`` to ``AnthropicProvider``, such as
-    ``cache="1h"`` or ``fallbacks="default"``. An option the provider does not take raises
-    ``TypeError``.
+    ``read_timeout_s=600`` or ``max_retries=4`` (``max_tokens_param=`` and
+    ``reports_cost=`` replace a preset's own), or for ``"anthropic/..."`` to
+    ``AnthropicProvider``, such as ``cache="1h"`` or ``fallbacks="default"``. An option the
+    provider does not take raises ``TypeError``.
     """
     if base_url is not None:
         return OpenAICompatible(base_url=base_url, api_key=api_key, **options), model
@@ -93,7 +104,10 @@ def resolve(
             f"model {model!r} needs an API key: set {preset.key_env} or pass api_key="
         )
     url = os.environ.get(f"MESHLOOP_{prefix.upper()}_BASE_URL") or preset.base_url
-    settings: dict[str, Any] = {"max_tokens_param": preset.max_tokens_param, **options}
+    settings: dict[str, Any] = {"max_tokens_param": preset.max_tokens_param}
+    if preset.reports_cost is not None:
+        settings["reports_cost"] = preset.reports_cost
+    settings.update(options)  # an option the caller passes wins over the preset's own
     return OpenAICompatible(base_url=url, api_key=key, **settings), rest
 
 

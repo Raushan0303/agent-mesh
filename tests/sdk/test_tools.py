@@ -667,6 +667,35 @@ def test_a_documented_parameter_keeps_its_default():
     assert search_items.parameters["required"] == ["query"]
 
 
+def test_a_documented_parameter_whose_default_is_a_field_keeps_its_default_and_limits():
+    """TOOLS N4: a default written as ``Field(5, ge=1, le=10)``, with an Args entry. Wrapped in a second Field() to add the description, the first became the default value itself: the limits left the schema and the check, and a call without the argument got a FieldInfo instead of 5. A field renamed for a name pydantic keeps (``schema``) had the same fault, with or without an entry."""
+
+    @tool
+    def pick(count: int = Field(5, ge=1, le=10), schema: int = Field(2, ge=1)) -> str:
+        """Pick items.
+
+        Args:
+            count: How many to pick.
+        """
+        return "picked"
+
+    assert pick.parameters["properties"] == {
+        "count": {
+            "type": "integer",
+            "default": 5,
+            "minimum": 1,
+            "maximum": 10,
+            "description": "How many to pick.",
+        },
+        "schema": {"type": "integer", "default": 2, "minimum": 1},
+    }
+    assert pick.parse("{}") == {"count": 5, "schema": 2}
+    for bad in ('{"count": 50}', '{"count": 0}', '{"count": true}', '{"schema": 0}'):
+        with pytest.raises(ToolFailure) as caught:
+            pick.parse(bad)
+        assert caught.value.kind == "bad_arguments", bad
+
+
 def test_an_undocumented_parameter_gets_no_description():
     """No Args entry means no description key: nothing is invented."""
     assert search_items.parameters["properties"]["in_stock"] == {
@@ -1875,7 +1904,7 @@ def spelled_out(value: Any) -> Any:
 
 
 def test_a_tools_own_validator_still_runs_beside_the_boolean_check():
-    """When a parameter has both a Field() in its hint and a description from the docstring, pydantic 2.7 merges the two and keeps one validator of each class. A plain BeforeValidator that refused booleans would have silently replaced the author's own, so "two" would no longer have been read as 2."""
+    """When a parameter has both a Field() in its hint and a description from the docstring, pydantic 2.7 merges the two and keeps one validator of each class. A plain BeforeValidator that refused booleans would have silently replaced the author's own, so "two" would no longer have been read as 2. The boolean check runs first (TOOLS-19): a JSON true is refused before the author's validator sees it."""
 
     @tool
     def order_units(qty: Annotated[int, Field(ge=1), BeforeValidator(spelled_out)]) -> str:
@@ -2341,6 +2370,18 @@ def connect_timed_out() -> BaseException:
     raise AssertionError("unreachable")
 
 
+def no_address_answered() -> BaseException:
+    """The ConnectError of an async httpx client whose host has two addresses, neither of
+    which answered: raised from anyio's OSError, raised from a group of each address's own
+    failure, one of them a connect that timed out (TOOLS N2)."""
+    tried = ExceptionGroup(
+        "multiple connection attempts failed",
+        [TimeoutError("timed out"), ConnectionRefusedError("refused")],
+    )
+    message = "All connection attempts failed"
+    return chained(httpx.ConnectError(message), OSError(message), tried)
+
+
 CHARGES = httpx.Request("POST", "https://pay.example.com/charges")
 DECLINED = httpx.HTTPStatusError(
     "402 Payment Required", request=CHARGES, response=httpx.Response(402, request=CHARGES)
@@ -2382,6 +2423,11 @@ AMBIGUOUS = [
         connect_timed_out(),
         False,
         id="ConnectTimeout from the socket's TimeoutError, as httpx raises it: nothing was sent",
+    ),
+    pytest.param(
+        no_address_answered(),
+        False,
+        id="ConnectError from a group of failed connects, one a timeout: nothing was sent",
     ),
     pytest.param(
         retried_by_hand(mapped=False),

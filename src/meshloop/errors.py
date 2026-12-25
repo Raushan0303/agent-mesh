@@ -22,7 +22,9 @@ class ProviderError(MeshloopError):
     ``lost_attempts`` counts the attempts of this call that sent the request and got no
     usable reply, so may have been billed (a timeout after sending, a dropped connection, a
     5xx from a gateway), the last attempt included. The agent charges each one at the
-    call's reservation (ADR 0007).
+    call's reservation (ADR 0007). ``status`` is the HTTP status of the failed attempt,
+    when it had one; the agent records None in the log for any value that is not a
+    three-digit status.
     """
 
     def __init__(

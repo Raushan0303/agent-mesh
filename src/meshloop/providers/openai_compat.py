@@ -30,8 +30,9 @@ Networking choices, and why:
 * A reply is read in pieces, up to a cap: the first 64 KiB of an error page say what went
   wrong, and a 200 larger than ``max_response_bytes`` is refused. The provider asks only
   for gzip or deflate and unpacks the reply itself, a piece at a time and never past the
-  cap, so the memory a zip bomb takes is bounded by the cap, as for any other reply that is
-  too big (httpx unpacks a whole network chunk at once, with no limit).
+  cap, so a zip bomb takes about twice the cap at most (zlib's buffer as it grows), never
+  what it would unpack to (httpx unpacks a whole network chunk at once, with no limit). A
+  reply under the cap takes a few times its size while it is joined and parsed.
 
 Failures, and why:
 
@@ -335,13 +336,14 @@ class OpenAICompatible:
 
         Yields ``TextDelta``, ``ReasoningDelta`` and ``ToolCallDelta`` pieces as they arrive,
         then the ``ModelResponse`` that ``complete`` would return for the same reply (usage
-        None when the server sent no usage chunk). A reply that holds no event (a server
-        that ignored ``"stream": true``, whatever content type it gave) is read whole, as
-        ``complete`` reads it, and shown as its pieces; a stream with no choice in it fails
-        as ``complete`` fails a reply without one. A failure before the first piece is
-        retried like ``complete``'s; after it, the failure is raised. The connection is
-        released before the response is yielded, and closing the iterator (``aclose``)
-        closes it early.
+        None when the server sent no usage chunk). A reply that holds no event and is not
+        labelled ``text/event-stream`` (a server that ignored ``"stream": true``, a proxy's
+        page) is read whole, as ``complete`` reads it, and shown as its pieces; one labelled
+        ``text/event-stream`` that holds no event is a stream cut off: retried, and each
+        attempt charged. A stream with no choice in it fails as ``complete`` fails a reply
+        without one. A failure before the first piece is retried like ``complete``'s; after
+        it, the failure is raised. The connection is released before the response is
+        yielded, and closing the iterator (``aclose``) closes it early.
         """
         body = self._encode(request, stream=True)
         if isinstance(body, _Failure):
@@ -1257,8 +1259,11 @@ def _secrets(
 
 def _masked(text: str) -> str:
     """A text that quotes URLs (an httpx error), with each URL's credentials and query
-    values as ``***``."""
-    return _QUERY_VALUE.sub(r"\1***", _USERINFO.sub(r"\1***@", text))
+    values as ``***``. Both are found in the text as given: an ``@`` inside a query value
+    would otherwise end the credentials' mask there and leave the rest of the value."""
+    spans = [(found.end(1), found.end() - 1) for found in _USERINFO.finditer(text)]
+    spans += [(found.end(1), found.end()) for found in _QUERY_VALUE.finditer(text)]
+    return _hidden(text, spans)
 
 
 def _masked_url(url: str) -> str:
@@ -1266,12 +1271,29 @@ def _masked_url(url: str) -> str:
     on, or from the start of a URL without one, such as 'user:pw@host/v1') as ``***``,
     since that may be a user name and password, whatever they hold (an unencoded ``@``,
     ``/`` or space included); and each query value as ``***``. For a URL httpx may not be
-    able to parse, so an ``@`` elsewhere in it is masked the same way, to be safe."""
+    able to parse, so an ``@`` elsewhere in it is masked the same way, to be safe, and the
+    query values are found in the URL as given (an ``@`` may sit inside one)."""
+    spans = [(found.end(1), found.end()) for found in _QUERY_VALUE.finditer(url)]
     if _may_hold_credentials(url):
         at, slashes = url.rfind("@"), url.find("//")
-        start = slashes + 2 if -1 < slashes < at else 0
-        url = url[:start] + "***" + url[at:]
-    return _QUERY_VALUE.sub(r"\1***", url)
+        spans.append((slashes + 2 if -1 < slashes < at else 0, at))
+    return _hidden(url, spans)
+
+
+def _hidden(text: str, spans: Iterable[tuple[int, int]]) -> str:
+    """``text`` with each stretch that the (start, end) ``spans`` cover as ``***``. Spans
+    that overlap or touch are one stretch, so no piece of a value shows between masks."""
+    stretches: list[list[int]] = []
+    for start, end in sorted(span for span in spans if span[0] < span[1]):
+        if stretches and start <= stretches[-1][1]:
+            stretches[-1][1] = max(stretches[-1][1], end)
+        else:
+            stretches.append([start, end])
+    pieces, shown = [], 0
+    for start, end in stretches:
+        pieces += [text[shown:start], "***"]
+        shown = end
+    return "".join([*pieces, text[shown:]])
 
 
 def _may_hold_credentials(url: str) -> bool:

@@ -11,6 +11,7 @@ output, $0.20 for a cache read and $5 for a 5-minute cache write (1.25x input).
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -22,8 +23,10 @@ from meshloop import (
     Agent,
     ConfigError,
     JsonlJournal,
+    ModelFailed,
     ModelRequested,
     ModelResponded,
+    ModelResponse,
     OpenAICompatible,
     Price,
     ProviderError,
@@ -120,12 +123,17 @@ def test_impossible_prices_are_refused(bad: float):
 # ---------------------------------------------------------------------------------------------
 
 
-def parsed(usage_block: Any) -> Usage:
+def answered(usage_block: Any) -> ModelResponse:
+    """A 200 whose reply is "ok", with ``usage_block`` as its usage."""
     body = {
         "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
         "usage": usage_block,
     }
-    return parse_response(httpx.Response(200, json=body)).usage
+    return parse_response(httpx.Response(200, json=body))
+
+
+def parsed(usage_block: Any) -> Usage | None:
+    return answered(usage_block).usage
 
 
 def test_a_gateway_that_reports_cache_writes():
@@ -165,9 +173,10 @@ def test_exclusive_counts_from_a_gateway_are_added_up():
     ],
     ids=["null-and-text", "negative-and-bool", "fraction-and-exponent", "no-usage-block"],
 )
-def test_missing_or_junk_counts_are_zero(block: Any):
-    """A count that is not a plain whole number is read as 0: a broken usage block must not fail a reply that is otherwise fine."""
-    assert parsed(block) == usage()
+def test_missing_or_junk_counts_make_usage_unknown(block: Any):
+    """PROV-2, ADR 0007 D: a reply with no usage block, or whose prompt or completion count is not a plain whole number, is still answered, but its usage is unknown (None), never zero, and so is its cost: zeros would make the call look free, and a budget would never trip."""
+    response = answered(block)
+    assert (response.message.content, response.usage) == ("ok", None)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -267,6 +276,34 @@ async def test_an_unpriced_cache_write_leaves_the_runs_cost_unknown():
     assert result.ok and result.cost_usd is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "known"), [(10**15, True), (10**15 + 1, False)], ids=["at-the-bound", "past-it"]
+)
+async def test_a_count_past_any_real_call_makes_the_runs_usage_unknown(count: int, known: bool):
+    """CHAOS-5 and CHAOS-13 through OpenAICompatible: a count up to 10**15 is a count; past that bound no real call holds it, so the run's usage and cost are unknown (None), as the Anthropic provider reports such a reply itself. The OpenAI-compatible reader keeps counts of up to 18 digits, and the agent applies the bound at entry."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        body = {
+            "model": "fake",
+            "choices": [
+                {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": count, "completion_tokens": 1},
+        }
+        return httpx.Response(200, json=body)
+
+    provider = OpenAICompatible(
+        base_url="http://model.test/v1", transport=httpx.MockTransport(answer)
+    )
+    agent = Agent("fake", provider=provider, prices={"fake": Price(input=1.0, output=1.0)})
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("go")
+        await provider.aclose()
+    assert result.ok
+    assert (result.usage is not None, result.cost_usd is not None) == (known, known)
+
+
 # ---------------------------------------------------------------------------------------------
 # 5. Each model call is reserved at its worst case; attempts a provider lost are charged at it
 # ---------------------------------------------------------------------------------------------
@@ -330,6 +367,71 @@ async def test_attempts_lost_in_a_call_that_failed_count_against_the_budget():
     assert later.stop_reason is StopReason.BUDGET and llm.calls_made == 1
 
 
+def timing_out(times: int, attempts: list[httpx.Request]) -> httpx.MockTransport:
+    """A server whose reply times out ``times`` times (the request reached it, so it may have
+    billed each one) before it answers "done", with 100 output tokens."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        if len(attempts) <= times:
+            raise httpx.ReadTimeout("the reply did not come in time", request=request)
+        body = {
+            "model": "fake",
+            "choices": [
+                {"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 100},
+        }
+        return httpx.Response(200, json=body)
+
+    return httpx.MockTransport(answer)
+
+
+async def no_wait(seconds: float) -> None:
+    """The provider's back-off between retries, skipped."""
+
+
+@pytest.mark.asyncio
+async def test_timeouts_a_real_provider_retried_are_charged_at_the_reservation():
+    """SURF-M3 end to end, through OpenAICompatible: the reply timed out twice before the third attempt answered. The provider counts both attempts as lost (each reached the server), and the run charges each at the call's reservation, on top of the reply's own cost."""
+    attempts: list[httpx.Request] = []
+    provider = OpenAICompatible(
+        base_url="http://model.test/v1", transport=timing_out(2, attempts), sleep=no_wait
+    )
+    agent = Agent("fake", provider=provider, budget_usd=1.0, **RESERVING)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("go")
+        await provider.aclose()
+    (responded,) = [e for e in result.events if isinstance(e, ModelResponded)]
+    assert result.ok and result.answer == "done" and len(attempts) == 3
+    assert responded.lost_attempts == 2
+    assert result.cost_usd == pytest.approx(100 * 30.0 / 1_000_000 + 2 * 0.03)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_times_out_on_every_attempt_charges_them_all_and_leaves_the_run_open():
+    """SURF-M3 and ADR 0007 C end to end: every attempt of a call timed out (max_retries=2, so three). The run records model_failed with all three lost attempts, each charged at the reservation, and stays open as provider_unavailable: neither paused for a person nor finished, so a later arun calls the model again."""
+    attempts: list[httpx.Request] = []
+    provider = OpenAICompatible(
+        base_url="http://model.test/v1",
+        transport=timing_out(3, attempts),
+        sleep=no_wait,
+        max_retries=2,
+    )
+    agent = Agent("fake", provider=provider, budget_usd=1.0, **RESERVING)
+    async with asyncio.timeout(TIMEOUT_S):
+        first = await agent.arun("go", run_id="r")
+        later = await agent.arun(run_id="r")
+        await provider.aclose()
+    (failed,) = [e for e in first.events if isinstance(e, ModelFailed)]
+    assert first.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert not first.paused and not first.finished
+    assert failed.retryable and failed.lost_attempts == provider.max_retries + 1 == 3
+    assert first.cost_usd == pytest.approx(3 * 0.03)
+    assert later.ok and later.answer == "done" and len(attempts) == 4
+    assert later.cost_usd == pytest.approx(3 * 0.03 + 100 * 30.0 / 1_000_000)
+
+
 # ---------------------------------------------------------------------------------------------
 # 6. A budget the agent can never measure fails at once
 # ---------------------------------------------------------------------------------------------
@@ -355,6 +457,38 @@ async def test_a_budget_no_call_could_ever_be_measured_against_fails_when_the_ag
     Agent("fake", provider=SaysNoCosts(), budget_usd=0.05, **RESERVING)
     Agent("fake", provider=SaysCosts(), budget_usd=0.05)
     Agent("fake", provider=SaysNoCosts())  # no budget, nothing to measure
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai/gpt-4o-mini", "groq/llama-3.3-70b-versatile", "vllm/qwen2.5", "ollama/llama3.2"],
+    ids=["openai", "groq", "vllm", "ollama"],
+)
+def test_a_preset_whose_server_reports_no_cost_needs_a_price_for_a_budget(model: str):
+    """LEAD-1(b) through resolve(): OpenAI, Groq, a local vLLM and Ollama send no cost with a reply, so their presets say so (reports_cost=False), and a budget without a price for the model is a ConfigError when the Agent is built, naming the model. A price makes it fine, and so does reports_cost=True passed for a server in front of them that adds the costs."""
+    with pytest.raises(ConfigError, match=rf"model '{re.escape(model)}'.*prices="):
+        Agent(model, api_key="test-key", budget_usd=0.05)
+    priced = {model: Price(input=1.0, output=2.0)}
+    Agent(model, api_key="test-key", budget_usd=0.05, prices=priced)
+    Agent(model, api_key="test-key", budget_usd=0.05, provider_options={"reports_cost": True})
+
+
+@pytest.mark.parametrize(
+    ("model", "reports_cost"),
+    [("openrouter/anthropic/claude-sonnet-4.5", True), ("inferroute/auto", None)],
+    ids=["openrouter", "inferroute"],
+)
+def test_a_preset_whose_server_reports_costs_takes_a_budget_without_a_price(
+    model: str, reports_cost: bool | None, caplog, monkeypatch
+):
+    """LEAD-1(b): OpenRouter reports each reply's cost (usage.cost), so its preset says so, and a budget needs no price there; the agent only warns that a lost call cannot be bounded. InferRoute's preset leaves reports_cost unset (not known), so the agent also warns that, unless the server reports costs, the run stops after its first reply."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        agent = Agent(model, api_key="test-key", budget_usd=0.05)
+    assert getattr(agent.provider, "reports_cost", "missing") is reports_cost
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "meshloop.agent"]
+    assert f"no price for model {model!r}" in warning
+    assert ("Unless its provider reports each reply's cost" in warning) is (reports_cost is None)
 
 
 @pytest.mark.asyncio

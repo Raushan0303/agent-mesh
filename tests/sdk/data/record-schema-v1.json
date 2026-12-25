@@ -448,7 +448,9 @@
     "loop_detected",
     "cancelled",
     "error",
-    "outcome_unknown"
+    "outcome_unknown",
+    "refused",
+    "provider_unavailable"
    ],
    "type": "string"
   },

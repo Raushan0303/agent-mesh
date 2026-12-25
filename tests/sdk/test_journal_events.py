@@ -2431,7 +2431,9 @@ def detach():
         os.dup2(devnull, fd)
 """
 
-# A driver that forks a worker while it holds a lease, says so, and waits to be killed.
+# A driver that forks a worker while it holds a lease, waits until the worker has run the
+# fork handlers (they run before fork() returns in the child), says so, and waits to be
+# killed.
 FORK_WHILE_LEASED = (
     """
 import asyncio, os, sys, time
@@ -2441,11 +2443,14 @@ from meshloop.journal import JsonlJournal
     + """
 async def main():
     async with JsonlJournal(sys.argv[1]).lease(sys.argv[2]):
+        handled, said = os.pipe()
         worker = os.fork()
         if worker == 0:  # a worker the driver started, which outlives the driver
+            os.write(said, b"x")
             detach()
             time.sleep(5)
             os._exit(0)
+        os.read(handled, 1)
         sys.stdout.buffer.write(b"held %d\\n" % worker)
         sys.stdout.flush()
         await asyncio.to_thread(sys.stdin.readline)
@@ -2465,7 +2470,8 @@ async def test_a_child_forked_during_a_lease_neither_frees_it_nor_keeps_it(tmp_p
     """A forked child shares its parent's open files, and so the lease's lock. While the
     parent lives, the run stays locked; once it is killed, the run is free at once, though
     the child lives on (it closed its copies; it never unlocked them, which would have freed
-    the parent's lease too)."""
+    the parent's lease too). The run is checked only once the child's fork handler has run,
+    so a handler that unlocks is always caught (RC2)."""
     async with asyncio.timeout(TIMEOUT_S):
         async with another_process(FORK_WHILE_LEASED, str(tmp_path), "run-1") as (driver, words):
             worker = int(words[1])
@@ -2674,6 +2680,140 @@ async def test_a_worker_forked_in_the_middle_of_lease_work_never_keeps_the_run_l
                 kill_quietly(worker)
 
 
+# One of the journal's threads is in the middle of opening a lock file (which a fork waits
+# for) when a signal handler forks in the main thread, while the main thread holds the
+# journal's _guard, as lease() and close() do for a moment. The handler runs inside that
+# block: CPython runs a handler in the main thread, between any two bytecodes.
+FORK_FROM_A_SIGNAL_HANDLER = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from meshloop.journal import JsonlJournal
+
+directory = Path(sys.argv[1])
+journal = JsonlJournal(directory)
+inside_open, open_returns = threading.Event(), threading.Event()
+real_open = os.open
+
+def open_(path, *args, **kwargs):  # an open that takes a moment (a busy disk, a network mount)
+    fd = real_open(path, *args, **kwargs)
+    if str(path).endswith(".lock") and not open_returns.is_set():
+        inside_open.set()
+        open_returns.wait(5)
+    return fd
+
+def journal_thread():  # what taking a lease does first, on one of the journal's threads
+    lock = directory / "run-1.jsonl.lock"
+    journal._close_held(journal._open_held(lock, os.O_RDWR | os.O_CREAT, write=True))
+
+def handler(signum, frame):  # a handler that starts a worker with fork()
+    open_returns.set()  # the open returns, and the journal thread goes on to note the file
+    time.sleep(0.1)
+    worker = os.fork()
+    if worker == 0:
+        os._exit(0)
+    os.waitpid(worker, 0)
+
+def watchdog():
+    time.sleep(5)
+    os.write(1, b"stuck\\n")
+    os._exit(1)
+
+os.open = open_
+signal.signal(signal.SIGUSR1, handler)
+threading.Thread(target=watchdog, daemon=True).start()
+opener = threading.Thread(target=journal_thread, daemon=True)
+opener.start()
+inside_open.wait(5)
+with journal._guard:
+    os.kill(os.getpid(), signal.SIGUSR1)
+    time.sleep(0.01)
+opener.join(5)
+os.write(1, b"stuck\\n" if opener.is_alive() else b"forked\\n")
+"""
+
+
+@NEEDS_FORK
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1")
+async def test_a_fork_while_the_journal_opens_a_file_waits_for_the_open_alone(tmp_path):
+    """RC1: a fork waits while a journal opens a file it may lock, so that the child knows
+    of every such file. That wait must hold no other lock: a signal handler that forks
+    while its thread holds the journal's _guard would wait for the open, while the open
+    waited for _guard, and the process would hang for good."""
+    async with asyncio.timeout(TIMEOUT_S):
+        async with another_process(FORK_FROM_A_SIGNAL_HANDLER, str(tmp_path)) as (_, said):
+            assert said == [b"forked"]
+
+
+# A writer without the lease is killed in the middle of a write, the log locked by that
+# write, after a tool thread forked a long-lived worker. Says the worker's pid once the
+# worker has run the fork handlers, then waits to be killed.
+KILLED_IN_THE_MIDDLE_OF_A_WRITE = (
+    """
+import asyncio, os, sys, threading, time
+from meshloop.events import CancelRequested, Record
+from meshloop.journal import JsonlJournal
+"""
+    + DETACH
+    + """
+journal = JsonlJournal(sys.argv[1])
+writing, handled, workers = threading.Event(), threading.Event(), []
+real_write = os.write
+
+def write(fd, data):
+    if bytes(data[:6]) == b'{"v":1':
+        os.write = real_write
+        writing.set()
+        handled.wait(5)
+        sys.stdout.buffer.write(b"writing %d\\n" % workers[0])
+        sys.stdout.flush()
+        time.sleep(30)  # killed here, in the middle of the write
+    return real_write(fd, data)
+
+def tool():
+    writing.wait(5)
+    ready, said = os.pipe()
+    worker = os.fork()
+    if worker == 0:  # the worker outlives the driver
+        os.write(said, b"x")
+        detach()
+        time.sleep(5)
+        os._exit(0)
+    os.read(ready, 1)
+    workers.append(worker)
+    handled.set()
+
+threading.Thread(target=tool, daemon=True).start()
+os.write = write
+asyncio.run(journal.append("run-1", Record(seq=0, event=CancelRequested())))
+"""
+)
+
+
+@NEEDS_FORK
+@pytest.mark.skipif(not journal_module._PINS, reason="writers lock the log on POSIX only")
+async def test_a_writer_killed_in_the_middle_of_a_write_leaves_no_lock_to_a_worker_it_forked(
+    tmp_path,
+):
+    """RC4: a journal that writes without the lease locks the log for the write, and a worker
+    forked meanwhile gets a copy of that file, and with it the lock. A writer killed in the
+    middle of the write never unlocks, so only the fork handler, which closed the worker's
+    copy, frees the log: while the worker lives, the run is written and leased at once."""
+    async with asyncio.timeout(TIMEOUT_S):
+        script = another_process(KILLED_IN_THE_MIDDLE_OF_A_WRITE, str(tmp_path))
+        async with script as (driver, words):
+            assert words[0] == b"writing", words
+            worker = int(words[1])
+            try:
+                driver.kill()
+                await driver.wait()
+                journal = JsonlJournal(tmp_path)
+                await journal.append("run-1", Record(seq=0, event=CancelRequested()))
+                async with journal.lease("run-1"):
+                    assert len(await journal.load("run-1")) == 1
+            finally:
+                kill_quietly(worker)
+
+
 # A writer without the lease forks a worker in the middle of its first write, then appends
 # again and tries a lease while the worker lives. With "keeps", the worker keeps a copy of
 # every file it was given, as a child forked from C code (which runs no fork handler) does.
@@ -2763,6 +2903,36 @@ async def test_a_worker_forked_during_a_write_without_the_lease_holds_up_no_late
                 assert said[1:] == [b"stored", b"free"]
             finally:
                 kill_quietly(worker)
+
+
+@pytest.mark.skipif(not journal_module._PINS, reason="the lease locks the log on POSIX only")
+async def test_an_append_while_a_lease_is_let_go_is_an_append_without_the_lease(
+    tmp_path, monkeypatch
+):
+    """RC4: a lease is let go in steps: it is marked ended, its files are closed, then it
+    leaves the journal. An append that lands in between (a late copy of a queued write,
+    another task of the same journal) writes without the lease. Were it taken for the
+    lease's first write, the log it locks would become the pin of an ended lease, which
+    nothing closes: the run would stay locked until the process exits."""
+    journal = JsonlJournal(tmp_path)
+    real_close = journal._close_held
+    appended: list[int] = []
+
+    def close_then_append(fd: int) -> None:  # the lease has ended, and its slot is free
+        real_close(fd)
+        if not appended:
+            appended.append(fd)
+            journal._append("run-1", RECORDS[1])
+
+    async with asyncio.timeout(TIMEOUT_S):
+        await journal.append("run-1", RECORDS[0])
+        async with journal.lease("run-1"):
+            monkeypatch.setattr(journal, "_close_held", close_then_append)
+        assert appended
+        other = JsonlJournal(tmp_path)
+        async with other.lease("run-1"):  # at once: nothing kept the log locked
+            assert await other.load("run-1") == RECORDS[:2]
+        assert journal._held == set()
 
 
 @pytest.mark.skipif(not journal_module._PINS, reason="the lease locks the log on POSIX only")
@@ -2912,6 +3082,34 @@ async def test_on_an_nfs_mount_a_run_is_leased_and_its_log_pinned(tmp_path, monk
             await first.append("run-1", RECORDS[1])
         async with second.lease("run-1"):
             assert await second.load("run-1") == RECORDS[:2]
+
+
+@NOT_ROOT
+@pytest.mark.skipif(not journal_module._PINS, reason="the lease locks the log on POSIX only")
+async def test_on_an_nfs_mount_a_log_that_may_only_be_read_is_leased_by_its_lock_file(
+    tmp_path, monkeypatch
+):
+    """RC3: on a Linux NFS mount a file open only for reading takes no exclusive lock
+    (EBADF), so a log this process may only read cannot be pinned. The run is leased by its
+    lock file alone: it is read, a second driver is refused, and a finished run kept there
+    still gives its result to the agent that wrote it."""
+    agent = Agent("fake", provider=FakeLLM("Done."), journal=JsonlJournal(tmp_path))
+    async with asyncio.timeout(TIMEOUT_S):
+        first = await agent.arun("Say done.", run_id="run-1")
+        records = await JsonlJournal(tmp_path).load("run-1")
+        log = JsonlJournal(tmp_path).path("run-1")
+        os.chmod(log, 0o400)
+        try:
+            flock_as_on_nfs(monkeypatch)
+            journal = JsonlJournal(tmp_path)
+            async with journal.lease("run-1"):
+                assert await journal.load("run-1") == records
+                await refused_at_once(JsonlJournal(tmp_path).lease("run-1"))
+            again = await agent.arun("Say done.", run_id="run-1")  # takes the lease
+            assert (first.stop_reason, again.stop_reason) == (StopReason.ANSWER,) * 2
+            assert again.answer == "Done." and again.events == first.events
+        finally:
+            os.chmod(log, 0o600)
 
 
 @pytest.mark.skipif(FCNTL is None, reason="no flock on this platform")
@@ -3427,6 +3625,9 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-content-filter": StopReason.ERROR,
     "golden-v1-shapes-defaults-answer": StopReason.ANSWER,
     "golden-v1-shapes-defaults-cancelled": StopReason.CANCELLED,
+    # Stop reasons added in place since (ADR 0007 C and E), each with a golden log of its own.
+    "golden-v1-shapes-refused": StopReason.REFUSED,
+    "golden-v1-shapes-provider-unavailable": StopReason.PROVIDER_UNAVAILABLE,  # left open
 }
 
 
@@ -3450,11 +3651,24 @@ async def test_the_golden_shapes_logs_still_load_and_fold(tmp_path, path):
     optional and enum field, including those added in place since golden-v1 was written,
     each in a real run that ends its own way, with checksummed lines; the two "defaults"
     logs leave out every key that has a default. A change that makes one fail breaks the
-    log format: it needs a new schema version, not a new golden file."""
+    log format: it needs a new schema version, not a new golden file. A run left open for a
+    provider to come back has no run_finished: its last event is the retryable failure, and
+    the agent reads the run as provider_unavailable."""
     records = await golden_records(path, tmp_path)
     state = RunState.from_events([record.event for record in records])
-    assert state.finished is not None
-    assert state.finished.stop_reason is GOLDEN_ENDINGS[path.stem]
+    ending = GOLDEN_ENDINGS[path.stem]
+    if ending is StopReason.PROVIDER_UNAVAILABLE:
+        assert state.finished is None
+        assert state.model_failure is not None and state.model_failure.retryable
+        journal = JsonlJournal(tmp_path)
+        agent = Agent("fake", provider=FakeLLM(), journal=journal)
+        async with asyncio.timeout(TIMEOUT_S):
+            result = await agent.aget(path.stem)
+        assert result is not None
+        assert (result.stop_reason, result.finished) == (ending, False)
+    else:
+        assert state.finished is not None
+        assert state.finished.stop_reason is ending
     lines = path.read_bytes().split(b"\n")[:-1]
     assert all(line.endswith(b'"}') and b',"crc":"' in line for line in lines)
     started = state.started
@@ -3536,6 +3750,7 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     covers("approval_decided", "approved", values=[True, False])
     assert kinds("outcome_requested", "note") == {"null", "str"}
     covers("run_finished", "stop_reason", values=STORED_STOP_REASONS_V1)
+    covers("run_finished", "stop_reason", values=["refused"])  # added since, a log of its own
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 
