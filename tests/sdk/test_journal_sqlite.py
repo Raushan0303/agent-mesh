@@ -2675,7 +2675,8 @@ class Child:
         if not raw:
             problem = (await self.process.stderr.read()).decode()
             raise AssertionError(f"process {self.pid} ended without a word:\n{problem}")
-        return raw.decode().rstrip("\n")
+        # The child prints in text mode, so on Windows its lines end in "\r\n".
+        return raw.decode().rstrip("\r\n")
 
     async def send(self, text: str = "") -> None:
         assert self.process.stdin is not None
