@@ -29,15 +29,22 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import re
+import sys
 import threading
-from collections.abc import Callable
+import warnings
+import weakref
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from decimal import Decimal
+from fractions import Fraction
 from typing import Annotated, Any, Literal, Optional, Union
 
+import httpx
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PositiveInt, Strict, conint
 
 from meshloop import (
     ConfigError,
@@ -49,7 +56,16 @@ from meshloop import (
     ToolFinished,
     tool,
 )
-from meshloop.tools import ToolFailure, ToolOutcome, cap, idempotency_key, to_text
+from meshloop import tools as tools_module
+from meshloop.tools import (
+    OutcomeUnknown,
+    ToolFailure,
+    ToolOutcome,
+    cap,
+    cut_off,
+    idempotency_key,
+    to_text,
+)
 
 # ---------------------------------------------------------------------------------------
 # Shared pieces: one call context, one way to run a call, a few small tools
@@ -385,6 +401,202 @@ def test_a_title_inside_a_default_value_is_data_and_survives():
     assert start_draft.parameters["properties"]["meta"]["default"] == {"title": "Untitled"}
 
 
+# --- arrays: every one has an items schema ---
+
+
+@tool
+def measure(
+    box: tuple[float, float, float],
+    span: tuple[int, str],
+    nothing: tuple[()],
+    sizes: tuple[int, ...],
+    corners: tuple[tuple[int, int], tuple[int, int]] | None = None,
+) -> str:
+    """Measure a parcel."""
+    return "ok"
+
+
+def array_nodes(node: Any) -> Iterator[dict[str, Any]]:
+    """Every schema node of type array, at any depth. A default value is data, not schema."""
+    if isinstance(node, dict):
+        kind = node.get("type")
+        if kind == "array" or (isinstance(kind, list) and "array" in kind):
+            yield node
+        for key, child in node.items():
+            if key not in ("default", "examples", "const", "enum"):
+                yield from array_nodes(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from array_nodes(child)
+
+
+def test_every_array_in_every_generated_schema_has_items():
+    """OpenAI refuses an array schema without items ("array schema missing items"), and pydantic describes a fixed-length tuple with prefixItems alone, so every request that offered such a tool failed and the run ended at turn 1."""
+    schemas = [value.parameters for value in globals().values() if isinstance(value, Tool)]
+    nodes = [node for schema in schemas for node in array_nodes(schema)]
+    assert len(nodes) > 10  # the walk really reached arrays: lists, sets, tuples, nested ones
+    assert [node for node in nodes if "items" not in node or "prefixItems" in node] == []
+
+
+def test_a_fixed_length_tuple_keeps_its_length_and_each_position_is_still_checked():
+    """The model sees one items schema for all positions (anyOf when they differ) and the exact length. pydantic still checks each position, so [1, "a"] passes and ["a", 1] does not."""
+    props = measure.parameters["properties"]
+    assert props["box"] == {
+        "type": "array",
+        "items": {"type": "number"},
+        "minItems": 3,
+        "maxItems": 3,
+    }
+    assert props["span"] == {
+        "type": "array",
+        "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+        "minItems": 2,
+        "maxItems": 2,
+    }
+    assert props["nothing"] == {"type": "array", "items": {}, "minItems": 0, "maxItems": 0}
+    rest = '"box": [1, 2, 3], "nothing": [], "sizes": [4, 5]'
+    args = measure.parse("{" + rest + ', "span": [1, "a"], "corners": [[0, 0], [2, 3]]}')
+    assert (args["span"], args["corners"]) == ((1, "a"), ((0, 0), (2, 3)))
+    with pytest.raises(ToolFailure, match=r"span\.0: Input should be a valid integer"):
+        measure.parse("{" + rest + ', "span": ["a", 1]}')
+
+
+# --- a schema every provider can send ---
+
+
+def test_an_infinite_default_is_a_config_error_that_names_the_parameter():
+    """JSON has no infinity or NaN: a math.inf default made every request of every run fail with ValueError when the provider encoded the schema, before the first model call. It is refused where the mistake is made."""
+
+    def search(query: str, max_price: float = math.inf) -> str:
+        """Search the catalogue."""
+        return query
+
+    def sample(query: str, weight: float = math.nan) -> str:
+        """Sample the catalogue."""
+        return query
+
+    for fn, pname in ((search, "max_price"), (sample, "weight")):
+        with pytest.raises(ConfigError) as caught:
+            tool(fn)
+        assert str(caught.value).startswith(
+            f"tool {fn.__name__!r}: the schema of parameter {pname!r} is not strict JSON"
+        )
+
+
+def test_a_schema_defined_tool_with_nan_in_its_schema_is_a_config_error():
+    """A Tool subclass (an MCP server's tool) brings a ready-made schema; one that holds NaN is refused the same way."""
+
+    class Thermostat(Tool):
+        def __init__(self) -> None:
+            super().__init__(
+                name="set_temperature",
+                description="Set the room temperature.",
+                parameters={
+                    "type": "object",
+                    "properties": {"celsius": {"type": "number", "maximum": math.nan}},
+                },
+            )
+
+    with pytest.raises(ConfigError, match="the schema of parameter 'celsius' is not strict JSON"):
+        Thermostat()
+
+
+def test_lone_surrogates_in_a_description_or_a_schema_are_escaped_when_the_tool_is_made():
+    """A description is sent with every request and stored in the log. A lone surrogate (a file name that is not UTF-8, read with os.listdir) cannot be encoded, so it would crash the first request; it becomes a visible escape instead, once."""
+
+    class Reports(Tool):
+        def __init__(self) -> None:
+            super().__init__(
+                name="read_report",
+                description="Read report-\udc80.txt.",
+                parameters={
+                    "type": "object",
+                    "properties": {"page": {"type": "integer", "description": "Page of \udc81"}},
+                },
+            )
+
+    reports = Reports()
+    assert reports.description == "Read report-\\udc80.txt."
+    assert reports.parameters["properties"]["page"]["description"] == "Page of \\udc81"
+    assert reports.schema.model_dump_json().encode("utf-8")  # the request can be encoded
+
+
+# --- nested models: only the arguments model refuses unknown fields ---
+
+
+def test_a_nested_model_that_leaves_extra_unset_is_warned_about_once(monkeypatch, caplog):
+    """The arguments model refuses an unknown field, but a nested model keeps pydantic's default and drops it without a word, so a misspelt optional field quietly takes its default. Set-up warns, once per model, and says how to fix it; a model that chose extra='forbid' is fine."""
+
+    class Label(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        text: str
+
+    def ship(address: Address, label: Label) -> str:
+        """Ship a parcel."""
+        return "ok"
+
+    def ship_again(address: Address) -> str:
+        """Ship another parcel."""
+        return "ok"
+
+    monkeypatch.setattr(tools_module, "_warned_models", weakref.WeakSet())
+    caplog.set_level(logging.WARNING, logger="meshloop.tools")
+    tool(ship)
+    tool(ship_again)
+    [message] = [r.getMessage() for r in caplog.records if r.name == "meshloop.tools"]
+    assert message.startswith("tool 'ship': parameter 'address' uses Address, which leaves")
+    assert "model_config = ConfigDict(extra='forbid') on Address" in message
+    assert "Label" not in message
+
+
+# --- parameter names pydantic keeps for itself ---
+
+
+def deploy(service: str, model_config: str) -> str:
+    """Deploy a service with a model configuration."""
+    return f"{service} with {model_config}"
+
+
+def snapshot(service: str, model_dump: str) -> str:
+    """Snapshot a service into a dump file."""
+    return f"{service} into {model_dump}"
+
+
+def restart(service: str, model_post_init: str) -> str:
+    """Restart a service and run a post-start hook."""
+    return f"{service} then {model_post_init}"
+
+
+def publish(service: str, json: str, schema: str) -> str:
+    """Publish a service's JSON document and its schema."""
+    return f"{service}: {json} / {schema}"
+
+
+@pytest.mark.parametrize(
+    ("fn", "pnames"),
+    [
+        pytest.param(deploy, ["model_config"], id="model_config: vanished from the schema"),
+        pytest.param(snapshot, ["model_dump"], id="model_dump: a misleading ConfigError"),
+        pytest.param(restart, ["model_post_init"], id="model_post_init: every call failed"),
+        pytest.param(publish, ["json", "schema"], id="json, schema: warned at import"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_parameter_named_like_a_pydantic_attribute_works_like_any_other(fn, pnames):
+    """pydantic keeps names such as model_config and model_dump for itself: model_config vanished from the schema (so no call could fill it), model_dump was refused as "a type the model cannot send", model_post_init failed every call. Their fields are renamed inside the arguments model, so the model still sees and sends the parameter's own name, and set-up prints no warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # pydantic's "shadows an attribute" warning included
+        t = tool(fn)
+    assert list(t.parameters["properties"]) == ["service", *pnames]
+    assert t.parameters["required"] == ["service", *pnames]
+    arguments = {"service": "api", **{pname: pname.upper() for pname in pnames}}
+    assert t.parse(json.dumps(arguments)) == arguments
+    outcome = await run_tool(t, json.dumps(arguments))
+    assert (outcome.output, outcome.error) == (fn(**arguments), None)
+    with pytest.raises(ToolFailure, match="Extra inputs are not permitted"):
+        t.parse(json.dumps({"service": "api", **{f"{p}_": "x" for p in pnames}}))
+
+
 # ---------------------------------------------------------------------------------------
 # 2. Docstrings: where the tool and parameter descriptions come from
 # ---------------------------------------------------------------------------------------
@@ -597,6 +809,55 @@ def test_an_example_inside_a_parameter_stays_part_of_it():
     properties = search.parameters["properties"]
     assert properties["query"]["description"] == "Words to look for. Example: usb cable"
     assert properties["limit"]["description"] == "Most results to return."
+
+
+# --- whose docstring: the function's own, never a builtin's ---
+
+
+def list_invoices(customer_id: str, status: str) -> str:
+    """List one customer's invoices.
+
+    Args:
+        customer_id: The customer, bound by the app.
+        status: paid, open or void.
+    """
+    return f"invoices of {customer_id} that are {status}"
+
+
+@pytest.mark.parametrize("levels", [1, 2], ids=["one partial", "a partial of a partial"])
+def test_a_partial_keeps_its_functions_description_and_argument_texts(levels):
+    """On Python 3.14 a functools.partial counts as a routine, and the tool's description became partial's own docstring ("Create a new function with partial application..."): the model read that as the tool's prompt, and the Args entries were lost."""
+    fn: Callable[..., str] = functools.partial(list_invoices, customer_id="cust-42")
+    if levels == 2:
+        fn = two_levels(list_invoices, customer_id="cust-42")
+    t = FunctionTool(fn, name="my_invoices")
+    assert t.description == "List one customer's invoices."
+    assert t.parameters["properties"]["status"]["description"] == "paid, open or void."
+
+
+class Catalogue:
+    """Search the catalogue by keyword."""
+
+    def __call__(self, query: str) -> str:
+        return query
+
+
+class Undocumented:
+    def __call__(self, query: str) -> str:
+        return query
+
+
+def test_a_callable_object_with_an_undocumented_call_uses_its_class_docstring():
+    """inspect.getdoc gave an undocumented __call__ the text of type.__call__, "Call self as a function.", so the class's own docstring was never used."""
+    assert FunctionTool(Catalogue(), name="search").description == (
+        "Search the catalogue by keyword."
+    )
+
+
+def test_a_callable_object_with_no_docstring_at_all_is_a_config_error():
+    """Without the borrowed "Call self as a function.", an object that documents nothing has no description, which is a ConfigError like for any other tool."""
+    with pytest.raises(ConfigError, match="tool 'search' has no description"):
+        FunctionTool(Undocumented(), name="search")
 
 
 # ---------------------------------------------------------------------------------------
@@ -938,6 +1199,102 @@ def test_a_required_underscore_parameter_is_refused_at_set_up():
         tool(search)
 
 
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        pytest.param({"max_output_chars": 1e4}, "max_output_chars must be a whole", id="1e4"),
+        pytest.param({"max_output_chars": True}, "max_output_chars must be a whole", id="True"),
+        pytest.param({"max_output_chars": "100"}, "max_output_chars must be a whole", id="'100'"),
+        pytest.param({"timeout_s": math.nan}, "timeout_s must be positive", id="timeout_s=nan"),
+        pytest.param({"timeout_s": True}, "timeout_s must be a number", id="timeout_s=True"),
+        pytest.param({"timeout_s": "5"}, "timeout_s must be a number", id="timeout_s='5'"),
+    ],
+)
+def test_a_timeout_or_output_limit_of_the_wrong_kind_is_a_config_error(settings, message):
+    """max_output_chars=1e4 passed set-up, and then cap() raised TypeError after the tool had run, which crashed the run (and every resume). asyncio.timeout(nan) never fires. Both are refused before any call."""
+    with pytest.raises(ConfigError, match=message):
+        FunctionTool(get_price.fn, **settings)
+
+
+class Limit:
+    """A whole number of another type, as numpy's integers are."""
+
+    def __index__(self) -> int:
+        return 50
+
+
+def test_any_whole_number_is_an_output_limit_and_any_real_number_a_timeout():
+    """operator.index and numbers.Real decide, so numpy's ints and floats, a Fraction and an infinite timeout (no timeout at all) still work."""
+    t = FunctionTool(get_price.fn, max_output_chars=Limit(), timeout_s=Fraction(1, 2))  # type: ignore[arg-type]
+    assert (t.max_output_chars, t.timeout_s) == (50, 0.5)
+    assert FunctionTool(get_price.fn, timeout_s=math.inf).timeout_s == math.inf
+
+
+def test_a_tool_class_instead_of_an_instance_is_a_config_error():
+    """Toolbox([Echo]), with the parentheses forgotten, wrapped the class as a function: the model saw a tool with no parameters, and every call "succeeded" with a repr."""
+    for make in (lambda: Toolbox([Echo]), lambda: Toolbox(Echo), lambda: tool(Echo)):
+        with pytest.raises(
+            ConfigError, match=r"Echo is a Tool class, not a tool: pass an instance: Echo\(\)"
+        ):
+            make()
+
+
+def test_a_function_tool_wrapped_again_wraps_its_function():
+    """FunctionTool(existing_tool, requires_approval=True) read the hints of FunctionTool.__call__ and failed with "needs a type hint"; it now wraps the function inside, with the new settings."""
+    gated = FunctionTool(get_price, requires_approval=True)
+    assert gated.fn is get_price.fn
+    assert (gated.name, gated.requires_approval) == ("get_price", True)
+    assert gated.parameters == get_price.parameters
+    later = FunctionTool(functools.partial(get_price), name="price_later")
+    assert later.parameters == get_price.parameters
+
+
+def test_a_tool_that_is_not_a_function_tool_cannot_be_wrapped():
+    """A schema-defined tool is already a tool: wrapping it would fail on a confusing "not callable"."""
+    with pytest.raises(ConfigError, match=r"<Echo echo> is already a tool"):
+        FunctionTool(Echo())  # type: ignore[arg-type]
+
+
+def label_parcel(text: Annotated[str, Field(discriminator="kind")]) -> str:
+    """Print a label for a parcel."""
+    return text
+
+
+def test_a_schema_pydantic_cannot_build_is_reported_with_pydantics_own_reason():
+    """The error used to claim a type "the model cannot send as JSON" for every failure, so a misplaced discriminator sent the reader after the wrong problem."""
+    with pytest.raises(ConfigError) as caught:
+        tool(label_parcel)
+    message = str(caught.value)
+    assert message.startswith("tool 'label_parcel': parameter 'text' (type ")
+    assert "pydantic could not build its schema" in message and "discriminat" in message
+    assert "cannot send as JSON" not in message
+
+
+async def stream_lines() -> AsyncIterator[str]:
+    """Stream the lines of a report."""
+    yield "line 1"
+
+
+class AsyncStreamer:
+    async def __call__(self) -> AsyncIterator[str]:
+        """Stream the lines of a report."""
+        yield "line 1"
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(stream_lines, id="async generator function"),
+        pytest.param(AsyncStreamer(), id="object whose __call__ is one"),
+        pytest.param(functools.partial(stream_lines), id="partial of one"),
+    ],
+)
+def test_an_async_generator_function_is_a_config_error(fn):
+    """It counted as sync, so it ran in a thread and its repr, "<async_generator object ...>", was stored as a success; nothing in it ever ran."""
+    with pytest.raises(ConfigError, match="is an async generator function, but a tool returns"):
+        FunctionTool(fn, name="stream")
+
+
 # ---------------------------------------------------------------------------------------
 # 5. Toolbox: the agent's tools, by name
 # ---------------------------------------------------------------------------------------
@@ -1116,7 +1473,7 @@ def test_a_number_too_long_to_read_is_a_bad_argument(parse):
 def test_arguments_nested_too_deeply_are_a_bad_argument(monkeypatch):
     """json.loads raises RecursionError on very deep nesting. How deep depends on the Python version and the thread's stack (about 1,000 levels on 3.11, about 1,000,000 on 3.14's main thread), so the parser is made to fail here the way it does there."""
 
-    def too_deep(text: str) -> Any:
+    def too_deep(text: str, **hooks: Any) -> Any:  # hooks: the parser's object and number hooks
         raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
 
     monkeypatch.setattr(json, "loads", too_deep)
@@ -1217,6 +1574,327 @@ def test_a_nested_object_arrives_as_its_model():
     args = buy.parse('{"item": "cable", "qty": 2, "address": {"city": "Pune"}}')
     assert args == {"item": "cable", "qty": 2, "address": Address(city="Pune"), "tags": ()}
     assert isinstance(args["address"], Address)
+
+
+class Delivery(BaseModel):
+    """A delivery slot, checked strictly."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    when: datetime
+    colour: Colour
+    size: tuple[int, int]
+
+
+@tool
+def book_delivery(delivery: Delivery, confirm_by: Annotated[datetime, Strict()]) -> str:
+    """Book a delivery slot."""
+    return "booked"
+
+
+def test_a_strict_model_accepts_the_json_the_model_sends():
+    """Arguments were checked in pydantic's Python mode, where a strict model refuses an ISO date, an enum's value and a list for a tuple: exactly the JSON the model is told to send. A tool with strict types could never be called. They are checked in JSON mode now."""
+    args = book_delivery.parse(
+        json.dumps(
+            {
+                "delivery": {"when": "2026-12-25T10:00:00", "colour": "red", "size": [2, 3]},
+                "confirm_by": "2026-12-24T18:00:00",
+            }
+        )
+    )
+    assert args == {
+        "delivery": Delivery(when=datetime(2026, 12, 25, 10), colour=Colour.RED, size=(2, 3)),
+        "confirm_by": datetime(2026, 12, 24, 18),
+    }
+
+
+def test_a_lone_surrogate_in_the_arguments_reaches_the_tool_as_a_visible_escape():
+    """JSON mode refuses a lone surrogate escape, which a model can write ("\\udc80"). The string is cleaned first, as every other text the run stores is, so the call goes through."""
+    assert buy.parse('{"item": "report-\\udc80", "qty": 1}')["item"] == "report-\\udc80"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"ratio": NaN}', id="NaN"),
+        pytest.param('{"ratio": Infinity}', id="Infinity"),
+        pytest.param('{"ratio": -Infinity}', id="-Infinity"),
+        pytest.param('{"ratio": 1e999}', id="1e999"),
+        pytest.param('{"ratio": "nan"}', id="'nan'"),
+        pytest.param('{"ratio": "-inf"}', id="'-inf'"),
+    ],
+)
+def test_a_number_that_is_not_finite_is_a_bad_argument(arguments):
+    """NaN passes every range check a tool makes (nan > limit and nan <= limit are both False), and Python's json reads NaN, Infinity and 1e999 (as infinity), though JSON has none of them."""
+    with pytest.raises(ToolFailure) as caught:
+        adjust.parse(arguments)
+    assert caught.value.kind == "bad_arguments"
+
+
+BEYOND_A_FLOAT = "1" + "0" * 400  # a JSON integer no float can hold (1e400)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "problem"),
+    [
+        pytest.param('{"text": NaN}', "NaN, which is not a JSON number", id="NaN"),
+        pytest.param('{"text": 1e999}', "the number 1e999, which is too large to read", id="1e999"),
+        pytest.param(
+            f'{{"text": {BEYOND_A_FLOAT}}}',
+            "the number 1000000000000000000000000000000000000... (401 characters), which is "
+            "too large to read",
+            id="an integer no float can hold",
+        ),
+    ],
+)
+def test_a_schema_defined_tool_refuses_nan_and_numbers_no_float_can_hold(arguments, problem):
+    """The base Tool has no model of its own, so its parse, the JSON reader, is its only check: a tool from an MCP server must never forward a NaN or a number that a float field on the other side would read as infinity."""
+    with pytest.raises(ToolFailure, match=re.escape(problem)) as caught:
+        Echo().parse(arguments)
+    assert caught.value.kind == "bad_arguments"
+
+
+class Pin(BaseModel):
+    """A place on a map. It leaves allow_inf_nan at pydantic's default, which takes infinity."""
+
+    model_config = ConfigDict(extra="forbid")
+    lat: float
+
+
+@tool
+def drop_pin(where: Pin, options: dict[str, Any] | None = None, note: Any = None) -> str:
+    """Drop a pin on the map."""
+    return "dropped"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"where": {"lat": 1e999}}', id="1e999 in a nested model"),
+        pytest.param(
+            f'{{"where": {{"lat": {BEYOND_A_FLOAT}}}}}', id="a 401-digit integer in a nested model"
+        ),
+        pytest.param('{"where": {"lat": 1}, "options": {"radius": 1e999}}', id="1e999 in a dict"),
+        pytest.param('{"where": {"lat": 1}, "note": -1e999}', id="-1e999 in an Any field"),
+        pytest.param(
+            f'{{"where": {{"lat": 1}}, "note": -{BEYOND_A_FLOAT}}}',
+            id="a 401-digit integer in an Any field",
+        ),
+    ],
+)
+def test_a_number_no_float_can_hold_is_a_bad_argument_at_any_depth(arguments):
+    """Only the arguments model itself refuses infinity. A nested model keeps pydantic's default, which takes it, and a dict or Any field takes whatever json.loads made of the text: 1e999 became infinity there, and checking in JSON mode turned a 401-digit integer into infinity in a nested float field. The JSON reader refuses both, wherever they are."""
+    with pytest.raises(ToolFailure, match="which is too large to read") as caught:
+        drop_pin.parse(arguments)
+    assert caught.value.kind == "bad_arguments"
+
+
+def test_a_large_integer_that_a_float_can_hold_is_still_read_exactly():
+    """The limit is a float's range, not a float's precision: an integer an int field takes in full, such as 2**63 or a 300-digit number, is read digit for digit."""
+    for qty in (2**63, 10**300 + 7):
+        assert buy.parse(json.dumps({"item": "cable", "qty": qty}))["qty"] == qty
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param('{"item": "cable", "qty": 1, "qty": 100}', id="at the top"),
+        pytest.param(
+            '{"item": "cable", "qty": 1, "address": {"city": "Pune", "city": "Goa"}}',
+            id="in a nested object",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_key_given_twice_is_a_bad_argument_and_the_tool_never_runs(arguments):
+    """json.loads keeps the last of two equal keys without a word, so {"qty": 1, "qty": 100} bought 100. The model may have meant either one: it is asked to send the key once."""
+    bought: list[int] = []
+
+    def buy_units(item: str, qty: int, address: Address | None = None) -> str:
+        """Buy units of an item."""
+        bought.append(qty)
+        return "bought"
+
+    outcome = await run_tool(tool(buy_units), arguments)
+    assert outcome.error == "bad_arguments"
+    assert "twice in one object. Send each key once." in outcome.output
+    assert bought == []
+
+
+@tool
+def reorder(qty: int, price: Decimal = Decimal("1"), limit: int | None = None) -> str:
+    """Reorder an item."""
+    return "ok"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "problem"),
+    [
+        pytest.param('{"qty": true}', "qty: Input should be a valid integer", id="int"),
+        pytest.param(
+            '{"qty": 2, "price": false}', "price: Input should be a valid number", id="Decimal"
+        ),
+        pytest.param(
+            '{"qty": 2, "limit": true}', "limit: Input should be a valid integer", id="Optional"
+        ),
+        pytest.param('{"ratio": true}', "ratio: Input should be a valid number", id="float"),
+    ],
+)
+def test_a_json_boolean_is_not_a_number(arguments, problem):
+    """The schema says integer or number, and JSON's true is neither, but pydantic's lax mode read true as 1. A model that mixed up a flag and a count got a silently wrong value."""
+    t = adjust if "ratio" in arguments else reorder
+    with pytest.raises(ToolFailure, match=re.escape(problem)) as caught:
+        t.parse(arguments)
+    assert caught.value.kind == "bad_arguments"
+
+
+def test_numbers_sent_as_strings_still_become_numbers():
+    """Refusing booleans leaves the documented coercion alone: "3" is still 3, and null is still None for an Optional."""
+    assert reorder.parse('{"qty": "3", "price": "2.50", "limit": null}') == {
+        "qty": 3,
+        "price": Decimal("2.50"),
+        "limit": None,
+    }
+
+
+# --- refusing booleans leaves a number's own constraints alone ---
+
+
+def ordering(hint: Any) -> FunctionTool:
+    """A tool with one required parameter, ``n``, whose type hint is ``hint``."""
+
+    def order(n):
+        """Order some units."""
+        return "ordered"
+
+    order.__annotations__ = {"n": hint, "return": str}
+    return tool(order)
+
+
+@pytest.mark.parametrize(
+    ("hint", "schema", "good", "out_of_bounds"),
+    [
+        pytest.param(
+            Annotated[int, Field(ge=1, le=50)],
+            {"type": "integer", "minimum": 1, "maximum": 50},
+            7,
+            51,
+            id="Field(ge=1, le=50)",
+        ),
+        pytest.param(
+            conint(ge=1, le=9), {"type": "integer", "minimum": 1, "maximum": 9}, 3, 30, id="conint"
+        ),
+        pytest.param(
+            PositiveInt, {"type": "integer", "exclusiveMinimum": 0}, 3, 0, id="PositiveInt"
+        ),
+        pytest.param(
+            Annotated[int, Field(multiple_of=5)],
+            {"type": "integer", "multipleOf": 5},
+            10,
+            7,
+            id="Field(multiple_of=5)",
+        ),
+        pytest.param(
+            Annotated[float, Field(gt=0, le=1)],
+            {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            0.5,
+            2,
+            id="a float, Field(gt=0, le=1)",
+        ),
+        pytest.param(
+            Annotated[int | None, Field(ge=1)],
+            {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            3,
+            0,
+            id="Annotated over Optional",
+        ),
+        pytest.param(
+            Annotated[int, Field(ge=1)] | None,
+            {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            3,
+            0,
+            id="Optional over Annotated",
+        ),
+    ],
+)
+def test_a_number_parameter_shows_its_bounds_to_the_model_and_still_refuses_true(
+    hint, schema, good, out_of_bounds
+):
+    """The check that refuses true was put in front of the hint's own constraints, which pydantic applies in order, so the constraints could not reach the number. They were still enforced, but the model no longer saw them: on pydantic 2.7 they vanished from the schema, and on 2.14 they became keys JSON Schema does not have ("ge", "le"). The check goes after them now."""
+    t = ordering(hint)
+    assert t.parameters["properties"]["n"] == schema
+    assert t.parse(json.dumps({"n": good})) == {"n": good}
+    for bad in (out_of_bounds, True):
+        with pytest.raises(ToolFailure) as caught:
+            t.parse(json.dumps({"n": bad}))
+        assert caught.value.kind == "bad_arguments"
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        pytest.param(int, id="int"),
+        pytest.param(Annotated[int, Field(ge=1, le=50)], id="Field(ge=1, le=50)"),
+        pytest.param(Annotated[int, Strict()], id="Strict()"),
+        pytest.param(Annotated[int, Field(strict=True)], id="Field(strict=True)"),
+        pytest.param(PositiveInt, id="PositiveInt"),
+        pytest.param(Annotated[float, Field(gt=0, le=1)], id="a float, Field(gt=0, le=1)"),
+        pytest.param(
+            Annotated[Decimal, Field(max_digits=4, decimal_places=2)], id="a Decimal, max_digits"
+        ),
+        pytest.param(Annotated[int | None, Field(ge=1)], id="Annotated over Optional"),
+        pytest.param(Annotated[int, Field(ge=1)] | None, id="Optional over Annotated"),
+        pytest.param(
+            Annotated[int | str, Field(description="An order number or a name.")],
+            id="a union with more than numbers",
+        ),
+    ],
+)
+def test_refusing_true_leaves_the_schema_exactly_as_pydantic_builds_it(hint, monkeypatch):
+    """The schema is what the model reads, and it is part of every run's fingerprint, so the check that refuses JSON booleans must not change it at all: it is the schema pydantic builds for the hint alone."""
+    with_the_check = ordering(hint).parameters
+    monkeypatch.setattr(tools_module, "_refuse_bools", lambda hint: hint)
+    assert with_the_check == ordering(hint).parameters
+
+
+@pytest.mark.parametrize(
+    "strict", [pytest.param(Strict(), id="Strict()"), pytest.param(Field(strict=True), id="Field")]
+)
+def test_a_strict_number_parameter_can_be_made_and_takes_only_numbers(strict):
+    """On pydantic 2.7, the lowest version meshloop supports, a Strict() placed after the boolean check could not be applied, so a tool with a strict int could not even be made (a ConfigError at set-up). It builds, refuses "5" as its author asked, and refuses true as every number does."""
+    t = ordering(Annotated[int, strict])
+    assert t.parse('{"n": 5}') == {"n": 5}
+    for bad in ('"5"', "true"):
+        with pytest.raises(ToolFailure) as caught:
+            t.parse(f'{{"n": {bad}}}')
+        assert caught.value.kind == "bad_arguments"
+
+
+def spelled_out(value: Any) -> Any:
+    """A tool author's own check, run before the type's: "two" means 2."""
+    return {"one": 1, "two": 2}.get(value, value) if isinstance(value, str) else value
+
+
+def test_a_tools_own_validator_still_runs_beside_the_boolean_check():
+    """When a parameter has both a Field() in its hint and a description from the docstring, pydantic 2.7 merges the two and keeps one validator of each class. A plain BeforeValidator that refused booleans would have silently replaced the author's own, so "two" would no longer have been read as 2."""
+
+    @tool
+    def order_units(qty: Annotated[int, Field(ge=1), BeforeValidator(spelled_out)]) -> str:
+        """Order units.
+
+        Args:
+            qty: How many units to order.
+        """
+        return "ordered"
+
+    assert order_units.parse('{"qty": "two"}') == {"qty": 2}
+    with pytest.raises(ToolFailure) as caught:
+        order_units.parse('{"qty": true}')
+    assert caught.value.kind == "bad_arguments"
+    assert order_units.parameters["properties"]["qty"] == {
+        "type": "integer",
+        "minimum": 1,
+        "description": "How many units to order.",
+    }
 
 
 # ---------------------------------------------------------------------------------------
@@ -1550,6 +2228,245 @@ async def test_cancelling_the_task_propagates_instead_of_becoming_a_result(side_
             await task
 
 
+class ClientAborted(Exception):
+    """A client library's own error for a request it gave up on."""
+
+
+async def converts_the_cancel() -> str:
+    """Wait for a slow server; the client turns the cancellation into its own error."""
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        raise ClientAborted("request aborted") from None
+    return "never"
+
+
+async def cleanup_fails() -> str:
+    """Wait for a slow server; closing the connection after the cancellation fails."""
+    try:
+        await asyncio.sleep(10)
+    finally:
+        raise OSError("the connection was already closed")
+    return "never"
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(converts_the_cancel, id="the tool converts the CancelledError"),
+        pytest.param(cleanup_fails, id="a finally block raises"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("settings", "unknown"),
+    [
+        pytest.param({}, False, id="read-only"),
+        pytest.param({"side_effect": True}, True, id="side effect"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_exception_raised_once_the_deadline_passed_is_still_a_cut_off_call(
+    fn, settings, unknown
+):
+    """When the deadline fires, the tool's cleanup can turn the cancellation into an exception of its own (asyncpg's "another operation is in progress" is the classic). It was recorded as a known failure, so the model retried a side effect under a new key. The call was cut off all the same."""
+    outcome = await run_tool(FunctionTool(fn, timeout_s=0.05, **settings))
+    assert (outcome.error, outcome.unknown) == ("timeout", unknown)
+    assert outcome.output.startswith("Error (timeout): the tool did not finish within 0.05 s")
+    assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
+
+
+# --- failures that leave a side effect's outcome open (ADR 0007 J) ---
+
+
+def chained(top: BaseException, *causes: BaseException) -> BaseException:
+    """``top``, raised from the first cause, which was raised from the next, and so on."""
+    error = top
+    for cause in causes:
+        error.__cause__ = cause
+        error = cause
+    return top
+
+
+def with_context(error: BaseException, context: BaseException) -> BaseException:
+    error.__context__ = context
+    return error
+
+
+def httpx2_classes() -> dict[str, type[Exception]]:
+    """Exception classes shaped like httpx2's (the same names, in the same module), so the
+    test needs no httpx2: the runner matches them by name and module, never by import."""
+
+    def make(name: str, base: type[Exception]) -> type[Exception]:
+        return type(name, (base,), {"__module__": "httpx2._exceptions"})
+
+    transport = make("TransportError", Exception)
+    timeout, network = make("TimeoutException", transport), make("NetworkError", transport)
+    return {
+        "ReadTimeout": make("ReadTimeout", timeout),
+        "ConnectError": make("ConnectError", network),
+    }
+
+
+HTTPX2 = httpx2_classes()
+
+
+def retried_by_hand(*, mapped: bool) -> BaseException:
+    """The ConnectError of a retry that a tool made by hand, inside ``except ReadTimeout``:
+    the first request may have landed. With ``mapped``, the ConnectError is raised from the
+    socket's own error, as httpx raises it, so the ReadTimeout lies one level further back."""
+    try:
+        try:
+            raise httpx.ReadTimeout("the reply to the first charge was lost")
+        except httpx.ReadTimeout:
+            if not mapped:
+                raise httpx.ConnectError("the retry could not connect")  # noqa: B904
+            try:
+                raise ConnectionRefusedError("connection refused")
+            except OSError as exc:
+                raise httpx.ConnectError(str(exc)) from exc
+    except httpx.ConnectError as error:
+        return error
+    raise AssertionError("unreachable")
+
+
+def connect_timed_out() -> BaseException:
+    """A ConnectTimeout raised from the socket's own TimeoutError, as httpx raises it."""
+    try:
+        try:
+            raise TimeoutError("timed out")
+        except TimeoutError as exc:
+            raise httpx.ConnectTimeout(str(exc)) from exc
+    except httpx.ConnectTimeout as error:
+        return error
+    raise AssertionError("unreachable")
+
+
+CHARGES = httpx.Request("POST", "https://pay.example.com/charges")
+DECLINED = httpx.HTTPStatusError(
+    "402 Payment Required", request=CHARGES, response=httpx.Response(402, request=CHARGES)
+)
+
+
+AMBIGUOUS = [
+    pytest.param(TimeoutError("read timed out"), True, id="TimeoutError"),
+    pytest.param(ConnectionResetError("reset by peer"), True, id="ConnectionResetError"),
+    pytest.param(BrokenPipeError("broken pipe"), True, id="BrokenPipeError"),
+    pytest.param(ConnectionRefusedError("refused"), False, id="ConnectionRefusedError"),
+    pytest.param(httpx.ReadTimeout("read"), True, id="httpx.ReadTimeout"),
+    pytest.param(httpx.WriteTimeout("write"), True, id="httpx.WriteTimeout"),
+    pytest.param(httpx.ReadError("read"), True, id="httpx.ReadError"),
+    pytest.param(httpx.RemoteProtocolError("eof"), True, id="httpx.RemoteProtocolError"),
+    pytest.param(httpx.ConnectTimeout("connect"), False, id="httpx.ConnectTimeout"),
+    pytest.param(httpx.PoolTimeout("pool"), False, id="httpx.PoolTimeout"),
+    pytest.param(httpx.ConnectError("connect"), False, id="httpx.ConnectError"),
+    pytest.param(DECLINED, False, id="httpx.HTTPStatusError: the server answered"),
+    pytest.param(HTTPX2["ReadTimeout"]("read"), True, id="httpx2.ReadTimeout"),
+    pytest.param(HTTPX2["ConnectError"]("connect"), False, id="httpx2.ConnectError"),
+    pytest.param(ValueError("bad amount"), False, id="an ordinary exception"),
+    pytest.param(
+        chained(RuntimeError("payment failed"), TimeoutError("read timed out")),
+        True,
+        id="raised from a TimeoutError",
+    ),
+    pytest.param(
+        with_context(RuntimeError("payment failed"), httpx.ReadTimeout("read")),
+        True,
+        id="raised while handling a ReadTimeout",
+    ),
+    pytest.param(
+        chained(RuntimeError("payment failed"), httpx.ConnectError("x"), TimeoutError("y")),
+        False,
+        id="ConnectError from a TimeoutError: nothing was sent",
+    ),
+    pytest.param(
+        connect_timed_out(),
+        False,
+        id="ConnectTimeout from the socket's TimeoutError, as httpx raises it: nothing was sent",
+    ),
+    pytest.param(
+        retried_by_hand(mapped=False),
+        True,
+        id="a retry inside except ReadTimeout could not connect: the first may have landed",
+    ),
+    pytest.param(
+        retried_by_hand(mapped=True),
+        True,
+        id="the same, with the ConnectError raised as httpx raises it",
+    ),
+    pytest.param(
+        ExceptionGroup("calls failed", [ValueError("one"), httpx.ReadTimeout("two")]),
+        True,
+        id="in an exception group",
+    ),
+    pytest.param(
+        chained(*(RuntimeError(f"level {n}") for n in range(10)), TimeoutError("deep")),
+        True,
+        id="ten levels back",
+    ),
+    pytest.param(
+        chained(*(RuntimeError(f"level {n}") for n in range(11)), TimeoutError("too deep")),
+        False,
+        id="eleven levels back",
+    ),
+]
+
+
+@pytest.mark.parametrize(("error", "unknown"), AMBIGUOUS)
+@pytest.mark.asyncio
+async def test_a_side_effect_that_fails_after_its_request_may_have_left_has_an_unknown_outcome(
+    error, unknown
+):
+    """A payment API accepts the charge, then the client's read times out. Recorded as a known failure, the model charged again under a new idempotency key, and the customer paid twice. A timeout or a dropped connection after the request may have left makes the outcome unknown; a refused connection, a connect timeout and an ordinary error do not."""
+
+    async def charge(cents: int) -> str:
+        """Charge a card."""
+        raise error
+
+    outcome = await run_tool(FunctionTool(charge, side_effect=True), '{"cents": 100}')
+    assert (outcome.error, outcome.unknown) == ("exception", unknown)
+    assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
+    read_only = await run_tool(FunctionTool(charge, name="quote"), '{"cents": 100}')
+    assert (read_only.error, read_only.unknown) == ("exception", False)  # simply made again
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_outcome_tells_the_person_what_the_tool_raised():
+    """The message is what the person checking reads, so it names the exception, then says not to repeat the action."""
+
+    def charge(cents: int) -> str:
+        """Charge a card."""
+        raise TimeoutError("the payment API did not answer")
+
+    outcome = await run_tool(FunctionTool(charge, side_effect=True), '{"cents": 100}')
+    assert outcome.output == (
+        "Error (exception): TimeoutError: the payment API did not answer. " + MAY_HAVE_HAPPENED
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_tool_failure_is_taken_at_its_word_even_with_a_timeout_behind_it():
+    """A tool that raises ToolFailure has said what happened, whatever caused it; only OutcomeUnknown makes the outcome unknown."""
+
+    def charge(cents: int) -> str:
+        """Charge a card."""
+        raise ToolFailure("denied", "the card was declined") from TimeoutError("slow")
+
+    outcome = await run_tool(FunctionTool(charge, side_effect=True), '{"cents": 100}')
+    assert (outcome.output, outcome.unknown) == ("Error (denied): the card was declined", False)
+
+
+def test_cut_off_is_public_and_its_old_private_name_still_works():
+    """A Tool subclass that gives up on a call itself (an MCP client whose server stopped answering) raises cut_off(...), so its calls follow the same unknown-outcome rule as every other tool's."""
+    assert tools_module._cut_off is cut_off
+    read_only = cut_off(get_price, "timeout", "the server did not answer.")
+    assert type(read_only) is ToolFailure
+    assert (read_only.kind, str(read_only)) == ("timeout", "the server did not answer.")
+    sends = FunctionTool(get_price.fn, name="send", side_effect=True)
+    unknown = cut_off(sends, "timeout", "the server did not answer.")
+    assert isinstance(unknown, OutcomeUnknown) and unknown.kind == "timeout"
+    assert str(unknown) == f"the server did not answer. {MAY_HAVE_HAPPENED}"
+
+
 # --- failures: each becomes a result the model can read; none crashes run() ---
 
 
@@ -1698,6 +2615,68 @@ async def test_bad_arguments_never_reach_the_tool():
     assert sent == []
 
 
+# --- what a tool's own code raises that is not an Exception ---
+
+
+def lint_with_a_bad_flag() -> str:
+    """Lint the project with a command-line tool, given a flag it does not know."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="lint")
+    parser.add_argument("--strict", action="store_true")
+    parser.parse_args(["--no-such-flag"])  # argparse prints its usage, then sys.exit(2)
+    return "clean"
+
+
+def interrupted() -> str:
+    """Stop the way a command-line tool stops on Ctrl-C."""
+    raise KeyboardInterrupt
+
+
+def closed_generator() -> str:
+    """Raise what a generator's close() raises inside it."""
+    raise GeneratorExit
+
+
+def first_of_nothing() -> str:
+    """Take the first item of an empty sequence."""
+    return next(iter([]))
+
+
+async def async_exit() -> str:
+    """Run a click-style command, which exits even when it succeeds."""
+    sys.exit(0)
+
+
+async def async_interrupted() -> str:
+    """Stop the way a command-line tool stops on Ctrl-C."""
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    ("fn", "output"),
+    [
+        pytest.param(lint_with_a_bad_flag, "Error (exception): SystemExit: 2", id="argparse"),
+        pytest.param(interrupted, "Error (exception): KeyboardInterrupt: ", id="sync Ctrl-C"),
+        pytest.param(closed_generator, "Error (exception): GeneratorExit: ", id="GeneratorExit"),
+        pytest.param(first_of_nothing, "Error (exception): StopIteration: ", id="StopIteration"),
+        pytest.param(async_exit, "Error (exception): SystemExit: 0", id="async sys.exit(0)"),
+        pytest.param(
+            async_interrupted, "Error (exception): KeyboardInterrupt: ", id="async Ctrl-C"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_what_a_tool_raises_that_is_not_an_exception_is_still_a_result(fn, output, caplog):
+    """SystemExit, KeyboardInterrupt and GeneratorExit went past `except Exception` and out of the run, and every resume ran the call and crashed again. A sync tool's StopIteration cannot be put in an asyncio future at all, so on 3.11 the call hung until its timeout. Each now becomes an ordinary error, named as what the tool raised."""
+    caplog.set_level(logging.WARNING, logger="meshloop.tools")
+    async with asyncio.timeout(1):  # StopIteration used to hang until the 5 s timeout
+        outcome = await run_tool(FunctionTool(fn, side_effect=True, timeout_s=5))
+    assert (outcome.output, outcome.error, outcome.unknown) == (output, "exception", False)
+    [record] = [r for r in caplog.records if r.name == "meshloop.tools"]
+    assert record.getMessage() == f"tool {fn.__name__!r} raised {output.split()[2][:-1]}"
+
+
 # --- what run() returns: text the log can store, capped ---
 
 
@@ -1780,6 +2759,120 @@ async def test_duration_is_measured_in_milliseconds():
 
     outcome = await run_tool(tool(nap))
     assert outcome.duration_ms >= 50
+
+
+class Unencodable(str):
+    """A string whose bytes cannot be produced: describing it fails."""
+
+    def encode(self, *args: Any, **kwargs: Any) -> bytes:
+        raise RuntimeError("no bytes for this text")
+
+
+class Weird(Tool):
+    def __init__(self, **flags: bool) -> None:
+        super().__init__(
+            name="weird", description="Return text that cannot be encoded.", parameters={}, **flags
+        )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
+        return Unencodable("hello")
+
+
+@pytest.mark.parametrize("side_effect", [False, True], ids=["read-only", "side effect"])
+@pytest.mark.asyncio
+async def test_a_result_that_cannot_be_described_is_still_an_outcome(side_effect, caplog):
+    """cap() and clean_text() ran after the try block, so a result they could not handle made run() raise after the tool had run: the run crashed, and every resume ran the call again. A side effect that ran may have taken effect, so its outcome is unknown, never a failure the model would retry."""
+    caplog.set_level(logging.ERROR, logger="meshloop.tools")
+    outcome = await run_tool(Weird(side_effect=side_effect))
+    assert outcome.output == (
+        "Error (exception): the tool's result could not be recorded: "
+        "RuntimeError: no bytes for this text"
+    )
+    assert (outcome.error, outcome.unknown) == ("exception", side_effect)
+    assert [r.levelno for r in caplog.records if r.name == "meshloop.tools"] == [logging.ERROR]
+
+
+# --- lazy results: generators and coroutines finish under the deadline ---
+
+
+@pytest.mark.asyncio
+async def test_a_generator_tool_runs_on_its_thread_under_the_deadline():
+    """A generator's body ran when its result was turned into text: on the event loop, after the deadline had closed. A slow cursor froze every run on the loop, and a hung one would have frozen it for good. It is drained on the tool's thread now, under the timeout, and the loop keeps ticking."""
+    release = threading.Event()
+
+    def stream_rows(sql: str) -> Iterator[str]:
+        """Stream the rows of a query from a slow cursor."""
+        yield "row 1"
+        release.wait(timeout=5)  # the cursor never answers
+        yield "row 2"
+
+    ticks = 0
+
+    async def tick() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    try:
+        outcome = await run_tool(FunctionTool(stream_rows, timeout_s=0.1), '{"sql": "select"}')
+    finally:
+        release.set()
+        ticker.cancel()
+    assert (outcome.error, outcome.output) == (
+        "timeout",
+        "Error (timeout): the tool did not finish within 0.1 seconds.",
+    )
+    assert ticks >= 5  # the loop ran on while the generator waited
+
+
+@pytest.mark.asyncio
+async def test_a_generator_tools_items_are_its_result_and_its_error_is_its_error():
+    """The items become a JSON list. An exception inside the generator used to be swallowed by the conversion, which then stored "<generator object ...>" as a success."""
+
+    def rows() -> Iterator[str]:
+        """Read the rows."""
+        yield "a"
+        yield "b"
+
+    def broken_rows() -> Iterator[str]:
+        """Read the rows of a table that is gone."""
+        yield "a"
+        raise LookupError("the table was dropped")
+
+    assert (await run_tool(tool(rows))).output == '["a", "b"]'
+    broken = await run_tool(tool(broken_rows))
+    assert (broken.error, broken.output) == (
+        "exception",
+        "Error (exception): LookupError: the table was dropped",
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_async_tool_that_forgot_an_await_still_runs_the_call():
+    """`return mailer.send(to)` without await stored "<coroutine object ...>" as a success: no email went out, and the model told the user it had. The returned coroutine is awaited, under the deadline, as for a sync wrapper."""
+    sent: list[str] = []
+
+    async def deliver(to: str) -> str:
+        sent.append(to)
+        return f"sent to {to}"
+
+    async def send_email(to: str) -> Any:
+        """Send an email."""
+        return deliver(to)  # the await is missing
+
+    async def stream_names() -> AsyncIterator[str]:
+        yield "ada"
+        yield "alan"
+
+    async def list_names() -> Any:
+        """List the names."""
+        return stream_names()
+
+    outcome = await run_tool(tool(send_email), '{"to": "a@example.com"}')
+    assert (outcome.output, sent) == ("sent to a@example.com", ["a@example.com"])
+    assert (await run_tool(tool(list_names))).output == '["ada", "alan"]'
 
 
 # ---------------------------------------------------------------------------------------
@@ -1952,3 +3045,55 @@ def test_a_new_nonce_gives_new_keys_to_a_reused_run_id():
 def test_json_encoding_keeps_idempotency_keys_apart():
     """Joined as plain text, ("ab", "c") and ("a", "bc") would both hash the text "abc"."""
     assert idempotency_key("ab", "c") != idempotency_key("a", "bc")
+
+
+# --- a tool's flags are fixed once it is made ---
+
+
+@pytest.mark.parametrize("flag", ["requires_approval", "side_effect", "idempotent"])
+def test_a_tools_flags_cannot_be_changed_once_it_is_made(flag):
+    """An agent records each tool's flags in every run's fingerprint and acts on them at every step. A flag changed later (send_email.side_effect = False) made it skip the intent record or the approval while the fingerprint still promised them. Assigning raises, and says where the flag goes."""
+    charge = FunctionTool(get_price.fn, name="charge", idempotent=True)
+    with pytest.raises(AttributeError, match=rf"cannot set '{flag}' on tool 'charge'.*{flag}="):
+        setattr(charge, flag, False)
+    assert (charge.idempotent, charge.side_effect, charge.requires_approval) == (True, True, False)
+    with pytest.raises(AttributeError, match=f"cannot set '{flag}' on tool 'echo'"):
+        setattr(Echo(), flag, True)
+
+
+def test_side_effect_is_read_from_the_three_flags_every_time():
+    """requires_approval and idempotent each imply side_effect, on every read, so no state can have one without the other."""
+    assert FunctionTool(get_price.fn, idempotent=True).side_effect is True
+    assert FunctionTool(get_price.fn, requires_approval=True).side_effect is True
+    assert FunctionTool(get_price.fn).side_effect is False
+
+
+def test_a_subclass_cannot_set_a_flag_after_the_base_init():
+    """A Tool subclass that set self.requires_approval = True after super().__init__ got an approval gate with no side_effect, so its call had no intent record and a crash in it was retried blindly."""
+
+    class Wire(Tool):
+        def __init__(self) -> None:
+            super().__init__(name="wire", description="Wire money.", parameters={})
+            self.requires_approval = True
+
+    with pytest.raises(AttributeError, match="cannot set 'requires_approval' on tool 'wire'"):
+        Wire()
+
+
+def test_a_subclass_cannot_define_a_flag_of_its_own():
+    """A class attribute (requires_approval = True in the class body) was silently replaced by Tool.__init__'s False, and a property of its own could change from one step to the next. Either is refused, naming the place to pass the flag."""
+
+    class Pay(Tool):
+        requires_approval = True
+
+        async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
+            return "paid"
+
+    class Refund(Tool):
+        @property
+        def idempotent(self) -> bool:
+            return True
+
+    for cls, flag in ((Pay, "requires_approval"), (Refund, "idempotent")):
+        with pytest.raises(ConfigError, match=rf"defines '{flag}' itself.*{flag}=True"):
+            cls(name="pay", description="Pay a supplier.", parameters={})

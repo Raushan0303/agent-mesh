@@ -5,39 +5,52 @@ sees. When the model asks for a call, ``Toolbox.run``:
 
 1. finds the tool (an unknown name is an error the model can read, not a crash);
 2. checks the arguments against the schema (bad JSON or a wrong type: same);
-3. runs it with a timeout (a sync function runs on a thread of the tools' own pool);
-4. turns the result into text the log can store, and caps its length.
+3. runs it with a timeout (a sync function runs on a thread of the tools' own pool), and
+   turns its result into text under the same timeout;
+4. caps the text's length.
 
 Every failure becomes a tool result that starts with ``Error (<kind>):``, so the model can
-fix its call and try again. Nothing a tool does can crash the run. One case must not be
-retried blindly: a side-effecting call that was cut off (by its timeout, or by a
-CancelledError from inside) may still take effect. Its outcome is marked unknown, and the
-agent handles it like a crash.
+fix its call and try again. Nothing a tool raises can crash the run, not even the
+``SystemExit`` of a command-line library. One case must not be retried blindly: a
+side-effecting call whose action may have happened even though it did not return. It was
+cut off (by its timeout, or by a CancelledError from inside), or it failed in a way that
+leaves the outcome open (a timeout or a dropped connection after the request may have left,
+or ``OutcomeUnknown``). Its outcome is marked unknown, and the agent handles it like a crash.
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
+import collections
 import contextlib
 import contextvars
+import decimal
 import functools
 import hashlib
 import inspect
+import itertools
 import json
 import logging
+import math
+import numbers
+import operator
+import os
 import re
 import sys
 import threading
 import time
 import types
 import typing
-from collections.abc import Callable, Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+import weakref
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Annotated, Any, overload
+from typing import Annotated, Any, Generic, ParamSpec, TypeVar, cast, overload
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
-from pydantic_core import to_jsonable_python
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, create_model
+from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerationError
+from pydantic_core import PydanticCustomError, to_jsonable_python
 
 from .errors import ConfigError
 from .events import ToolErrorKind
@@ -56,6 +69,12 @@ _MAY_HAVE_HAPPENED = (
     "Its action may have happened anyway, or may still happen, so do not repeat it until "
     "someone has checked."
 )
+# The result's text when even it could not be built (a str subclass that cannot be encoded).
+_UNRECORDABLE = "the tool's result could not be recorded"
+# The settings an agent records in each run's fingerprint: fixed once a tool is made.
+_FLAGS = ("requires_approval", "side_effect", "idempotent")
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +86,8 @@ class ToolContext:
 
     ``idempotency_key`` stays the same when a crashed run is resumed, because the call is
     read back from the log. Pass it to the outside system (for example as an email API's
-    ``Idempotency-Key`` header) so that a retried side effect happens only once.
+    ``Idempotency-Key`` header) so that a retried side effect happens only once. It covers
+    re-runs of the same call; a new call the model makes gets a new key.
 
     ``attempt`` is 1 for a call's first start and counts up each time a call that was cut
     off is started again (``tool_started`` events in the log). A hook can tell a re-run of a
@@ -114,6 +134,9 @@ class OutcomeUnknown(ToolFailure):
     pauses the run with ``stop_reason="outcome_unknown"`` until a person says what
     happened. Raised from a read-only tool, it is an ordinary failure the model reads.
     ``message`` is what the person checking is told.
+
+    The runner raises it too, for a side-effecting call that was cut off, or that raised a
+    timeout or a connection error after its request may have left (ADR 0007).
     """
 
     def __init__(self, message: str, *, kind: ToolErrorKind = "exception") -> None:
@@ -128,15 +151,22 @@ class ToolOutcome:
     output: str
     error: ToolErrorKind | None
     duration_ms: float
-    # True: a call that changes the outside world was cut off (it ran out of time, or a
-    # CancelledError came out of it), so nobody knows whether it took effect. The agent
-    # records no result for it and handles it like a crash.
+    # True: nobody knows whether a call that changes the outside world took effect. It was
+    # cut off (it ran out of time, or a CancelledError came out of it), or it failed in a
+    # way that leaves its outcome open. The agent records no result for it and handles it
+    # like a crash.
     unknown: bool = False
 
 
 class Tool:
     """Something the model can call. ``FunctionTool`` (from ``@tool``) is the usual kind;
-    subclass this for tools defined by a schema, such as tools from an MCP server."""
+    subclass this for tools defined by a schema, such as tools from an MCP server.
+
+    ``requires_approval``, ``side_effect`` and ``idempotent`` are fixed when the tool is
+    made: pass them to ``__init__``. An agent records them in each run's fingerprint and
+    acts on them at every step, so a flag that changed later would make it act against the
+    record. Assigning one raises ``AttributeError``.
+    """
 
     def __init__(
         self,
@@ -150,25 +180,51 @@ class Tool:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> None:
-        if not _NAME.fullmatch(name):
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ConfigError(f"tool name {name!r} must be 1-64 letters, digits, '_' or '-'")
-        if not description.strip():
+        if not isinstance(description, str) or not description.strip():
             raise ConfigError(
                 f"tool {name!r} has no description. The description is the tool's prompt: "
                 "the model picks tools by reading it. Add a docstring or pass description=."
             )
-        if timeout_s <= 0 or max_output_chars <= 0:
-            raise ConfigError(f"tool {name!r}: timeout_s and max_output_chars must be positive")
+        _check_flags_are_set_here(type(self), name)
         self.name = name
-        self.description = description.strip()
-        self.parameters = parameters
-        self.requires_approval = requires_approval
-        # idempotent: the outside system drops a repeat of the same ctx.idempotency_key (as
-        # Stripe and Resend do), so a call that was cut off can safely run again.
-        self.idempotent = idempotent
-        self.side_effect = side_effect or requires_approval or idempotent
-        self.timeout_s = timeout_s
-        self.max_output_chars = max_output_chars
+        # Both go to the provider on every request and into the log, which must be able to
+        # encode them, so a lone surrogate becomes a visible escape here, once.
+        self.description = clean_text(description.strip())
+        self.parameters: dict[str, Any] = _strict_json(name, _clean_strings(parameters))
+        self._requires_approval = bool(requires_approval)
+        self._side_effect = bool(side_effect)
+        self._idempotent = bool(idempotent)
+        self.timeout_s = _positive_seconds(name, timeout_s)
+        self.max_output_chars = _positive_count(name, max_output_chars)
+
+    @property
+    def requires_approval(self) -> bool:
+        """The run asks ``Agent(approve=...)``, or pauses, before each call."""
+        return self._requires_approval
+
+    @property
+    def side_effect(self) -> bool:
+        """The call changes the outside world. Implied by ``requires_approval`` and by
+        ``idempotent``."""
+        return self._side_effect or self._requires_approval or self._idempotent
+
+    @property
+    def idempotent(self) -> bool:
+        """The outside system drops a repeat of the same ``ctx.idempotency_key`` (as Stripe
+        and Resend do), so a call that was cut off can safely run again."""
+        return self._idempotent
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _FLAGS:
+            raise AttributeError(
+                f"cannot set {name!r} on tool {getattr(self, 'name', '?')!r}: a tool's flags "
+                "are fixed when it is made, because every run records them. Pass the flag "
+                f"when you make the tool: @tool({name}=...), FunctionTool(fn, {name}=...) "
+                f"or Tool.__init__(..., {name}=...)."
+            )
+        super().__setattr__(name, value)
 
     @property
     def schema(self) -> ToolSchema:
@@ -185,13 +241,102 @@ class Tool:
         return f"<{type(self).__name__} {self.name}>"
 
 
-class FunctionTool(Tool):
+def _check_flags_are_set_here(cls: type[Tool], name: str) -> None:
+    """Refuse a subclass that defines a flag itself (``requires_approval = True`` in its
+    body, or a property of its own): the agent would read that, not the value
+    ``Tool.__init__`` was given, and it could change from one step to the next."""
+    for flag in _FLAGS:
+        if inspect.getattr_static(cls, flag) is not inspect.getattr_static(Tool, flag):
+            raise ConfigError(
+                f"tool {name!r}: {cls.__name__} defines {flag!r} itself, but a tool's flags "
+                f"are fixed when it is made. Pass the flag to Tool.__init__ instead: "
+                f"super().__init__(..., {flag}=True)."
+            )
+
+
+def _positive_seconds(name: str, timeout_s: object) -> float:
+    """``timeout_s`` as a float, or a ConfigError. NaN is refused: asyncio.timeout(nan)
+    would never fire."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, numbers.Real):
+        raise ConfigError(
+            f"tool {name!r}: timeout_s must be a number of seconds, not {timeout_s!r}"
+        )
+    try:
+        seconds = float(timeout_s)
+    except (OverflowError, ValueError):
+        seconds = math.nan
+    if not seconds > 0:
+        raise ConfigError(f"tool {name!r}: timeout_s must be positive, not {timeout_s!r}")
+    return seconds
+
+
+def _positive_count(name: str, max_output_chars: object) -> int:
+    """``max_output_chars`` as an int, or a ConfigError: ``cap`` slices text with it."""
+    try:
+        if isinstance(max_output_chars, bool):
+            raise TypeError
+        count = operator.index(max_output_chars)  # type: ignore[arg-type]
+    except TypeError:
+        raise ConfigError(
+            f"tool {name!r}: max_output_chars must be a whole number of characters (an int), "
+            f"not {max_output_chars!r}"
+        ) from None
+    if count <= 0:
+        raise ConfigError(f"tool {name!r}: max_output_chars must be positive, not {count!r}")
+    return count
+
+
+def _clean_strings(value: Any) -> Any:
+    """``value`` with every string in it, keys included, passed through ``clean_text``."""
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, dict):
+        return {_clean_strings(key): _clean_strings(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clean_strings(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clean_strings(item) for item in value)
+    return value
+
+
+def _strict_json(name: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    """``parameters``, once it is known to be strict JSON. Every provider sends the schema
+    as JSON, which has no NaN or infinity: a ``math.inf`` default would fail every request
+    of every run, so it is refused here, where the mistake is made."""
+    try:
+        json.dumps(parameters, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ConfigError(
+            f"tool {name!r}: the schema of {_not_json(parameters)} is not strict JSON "
+            f"({exc}). A model cannot be sent a default of inf or nan, for example: use a "
+            "finite default, or None."
+        ) from None
+    return parameters
+
+
+def _not_json(parameters: dict[str, Any]) -> str:
+    """Which part of a schema is not strict JSON: a parameter, a model under $defs, or the
+    schema as a whole."""
+    for key, label in (("properties", "parameter"), ("$defs", "model")):
+        children = parameters.get(key) if isinstance(parameters, dict) else None
+        for child_name, child in (children if isinstance(children, dict) else {}).items():
+            try:
+                json.dumps(child, allow_nan=False)
+            except (TypeError, ValueError, RecursionError):
+                return f"{label} {child_name!r}"
+    return "its parameters"
+
+
+class FunctionTool(Tool, Generic[_P, _R]):
     """A Python function (sync or async) exposed as a tool. Calling it still calls the
-    function, so ``get_price("cable")`` keeps working in your own code and tests."""
+    function, with the function's own types, so ``get_price("cable")`` keeps working in
+    your own code and tests."""
+
+    fn: Callable[_P, _R]
 
     def __init__(
         self,
-        fn: Callable[..., Any],
+        fn: Callable[_P, _R],
         *,
         name: str | None = None,
         description: str | None = None,
@@ -201,22 +346,25 @@ class FunctionTool(Tool):
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> None:
-        if not callable(fn):
-            raise ConfigError(
-                f"tool() takes a function or another callable, not a {type(fn).__name__}. "
-                "To name a tool, pass the name as a keyword: @tool(name=...)."
-            )
+        target = _function_of(fn)
         # Copy the function's name, docstring and signature (through __wrapped__), never its
         # __dict__: a callable object's own attributes, such as requires_approval=False, must
         # not replace the tool's settings. Done first, so every setting below wins anyway.
-        functools.update_wrapper(self, fn, updated=())
-        tool_name = name if name is not None else _default_name(fn)
-        doc_description, param_docs = _parse_docstring(_docstring(fn))
-        self.fn = fn
-        self._model, parameters, self._ctx_param = _arguments_model(fn, tool_name, param_docs)
+        functools.update_wrapper(self, target, updated=())
+        tool_name = name if name is not None else _default_name(target)
+        if inspect.isasyncgenfunction(target) or inspect.isasyncgenfunction(_hint_source(target)):
+            raise ConfigError(
+                f"tool {tool_name!r} is an async generator function, but a tool returns one "
+                "result: collect the items into a list and return the list."
+            )
+        doc_description, param_docs = _parse_docstring(_docstring(target))
+        self.fn = cast("Callable[_P, _R]", target)
+        self._model, parameters, self._ctx_param, self._names = _arguments_model(
+            target, tool_name, param_docs
+        )
         # A partial of an async function, or an object with an async __call__, counts too.
-        self._is_async = inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
-            _hint_source(fn)
+        self._is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
+            _hint_source(target)
         )
         super().__init__(
             name=tool_name,
@@ -229,31 +377,60 @@ class FunctionTool(Tool):
             max_output_chars=max_output_chars,
         )
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         return self.fn(*args, **kwargs)
 
     def parse(self, arguments: str) -> dict[str, Any]:
         data = _json_object(arguments)
         try:
-            validated = self._model.model_validate(data)
+            # JSON mode, as the model wrote JSON: a strict model or field accepts an ISO
+            # date, an enum value or a list for a tuple there, and refuses them in Python
+            # mode. Strings are cleaned first, because JSON mode refuses a lone surrogate.
+            text = json.dumps(_clean_strings(data), ensure_ascii=False)
+        except RecursionError:
+            raise ToolFailure("bad_arguments", _TOO_DEEP) from None
+        try:
+            validated = self._model.model_validate_json(text)
         except ValidationError as exc:
             raise ToolFailure("bad_arguments", _explain(exc)) from None
-        return dict(validated)  # field name -> validated value; nested models stay models
+        # Parameter name -> validated value; nested models stay models.
+        return {self._names.get(field, field): value for field, value in dict(validated).items()}
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
         kwargs = dict(args)
         if self._ctx_param is not None:
             kwargs[self._ctx_param] = ctx
+        fn: Callable[..., Any] = self.fn
         if self._is_async:
-            return await self.fn(**kwargs)
-        result = await _in_tool_thread(functools.partial(self.fn, **kwargs))
-        if inspect.isawaitable(result):
-            result = await result
-        return result
+            return await fn(**kwargs)
+        # The result becomes text on the thread too, under the deadline: a generator's body
+        # runs while it is drained, and a large result is encoded off the event loop.
+        return await _in_tool_thread(functools.partial(_sync_result, fn, kwargs))
+
+
+def _function_of(fn: object) -> Callable[..., Any]:
+    """What a FunctionTool wraps: ``fn``, or the function inside a FunctionTool. A Tool
+    class, a Tool, or something that cannot be called is a ConfigError."""
+    if isinstance(fn, type) and issubclass(fn, Tool):
+        raise ConfigError(
+            f"{fn.__name__} is a Tool class, not a tool: pass an instance: {fn.__name__}()."
+        )
+    while isinstance(fn, FunctionTool):
+        fn = fn.fn
+    if isinstance(fn, Tool):
+        raise ConfigError(
+            f"{fn!r} is already a tool: pass it to Toolbox or Agent(tools=...) as it is."
+        )
+    if not callable(fn):
+        raise ConfigError(
+            f"tool() takes a function or another callable, not a {type(fn).__name__}. "
+            "To name a tool, pass the name as a keyword: @tool(name=...)."
+        )
+    return cast("Callable[..., Any]", fn)
 
 
 @overload
-def tool(fn: Callable[..., Any], /) -> FunctionTool: ...
+def tool(fn: Callable[_P, _R], /) -> FunctionTool[_P, _R]: ...
 
 
 @overload
@@ -266,11 +443,11 @@ def tool(
     idempotent: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
-) -> Callable[[Callable[..., Any]], FunctionTool]: ...
+) -> Callable[[Callable[_P, _R]], FunctionTool[_P, _R]]: ...
 
 
 def tool(
-    fn: Callable[..., Any] | None = None,
+    fn: Callable[_P, _R] | None = None,
     /,
     *,
     name: str | None = None,
@@ -280,7 +457,7 @@ def tool(
     idempotent: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
-) -> FunctionTool | Callable[[Callable[..., Any]], FunctionTool]:
+) -> FunctionTool[_P, _R] | Callable[[Callable[_P, _R]], FunctionTool[_P, _R]]:
     """Turn a function into a tool. Use as ``@tool`` or ``@tool(requires_approval=True)``.
 
     The schema the model sees has one field per parameter, built from its type hint. The
@@ -299,7 +476,8 @@ def tool(
     * ``requires_approval``: the run asks ``Agent(approve=...)``, or pauses, before each call.
     * ``side_effect``: the call changes the outside world (sends, pays, writes). Implied by
       ``requires_approval``. A side-effecting call cut off by a crash or a timeout is never
-      run again blindly: the run pauses with ``stop_reason="outcome_unknown"``.
+      run again blindly: the run pauses with ``stop_reason="outcome_unknown"``. So does
+      one that raises a timeout or a connection error after its request may have left.
     * ``idempotent``: the outside system drops a repeat of ``ctx.idempotency_key``, so a cut
       off call is simply run again with the same key. Implies ``side_effect``.
     * ``timeout_s``: how long one call may take. A sync function runs on a worker thread,
@@ -307,9 +485,12 @@ def tool(
       returns, and the process cannot exit before then. Write network calls as async tools,
       so that a timeout can cancel them.
     * ``max_output_chars``: a longer result is cut, with a note that says so.
+
+    The settings are fixed once the tool is made. Calling the tool still calls the
+    function, and type checkers see the function's own signature.
     """
 
-    def wrap(f: Callable[..., Any]) -> FunctionTool:
+    def wrap(f: Callable[_P, _R]) -> FunctionTool[_P, _R]:
         return FunctionTool(
             f,
             name=name,
@@ -359,23 +540,20 @@ class Toolbox:
         error: ToolErrorKind | None = None
         unknown = False
         try:
-            output = await self._call(t, call, ctx)
-        except ToolFailure as failure:
-            output, error = _failure_text(call.name, failure)
-            # Only a side effect can have an unknown outcome: a read-only call that raised
-            # OutcomeUnknown can simply be made again, so the model reads it as a failure.
-            unknown = isinstance(failure, OutcomeUnknown) and t is not None and t.side_effect
-        except Exception as exc:
-            logger.warning("tool %r raised %s", call.name, type(exc).__name__, exc_info=True)
-            output, error = f"Error (exception): {_exception_text(exc)}", "exception"
-        limit = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
-        return ToolOutcome(
-            # Escaped before the cap, so the cap bounds the text the log really stores.
-            output=cap(clean_text(output), limit),
-            error=error,
-            duration_ms=(time.perf_counter() - start) * 1000,
-            unknown=unknown,
-        )
+            try:
+                output = await self._call(t, call, ctx)
+            except Exception as exc:
+                output, error, unknown = _failed(call.name, t, exc)
+            return _outcome(t, output, error, unknown, start)
+        except Exception as exc:  # the result could not even be described: still a result
+            logger.error("tool %r: its result could not be recorded", call.name, exc_info=True)
+            return ToolOutcome(
+                output=f"Error (exception): {_UNRECORDABLE}: {_exception_text(exc)}",
+                error="exception",
+                duration_ms=(time.perf_counter() - start) * 1000,
+                # A side effect that ran may have taken effect: never tell the model it failed.
+                unknown=t is not None and t.side_effect,
+            )
 
     async def _call(self, t: Tool | None, call: ToolCall, ctx: ToolContext) -> str:
         """The call's result as text. Raises ToolFailure when the call cannot run or is cut
@@ -385,7 +563,7 @@ class Toolbox:
             raise ToolFailure(
                 "unknown_tool", f"there is no tool named {call.name!r}. Available tools: {names}."
             )
-        return to_text(await _invoke(t, t.parse(call.arguments), ctx))
+        return await _invoke(t, t.parse(call.arguments), ctx)
 
 
 def _one_or_many(
@@ -398,17 +576,75 @@ def _one_or_many(
     return tools
 
 
-async def _invoke(t: Tool, args: dict[str, Any], ctx: ToolContext) -> Any:
-    """Call the tool under its deadline. A call that is cut off raises ToolFailure."""
+def _outcome(
+    t: Tool | None, output: str, error: ToolErrorKind | None, unknown: bool, start: float
+) -> ToolOutcome:
+    """The outcome the agent stores: the text escaped, then capped (so the cap bounds the
+    text the log really stores), and the wall time since ``start``."""
+    limit = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
+    return ToolOutcome(
+        output=cap(clean_text(output), limit),
+        error=error,
+        duration_ms=(time.perf_counter() - start) * 1000,
+        unknown=unknown,
+    )
+
+
+def _failed(name: str, t: Tool | None, exc: Exception) -> tuple[str, ToolErrorKind, bool]:
+    """A failed call as the text and kind of its result, and whether its outcome is unknown."""
+    if isinstance(exc, ToolFailure):
+        output, kind = _failure_text(name, exc)
+        # Only a side effect can have an unknown outcome: a read-only call that raised
+        # OutcomeUnknown can simply be made again, so the model reads it as a failure.
+        return output, kind, isinstance(exc, OutcomeUnknown) and t is not None and t.side_effect
+    shown = exc.original if isinstance(exc, _Escaped) else exc
+    logger.warning("tool %r raised %s", name, type(shown).__name__, exc_info=exc)
+    return f"Error (exception): {_exception_text(shown)}", "exception", False
+
+
+# ---- One call, under its deadline ---------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _Attempt:
+    """One run of a call, as ``_invoke`` and ``_in_tool_thread`` share it through a context
+    variable: the job on a tool thread that the call is waiting for, if any."""
+
+    tool: Tool
+    ctx: ToolContext
+    start: float
+    job: _Job | None = None
+    # True until the call's first job is submitted, for a call whose own code all runs in
+    # that job (see _starts_in_its_job). Only such a job, if it never starts, means that
+    # nothing of the call ran.
+    unstarted: bool = False
+
+
+_attempt: contextvars.ContextVar[_Attempt | None] = contextvars.ContextVar(
+    "meshloop_tool_attempt", default=None
+)
+
+
+async def _invoke(t: Tool, args: dict[str, Any], ctx: ToolContext) -> str:
+    """Call the tool and turn its result into text, both under its deadline.
+
+    Raises ToolFailure for a call that was cut off (OutcomeUnknown for a side effect), and
+    OutcomeUnknown for a side effect whose failure leaves its outcome open (ADR 0007 J).
+    Any other exception the tool raised comes out as it is.
+    """
+    attempt = _Attempt(t, ctx, time.perf_counter(), unstarted=_starts_in_its_job(t))
+    token = _attempt.set(attempt)
+    deadline = asyncio.timeout(t.timeout_s)
     try:
-        async with asyncio.timeout(t.timeout_s) as scope:
-            return await t.invoke(args, ctx)
-    except TimeoutError:
-        if not scope.expired():
-            raise  # the tool itself raised TimeoutError: an ordinary exception
-        message = f"the tool did not finish within {t.timeout_s:g} seconds."
-        raise _cut_off(t, "timeout", message) from None
+        async with deadline:
+            try:
+                return await _as_text(await t.invoke(args, ctx))
+            except (SystemExit, KeyboardInterrupt) as exc:
+                # The tool's own code raised it (sys.exit in a CLI library): left alone, it
+                # would stop the event loop, and every resume would run the call again.
+                raise _Escaped(exc) from exc
     except asyncio.CancelledError:
+        _stop_waiting(attempt, "the run was cancelled")
         if _being_cancelled():
             raise  # someone is cancelling the run: not a tool failure
         # The tool awaited something that other code cancelled. Left to propagate, it would
@@ -418,7 +654,49 @@ async def _invoke(t: Tool, args: dict[str, Any], ctx: ToolContext) -> Any:
             "CancelledError: the tool was cancelled from inside. Something it awaited was "
             "cancelled; the run was not."
         )
-        raise _cut_off(t, "exception", message) from None
+        raise cut_off(t, "exception", message) from None
+    except Exception as exc:
+        if deadline.expired():
+            return _after_deadline(attempt, exc)
+        failure = _on_time(t, exc)
+        if failure is exc:
+            raise
+        raise failure from exc
+    finally:
+        _attempt.reset(token)
+
+
+async def _as_text(value: Any) -> str:
+    """A tool's return value as text, under the call's deadline: an awaitable is awaited (an
+    async tool that forgot an ``await`` still runs it), an async generator is collected,
+    and a sync generator is drained on a tool thread, since its body may block."""
+    while not isinstance(value, str):
+        if inspect.isawaitable(value):
+            value = await value
+        elif inspect.isasyncgen(value):
+            value = [item async for item in value]
+        elif inspect.isgenerator(value):
+            return cast(str, await _in_tool_thread(functools.partial(_text, value)))
+        else:
+            return to_text(value)
+    return value
+
+
+def _sync_result(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    """On a tool thread: call a sync tool, and turn its result into text there. An awaitable
+    or an async generator goes back to the event loop, which finishes it."""
+    result = fn(**kwargs)
+    if inspect.isawaitable(result) or inspect.isasyncgen(result):
+        return result
+    return _text(result)
+
+
+def _text(value: Any) -> str:
+    """``to_text(value)``, a generator drained first: an exception raised inside it is the
+    call's exception, not a repr reported as a success."""
+    if inspect.isgenerator(value):
+        value = list(value)
+    return to_text(value)
 
 
 def _being_cancelled() -> bool:
@@ -428,13 +706,201 @@ def _being_cancelled() -> bool:
     return task is None or task.cancelling() > 0
 
 
-def _cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:
+def _starts_in_its_job(t: Tool) -> bool:
+    """Whether all of a call's own code runs in its first job on a tool thread: true of a
+    sync function's tool, whose ``invoke`` hands the call to a thread before anything else.
+    An async tool's code runs on the event loop first, and so does a subclass that
+    overrides ``invoke``, so a job of theirs that never starts still comes after code of
+    the call that may have acted."""
+    return isinstance(t, FunctionTool) and not t._is_async and type(t).invoke is FunctionTool.invoke
+
+
+def _after_deadline(attempt: _Attempt, exc: Exception) -> str:
+    """The deadline passed, and ``exc`` came out: the deadline's own TimeoutError, or what
+    the tool raised once it was cancelled. Returns the text of a call whose thread finished
+    before the deadline could be handled; raises the call's failure otherwise."""
+    t, job = attempt.tool, attempt.job
+    if job is not None and job.future.cancel():  # it never started, and now never will
+        job.pool.discard(job)
+        if job.starts_the_call:  # so nothing of the call ran: a timeout the model reads
+            threads, late = _all_threads_busy(attempt, job, "could not start")
+            raise ToolFailure(
+                "timeout",
+                f"the tool could not start within {t.timeout_s:g} seconds: all {threads} tool "
+                f"threads were busy, {late} of them with calls past their timeout.",
+            ) from None
+        # The tool's own code ran before this job (it drains the generator an async tool
+        # returned), so the call was cut off like any other: a side effect may have happened.
+        _all_threads_busy(attempt, job, "ran, but its result could not be collected")
+    elif job is not None and job.future.done():
+        # The thread finished, but the event loop was busy until after the deadline: the
+        # call's own outcome counts, as if it had been on time.
+        error = job.future.exception()
+        if error is None:
+            result = job.future.result()
+            if isinstance(result, str):
+                return result
+        elif isinstance(error, Exception):
+            failure = _on_time(t, error)
+            raise failure from (error if failure is not error else error.__cause__)
+    _stop_waiting(attempt, f"its timeout of {t.timeout_s:g} s passed")
+    if not (isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError)):
+        logger.warning(
+            "tool %r raised %s once its deadline passed", t.name, type(exc).__name__, exc_info=exc
+        )
+    message = f"the tool did not finish within {t.timeout_s:g} seconds."
+    raise cut_off(t, "timeout", message) from None
+
+
+def _all_threads_busy(attempt: _Attempt, job: _Job, what: str) -> tuple[int, int]:
+    """Log at WARNING that a job of the call never started, because every tool thread was
+    busy until its deadline, with the counts an operator needs (a count of late threads that
+    keeps growing means a hung dependency). Returns the threads alive and the late ones."""
+    t, ctx = attempt.tool, attempt.ctx
+    threads, late = job.pool.load()
+    logger.warning(
+        "tool %r (run %s, call %s) %s within %g s: all %d tool threads were busy, %d of them "
+        "with calls past their timeout",
+        t.name,
+        ctx.run_id,
+        ctx.call_id,
+        what,
+        t.timeout_s,
+        threads,
+        late,
+    )
+    return threads, late
+
+
+def _on_time(t: Tool, exc: Exception) -> Exception:
+    """How an exception from a call that ended within its deadline is reported: as it is,
+    unless the tool has a side effect and the failure leaves its outcome open (ADR 0007 J).
+    Then it is OutcomeUnknown: the request may have reached the other side."""
+    if isinstance(exc, ToolFailure) or not t.side_effect or not _ambiguous(exc):
+        return exc
+    logger.warning(
+        "tool %r raised %s, so the outcome of its side effect is unknown",
+        t.name,
+        type(exc).__name__,
+        exc_info=exc,
+    )
+    return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {_MAY_HAVE_HAPPENED}")
+
+
+def cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:
     """The failure for a call that was stopped before it returned. A read-only call can just
     be made again. A side-effecting one may still take effect (Python cannot stop a thread,
-    and a request cannot be unsent), so its outcome is unknown."""
+    and a request cannot be unsent), so its outcome is unknown: OutcomeUnknown, with a note
+    not to repeat it.
+
+    A Tool subclass that stops a call itself (an MCP client giving up on a server) raises
+    this, so that its calls follow the same rule as every other tool's.
+    """
     if t.side_effect:
         return OutcomeUnknown(f"{message} {_MAY_HAVE_HAPPENED}", kind=kind)
     return ToolFailure(kind, message)
+
+
+_cut_off = cut_off  # its earlier, private name
+
+
+# ---- Failures whose outcome is open (ADR 0007 J) ------------------------------------------
+
+_CAUSE_DEPTH = 10  # how far back __cause__ and __context__ are followed
+_HTTP_PACKAGES = frozenset({"httpx", "httpx2", "httpcore"})
+_HTTP_NOT_SENT = frozenset({"ConnectTimeout", "PoolTimeout", "ConnectError"})
+_HTTP_MAYBE_SENT = frozenset({"TimeoutException", "NetworkError", "RemoteProtocolError"})
+
+
+def _ambiguous(exc: BaseException) -> bool:
+    """Whether a failure leaves a side effect's outcome open, because the request may have
+    reached the other side. It does when the exception is, or was caused by (through
+    ``__cause__``, ``__context__`` and exception groups, ten levels back):
+
+    * a ``TimeoutError``;
+    * a ``ConnectionError`` other than ``ConnectionRefusedError``;
+    * an httpx (or httpx2, httpcore) ``TimeoutException``, ``NetworkError`` or
+      ``RemoteProtocolError``, other than ``ConnectTimeout``, ``PoolTimeout`` and
+      ``ConnectError``, which mean nothing was sent. They are matched by class name and
+      module, so httpx is never imported.
+
+    What caused an error that says nothing was sent is that same failure seen from lower
+    down (the socket's TimeoutError behind a ConnectTimeout), so it is not judged again. An
+    exception that such an error was raised while handling is another failure, and it is:
+    a retry made by hand inside ``except ReadTimeout`` that cannot connect leaves the first
+    request's outcome open.
+    """
+    # Each entry: an error, how far back it is, and whether its own kind counts.
+    todo: list[tuple[BaseException, int, bool]] = [(exc, 0, True)]
+    seen: set[tuple[int, bool]] = set()
+    while todo:
+        error, depth, judged = todo.pop()
+        if (id(error), judged) in seen:
+            continue
+        seen.add((id(error), judged))
+        if judged:
+            sent = _may_have_been_sent(error)
+            if sent:
+                return True
+            judged = sent is None  # False: what lies behind it is the same failure
+        if depth < _CAUSE_DEPTH:
+            todo.extend((behind, depth + 1, j) for behind, j in _behind(error, judged))
+    return False
+
+
+def _behind(error: BaseException, judged: bool) -> Iterator[tuple[BaseException, bool]]:
+    """The exceptions behind ``error``, each with whether its own kind counts. Its cause and
+    the members of a group are part of the same failure, so they count as ``error`` does.
+    An exception it was raised while handling, other than its cause, always counts."""
+    cause, context = error.__cause__, error.__context__
+    if cause is not None:
+        yield cause, judged
+    if context is not None and context is not cause:
+        yield context, True
+    if isinstance(error, BaseExceptionGroup):
+        for member in error.exceptions:
+            yield member, judged
+
+
+def _may_have_been_sent(error: BaseException) -> bool | None:
+    """True: the request may have left. False: it cannot have. None: this error does not
+    say."""
+    if isinstance(error, ConnectionRefusedError):
+        return False
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    names = {
+        cls.__name__
+        for cls in type(error).__mro__
+        if str(getattr(cls, "__module__", "")).partition(".")[0] in _HTTP_PACKAGES
+    }
+    if names & _HTTP_NOT_SENT:
+        return False
+    if names & _HTTP_MAYBE_SENT:
+        return True
+    return None
+
+
+class _Escaped(Exception):
+    """A SystemExit, KeyboardInterrupt, GeneratorExit or StopIteration from a tool's own
+    code, carried as an ordinary exception. It is reported as the original:
+    ``Error (exception): SystemExit: 2``."""
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(_safe_str(original))
+        self.original = original
+
+
+def _guarded(call: Callable[[], Any]) -> Any:
+    """``call()`` on a tool thread. Signals reach only the main thread, so a SystemExit,
+    KeyboardInterrupt, GeneratorExit or StopIteration here comes from the tool's own code
+    (argparse exits on a bad flag). Each becomes an ordinary exception: on the event loop,
+    the first two would stop the loop, and a StopIteration cannot be put in an asyncio
+    future at all (the call would hang until its timeout)."""
+    try:
+        return call()
+    except (SystemExit, KeyboardInterrupt, GeneratorExit, StopIteration) as exc:
+        raise _Escaped(exc) from exc
 
 
 def _failure_text(tool_name: str, failure: ToolFailure) -> tuple[str, ToolErrorKind]:
@@ -456,8 +922,16 @@ def _failure_text(tool_name: str, failure: ToolFailure) -> tuple[str, ToolErrorK
 
 def _exception_text(exc: BaseException) -> str:
     """``Type: message`` for the model, the message cut to 2,000 characters."""
+    if isinstance(exc, _Escaped):
+        exc = exc.original
     detail = clean_text(_safe_str(exc))[:_ERROR_DETAIL_CHARS]
     return f"{type(exc).__name__}: {detail}"
+
+
+def _sentence(text: str) -> str:
+    """``text`` ending in a full stop, for a message that goes on after it."""
+    text = text.rstrip().removesuffix(":").rstrip()
+    return text if text.endswith((".", "!", "?")) else f"{text}."
 
 
 def _safe_str(value: object) -> str:
@@ -470,31 +944,254 @@ def _safe_str(value: object) -> str:
     return f"<unprintable {type(value).__name__} object>"
 
 
-_tool_pool: ThreadPoolExecutor | None = None
-_tool_pool_lock = threading.Lock()
+# ---- The tools' threads --------------------------------------------------------------------
+
+_TOOL_THREADS = 64  # threads for calls within their deadline: sync tools mostly wait on I/O
+_TOOL_THREADS_LIMIT = 256  # threads in all, counting those that run calls past their deadline
+_IDLE_S = 60.0  # a thread with nothing to do for this long ends
 
 
-def _tool_threads() -> ThreadPoolExecutor:
-    """The pool that runs sync tools: one per process, created on first use.
+class _Job:
+    """One call on a tool thread: the function, and the future its caller waits on."""
+
+    __slots__ = ("call", "finished", "future", "late", "pool", "starts_the_call")
+
+    def __init__(self, pool: _ToolThreads, call: Callable[[], Any]) -> None:
+        self.pool = pool
+        self.call: Callable[[], Any] | None = call
+        self.future: Future[Any] = Future()
+        self.late = False  # its deadline passed while it ran
+        self.finished = False
+        # It runs all of the call's own code: if it never starts, nothing of the call ran.
+        self.starts_the_call = False
+
+    def run(self) -> None:
+        call, self.call = self.call, None
+        if call is None or not self.future.set_running_or_notify_cancel():
+            return  # cancelled before it started
+        try:
+            result = call()
+        except BaseException as exc:  # the caller gets it, as from any executor
+            self.future.set_exception(exc)
+        else:
+            self.future.set_result(result)
+
+
+class _ToolThreads:
+    """The threads that run sync tools: one pool per process, created on first use.
 
     It is not asyncio's default pool, for two reasons. ``asyncio.run()`` waits for the
     default pool's threads when it closes the loop (for up to 300 s, and without limit on
     Python 3.11), and the journal's file writes run there too. A sync tool that hangs would
     hold up both.
+
+    Up to ``size`` threads run calls within their deadline. A call that passes its deadline
+    keeps its thread (Python cannot stop a thread) but stops counting against ``size``, so
+    hung calls cannot take every thread from the calls behind them; ``limit`` bounds the
+    threads in all. A thread idle for a minute ends. The threads are daemons: when the
+    interpreter exits, it waits for the calls still running (as for the default pool), and
+    the calls that never started are dropped.
     """
+
+    def __init__(self, size: int, limit: int) -> None:
+        self.size, self.limit = size, limit
+        self._lock = threading.Lock()
+        self._has_work = threading.Condition(self._lock)
+        self._quiet = threading.Condition(self._lock)
+        self._queue: collections.deque[_Job] = collections.deque()
+        self._threads = 0  # alive
+        self._idle = 0  # waiting for a job
+        self._busy = 0  # running a job
+        self._late = 0  # running a job whose deadline passed
+        self._names = itertools.count(1)
+
+    def submit(self, call: Callable[[], Any]) -> _Job:
+        job = _Job(self, call)
+        with self._lock:
+            self._queue.append(job)
+            if self._idle >= len(self._queue):
+                self._has_work.notify()
+            else:
+                self._grow()
+        return job
+
+    def late(self, job: _Job) -> int:
+        """Count a running job as past its deadline, which may free room for a new thread.
+        Returns how many running jobs are past their deadline."""
+        with self._lock:
+            if not (job.late or job.finished):
+                job.late = True
+                self._late += 1
+                if self._idle < len(self._queue):
+                    self._grow()
+            return self._late
+
+    def discard(self, job: _Job) -> None:
+        """Forget a job that was cancelled before it started."""
+        with self._lock, contextlib.suppress(ValueError):
+            self._queue.remove(job)
+
+    def load(self) -> tuple[int, int]:
+        """The threads alive, and how many run jobs past their deadline."""
+        with self._lock:
+            return self._threads, self._late
+
+    def wait_for_running(self) -> None:
+        """At exit: drop the jobs that never started, and wait for the running ones."""
+        with self._lock:
+            for job in self._queue:
+                job.future.cancel()
+            self._queue.clear()
+            while self._busy:
+                self._quiet.wait()
+
+    def _grow(self) -> None:
+        """Start a thread, if there is room. Called with the lock held."""
+        if self._threads - self._late >= self.size or self._threads >= self.limit:
+            return
+        thread = threading.Thread(
+            target=self._work, name=f"meshloop-tool-{next(self._names)}", daemon=True
+        )
+        self._threads += 1
+        try:
+            thread.start()
+        except RuntimeError:  # no more threads: a system limit, or the interpreter is exiting
+            self._threads -= 1
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                while not self._queue:
+                    self._idle += 1
+                    woken = self._has_work.wait(_IDLE_S)
+                    self._idle -= 1
+                    if not woken and not self._queue:
+                        self._threads -= 1
+                        return
+                job = self._queue.popleft()
+                self._busy += 1
+            job.run()
+            with self._lock:
+                job.finished = True
+                self._busy -= 1
+                if job.late:
+                    self._late -= 1
+                if not self._busy:
+                    self._quiet.notify_all()
+
+
+_tool_pool: _ToolThreads | None = None
+_tool_pool_lock = threading.Lock()
+
+
+def _tool_threads() -> _ToolThreads:
+    """The pool that runs sync tools, created on first use."""
     global _tool_pool
     with _tool_pool_lock:
         if _tool_pool is None:
-            _tool_pool = ThreadPoolExecutor(thread_name_prefix="meshloop-tool")
+            _tool_pool = _ToolThreads(_TOOL_THREADS, _TOOL_THREADS_LIMIT)
         return _tool_pool
+
+
+@atexit.register
+def _wait_for_tool_threads() -> None:
+    """A sync tool that passed its timeout still runs to its end before the process exits,
+    as it did on a ThreadPoolExecutor: its side effect is not cut off halfway."""
+    pool = _tool_pool
+    if pool is not None:
+        pool.wait_for_running()
 
 
 async def _in_tool_thread(call: Callable[[], Any]) -> Any:
     """``call()`` on the tools' pool, with the caller's context variables, as
-    ``asyncio.to_thread`` does on the default pool."""
+    ``asyncio.to_thread`` does on the default pool. The current attempt keeps the job while
+    the call waits for it, so the deadline can tell whether its thread ever started, has
+    finished, or runs on."""
     loop = asyncio.get_running_loop()
-    in_context = functools.partial(contextvars.copy_context().run, call)
-    return await loop.run_in_executor(_tool_threads(), in_context)
+    job = _tool_threads().submit(functools.partial(contextvars.copy_context().run, _guarded, call))
+    attempt = _attempt.get()
+    if attempt is not None:
+        # Only the first job of a call can be the whole call; a later one (draining a
+        # generator) runs after code of the call already did.
+        job.starts_the_call, attempt.unstarted = attempt.unstarted, False
+        attempt.job = job
+    result = await asyncio.wrap_future(job.future, loop=loop)
+    if attempt is not None and attempt.job is job:
+        attempt.job = None  # a deadline from here on is not this thread's
+    return result
+
+
+def _stop_waiting(attempt: _Attempt, why: str) -> None:
+    """The call stops waiting for its thread. A job that never started never will. One that
+    runs on is counted as past its deadline, and a side effect's attempt is recorded in the
+    in-flight registry until its thread ends, with the outcome it would have had on time."""
+    job = attempt.job
+    if job is None:
+        return
+    if job.future.cancel():
+        job.pool.discard(job)
+        return
+    if job.future.done():
+        return
+    t, ctx = attempt.tool, attempt.ctx
+    late = job.pool.late(job)
+    logger.warning(
+        "tool %r (run %s, call %s) stopped waiting for its thread (%s), but the thread runs on: "
+        "Python cannot stop a thread. Tool threads running calls past their deadline: %d.",
+        t.name,
+        ctx.run_id,
+        ctx.call_id,
+        why,
+        late,
+    )
+    if t.side_effect:
+        entry = _track(ctx.idempotency_key, ctx.call_id, t.name)
+        job.future.add_done_callback(functools.partial(_settle_late, entry, attempt))
+
+
+def _settle_late(entry: InFlight, attempt: _Attempt, future: Future[Any]) -> None:
+    """On the tool thread, when an attempt that was left running ends: settle its record
+    with the outcome the call would have had on time."""
+    t, ctx = attempt.tool, attempt.ctx
+    try:
+        outcome = _late_outcome(attempt, future)
+    except Exception as exc:  # not expected: still settle, or the record would never end
+        outcome = ToolOutcome(
+            output=f"Error (exception): {_UNRECORDABLE}: {_exception_text(exc)}",
+            error="exception",
+            duration_ms=(time.perf_counter() - attempt.start) * 1000,
+            unknown=True,
+        )
+    logger.warning(
+        "tool %r (run %s, call %s) ended %.3f s after it started, past its deadline: %s",
+        t.name,
+        ctx.run_id,
+        ctx.call_id,
+        outcome.duration_ms / 1000,
+        "outcome unknown" if outcome.unknown else outcome.error or "it succeeded",
+    )
+    entry._settle(outcome)
+
+
+def _late_outcome(attempt: _Attempt, future: Future[Any]) -> ToolOutcome:
+    """The outcome of an attempt whose thread ended after its deadline: the same text, cap
+    and cleaning as ``Toolbox.run`` gives a call that ends on time."""
+    t = attempt.tool
+    error = future.exception()
+    if error is None:
+        result = future.result()
+        if isinstance(result, str):
+            return _outcome(t, result, None, False, attempt.start)
+        if inspect.iscoroutine(result):
+            result.close()  # nobody is left to run it
+        failure = cut_off(t, "timeout", "the tool returned an awaitable after its deadline.")
+        output, kind = _failure_text(t.name, failure)
+        return _outcome(t, output, kind, True, attempt.start)
+    if not isinstance(error, Exception):  # a BaseException the thread guard lets through
+        output = f"Error (exception): {_exception_text(error)}"
+        return _outcome(t, output, "exception", True, attempt.start)
+    output, kind, unknown = _failed(t.name, t, _on_time(t, error))
+    return _outcome(t, output, kind, unknown, attempt.start)
 
 
 # ---- Attempts that outlived their deadline (ADR 0007) -------------------------------------
@@ -569,6 +1266,24 @@ def _track(idempotency_key: str, call_id: str, name: str) -> InFlight:
     return entry
 
 
+def _forget_threads_after_fork() -> None:
+    """In a child made by ``os.fork()``: the parent's threads did not come along, so the
+    child starts with no pool and no in-flight records, under new locks (a lock some
+    parent thread held at the fork would stay held forever)."""
+    global _tool_pool, _tool_pool_lock, _in_flight, _in_flight_lock
+    _tool_pool = None
+    _tool_pool_lock = threading.Lock()
+    _in_flight = {}
+    _in_flight_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_threads_after_fork)
+
+
+# ---- Results as text ------------------------------------------------------------------------
+
+
 def to_text(value: Any) -> str:
     """A tool's return value as the text the model reads. A string passes through unchanged;
     anything else becomes JSON, or ``str(value)`` when it has no JSON form. Never raises."""
@@ -587,10 +1302,21 @@ def cap(text: str, limit: int) -> str:
     return text[:limit] + f"\n[truncated: showing {limit} of {len(text)} characters]"
 
 
+# ---- Reading the arguments ------------------------------------------------------------------
+
+_TOO_DEEP = "the arguments are nested too deeply to read. Send a flatter JSON object."
+
+
 def _json_object(arguments: str) -> dict[str, Any]:
     text = arguments.strip() or "{}"
     try:
-        data = json.loads(text)
+        data = json.loads(
+            text,
+            object_pairs_hook=_object_once,
+            parse_constant=_not_a_number,
+            parse_float=_finite_float,
+            parse_int=_float_sized_int,
+        )
     except json.JSONDecodeError as exc:
         raise ToolFailure(
             "bad_arguments",
@@ -604,10 +1330,7 @@ def _json_object(arguments: str) -> dict[str, Any]:
             "digits, which cannot be read. Send a number that long as a string.",
         ) from None
     except RecursionError:
-        raise ToolFailure(
-            "bad_arguments",
-            "the arguments are nested too deeply to read. Send a flatter JSON object.",
-        ) from None
+        raise ToolFailure("bad_arguments", _TOO_DEEP) from None
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -617,6 +1340,57 @@ def _json_object(arguments: str) -> dict[str, Any]:
     return data
 
 
+def _object_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """One JSON object of the arguments. A key given twice is refused: json.loads would keep
+    the last value without a word, though the model may have meant the first."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ToolFailure(
+                "bad_arguments",
+                f"the arguments give the key {key!r} twice in one object. Send each key once.",
+            )
+        obj[key] = value
+    return obj
+
+
+def _not_a_number(name: str) -> Any:
+    """Python's json reads NaN and Infinity, which JSON does not have: a NaN passes every
+    range check a tool makes (``nan > limit`` is False)."""
+    raise ToolFailure(
+        "bad_arguments", f"the arguments hold {name}, which is not a JSON number. Send a number."
+    )
+
+
+def _finite_float(text: str) -> float:
+    """A JSON number as a float, refused when it is too large for one (``1e999`` would be
+    read as infinity)."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise _too_large(text)
+    return value
+
+
+def _float_sized_int(text: str) -> int:
+    """A JSON integer, refused when no float can hold it: a float field of a nested model
+    (whose own config allows infinity, pydantic's default) would read it as infinity, as
+    it would ``1e999``. JSON numbers that large do not survive most JSON readers anyway
+    (RFC 8259, section 6). One with too many digits for Python is refused by the caller."""
+    value = int(text)
+    if abs(value) > sys.float_info.max:
+        raise _too_large(text)
+    return value
+
+
+def _too_large(text: str) -> ToolFailure:
+    shown = text if len(text) <= 40 else f"{text[:37]}... ({len(text)} characters)"
+    return ToolFailure(
+        "bad_arguments",
+        f"the arguments hold the number {shown}, which is too large to read. Send a smaller "
+        "number, or send it as a string.",
+    )
+
+
 def _explain(exc: ValidationError) -> str:
     problems = []
     for err in exc.errors()[:5]:
@@ -624,6 +1398,9 @@ def _explain(exc: ValidationError) -> str:
         problems.append(f"{where}: {err['msg']}")
     more = f" (and {exc.error_count() - 5} more)" if exc.error_count() > 5 else ""
     return "; ".join(problems) + more + ". Fix the arguments and call the tool again."
+
+
+# ---- Building the schema ------------------------------------------------------------------
 
 
 def _default_name(fn: Callable[..., Any]) -> str:
@@ -636,27 +1413,53 @@ def _default_name(fn: Callable[..., Any]) -> str:
     return name
 
 
+def _unwrapped(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn`` without its ``functools.partial`` layers, and the function inside a
+    FunctionTool."""
+    while True:
+        if isinstance(fn, functools.partial):
+            fn = fn.func
+        elif isinstance(fn, FunctionTool):
+            fn = fn.fn
+        else:
+            return fn
+
+
 def _hint_source(fn: Callable[..., Any]) -> Callable[..., Any]:
     """The function whose annotations describe ``fn``'s parameters."""
-    while isinstance(fn, functools.partial):
-        fn = fn.func
+    fn = _unwrapped(fn)
     if inspect.isroutine(fn) or inspect.isclass(fn):
         return fn
     return type(fn).__call__  # a callable object: its __call__ carries the hints
 
 
 def _docstring(fn: Callable[..., Any]) -> str | None:
-    source = _hint_source(fn)
-    return inspect.getdoc(fn) if inspect.isroutine(fn) else inspect.getdoc(source)
+    """The docstring that describes ``fn``: its own, never one inherited from a builtin. A
+    partial uses its function's (``partial``'s own text says how partials work). A callable
+    object uses its ``__call__``'s, else its class's, never ``type.__call__``'s "Call self as
+    a function."."""
+    source = _unwrapped(fn)
+    if inspect.isclass(source):
+        doc = source.__doc__  # its own: a class without one has None, not its base's text
+    elif inspect.isroutine(source):
+        return inspect.getdoc(source)
+    else:
+        call = type(source).__call__  # a builtin's slot wrapper has the "Call self" text
+        doc = call.__doc__ if inspect.isfunction(call) else None
+        if not isinstance(doc, str) or not doc.strip():
+            doc = type(source).__doc__
+    return inspect.cleandoc(doc) if isinstance(doc, str) else None
 
 
 def _arguments_model(
     fn: Callable[..., Any], tool_name: str, param_docs: dict[str, str]
-) -> tuple[type[BaseModel], dict[str, Any], str | None]:
-    """The model that checks the arguments, its JSON schema, and the ToolContext parameter."""
+) -> tuple[type[BaseModel], dict[str, Any], str | None, dict[str, str]]:
+    """The model that checks the arguments, its JSON schema, the ToolContext parameter, and
+    the parameter behind each field whose name differs from it."""
     signature, hints = _signature_and_hints(fn, tool_name)
     pinned = _bound_keywords(fn)
     fields: dict[str, Any] = {}
+    written: dict[str, tuple[str, Any]] = {}  # field -> its parameter and hint, as written
     ctx_param: str | None = None
     for pname, param in signature.parameters.items():
         if pname in pinned:
@@ -673,9 +1476,26 @@ def _arguments_model(
         elif pname.startswith("_"):
             _check_private(tool_name, pname, param)
         else:
-            fields[pname] = _field(tool_name, pname, param, hint, param_docs.get(pname))
-    model, schema = _build_model(tool_name, fields)
-    return model, schema, ctx_param
+            field = _field_name(pname, signature.parameters)
+            fields[field] = _field(
+                tool_name, pname, param, hint, param_docs.get(pname), field != pname
+            )
+            written[field] = (pname, hint)
+    model, schema = _build_model(tool_name, fields, written)
+    _warn_about_lenient_models(tool_name, written.values())
+    names = {field: pname for field, (pname, _) in written.items() if field != pname}
+    return model, schema, ctx_param, names
+
+
+def _field_name(pname: str, taken: typing.Container[str]) -> str:
+    """The name of a parameter's field in the arguments model. A name pydantic keeps for
+    itself (``model_config``, ``model_dump``, ``json``, ``schema``...) would break the model
+    or vanish from the schema, so its field gets another name, with the parameter's own as
+    its alias: the model still sees and sends ``pname``."""
+    name = pname
+    while hasattr(BaseModel, name) or (name != pname and name in taken):
+        name += "_"
+    return name
 
 
 def _signature_and_hints(
@@ -756,48 +1576,196 @@ def _check_private(tool_name: str, pname: str, param: inspect.Parameter) -> None
 
 
 def _field(
-    tool_name: str, pname: str, param: inspect.Parameter, hint: Any, description: str | None
+    tool_name: str,
+    pname: str,
+    param: inspect.Parameter,
+    hint: Any,
+    description: str | None,
+    aliased: bool,
 ) -> tuple[Any, Any]:
-    """One pydantic field definition: the type, and the default (with a description)."""
+    """One pydantic field definition: the type, and the default (with a description, and
+    the parameter's name as the alias of a field renamed by ``_field_name``)."""
     if hint is inspect.Parameter.empty:
         raise ConfigError(
             f"tool {tool_name!r}: parameter {pname!r} needs a type hint, "
             "so the schema can tell the model what to send"
         )
     default = ... if param.default is inspect.Parameter.empty else param.default
-    return hint, Field(default, description=description) if description else default
+    extras: dict[str, Any] = {}
+    if description:
+        extras["description"] = description
+    if aliased:
+        extras["alias"] = pname
+    return _refuse_bools(hint), Field(default, **extras) if extras else default
 
 
-def _build_model(tool_name: str, fields: dict[str, Any]) -> tuple[type[BaseModel], dict[str, Any]]:
+class _NoBool(BeforeValidator):
+    """The validator that refuses a JSON boolean where a number is due. It has a class of
+    its own because pydantic 2.7 keeps one validator per class when it merges a parameter's
+    ``Field()`` with its description: a plain BeforeValidator here would replace one that
+    the tool's author wrote."""
+
+
+def _no_bool(message: str) -> _NoBool:
+    def refuse(value: Any) -> Any:
+        if isinstance(value, bool):
+            raise PydanticCustomError("bool_is_not_a_number", message)
+        return value
+
+    return _NoBool(refuse)
+
+
+_NO_BOOL_INT = _no_bool("Input should be a valid integer, not true or false")
+_NO_BOOL_NUMBER = _no_bool("Input should be a valid number, not true or false")
+_NUMBERS = (int, float, decimal.Decimal)
+# Subscripted at run time with hints built by code, which static checkers do not follow.
+_ANNOTATED: Any = Annotated
+_UNION: Any = typing.Union
+
+
+def _refuse_bools(hint: Any) -> Any:
+    """``hint``, refusing true and false wherever it takes a number. pydantic's lax mode
+    reads true as 1, but the schema the model was shown says integer or number, and JSON's
+    true is neither: a model that mixed up a flag and a count gets an error, not a wrong
+    value. Strings such as "3" still become numbers.
+
+    A hint that takes only numbers (an int, float or Decimal, under ``Annotated`` or in a
+    union with None) gets the validator last, around the whole hint. pydantic applies
+    ``Annotated`` metadata in order, and a constraint placed after a validator
+    (``Field(ge=1)``, ``Strict()``) cannot reach the number inside it: it would vanish from
+    the schema the model sees, turn into a key that is not JSON Schema, or fail to build. A
+    union that takes other things too gets the validator on each member that is a number."""
+    kinds = _number_kinds(hint)
+    if kinds:  # Annotated[Annotated[T, *metadata], v] is Annotated[T, *metadata, v]
+        return _ANNOTATED[hint, _NO_BOOL_INT if kinds == {int} else _NO_BOOL_NUMBER]
+    origin = typing.get_origin(hint)
+    if origin is Annotated:  # over a union that takes more than numbers
+        inner, *metadata = typing.get_args(hint)
+        refused = _refuse_bools(inner)
+        return hint if refused is inner else _ANNOTATED[(refused, *metadata)]
+    if origin in (typing.Union, types.UnionType):
+        members = typing.get_args(hint)
+        refused_members = tuple(_refuse_bools(member) for member in members)
+        return hint if refused_members == members else _UNION[refused_members]
+    return hint
+
+
+def _number_kinds(hint: Any) -> set[Any]:
+    """The number types (int, float, Decimal) of a hint that takes nothing but numbers and
+    None, under ``Annotated`` and through unions. Empty for any other hint."""
+    hint = _without_annotated(hint)
+    for kind in _NUMBERS:
+        if hint is kind:
+            return {kind}
+    if typing.get_origin(hint) not in (typing.Union, types.UnionType):
+        return set()
+    kinds: set[Any] = set()
+    for member in typing.get_args(hint):
+        if member is type(None):
+            continue
+        member_kinds = _number_kinds(member)
+        if not member_kinds:
+            return set()
+        kinds |= member_kinds
+    return kinds
+
+
+def _build_model(
+    tool_name: str, fields: dict[str, Any], written: dict[str, tuple[str, Any]]
+) -> tuple[type[BaseModel], dict[str, Any]]:
     """The arguments model and its JSON schema. A type pydantic cannot describe is a
     ConfigError, so one ``except ConfigError`` catches every set-up mistake."""
     try:
         return _model_and_schema(f"{tool_name}_arguments", fields)
     except Exception as exc:
-        raise _schema_error(tool_name, fields) from exc
+        raise _schema_error(tool_name, fields, written, exc) from exc
+
+
+# The arguments model's config. extra="forbid": a misspelt argument is an error, not
+# silently dropped. allow_inf_nan=False: a float argument of "nan" or "-inf" is refused.
+# protected_namespaces=(): a parameter such as model_name is fine (pydantic's own names are
+# renamed by _field_name).
+_ARGUMENTS_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False, protected_namespaces=())
 
 
 def _model_and_schema(name: str, fields: dict[str, Any]) -> tuple[type[BaseModel], dict[str, Any]]:
-    model = create_model(name, __config__=ConfigDict(extra="forbid"), **fields)
+    model = create_model(name, __config__=_ARGUMENTS_CONFIG, **fields)
     return model, _clean_schema(model.model_json_schema())
 
 
-def _schema_error(tool_name: str, fields: dict[str, Any]) -> ConfigError:
+def _schema_error(
+    tool_name: str, fields: dict[str, Any], written: dict[str, tuple[str, Any]], exc: Exception
+) -> ConfigError:
     """The ConfigError for a schema pydantic could not build. It names the parameter at
-    fault, found by building each field alone."""
-    for pname, spec in fields.items():
+    fault, found by building each field alone, and says why: a type the model cannot send
+    as JSON, or pydantic's own reason."""
+    for field, spec in fields.items():
         try:
-            _model_and_schema("probe", {pname: spec})
-        except Exception:
-            hint = spec[0]
+            _model_and_schema("probe", {field: spec})
+        except Exception as error:
+            pname, hint = written[field]
             type_name = hint.__name__ if isinstance(hint, type) else repr(hint)
+            if isinstance(error, (PydanticSchemaGenerationError, PydanticInvalidForJsonSchema)):
+                return ConfigError(
+                    f"tool {tool_name!r}: parameter {pname!r} has type {type_name}, which the "
+                    "model cannot send as JSON. Use a JSON type (str, int, float, bool, a list, "
+                    "a dict or a pydantic model), or bind the value yourself with "
+                    f"functools.partial(fn, {pname}=...): a bound keyword is hidden from the "
+                    "model."
+                )
             return ConfigError(
-                f"tool {tool_name!r}: parameter {pname!r} has type {type_name}, which the "
-                "model cannot send as JSON. Use a JSON type (str, int, float, bool, a list, a "
-                "dict or a pydantic model), or bind the value yourself with "
-                f"functools.partial(fn, {pname}=...): a bound keyword is hidden from the model."
+                f"tool {tool_name!r}: parameter {pname!r} (type {type_name}) cannot be "
+                f"checked: pydantic could not build its schema: {_first_line(error)}"
             )
-    return ConfigError(f"tool {tool_name!r}: cannot build the JSON schema of its parameters")
+    return ConfigError(
+        f"tool {tool_name!r}: pydantic could not build the schema of its parameters: "
+        f"{_first_line(exc)}"
+    )
+
+
+def _first_line(exc: BaseException) -> str:
+    return (_safe_str(exc).strip().splitlines() or [type(exc).__name__])[0]
+
+
+_warned_models: weakref.WeakSet[type[BaseModel]] = weakref.WeakSet()
+
+
+def _warn_about_lenient_models(tool_name: str, params: Iterable[tuple[str, Any]]) -> None:
+    """Warn, once per model, about a nested pydantic model that leaves ``extra`` unset. The
+    arguments model refuses an unknown field, but such a nested model drops one without a
+    word: a misspelt optional field quietly takes its default."""
+    seen: set[type[BaseModel]] = set()
+    for pname, hint in params:
+        for model in _lenient_models(hint, seen):
+            if model in _warned_models:
+                continue
+            _warned_models.add(model)
+            logger.warning(
+                "tool %r: parameter %r uses %s, which leaves model_config's extra unset, so "
+                "a field the model misspells is dropped without an error. Set "
+                "model_config = ConfigDict(extra='forbid') on %s (or extra='ignore', to keep "
+                "this and silence the warning).",
+                tool_name,
+                pname,
+                model.__name__,
+                model.__name__,
+            )
+
+
+def _lenient_models(hint: Any, seen: set[type[BaseModel]]) -> Iterator[type[BaseModel]]:
+    """The pydantic models in a hint, at any depth, that leave ``extra`` at its default."""
+    hint = _without_annotated(hint)
+    if isinstance(hint, type) and issubclass(hint, BaseModel):
+        if hint in seen:
+            return
+        seen.add(hint)
+        if "extra" not in hint.model_config:
+            yield hint
+        for info in hint.model_fields.values():
+            yield from _lenient_models(info.annotation, seen)
+        return
+    for arg in typing.get_args(hint):
+        yield from _lenient_models(arg, seen)
 
 
 # Google-style section headers, as Sphinx's napoleon extension knows them. Each one ends the
@@ -934,7 +1902,8 @@ def _indent(line: str) -> int:
 
 
 def _clean_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Drop pydantic's auto-generated ``title`` keywords: tokens the model does not need."""
+    """Drop pydantic's auto-generated ``title`` keywords (tokens the model does not need),
+    and give every array an ``items`` schema (see ``_plain_items``)."""
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
@@ -947,9 +1916,33 @@ def _clean_schema(schema: dict[str, Any]) -> dict[str, Any]:
             for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
                 for child in node.get(key) or ():
                     walk(child)
+            _plain_items(node)  # after its children, so they are clean to compare
         elif isinstance(node, list):
             for child in node:
                 walk(child)
 
     walk(schema)
     return schema
+
+
+def _plain_items(node: dict[str, Any]) -> None:
+    """Give an array schema an ``items`` schema if it has none. pydantic describes a
+    fixed-length tuple with ``prefixItems`` alone, and OpenAI refuses an array without
+    ``items`` ("array schema missing items"), so every request that offers the tool would
+    fail. The positions' schemas become one ``items`` schema (``anyOf`` when they differ),
+    ``minItems`` and ``maxItems`` stay, and pydantic still checks each position."""
+    prefix = node.get("prefixItems")
+    if isinstance(prefix, list) and "items" not in node:
+        del node["prefixItems"]
+        distinct: list[Any] = []
+        for item in prefix:
+            if item not in distinct:
+                distinct.append(item)
+        if len(distinct) == 1:
+            node["items"] = distinct[0]
+        else:
+            node["items"] = {"anyOf": distinct} if distinct else {}
+    kind = node.get("type")
+    is_array = kind == "array" or (isinstance(kind, list) and "array" in kind)
+    if is_array and "items" not in node and "prefixItems" not in node:
+        node["items"] = {}  # tuple[()]: an empty array, whose items can be anything
