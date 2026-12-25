@@ -1,27 +1,35 @@
 """Run the tests that prove the SDK's public claims, and write PROOFS.md from the results.
 
 A test is evidence for a claim when it carries ``@pytest.mark.proof("<claim>")``. Several
-tests, or the cases of one parametrized test, can back the same claim. The claim holds only
-when every one of them passed in this run. Nobody edits PROOFS.md by hand:
+tests, or the cases of one parametrized test, can back the same claim. A claim holds only
+when every one of its tests passed in this run. Nobody edits PROOFS.md by hand:
 
-    python scripts/proofs.py           # run the proof tests, write PROOFS.md
-    python scripts/proofs.py --check   # same, and exit 1 unless every claim holds
+    python scripts/proofs.py           # run the proof tests, then write PROOFS.md
+    python scripts/proofs.py --check   # run them, and exit 1 unless PROOFS.md is current
+
+PROOFS.md is written only when pytest passed and every claim held. ``--check`` never
+writes: it exits 1 when a proof test fails, when no test carries a claim, or when PROOFS.md
+differs from what this run would write (a test or a claim changed since it was written).
+The file holds nothing that depends on the machine or the time, so the same tests give the
+same file anywhere, and CI can run ``--check``.
+
+The suites and the pytest settings are found from this file's own place in the repository,
+so the script gives the same result from any working directory.
 """
 
 from __future__ import annotations
 
 import argparse
-import platform
-import subprocess
+import difflib
 import sys
 from collections import defaultdict
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-SUITES = ["tests/sdk", "tests/conformance"]
+SUITES = [ROOT / "tests" / "sdk", ROOT / "tests" / "conformance"]
+PROOFS = ROOT / "PROOFS.md"
 
 
 class Collector:
@@ -48,50 +56,42 @@ class Collector:
             self.outcomes.setdefault(report.nodeid, "passed")
 
 
-def _commit() -> str:
-    def git(*args: str) -> str:
-        done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
-        return done.stdout.strip()
-
-    sha = git("rev-parse", "--short", "HEAD") or "unknown"
-    return f"{sha} with uncommitted changes" if git("status", "--porcelain") else sha
-
-
-def render(collector: Collector) -> tuple[str, bool]:
-    """PROOFS.md as text, and whether every claim held."""
+def render(collector: Collector) -> tuple[str, list[str]]:
+    """PROOFS.md as text, and the claims that did not hold."""
     tests_by_claim: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for test_id, claim in collector.claims.items():
-        function = test_id.split("[", 1)[0]  # group the cases of a parametrized test
+        function = test_id.split("[", 1)[0]  # the cases of a parametrized test go together
         tests_by_claim[claim][function].append(collector.outcomes.get(test_id, "not run"))
 
-    rows, all_hold = [], True
-    for claim, functions in tests_by_claim.items():
-        outcomes = [outcome for runs in functions.values() for outcome in runs]
+    rows, failing = [], []
+    for claim in sorted(tests_by_claim):
+        functions = tests_by_claim[claim]
+        outcomes = [outcome for function in sorted(functions) for outcome in functions[function]]
         passed = outcomes.count("passed")
-        holds = passed == len(outcomes)
-        all_hold &= holds
-        if holds:
-            verdict = "holds"
-        elif "failed" in outcomes:
-            verdict = "**FAILS**"
-        else:  # skipped or not run: no evidence either way
-            verdict = "**not proven**"
+        if passed == len(outcomes):
+            verdict = f"holds: {passed} of {passed} passed"
+        else:
+            failing.append(claim)
+            word = "FAILS" if "failed" in outcomes else "not proven"  # skipped or not run
+            verdict = f"**{word}**: {passed} of {len(outcomes)} passed"
         evidence = "<br>".join(
             f"`{function}`" + (f" ({len(runs)} cases)" if len(runs) > 1 else "")
-            for function, runs in functions.items()
+            for function, runs in sorted(functions.items())
         )
-        rows.append(f"| {claim} | {evidence} | {verdict} {passed}/{len(outcomes)} |")
+        rows.append(f"| {claim} | {evidence} | {verdict} |")
 
-    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     text = "\n".join(
         [
             "# Proofs",
             "",
-            "Each claim below is backed by tests that ran, not by a description. This file is",
-            "written by `python scripts/proofs.py`; edit the tests, never this file.",
+            "Each claim below is backed by tests that ran and passed, not by a description.",
+            "`python scripts/proofs.py` writes this file from the tests that carry",
+            '`@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs',
+            "`python scripts/proofs.py --check`, which fails when this file is out of date.",
             "",
-            f"Run: {now}, commit {_commit()}, Python {platform.python_version()}, "
-            f"{platform.system()} {platform.machine()}.",
+            f"{len(rows)} claims, backed by {len(collector.claims)} test cases. A test function",
+            "with several cases (a parametrized test, or a test run once per journal) counts",
+            "each case.",
             "",
             "| Claim | Evidence | Result |",
             "|---|---|---|",
@@ -99,23 +99,57 @@ def render(collector: Collector) -> tuple[str, bool]:
             "",
         ]
     )
-    return text, all_hold and bool(rows)
+    return text, failing
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="exit 1 unless every claim holds")
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="write nothing; exit 1 unless every claim holds and PROOFS.md is current",
+    )
     args = parser.parse_args()
 
     collector = Collector()
     code = pytest.main(
-        [*SUITES, "-q", "-m", "proof", "-p", "no:cacheprovider"], plugins=[collector]
+        [
+            *(str(suite) for suite in SUITES),
+            f"--rootdir={ROOT}",
+            "-c",
+            str(ROOT / "pyproject.toml"),
+            "-q",
+            "-m",
+            "proof",
+            "-p",
+            "no:cacheprovider",
+        ],
+        plugins=[collector],
     )
-    text, all_hold = render(collector)
-    (ROOT / "PROOFS.md").write_text(text, encoding="utf-8")
-    print(f"\nwrote PROOFS.md: {len(set(collector.claims.values()))} claims")
-    if args.check and (code != 0 or not all_hold):
+    if not collector.claims:
+        print("\nno test carries a proof marker: PROOFS.md was not written", file=sys.stderr)
         return 1
+    text, failing = render(collector)
+    if code != pytest.ExitCode.OK or failing:
+        print(f"\npytest exit code {int(code)}; claims that do not hold:", file=sys.stderr)
+        for claim in failing:
+            print(f"  - {claim}", file=sys.stderr)
+        print("PROOFS.md was not written.", file=sys.stderr)
+        return 1
+    claims = len(set(collector.claims.values()))
+    if args.check:
+        current = PROOFS.read_text(encoding="utf-8") if PROOFS.exists() else ""
+        if current != text:
+            diff = difflib.unified_diff(
+                current.splitlines(), text.splitlines(), "PROOFS.md", "this run", lineterm=""
+            )
+            print("\nPROOFS.md is out of date. Run `python scripts/proofs.py` and commit it.")
+            print("\n".join(list(diff)[:60]))
+            return 1
+        print(f"\nPROOFS.md is current: {claims} claims hold.")
+        return 0
+    PROOFS.write_text(text, encoding="utf-8")
+    print(f"\nwrote PROOFS.md: {claims} claims hold.")
     return 0
 
 

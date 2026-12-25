@@ -863,6 +863,7 @@ ECHOED_KEY = "sk-live-" + "Q" * 32
         ),
     ],
 )
+@pytest.mark.proof("no error message of OpenAICompatible holds its API key")
 async def test_a_key_the_server_echoes_back_is_redacted(
     reply: Callable[[], httpx.Response | Exception],
 ):
@@ -908,6 +909,7 @@ def traceback_text(exc: BaseException) -> str:
         ),
     ],
 )
+@pytest.mark.proof("no error message of OpenAICompatible holds its API key")
 async def test_no_frame_of_the_traceback_holds_the_key(
     reply: Callable[[], httpx.Response | Exception],
 ):
@@ -982,6 +984,7 @@ HEADER_KEY = "az-" + "B" * 24
         pytest.param({"x-api-key": HEADER_KEY}, id="gateway-x-api-key"),
     ],
 )
+@pytest.mark.proof("no error message of OpenAICompatible holds its API key")
 async def test_a_key_sent_in_headers_is_redacted_too(headers: dict[str, str]):
     """PROV-11: keys also go out through headers= (Azure's api-key, a gateway's x-api-key, a ready-made Authorization); a server that echoes one gets *** in the error, as for api_key=."""
     server = FakeServer(httpx.Response(401, text=f"Access denied for key {HEADER_KEY}"))
@@ -1046,6 +1049,7 @@ def runs_of(text: str, length: int = 10) -> set[str]:
         pytest.param(urllib.parse.quote(BASE64_KEY, safe=""), id="percent-encoded"),
     ],
 )
+@pytest.mark.proof("no error message of OpenAICompatible holds its API key")
 async def test_an_escaped_echo_of_the_key_is_redacted(echo: str):
     """PROV-17: a PHP or .NET gateway JSON-escapes the key it echoes (\\/, \\u002B) and a proxy may percent-encode it; no 10-character run of the key, or of its echo, survives."""
     body = '{"error":{"message":"Invalid API key: ' + echo + '"}}'

@@ -100,6 +100,7 @@ def journals(request, tmp_path):
     return JsonlJournal(tmp_path), JsonlJournal(tmp_path)
 
 
+@pytest.mark.proof("a finished run is answered from its log, with no model or tool call")
 async def test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing(journals):
     """A new Agent opening a finished run rebuilds the identical result from the log alone, with zero model and tool calls, so retries and restarts cost nothing."""
     first_journal, later_journal = journals
@@ -239,6 +240,7 @@ CRASH_POINTS = [
 @pytest.mark.parametrize(
     ("crash_at", "dies_writing", "cable_starts", "charger_starts", "ends_as"), CRASH_POINTS
 )
+@pytest.mark.proof("a crash at any write resumes without repeating work the log records")
 async def test_a_crash_at_any_write_resumes_without_repeating_logged_work(
     journals, crash_at, dies_writing, cable_starts, charger_starts, ends_as
 ):
@@ -323,6 +325,9 @@ async def test_a_crash_at_any_write_resumes_without_repeating_logged_work(
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof(
+    "each request starts with the previous one byte for byte, and each break is counted"
+)
 async def test_every_request_extends_the_previous_one_byte_for_byte():
     """Over a 4-call run each request starts with every byte of the one before, the system prompt and tools hash the same each time, and tools go out sorted however they were listed, so the provider's prompt cache keeps hitting."""
 
@@ -431,6 +436,9 @@ CACHE_CASES = [
 
 
 @pytest.mark.parametrize(("call_n", "cache_safe", "same_prefix_hash"), CACHE_CASES)
+@pytest.mark.proof(
+    "each request starts with the previous one byte for byte, and each break is counted"
+)
 async def test_only_appending_keeps_the_prompt_cache(call_n, cache_safe, same_prefix_hash):
     """Appending keeps the cache, but any edit to what was already sent (a timestamp, re-encoded JSON, a trimmed old result) breaks the byte prefix, and prefix_hash alone only notices the system prompt and tools."""
     call_n_minus_1 = shop_request(*TURN_1)
@@ -520,6 +528,7 @@ async def test_a_provider_that_edits_its_request_in_place_counts_a_cache_break()
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof("a decision belongs to one run's log and can be repeated but never changed")
 async def test_two_concurrent_paused_runs_never_share_an_approval():
     """Approving run A's call cannot release run B's call, even with the same call id, because a decision is an event in A's own log; the old platform kept approvals in a process-wide set."""
     paid: list[str] = []
@@ -699,6 +708,7 @@ DECIDE_TWICE = [
 
 
 @pytest.mark.parametrize(("first", "second", "error"), DECIDE_TWICE)
+@pytest.mark.proof("a decision belongs to one run's log and can be repeated but never changed")
 async def test_a_decision_can_be_repeated_but_never_changed(first, second, error):
     """Sending the same decision again (a retried request) is a no-op, but changing a logged decision raises, because the tool may already have acted on the first one."""
     paid: list[str] = []
@@ -803,6 +813,7 @@ REPLAY_MISMATCHES = [
 
 
 @pytest.mark.parametrize(("change", "resume_input"), REPLAY_MISMATCHES)
+@pytest.mark.proof("a run continues only with the configuration and input that started it")
 async def test_a_run_resumes_only_with_the_configuration_and_input_that_started_it(
     change, resume_input
 ):
@@ -1459,6 +1470,7 @@ async def test_a_base_exception_in_an_observer_stops_at_once():
 FAKE_KEY = "wx-test-5f4dcc3b5aa765d61d8327deb882cf99"  # made up: no service knows it
 
 
+@pytest.mark.proof("a secret in a URL in a tool's error reaches neither the model nor the log")
 async def test_an_api_key_in_a_failed_requests_url_reaches_neither_the_model_nor_the_log(tmp_path):
     """TOOLS-11: HTTP clients quote the whole URL in their errors (httpx's raise_for_status does), and many APIs take their key in the query string. A 401 from such an API used to send the key to the model provider and write it into the log. Error text now has every query value, and any user and password before the host, replaced by ***, keeping the names, so the model still sees what went wrong."""
     sent_keys: list[str] = []
@@ -2390,6 +2402,9 @@ async def test_provider_options_configure_the_provider_the_agent_makes(monkeypat
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof(
+    "a provider outage leaves the run open; 5 requests for one turn with no reply end it"
+)
 async def test_a_failure_that_may_pass_leaves_the_run_open_and_a_later_arun_finishes_it():
     """CORE-M2: an outage that outlasts the provider's own retries (a 503 here) is recorded (model_failed) and the run stays open, as after a crash: arun returns provider_unavailable, aget reads the same without calling anything, and once the provider is back arun(run_id) carries on from the work already logged."""
     llm = FakeLLM(
@@ -2427,6 +2442,9 @@ async def test_a_failure_that_will_not_pass_finishes_the_run_with_error():
     ]
 
 
+@pytest.mark.proof(
+    "a provider outage leaves the run open; 5 requests for one turn with no reply end it"
+)
 async def test_five_requests_for_one_turn_without_a_reply_end_the_run():
     """A provider that never comes back cannot keep a run open forever: each try is a model_requested in the log, and the fifth failed one for the same turn ends the run with error, naming the last failure. A later arun calls nothing."""
     llm = FakeLLM(

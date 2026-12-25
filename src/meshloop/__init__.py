@@ -1,15 +1,25 @@
 """meshloop: an agent SDK where every run is an append-only event log.
 
-from meshloop import Agent, tool
+Example (it reads the key from GROQ_API_KEY)::
 
-@tool
-def get_price(item: str) -> float:
-    \"\"\"Price of one unit of an item, in USD.\"\"\"
-    return 4.0
+    from meshloop import Agent, Price, tool
 
-agent = Agent("groq/llama-3.3-70b-versatile", tools=[get_price], budget_usd=0.05)
-result = agent.run("What do 3 USB-C cables cost?")
-print(result.answer, result.cost_usd, result.prefix_breaks)
+    @tool
+    def get_price(item: str) -> float:
+        \"\"\"Price of one unit of an item, in USD.\"\"\"
+        return 4.0
+
+    agent = Agent(
+        "groq/llama-3.3-70b-versatile",
+        tools=[get_price],
+        budget_usd=0.05,
+        max_output_tokens=1024,
+        # Groq reports no cost, so a budget needs a price, in USD per million tokens.
+        # These are examples: check Groq's price list.
+        prices={"groq/llama-3.3-70b-versatile": Price(input=0.59, output=0.79)},
+    )
+    result = agent.run("What do 3 USB-C cables cost?")
+    print(result.answer, result.cost_usd, result.prefix_breaks)
 """
 
 from .agent import Agent, Hooks

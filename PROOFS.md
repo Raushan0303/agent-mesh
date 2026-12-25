@@ -1,0 +1,36 @@
+# Proofs
+
+Each claim below is backed by tests that ran and passed, not by a description.
+`python scripts/proofs.py` writes this file from the tests that carry
+`@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs
+`python scripts/proofs.py --check`, which fails when this file is out of date.
+
+23 claims, backed by 313 test cases. A test function
+with several cases (a parametrized test, or a test run once per journal) counts
+each case.
+
+| Claim | Evidence | Result |
+|---|---|---|
+| 30+ failure cases end in a defined stop reason; 0 hangs, 0 crashes | `tests/conformance/test_conformance.py::test_failure_case_ends_in_a_defined_stop_reason` (152 cases)<br>`tests/conformance/test_conformance.py::test_the_table_has_at_least_30_cases` | holds: 153 of 153 passed |
+| a crash at any write resumes without repeating work the log records | `tests/sdk/test_agent.py::test_a_crash_at_any_write_resumes_without_repeating_logged_work` (24 cases)<br>`tests/sdk/test_durability.py::test_a_crash_right_after_a_reply_is_stored_never_asks_the_model_for_it_again`<br>`tests/sdk/test_durability.py::test_a_torn_last_record_is_dropped_and_its_step_worked_out_again` | holds: 26 of 26 passed |
+| a decision belongs to one run's log and can be repeated but never changed | `tests/sdk/test_agent.py::test_a_decision_can_be_repeated_but_never_changed` (4 cases)<br>`tests/sdk/test_agent.py::test_two_concurrent_paused_runs_never_share_an_approval` | holds: 5 of 5 passed |
+| a finished run is answered from its log, with no model or tool call | `tests/sdk/test_agent.py::test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing` (2 cases) | holds: 2 of 2 passed |
+| a flipped bit in a JSONL log is a LogError, never a different event | `tests/sdk/test_journal_events.py::test_a_flipped_bit_that_leaves_valid_json_is_caught`<br>`tests/sdk/test_journal_events.py::test_no_single_flipped_bit_makes_a_log_say_something_else` | holds: 2 of 2 passed |
+| a log no run could have written is refused, and the agent never writes one | `tests/sdk/test_durability.py::test_a_log_that_breaks_the_shape_of_a_run_is_refused` (18 cases)<br>`tests/sdk/test_durability.py::test_a_run_goes_on_writing_after_one_of_its_events_is_refused`<br>`tests/sdk/test_durability.py::test_an_event_the_log_cannot_take_is_refused_before_it_is_stored` (18 cases) | holds: 37 of 37 passed |
+| a provider outage leaves the run open; 5 requests for one turn with no reply end it | `tests/sdk/test_agent.py::test_a_failure_that_may_pass_leaves_the_run_open_and_a_later_arun_finishes_it`<br>`tests/sdk/test_agent.py::test_five_requests_for_one_turn_without_a_reply_end_the_run`<br>`tests/sdk/test_durability.py::test_a_model_call_that_crashes_on_every_resume_ends_after_five_requests` | holds: 3 of 3 passed |
+| a resume runs under the stricter of the logged limits and its own | `tests/sdk/test_durability.py::test_a_crashed_run_resumed_by_a_worker_without_a_budget_still_stops_at_it`<br>`tests/sdk/test_durability.py::test_a_resume_runs_under_the_stricter_of_the_logged_limits_and_its_own` (8 cases) | holds: 9 of 9 passed |
+| a run continues only with the configuration and input that started it | `tests/sdk/test_agent.py::test_a_run_resumes_only_with_the_configuration_and_input_that_started_it` (5 cases) | holds: 5 of 5 passed |
+| a secret in a URL in a tool's error reaches neither the model nor the log | `tests/sdk/test_agent.py::test_an_api_key_in_a_failed_requests_url_reaches_neither_the_model_nor_the_log` | holds: 1 of 1 passed |
+| a side effect cut off by a crash is never run again blindly | `tests/sdk/test_durability.py::test_a_crash_after_the_first_intent_record_pauses_instead_of_guessing`<br>`tests/sdk/test_durability.py::test_a_cut_off_call_is_reported_before_a_budget_ends_the_run` (2 cases)<br>`tests/sdk/test_durability.py::test_an_idempotent_call_cut_off_by_a_crash_runs_again_with_the_same_key`<br>`tests/sdk/test_durability.py::test_an_idempotent_call_that_keeps_being_cut_off_waits_for_a_person`<br>`tests/sdk/test_durability.py::test_an_unknown_outcome_comes_before_a_cancel` (2 cases) | holds: 7 of 7 passed |
+| a storage failure raises StorageError, and the run resumes once it is fixed | `tests/sdk/test_durability.py::test_a_full_disk_under_a_real_log_raises_storage_error_and_the_run_resumes_cleanly` | holds: 1 of 1 passed |
+| a tool's failure becomes an error result the model can read | `tests/sdk/test_tools.py::test_an_exception_becomes_an_error_result_the_model_can_read`<br>`tests/sdk/test_tools.py::test_an_exception_that_cannot_describe_itself_is_still_a_result` (2 cases)<br>`tests/sdk/test_tools.py::test_an_unknown_tool_is_an_error_that_lists_the_real_ones` | holds: 4 of 4 passed |
+| cache read and write tokens survive the server, the log and a replay exactly | `tests/sdk/test_usage.py::test_cache_tokens_survive_the_server_the_log_and_a_replay` | holds: 1 of 1 passed |
+| each request starts with the previous one byte for byte, and each break is counted | `tests/sdk/test_agent.py::test_every_request_extends_the_previous_one_byte_for_byte`<br>`tests/sdk/test_agent.py::test_only_appending_keeps_the_prompt_cache` (5 cases) | holds: 6 of 6 passed |
+| every version 1 golden log still loads and folds | `tests/sdk/test_journal_events.py::test_the_golden_shapes_logs_still_load_and_fold` (13 cases)<br>`tests/sdk/test_journal_events.py::test_the_golden_v1_log_still_loads` | holds: 14 of 14 passed |
+| no error message of OpenAICompatible holds its API key | `tests/sdk/test_openai_compat.py::test_a_key_sent_in_headers_is_redacted_too` (3 cases)<br>`tests/sdk/test_openai_compat.py::test_a_key_the_server_echoes_back_is_redacted` (6 cases)<br>`tests/sdk/test_openai_compat.py::test_an_escaped_echo_of_the_key_is_redacted` (4 cases)<br>`tests/sdk/test_openai_compat.py::test_no_frame_of_the_traceback_holds_the_key` (4 cases) | holds: 17 of 17 passed |
+| no model call is sent before the log has stored its request | `tests/sdk/test_durability.py::test_no_model_call_is_sent_once_the_log_cannot_be_written`<br>`tests/sdk/test_durability.py::test_no_model_call_is_sent_while_a_real_log_cannot_store_it` | holds: 2 of 2 passed |
+| on_event is called at most once per event, even across a crash | `tests/sdk/test_durability.py::test_on_event_is_at_most_once_across_a_crash` | holds: 1 of 1 passed |
+| spend stays within the budget plus the last call's worst case, crashes included | `tests/sdk/test_durability.py::test_the_budget_counts_model_calls_lost_in_crashes`<br>`tests/sdk/test_usage.py::test_attempts_lost_in_a_call_that_failed_count_against_the_budget` | holds: 2 of 2 passed |
+| the examples in the documents run as written | `tests/sdk/test_docs_examples.py::test_each_example_runs_as_written` (9 cases) | holds: 9 of 9 passed |
+| two callers that reach the same step perform it once | `tests/sdk/test_durability.py::test_a_double_submitted_approval_pays_once` (3 cases)<br>`tests/sdk/test_durability.py::test_two_workers_that_reach_the_same_model_call_send_it_once`<br>`tests/sdk/test_durability.py::test_two_workers_that_reach_the_same_side_effect_run_it_once` | holds: 5 of 5 passed |
+| two run ids never share a log file | `tests/sdk/test_durability.py::test_two_run_ids_never_share_a_log` | holds: 1 of 1 passed |

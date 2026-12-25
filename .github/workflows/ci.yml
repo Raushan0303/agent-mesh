@@ -67,17 +67,34 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      - run: python -m pip install build
-      - run: python -m build
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install build twine
+      - run: python -m build  # the sdist, and the wheel built from it
+      # The description PyPI would show must render, and must be the SDK's README.
+      - run: python -m twine check --strict dist/*
+      - run: |
+          python -m zipfile -e dist/*.whl /tmp/wheel
+          metadata=$(ls /tmp/wheel/meshloop-*.dist-info/METADATA)
+          grep -q "^Name: meshloop$" "$metadata"
+          grep -q "^# meshloop$" "$metadata"
+          if grep -qi "agentmesh" "$metadata"; then
+            echo "the wheel's METADATA names AgentMesh: readme= points at the wrong README"
+            exit 1
+          fi
       # The wheel must carry the typing marker, and must import outside the repo.
       - run: python -m zipfile -l dist/*.whl | grep -q "meshloop/py.typed"
       - run: |
           python -m venv /tmp/clean
           /tmp/clean/bin/pip install dist/*.whl
           cd /tmp && /tmp/clean/bin/python -c "import meshloop; print(meshloop.__version__)"
+      # After the package checks, so this install cannot change what was built. Without the
+      # anthropic extra: no claim may depend on an optional install.
+      - run: python -m pip install . --group dev
+      # Fails when a proof test fails, or when PROOFS.md no longer matches the proof tests.
+      - run: python scripts/proofs.py --check

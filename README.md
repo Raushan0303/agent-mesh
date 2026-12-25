@@ -7,11 +7,18 @@
 ![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-green.svg)
 ![Tests](https://img.shields.io/badge/tests-80%2B-brightgreen.svg)
 ![Evals](https://img.shields.io/badge/evals-50%20scenarios-brightgreen.svg)
-![License](https://img.shields.io/badge/license-portfolio-lightgrey.svg)
+![License](https://img.shields.io/badge/license-MIT-lightgrey.svg)
 
 [Live Architecture Walkthrough →](https://uiagent-sigma.vercel.app/architecture) · [InferRoute (sister project)](https://github.com/Raushan0303/infer-route)
 
-> Status: Weeks 1-13 complete. The platform runs end-to-end with a 5-node LangGraph sourcing agent, pgvector-backed RAG memory, hybrid retrieval (BM25 + dense + RRF + reranker), semantic cache, OpenTelemetry tracing to Jaeger, CI-gated eval harness (50-scenario golden set, LLM-as-judge), feedback loop with drift detection, circuit breakers, bulkheads, per-Activity timeouts, per-workflow cost ceilings, tool sandbox (egress filtering + output caps), and external outcome verification — 80+ passing tests. The whole system is live, documented, and CI-gated.
+> **meshloop.** This repository also holds meshloop, a small agent SDK in `src/meshloop/`, where
+> every run is an append-only event log. Its own page is [README-meshloop.md](README-meshloop.md),
+> which is also the page of the package that `pip install .` builds. Its design is in
+> [DESIGN.md](DESIGN.md), the tests behind its guarantees are listed in [PROOFS.md](PROOFS.md),
+> and its decision records are in [adr/](adr/README.md). The rest of this page is about the
+> AgentMesh platform.
+
+> Status: Weeks 1-13 complete. The platform runs end-to-end with a 5-node LangGraph sourcing agent, pgvector-backed RAG memory, hybrid retrieval (BM25 + dense + RRF + reranker), semantic cache, OpenTelemetry tracing to Jaeger, an eval harness with a pass/fail gate (50-scenario golden set, LLM-as-judge), feedback loop with drift detection, circuit breakers, bulkheads, per-Activity timeouts, per-workflow cost ceilings, tool sandbox (egress filtering + output caps), and external outcome verification — 80+ passing tests. The whole system is live and documented. The eval gate is a pytest test that fails when a score drops below its threshold. This repository's CI checks only the meshloop SDK: the platform's tests and evals run on your machine (`make test`, `make eval`).
 
 ### Three design decisions worth knowing before reading the code
 
@@ -150,11 +157,11 @@ Open http://localhost:8080 — search for your workflow ID to see the full event
 make test
 # or: python -m pytest tests/ -v --ignore=tests/agentmesh/test_chaos_idempotency.py
 
-# CI-gated eval suite — sourcing agent (50 scenarios)
+# Eval suite — sourcing agent (50 scenarios); prints the scorecard and whether the gate passed
 make eval
 # or: PYTHONPATH=. python -m app.agents.sourcing_agent.eval_glue
 
-# CI-gated eval suite — hiring agent (20 scenarios)
+# Eval suite — hiring agent (20 scenarios); prints the scorecard and whether the gate passed
 make eval-hiring
 # or: PYTHONPATH=. python -m app.agents.hiring_agent.eval_glue
 
@@ -262,7 +269,7 @@ graph TB
         Bulk["Bulkheads<br/>concurrent call limits"]
     end
 
-    subgraph Eval["Eval Harness (CI-gated)"]
+    subgraph Eval["Eval Harness (pass/fail gate)"]
         Golden["50-scenario golden set"]
         Judge["LLM-as-judge"]
     end
@@ -286,7 +293,7 @@ graph TB
     Act4 -->|"registry.call()"| ToolRegistry
     ToolRegistry --> Reliability
     Act1 --> Memory
-    Eval -.->|"CI gate"| Worker
+    Eval -.->|"quality gate"| Worker
     Worker --> OTel
 ```
 
@@ -311,7 +318,10 @@ agent-mesh/
 ├── server.py                              # FastAPI entry point (uvicorn)
 ├── docker-compose.yml                     # Temporal + Postgres + Web UI
 ├── requirements.txt                       # Python dependencies
-├── pyproject.toml                         # Project config (pytest, ruff)
+├── pyproject.toml                         # The meshloop package, plus pytest, ruff and mypy settings
+├── README-meshloop.md, DESIGN.md, PROOFS.md # meshloop's page, its design, and the tests behind it
+├── src/meshloop/                          # meshloop, the agent SDK (tests in tests/sdk, tests/conformance)
+├── adr/                                   # Decision records for meshloop
 │
 ├── app/
 │   ├── main.py                            # FastAPI app + router + agent import (triggers self-registration)
@@ -355,7 +365,7 @@ agent-mesh/
 │       │   ├── tool_schemas.py            #     Pydantic input/output models for all 5 tools
 │       │   ├── tools.py                   #     5 tool implementations + register_sourcing_tools()
 │       │   ├── graph.py                   #     LangGraph StateGraph (Research node + retry loop)
-│       │   ├── activity.py                #     4 Temporal Activities (research, score, create_po, payment)
+│       │   ├── activity.py                #     6 Temporal Activities (run_sourcing_graph, run_agent_graph, research, score, create_po, payment)
 │       │   ├── workflow.py                #     SourcingWorkflow — calls Activities with per-Activity retry policies
 │       │   ├── db.py                      #     asyncpg pool + idempotency table helpers
 │       │   └── eval_dataset.py            #     50 sourcing scenarios for the eval harness
@@ -367,7 +377,7 @@ agent-mesh/
 │           ├── tools.py                   #     schedule_interview + send_offer + register_hiring_tools()
 │           ├── graph.py                   #     LangGraph StateGraph: Screen → Score → (Reject|Schedule) →
 │           │                              #     Interview (follow-up loop ≤3) → Human Review → Offer Decision
-│           ├── activity.py                #     3 Temporal Activities (graph until interrupt, resume, send_offer)
+│           ├── activity.py                #     2 Temporal Activities (run_hiring_graph, send_offer_activity)
 │           ├── workflow.py                #     HiringWorkflow — same "approve" signal contract as SourcingWorkflow
 │           ├── db.py                      #     asyncpg pool + idempotency table for the offer
 │           └── eval_dataset.py            #     20 hiring scenarios for the eval harness
@@ -376,7 +386,7 @@ agent-mesh/
 │   ├── agentmesh/                         #   Platform tests
 │   │   ├── test_crash_recovery.py         #     Kill Worker mid-Activity → workflow completes on new Worker
 │   │   ├── test_determinism.py            #     Static scan: no non-deterministic code in Workflow
-│   │   ├── test_tool_registry.py          #     9 tests: timeout, schema validation, error wrapping
+│   │   ├── test_tool_registry.py          #     11 tests: timeout, schema validation, error wrapping
 │   │   ├── test_chaos_idempotency.py      #     20-trial chaos test: 0 duplicate POs, 0 duplicate payments
 │   │   └── test_workflow_versioning.py    #     Versioning: new workflows use scored path (4 Activities)
 │   └── agents/
@@ -658,25 +668,28 @@ The versioning test shows 4 Activities completed (research → score → create_
 - **Hybrid retrieval** — BM25 (Postgres FTS) + dense (pgvector) fused via Reciprocal Rank Fusion, then cross-encoder reranker
 - **Semantic cache** — cache LLM responses keyed by embedding similarity, with TTL/staleness policy
 - **OpenTelemetry tracing** — stitches Temporal + LangGraph + tool calls into one trace per request, exported to Jaeger
-- **CI-gated eval harness** — 50-scenario golden dataset, tool accuracy, completion rate, RAG recall@k, LLM-as-judge
+- **Eval harness with a pass/fail gate** — 50-scenario golden dataset, tool accuracy, completion rate, RAG recall@k, LLM-as-judge
 - **Feedback loop** — thumbs up/down capture, weekly drift report comparing eval scores and acceptance rate
 - **Locust load test** — 500 concurrent sourcing briefs, p50/p95/p99 latency
-- **Full regression pack** — re-runs all Week 3-6 chaos tests as one nightly suite
-- **CI gate PASSED** (deterministic/fixed planner — tool accuracy there is by construction; the scorecard prints the planner)
+- **Full regression pack** — the Week 3-6 chaos and reliability tests, run together by `make test`; `test_regression_pack.py` lists them and checks that they import
+- **Eval gate PASSED** (deterministic/fixed planner — tool accuracy there is by construction; the scorecard prints the planner)
 
 ### What's next
 
-All 6 weeks complete. The platform is demo-able and CI-gated.
+All 6 weeks complete. The platform is demo-able, and its eval gate runs as a test (`make test`).
 
 ---
 
 ## Test Results
 
-### Full suite (39 tests)
+### Week 6 suite (39 tests)
+
+This table is the record of the Week 6 run, without the chaos test. The suite has grown since then:
+`tests/agentmesh` and `tests/agents` now hold 190 test functions.
 
 | Test | What It Proves | Result |
 |---|---|---|
-| `test_ci_eval_suite_passes_gate` | 50/50 scenarios pass, CI gate PASSED | PASSED |
+| `test_ci_eval_suite_passes_gate` | 50/50 scenarios pass, the eval gate passes | PASSED |
 | `test_eval_dataset_has_50_scenarios` | Golden dataset has 50 scenarios | PASSED |
 | `test_semantic_cache_hit_and_miss` | Cache hits on identical, misses on dissimilar | PASSED |
 | `test_hybrid_retrieval_recall` | BM25 + Dense + RRF + Reranker works | PASSED |
@@ -686,7 +699,7 @@ All 6 weeks complete. The platform is demo-able and CI-gated.
 | `test_timeout_boundary_*` (2 tests) | Activity killed at 2s (StartToClose), not 8s (ScheduleToClose) | PASSED |
 | `test_crash_recovery` | Kill Worker mid-Activity → workflow completes on new Worker | PASSED |
 | `test_determinism` | No non-deterministic code in Workflow (static scan) | PASSED |
-| `test_tool_registry_*` (8 tests) | Schema validation, timeout, sandbox, errors | PASSED |
+| `test_tool_registry.py` (9 tests) | Schema validation, timeout, sandbox, errors | PASSED |
 | `test_workflow_versioning` | New workflow uses scored path (4 Activities) | PASSED |
 | `test_graph_kill_at_approve` | Graph killed at Approve → resumes at Approve | PASSED |
 | `test_namespace_isolation` | Tenant A invisible to Tenant B | PASSED |
@@ -695,7 +708,10 @@ All 6 weeks complete. The platform is demo-able and CI-gated.
 | `test_research_*` (3 tests) | Graph Research node: finds suppliers, no-match halts, HDMI works | PASSED |
 | `test_tool_selection_eval` | 50 scenarios, fixed planner (100% by construction) | PASSED |
 
-### CI-gated eval scorecard
+### Eval scorecard
+
+`test_ci_eval_suite_passes_gate` printed this scorecard in the Week 6 run (`pytest -s`). The
+thresholds on the last line come from `app/core/config.py`.
 
 ```
 ============================================================
@@ -770,13 +786,13 @@ Base URL: `http://localhost:8000`
 
 **Schema Validation** — Checking that data matches a defined structure (a Pydantic model) before using it. Prevents malformed inputs from reaching tool implementations.
 
-**Circuit Breaker** — A reliability pattern that stops calling a failing service after N consecutive failures, giving it time to recover. (Planned for Week 5.)
+**Circuit Breaker** — A reliability pattern that stops calling a failing service after N consecutive failures, giving it time to recover. AgentMesh keeps one per tool, shared by all Workflows (`app/agentmesh/reliability/circuit_breaker.py`).
 
 **Eval Harness** — A testing framework that runs an agent against a fixed set of scenarios and scores the results. AgentMesh's harness measures tool-selection accuracy (did the agent call the right tools in the right order?).
 
 **Workflow Versioning** — A mechanism for changing Workflow code without breaking Workflows that are already running. Uses `workflow.patched()` to branch between old and new code paths based on whether the Workflow was started before or after the change.
 
-**Human-in-the-Loop** — A design pattern where the AI prepares and recommends, but a human gives the final confirmation before anything real happens. (Planned for Week 4 — the `Approve` node with LangGraph's `interrupt()`.)
+**Human-in-the-Loop** — A design pattern where the AI prepares and recommends, but a human gives the final confirmation before anything real happens. In AgentMesh both agents pause in their Temporal Workflow, which waits (`workflow.wait_condition()`) for the "approve" Signal that `POST /workflows/{id}/approve` sends.
 
 ---
 
@@ -797,4 +813,4 @@ Base URL: `http://localhost:8000`
 
 ## License
 
-This project is part of a personal portfolio. See the repository for details.
+This project is part of a personal portfolio. It is released under the MIT License: see [LICENSE](LICENSE).

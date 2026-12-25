@@ -25,7 +25,8 @@ Two rules shape every choice:
   new field has a default that old lines satisfy.
 
 Records 0002-0006 (the MCP client, the SQLite journal, OpenTelemetry, evals and Graphiti
-memory) are being written at the same time; their index rows are added when they merge.
+memory) arrive with their modules, at milestones M1 to M5. Each gets its row in the index
+(`adr/README.md`) when its file is in the tree.
 
 Each decision below gives the problem, the choice, the other options, why, and the cost.
 The finding ids (CORE-3, PROV-21, ...) point at the review.
@@ -287,10 +288,19 @@ class InFlight:
 
 The tool runner adds each side-effecting sync call whose deadline passed, and when its
 thread ends, stores the outcome the call would have had. Before the agent re-runs a cut-off
-call or asks a person, it waits up to the tool's `timeout_s` again. If the thread finished,
-its real outcome becomes the call's `tool_finished`. If not, the run pauses with
-`outcome_requested` and a note that the call is still running. A person's report for a call
-still running in this process is refused.
+call or asks a person, it waits up to the tool's `timeout_s` again. The one exception is a
+`before_tool` hook that blocks the re-run: then the person is asked at once. If the thread
+finished with a known outcome, that outcome becomes the call's `tool_finished`. If it is
+still running, the run pauses with `outcome_requested` and a note that the call is still
+running. A person's report for a call still running in this process is refused.
+
+Three details of the record:
+- A record is also made when the run is cancelled while a side-effecting sync call runs,
+  not only when its deadline passes.
+- The outcome stored when such a thread ends can itself be unknown (`unknown=True`). Then
+  the call is handled like any other cut-off call.
+- An outcome taken from the record is stored under the number of the start it came from
+  (that start's `attempt`), not the number the next start would have.
 
 **Other options.**
 - Pause on every timeout (the review's smallest fix). Safe, but most automatic retries
@@ -315,12 +325,19 @@ idempotency key, and the customer paid twice (TOOLS-1).
 **Choice.** `OutcomeUnknown(ToolFailure)` is public. A side-effecting tool raises it when
 its action may have happened. The tool runner also decides on its own, for side-effecting
 tools only:
-- any exception raised after the deadline passed: unknown;
+- any exception raised after the deadline passed: unknown. Two refinements:
+  - A sync tool's call whose thread never started (it was queued on a full pool) is a
+    known `timeout`. If any of the call's code ran first (an async tool, or a sync tool,
+    before what it returned was drained), the call was cut off.
+  - A call whose thread finished before the deadline was handled keeps its real outcome.
 - an exception that is, or was caused by (through `__cause__` and `__context__`, 10 levels
   deep), a timeout or a dropped connection after sending: unknown. That is `TimeoutError`,
   `ConnectionError` except `ConnectionRefusedError`, httpx's (and httpx2's)
   `TimeoutException` except `ConnectTimeout` and `PoolTimeout`, `NetworkError` except
-  `ConnectError`, and `RemoteProtocolError`;
+  `ConnectError`, and `RemoteProtocolError`. Behind a not-sent error (`ConnectTimeout`,
+  `PoolTimeout`, `ConnectError`, `ConnectionRefusedError`), its own causes, an exception
+  group's members included, are the same failure and are not judged; an exception it was
+  raised while handling still is;
 - anything else: a known failure the model reads.
 
 Unknown means no result is stored. An idempotent tool is retried under the same key; any

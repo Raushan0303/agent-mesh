@@ -355,6 +355,9 @@ async def test_attempts_a_provider_lost_before_its_reply_are_charged_at_the_rese
 
 
 @pytest.mark.asyncio
+@pytest.mark.proof(
+    "spend stays within the budget plus the last call's worst case, crashes included"
+)
 async def test_attempts_lost_in_a_call_that_failed_count_against_the_budget():
     """SURF-M3: a call that failed after two lost attempts leaves the run open (the provider may come back), but its lost attempts are already spent: with them past the budget, the next arun stops at the budget instead of calling the model again."""
     llm = FakeLLM(ProviderError("read timeout", retryable=True, lost_attempts=2), reply("never"))

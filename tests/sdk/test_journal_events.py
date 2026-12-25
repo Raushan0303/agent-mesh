@@ -1878,6 +1878,7 @@ async def test_close_does_not_wait_and_the_journal_keeps_working(tmp_path, monke
 GOLDEN_V1 = Path(__file__).parent / "data" / "golden-v1.jsonl"
 
 
+@pytest.mark.proof("every version 1 golden log still loads and folds")
 async def test_the_golden_v1_log_still_loads(tmp_path):
     """A log written by meshloop's schema version 1 must load, and fold, in every later version.
 
@@ -1952,6 +1953,7 @@ def one_bit_flipped(line: bytes, old: bytes, new: bytes) -> bytes:
     return line.replace(old, new, 1)
 
 
+@pytest.mark.proof("a flipped bit in a JSONL log is a LogError, never a different event")
 async def test_a_flipped_bit_that_leaves_valid_json_is_caught(tmp_path):
     """CHAOS-3: "call_1" with one bit flipped is "call_3", still valid JSON. Without the
     checksum the run would read a tool_started for another call, and run its side effect
@@ -2023,6 +2025,7 @@ def every_bit_flipped(data: bytes) -> typing.Iterator[bytes]:
             yield bytes(damaged)
 
 
+@pytest.mark.proof("a flipped bit in a JSONL log is a LogError, never a different event")
 async def test_no_single_flipped_bit_makes_a_log_say_something_else(tmp_path):
     """CHAOS-3: a flipped bit must never turn a log into another one that loads, or a side
     effect could run twice. Each bit of every byte of real logs is flipped in turn. Then the
@@ -3112,6 +3115,34 @@ async def test_on_an_nfs_mount_a_log_that_may_only_be_read_is_leased_by_its_lock
             os.chmod(log, 0o600)
 
 
+@pytest.mark.skipif(not journal_module._PINS, reason="the lease locks the log on POSIX only")
+async def test_an_ebadf_on_a_log_open_for_writing_is_a_lease_that_fails(tmp_path, monkeypatch):
+    """V2-2: RC3 takes EBADF from locking the log as "no pin" only for a log open for reading,
+    where Linux NFS gives it. From a log open for writing it is a storage failure: the lease
+    raises StorageError, caused by the OSError, and never pretends to hold a run whose log it
+    could not lock. The refused lease leaves nothing behind."""
+    journal = JsonlJournal(tmp_path)
+    log = journal.path("run-1")
+    real_flock = FCNTL.flock
+
+    def flock(fd: int, operation: int) -> None:
+        writing = FCNTL.fcntl(fd, FCNTL.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        if operation & FCNTL.LOCK_EX and writing and os.fstat(fd).st_ino == log.stat().st_ino:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        real_flock(fd, operation)
+
+    async with asyncio.timeout(TIMEOUT_S):
+        await journal.append("run-1", RECORDS[0])
+        with monkeypatch.context() as patch:
+            patch.setattr(FCNTL, "flock", flock)
+            with pytest.raises(StorageError) as caught:
+                async with journal.lease("run-1"):
+                    pass
+        assert caught.value.__cause__.errno == errno.EBADF
+        async with journal.lease("run-1"):
+            assert await journal.load("run-1") == RECORDS[:1]
+
+
 @pytest.mark.skipif(FCNTL is None, reason="no flock on this platform")
 async def test_where_files_cannot_be_locked_appends_still_work_but_no_lease_is_given(
     tmp_path, monkeypatch
@@ -3644,6 +3675,7 @@ async def test_every_golden_shapes_log_is_here():
 
 
 @pytest.mark.parametrize("path", GOLDEN_SHAPES, ids=lambda path: path.stem)
+@pytest.mark.proof("every version 1 golden log still loads and folds")
 async def test_the_golden_shapes_logs_still_load_and_fold(tmp_path, path):
     """NEVER EDIT tests/sdk/data/golden-v1-shapes-*.jsonl. golden-v1.jsonl holds one value per
     field, so a change that breaks only another value (cost_usd that must be a number, a

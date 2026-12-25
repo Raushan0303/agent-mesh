@@ -2517,6 +2517,7 @@ def test_cut_off_is_public_and_its_old_private_name_still_works():
 
 
 @pytest.mark.asyncio
+@pytest.mark.proof("a tool's failure becomes an error result the model can read")
 async def test_an_exception_becomes_an_error_result_the_model_can_read():
     """A crash inside a tool never crashes the run: the model reads the exception type and message."""
 
@@ -2573,6 +2574,7 @@ class HopelessError(UnprintableError):
     ],
 )
 @pytest.mark.asyncio
+@pytest.mark.proof("a tool's failure becomes an error result the model can read")
 async def test_an_exception_that_cannot_describe_itself_is_still_a_result(error, output):
     """Describing the error must never crash run(): the call would stay pending, and every resume would run the tool and crash again."""
 
@@ -2634,6 +2636,7 @@ async def test_an_exception_is_logged_with_its_traceback(caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.proof("a tool's failure becomes an error result the model can read")
 async def test_an_unknown_tool_is_an_error_that_lists_the_real_ones():
     """A misspelt tool name is answered with the available names, so the model can correct itself."""
     box = Toolbox([get_price, find_items])

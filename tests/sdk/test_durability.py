@@ -211,6 +211,7 @@ def back_offs(monkeypatch):
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof("a crash at any write resumes without repeating work the log records")
 async def test_a_crash_right_after_a_reply_is_stored_never_asks_the_model_for_it_again(tmp_path):
     """The process dies the moment the model's reply is on disk. The resumed run (a new process: a new journal over the same folder) reads that reply back and runs its tool call, so a reply that was paid for is never bought twice."""
     llm = FakeLLM(calls(call("noop", id="c1")), reply("done"))
@@ -230,6 +231,7 @@ async def test_a_crash_right_after_a_reply_is_stored_never_asks_the_model_for_it
     assert llm.calls_made == 2  # one reply asked for the tool, one answered; none was repeated
 
 
+@pytest.mark.proof("on_event is called at most once per event, even across a crash")
 async def test_on_event_is_at_most_once_across_a_crash():
     """CHAOS-11: the process dies after the model's reply is stored and before on_event has seen it. The resumed run cannot know whether the observer got it, and does not deliver it again: delivery is at most once, never twice. An exporter that must see every event dedupes on (run_id, seq) and reads the journal to fill the gap."""
     delivered: list[tuple[str, int]] = []
@@ -259,6 +261,7 @@ async def test_on_event_is_at_most_once_across_a_crash():
     assert len(set(delivered)) == len(delivered)  # nothing was delivered twice
 
 
+@pytest.mark.proof("a crash at any write resumes without repeating work the log records")
 async def test_a_torn_last_record_is_dropped_and_its_step_worked_out_again(tmp_path):
     """A crash halfway through writing the last record leaves half a line. That record was never acknowledged, so nothing acted on it: loading drops it, and the resumed run reaches the same ending from the rest of the log without calling the model."""
     journal = JsonlJournal(tmp_path)
@@ -281,6 +284,7 @@ async def test_a_torn_last_record_is_dropped_and_its_step_worked_out_again(tmp_p
     ]
 
 
+@pytest.mark.proof("a side effect cut off by a crash is never run again blindly")
 async def test_a_crash_after_the_first_intent_record_pauses_instead_of_guessing():
     """Two emails in one turn; the process dies right after the first one's tool_started is stored, before it is sent. From the log, that email may have gone out, so the resumed run sends nothing and asks a person. Erring this way can cost a person a minute; the other way, it sends an email twice."""
     sent: list[str] = []
@@ -325,6 +329,7 @@ async def test_a_crash_after_the_first_intent_record_pauses_instead_of_guessing(
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof("two callers that reach the same step perform it once")
 async def test_a_double_submitted_approval_pays_once(journal):
     """A double-clicked Approve sends two arun calls with the same approval at the same moment. The run's lease lets one through and the other gets RunBusyError at once, so the payment happens once. A late third click is a harmless repeat of a decision already made."""
     paid: list[int] = []
@@ -517,6 +522,7 @@ class LoadedEarlier(PlainJournal):
         return list(self.records)
 
 
+@pytest.mark.proof("two callers that reach the same step perform it once")
 async def test_two_workers_that_reach_the_same_model_call_send_it_once():
     """Two workers drive one run through a journal without a lease, and both read its log before either wrote the next record, so both decide to call the model. Each writes model_requested before sending, with a random attempt_id, so the second worker's record differs from the first's at the same seq: the journal refuses it (LogError) and the second worker sends nothing. Were the two records the same, the journal would take the second for a harmless retry of the first, and the call would be paid for twice."""
     store = MemoryJournal()
@@ -540,6 +546,7 @@ async def test_two_workers_that_reach_the_same_model_call_send_it_once():
     assert len(attempt_id) == 32 and int(attempt_id, 16) >= 0  # uuid4().hex
 
 
+@pytest.mark.proof("two callers that reach the same step perform it once")
 async def test_two_workers_that_reach_the_same_side_effect_run_it_once():
     """CHAOS-1: the same race one step later. Both workers read the log before either started the email, so both decide to send it. Each start is written before its tool runs, with a random attempt_id, so the second worker's tool_started differs from the first's at the same seq: the journal refuses it (LogError) and the second worker never sends. Were the two records equal, the journal would take the second for a harmless retry, and the email would go out twice."""
     sent: list[str] = []
@@ -739,6 +746,7 @@ async def test_a_hook_that_fails_on_an_event_stored_during_a_cancel_never_replac
 @pytest.mark.parametrize(
     "rules", [{"side_effect": True}, {"idempotent": True}], ids=["side effect", "idempotent"]
 )
+@pytest.mark.proof("a side effect cut off by a crash is never run again blindly")
 async def test_an_unknown_outcome_comes_before_a_cancel(rules):
     """CORE-5, CORE-M1: a run with a cut-off side effect is resumed with cancel already set. Ending the run there would bury an email nobody has checked, so it pauses for the outcome first, even when the tool is idempotent and could otherwise simply run again. The cancel is written down (cancel_requested), so once a person reports the outcome, from a call that carries no cancel at all (it usually comes from another request), the run ends as cancelled instead of carrying on."""
     sent: list[str] = []
@@ -977,6 +985,7 @@ RESUME_LIMITS = [
 
 
 @pytest.mark.parametrize(("started_with", "resumed_with", "ends_as", "payments"), RESUME_LIMITS)
+@pytest.mark.proof("a resume runs under the stricter of the logged limits and its own")
 async def test_a_resume_runs_under_the_stricter_of_the_logged_limits_and_its_own(
     started_with, resumed_with, ends_as, payments
 ):
@@ -1009,6 +1018,7 @@ async def test_a_resume_runs_under_the_stricter_of_the_logged_limits_and_its_own
     assert paid == payments and llm.calls_made <= 1
 
 
+@pytest.mark.proof("a resume runs under the stricter of the logged limits and its own")
 async def test_a_crashed_run_resumed_by_a_worker_without_a_budget_still_stops_at_it():
     """CHAOS-6: a run started with budget_usd=0.01 is cut off by a crash; a worker with default settings (no budget) picks it up. The budget came from the log, so the run stops once it is spent instead of running on the worker's settings."""
     journal = MemoryJournal()
@@ -1188,6 +1198,7 @@ def charge_tool(keys: list[str], crashes: int):
     return charge
 
 
+@pytest.mark.proof("a side effect cut off by a crash is never run again blindly")
 async def test_an_idempotent_call_cut_off_by_a_crash_runs_again_with_the_same_key():
     """A tool marked idempotent tells the SDK that the outside system drops a repeat of the same key. So a cut-off call is simply run again, with the same key, and the run finishes without a person."""
     keys: list[str] = []
@@ -1203,6 +1214,7 @@ async def test_an_idempotent_call_cut_off_by_a_crash_runs_again_with_the_same_ke
     assert len(starts) == 2 and sum(isinstance(e, ToolFinished) for e in done.events) == 1
 
 
+@pytest.mark.proof("a side effect cut off by a crash is never run again blindly")
 async def test_an_idempotent_call_that_keeps_being_cut_off_waits_for_a_person():
     """A call that dies every time it runs (a crash loop) is started IDEMPOTENT_ATTEMPTS times, then the run pauses: something is wrong that a retry will not fix. The count comes from tool_started events, so it survives the crashes it counts."""
     keys: list[str] = []
@@ -1452,6 +1464,7 @@ async def test_a_hook_that_blocks_rerunning_a_started_call_holds_the_turns_other
         ),
     ],
 )
+@pytest.mark.proof("a side effect cut off by a crash is never run again blindly")
 async def test_a_cut_off_call_is_reported_before_a_budget_ends_the_run(
     cost, resumed_with, ends_as, says
 ):
@@ -2087,6 +2100,7 @@ async def test_a_failed_call_with_an_odd_status_still_leaves_a_loadable_log(tmp_
     assert again == result
 
 
+@pytest.mark.proof("two run ids never share a log file")
 async def test_two_run_ids_never_share_a_log(tmp_path):
     """A run id chosen to look like another run's file name ("run-<hash>", or the same id in another case on a case-insensitive disk) must open its own log, never the other run's."""
     journal = JsonlJournal(tmp_path)
@@ -2304,6 +2318,7 @@ class StoredLog:
 
 
 @pytest.mark.parametrize(("events", "says"), BROKEN_LOGS)
+@pytest.mark.proof("a log no run could have written is refused, and the agent never writes one")
 async def test_a_log_that_breaks_the_shape_of_a_run_is_refused(events, says):
     """A log that no run could have written (edited by hand, or by another program) raises LogError, both when it is continued and when it is read: continuing from it could repeat or skip work."""
     fingerprint = Agent("fake", provider=FakeLLM(), tools=[noop]).fingerprint
@@ -2318,6 +2333,7 @@ async def test_a_log_that_breaks_the_shape_of_a_run_is_refused(events, says):
 
 
 @pytest.mark.parametrize(("events", "says"), BROKEN_LOGS)
+@pytest.mark.proof("a log no run could have written is refused, and the agent never writes one")
 async def test_an_event_the_log_cannot_take_is_refused_before_it_is_stored(events, says):
     """V1-2: the agent stored each event first and folded it after, so an event the fold refused stayed in the log, and no arun or aget could read that log again. Each event is now checked against the log before it is written: one that cannot follow raises LogError, nothing is stored, and the run's state is as it was. Here the agent itself writes the event that breaks each log above."""
     agent = Agent("fake", provider=FakeLLM(), tools=[noop], journal=MemoryJournal())
@@ -2333,6 +2349,22 @@ async def test_an_event_the_log_cannot_take_is_refused_before_it_is_stored(event
     assert f"was not stored at seq {len(before)}" in str(raised.value)
     assert stored == before and run.state.events == before
     assert (result is None) == (not before)
+
+
+@pytest.mark.proof("a log no run could have written is refused, and the agent never writes one")
+async def test_a_run_goes_on_writing_after_one_of_its_events_is_refused():
+    """V2-1: a refused event was never written, so, unlike a write that failed (CORE-7), it leaves the run usable: the refusal says the log "can still be read and continued", and the same _Run continues it. The next event is stored at the seq the refused one did not take."""
+    agent = Agent("fake", provider=FakeLLM(), tools=[noop], journal=MemoryJournal())
+    first = start(agent.fingerprint)
+    async with asyncio.timeout(TIMEOUT_S):
+        await agent.journal.append("r", Record(seq=0, event=first))
+        run = await meshloop.agent._Run.open(agent, "r")
+        with pytest.raises(LogError, match="was not stored at seq 1"):
+            await run.append(start(agent.fingerprint))
+        await run.append(CancelRequested())
+        stored = await agent.journal.load("r")
+    assert [(record.seq, record.event) for record in stored] == [(0, first), (1, CancelRequested())]
+    assert run.state.events == [first, CancelRequested()] and run.state.cancel_requested
 
 
 async def test_a_decision_the_log_cannot_take_leaves_the_run_readable_and_open():
@@ -2474,6 +2506,9 @@ class LoseModelReplies(MemoryJournal):
         await super().append(run_id, record)
 
 
+@pytest.mark.proof(
+    "spend stays within the budget plus the last call's worst case, crashes included"
+)
 async def test_the_budget_counts_model_calls_lost_in_crashes():
     """With budget_usd=0.05 and calls of at most $0.03, real spend stays within one call of the budget even when crashes lose every reply: each call's worst case is in the log (model_requested) before the call is sent, so a reply that never arrived still counts."""
     llm = FakeLLM(*[calls(call("noop"), cost_usd=0.03) for _ in range(10)])
@@ -2506,6 +2541,7 @@ class FullDisk(MemoryJournal):
         await super().append(run_id, record)
 
 
+@pytest.mark.proof("no model call is sent before the log has stored its request")
 async def test_no_model_call_is_sent_once_the_log_cannot_be_written():
     """CORE-3: a model call is written down before it is sent, and a write that fails sends nothing. A full disk then stops the run before it spends, however often a supervisor retries the job, instead of paying for one unrecorded call per retry."""
     llm = FakeLLM(*[reply("hi", cost_usd=0.03) for _ in range(12)])
@@ -2619,6 +2655,7 @@ class DiskFills:
         self.marker, self.full = b"\0", False
 
 
+@pytest.mark.proof("a storage failure raises StorageError, and the run resumes once it is fixed")
 async def test_a_full_disk_under_a_real_log_raises_storage_error_and_the_run_resumes_cleanly(
     tmp_path, monkeypatch
 ):
@@ -2654,6 +2691,7 @@ async def test_a_full_disk_under_a_real_log_raises_storage_error_and_the_run_res
     assert len(journal.path("r").read_bytes().splitlines()) == len(records)  # none torn
 
 
+@pytest.mark.proof("no model call is sent before the log has stored its request")
 async def test_no_model_call_is_sent_while_a_real_log_cannot_store_it(tmp_path, monkeypatch):
     """CORE-3 and JOURNAL-12 on a real JsonlJournal: the disk is full when a model call is to be written down. arun raises StorageError, the OSError its cause, and sends nothing, however often it is retried. Once there is space again, arun continues the run, and the call is sent once."""
     disk = DiskFills(b'"type":"model_requested"')
@@ -2679,6 +2717,9 @@ async def test_no_model_call_is_sent_while_a_real_log_cannot_store_it(tmp_path, 
     ]
 
 
+@pytest.mark.proof(
+    "a provider outage leaves the run open; 5 requests for one turn with no reply end it"
+)
 async def test_a_model_call_that_crashes_on_every_resume_ends_after_five_requests():
     """CHAOS-7: a reply that can never be stored (here every model_responded write fails; in life a reply too big for a database column, or one that gets the worker killed) makes every resume buy the same call again. Each request is in the log first, so the breaker counts them across processes: after 5 the run ends with error instead of paying forever."""
     llm = FakeLLM(*[reply("hi") for _ in range(10)])

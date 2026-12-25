@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "meshloop"
 dynamic = ["version"]  # read from meshloop.__version__, so there is one source
 description = "An agent SDK where every run is an append-only event log: crash-safe, cache-stable, measured."
-readme = "README.md"
+readme = "README-meshloop.md"  # README.md is the AgentMesh platform's; this one is the SDK's
 requires-python = ">=3.11"
 license = "MIT"
 classifiers = [
@@ -55,6 +55,7 @@ meshloop = ["py.typed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: needs running services (Temporal, Postgres, Redis) or a network",
     "proof(claim): evidence for a public claim; scripts/proofs.py writes PROOFS.md from these",

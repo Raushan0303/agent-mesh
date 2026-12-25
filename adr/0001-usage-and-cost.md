@@ -80,6 +80,11 @@ field is a compatible change; changing what a field means is not.
   response's cache counts are larger than its prompt count, the parser reads the prompt
   count as the uncached part. That is the only reading that adds up, and it is the one that
   counts more money, not less.
+- Gemini's OpenAI-compatible usage leaves thinking tokens out of `completion_tokens` but
+  counts them in `total_tokens`, and bills them as output. When `total_tokens` is larger
+  than prompt plus completion, the parser adds the difference to `output_tokens`; a smaller
+  total (an exclusive gateway's) changes nothing.
 - Claude through its OpenAI-compatible endpoint gets no prompt caching, because the
-  endpoint does not support it. Saving money with Claude's cache needs a native adapter, in
-  a later layer, built on the official `anthropic` SDK as an optional extra.
+  endpoint does not support it. Saving money with Claude's cache needs the native adapter,
+  AnthropicProvider (`pip install 'meshloop[anthropic]'`), built on the official
+  `anthropic` SDK as an optional extra.
