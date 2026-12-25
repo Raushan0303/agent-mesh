@@ -6,18 +6,25 @@ What these tests pin down
   MemoryJournal and JsonlJournal run here too, unchanged: they are taken from
   test_journal_events.py, test_durability.py and test_agent.py, and the fixtures below hand
   them a SqliteJournal.
-* The file: WAL, synchronous=FULL, mode 0600, a layout version whose migrations are all or
-  nothing, and a reader that never writes and refuses what it cannot read exactly.
+* The file: WAL, synchronous=FULL, F_FULLFSYNC by default on macOS (as JsonlJournal), mode
+  0600 in a 0700 folder, regular files only, a layout version whose migrations are all or
+  nothing, and a reader that never writes and parses every record with
+  events.load_record, so it refuses what it cannot read exactly (the version 1 golden logs
+  load and round-trip through it).
 * SQLite's locks hold. POSIX drops every lock a process holds on a file once the process
   closes any descriptor of it, and those locks are what keep another process from deleting
   the WAL under a writer. A journal never opens an existing file itself, so a second journal
   in a process, or a writer that connects while a load reads, leaves them in place.
-* Failures: a refused or failed write is rolled back and raised as LogError, caused by the
-  sqlite3 error, and its retry stores the record once.
+* Failures: a failure of the storage (a full disk, a lock held too long, a file it may not
+  write) is StorageError, caused by the sqlite3 or OS error; a write is rolled back first,
+  and its retry stores the record once. A file SQLite cannot use as it is (damaged, or not a
+  meshloop journal) is a plain LogError.
 * Leases with fencing, the headline: a lease that ran out is taken over with the next epoch,
   and every append of the old holder, even a retry of a record the new holder also wrote, is
   refused with FencedError. So a worker that was paused never repeats a side effect that the
-  run's new driver already ran.
+  run's new driver already ran. The agent's random attempt ids are a second guard: with the
+  fence switched off they still stop the stale start, and with both switched off the email
+  goes out twice.
 * Real processes: kill -9 in the middle of appends leaves a clean prefix; two processes race
   for one run and the loser gets RunBusyError from Agent.arun; a worker frozen with SIGSTOP
   past its lease wakes up fenced; a lease dies with its process.
@@ -38,6 +45,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import inspect
 import json
 import os
 import random
@@ -48,6 +57,7 @@ import stat
 import sys
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -55,21 +65,35 @@ from typing import Any
 
 import pytest
 
+import meshloop
+import meshloop.errors
 import meshloop.journal_sqlite as journal_sqlite
-from meshloop import Agent, ConfigError, Hooks, LogError, StopReason, tool
-from meshloop.events import ApprovalRequested, Record, ToolFinished
+from meshloop import (
+    Agent,
+    ConfigError,
+    Hooks,
+    JsonlJournal,
+    LogError,
+    RunBusyError,
+    StopReason,
+    StorageError,
+    tool,
+)
+from meshloop.events import ApprovalRequested, Event, Record, ToolFinished, ToolStarted
 from meshloop.journal_sqlite import FencedError, SqliteJournal
+from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
 from tests.conformance.test_conformance import assert_log_invariants
 from tests.sdk import test_agent, test_durability
 from tests.sdk import test_journal_events as shared
+from tests.sdk import test_shared_shapes as shapes
 from tests.sdk.test_journal_events import RECORDS, T0, TRICKY_TEXT, log_of, refused_at_once
 
 pytestmark = pytest.mark.asyncio
 
 TIMEOUT_S = 10  # generous: an fsync on a busy CI disk can be slow
 FENCING = (
-    "A worker paused past its lease is fenced out: none of its writes land, so it never "
+    "a worker paused past its lease is fenced out: none of its writes land, so it never "
     "repeats a side effect that the run's new driver already ran"
 )
 CRASH = "kill -9 in the middle of appends leaves the SQLite log a clean prefix that holds every acknowledged record"
@@ -334,6 +358,21 @@ async def test_making_a_journal_touches_no_file(tmp_path):
     journal.close()
 
 
+async def test_macos_commits_use_full_fsync_by_default_as_in_the_jsonl_journal(tmp_path):
+    """A Mac's plain fsync leaves the data in the drive's own cache, which a power cut
+    empties, so an acknowledged append could be lost. Like JsonlJournal, the journal asks
+    for F_FULLFSYNC on macOS unless told otherwise; elsewhere fsync already reaches the
+    disk. The two journals share the default, so switching journals keeps the promise."""
+    on_macos = sys.platform == "darwin"
+    default = inspect.signature(SqliteJournal).parameters["full_fsync"].default
+    assert default is inspect.signature(JsonlJournal).parameters["full_fsync"].default
+    assert default is on_macos
+    assert SqliteJournal(tmp_path / "runs.db").full_fsync is on_macos
+    assert SqliteJournal(tmp_path / "runs.db", full_fsync=False).full_fsync is False
+    assert JsonlJournal(tmp_path).full_fsync is on_macos
+    assert list(tmp_path.iterdir()) == []
+
+
 # ---- 3. The file -----------------------------------------------------------------------------------
 
 
@@ -359,14 +398,18 @@ async def test_every_run_lives_in_one_wal_file_marked_as_a_meshloop_journal(new_
     ]
 
 
-@pytest.mark.parametrize("full_fsync", [False, True], ids=["fsync", "full fsync"])
+@pytest.mark.parametrize(
+    "full_fsync", [False, True, None], ids=["fsync", "full fsync", "the default"]
+)
 async def test_every_write_is_an_immediate_transaction_committed_with_a_full_sync(
     new_journal, monkeypatch, full_fsync
 ):
     """synchronous=FULL syncs the WAL at every commit. NORMAL would sync only at checkpoints,
     and a power cut could take back the last commits after the agent acted on them (sent the
-    email a tool_started announced). Every write is BEGIN IMMEDIATE: it takes the write lock
-    first, so its reads see the newest data. Every connection waits busy_timeout for a lock."""
+    email a tool_started announced). F_FULLFSYNC is SQLite's fullfsync setting, on by default
+    on macOS. Every write is BEGIN IMMEDIATE: it takes the write lock first, so its reads see
+    the newest data. Every connection waits busy_timeout for a lock. The settings are checked
+    twice: as the statements the writer's connection was sent, and as what it reads back."""
     writer_said: list[str] = []
     timeouts: list[tuple[bool, int]] = []
 
@@ -375,13 +418,23 @@ async def test_every_write_is_an_immediate_transaction_committed_with_a_full_syn
         if writer:
             conn.set_trace_callback(writer_said.append)
 
+    def read_back() -> list[Any]:  # on the writer's own thread, the only one that may use it
+        conn = journal._writer()
+        names = ("journal_mode", "synchronous", "fullfsync", "checkpoint_fullfsync")
+        return [conn.execute(f"PRAGMA {name}").fetchone()[0] for name in names]
+
     on_every_connection(monkeypatch, setup)
-    journal = new_journal(busy_timeout=2.5, full_fsync=full_fsync)
+    if full_fsync is None:
+        journal = new_journal(busy_timeout=2.5)
+        full_fsync = sys.platform == "darwin"
+    else:
+        journal = new_journal(busy_timeout=2.5, full_fsync=full_fsync)
     async with asyncio.timeout(TIMEOUT_S):
         async with journal.lease("run-1"):
             for record in RECORDS[:2]:
                 await journal.append("run-1", record)
         assert await journal.load("run-1") == RECORDS[:2]
+        took = await journal._call(journal_sqlite._WRITE, read_back)
     flag = "ON" if full_fsync else "OFF"
     settings = [s for s in writer_said[: writer_said.index("BEGIN IMMEDIATE")] if " = " in s]
     assert settings == [
@@ -390,6 +443,7 @@ async def test_every_write_is_an_immediate_transaction_committed_with_a_full_syn
         f"PRAGMA fullfsync = {flag}",
         f"PRAGMA checkpoint_fullfsync = {flag}",
     ]
+    assert took == ["wal", 2, int(full_fsync), int(full_fsync)]  # synchronous FULL is 2
     # One read of what the file is, then writes: the layout, the lease, 2 appends, the release.
     begins = [s for s in writer_said if s.startswith("BEGIN")]
     assert begins == ["BEGIN"] + ["BEGIN IMMEDIATE"] * 5
@@ -424,29 +478,123 @@ async def test_a_symbolic_link_to_a_file_not_made_yet_gets_that_file_made_privat
     assert stat.S_IMODE((data / "runs.db").stat().st_mode) == 0o600
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Windows cannot open a folder to sync it")
-async def test_new_folders_and_the_new_file_are_synced_into_their_parents(tmp_path, monkeypatch):
-    """A new name survives a power cut only once the folder that holds it is synced: each
-    folder the journal creates is synced into its parent, then the file's own folder."""
-    synced: list[int] = []
+CAN_SYNC_FOLDERS = pytest.mark.skipif(
+    os.name != "posix", reason="Windows cannot open a folder to sync it"
+)
+
+
+def folder_syncs(patch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
+    """(inode, how) of each folder the journal syncs from Python, in order, where `how` is
+    "fsync" or "F_FULLFSYNC". SQLite syncs its own files in C, out of sight."""
+    synced: list[tuple[int, str]] = []
     real_fsync = os.fsync
 
-    def spy(fd: int) -> None:
-        info = os.fstat(fd)
-        if stat.S_ISDIR(info.st_mode):
-            synced.append(info.st_ino)
+    def fsync(fd: int) -> None:
         real_fsync(fd)
+        if shared.is_directory(fd):
+            synced.append((os.fstat(fd).st_ino, "fsync"))
 
-    monkeypatch.setattr(os, "fsync", spy)
-    journal = SqliteJournal(tmp_path / "a" / "b" / "runs.db")
+    patch.setattr(os, "fsync", fsync)
+    if shared.FULL_FSYNC is not None:
+        real_fcntl = shared.FCNTL.fcntl
+
+        def fcntl(fd: int, command: int, *args: Any) -> Any:
+            result = real_fcntl(fd, command, *args)
+            if command == shared.FULL_FSYNC and shared.is_directory(fd):
+                synced.append((os.fstat(fd).st_ino, "F_FULLFSYNC"))
+            return result
+
+        patch.setattr(shared.FCNTL, "fcntl", fcntl)
+    return synced
+
+
+@CAN_SYNC_FOLDERS
+@pytest.mark.parametrize("full_fsync", [False, None], ids=["fsync", "the default"])
+async def test_new_folders_and_the_new_file_are_synced_into_their_parents(
+    tmp_path, monkeypatch, full_fsync
+):
+    """A new name survives a power cut only once the folder that holds it is synced: each
+    folder the journal creates is synced into its parent, then the file's own folder, with
+    F_FULLFSYNC where the journal uses it (on macOS, by default). The new folders are 0700:
+    like the file, they are nobody else's business."""
+    synced = folder_syncs(monkeypatch)
+    path = tmp_path / "a" / "b" / "runs.db"
+    journal = SqliteJournal(path) if full_fsync is None else SqliteJournal(path, full_fsync=False)
     try:
         async with asyncio.timeout(TIMEOUT_S):
             await journal.append("run-1", RECORDS[0])
             await journal.append("run-1", RECORDS[1])  # an open file: nothing more to sync
     finally:
         journal.close()
+    how = "F_FULLFSYNC" if journal.full_fsync and shared.FULL_FSYNC is not None else "fsync"
     folders = [tmp_path, tmp_path / "a", tmp_path / "a" / "b"]
-    assert synced == [p.stat().st_ino for p in folders]
+    assert synced == [(p.stat().st_ino, how) for p in folders]
+    for folder in folders[1:]:
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700, folder
+
+
+@CAN_SYNC_FOLDERS
+async def test_a_folder_sync_that_fails_fails_the_write_and_its_retry_works(tmp_path, monkeypatch):
+    """A new file's name survives a power cut only once its folder is synced. When that sync
+    fails for real (EIO), the write must not report success: StorageError, caused by the
+    OSError. The retry, on a healthy disk, works and syncs the file's own folder again. The
+    new folder's name in its parent is not synced again (a limit in ADR 0003, shared with
+    JsonlJournal)."""
+    db = tmp_path / "runs" / "runs.db"
+    async with asyncio.timeout(TIMEOUT_S), SqliteJournal(db) as journal:
+        with monkeypatch.context() as patch:
+            failed = shared.fail_syncs(patch, only=shared.is_directory)
+            with pytest.raises(StorageError) as caught:
+                await journal.append("run-1", RECORDS[0])
+        assert failed and isinstance(caught.value.__cause__, OSError)
+        assert caught.value.__cause__.errno == errno.EIO
+        synced = folder_syncs(monkeypatch)
+        await journal.append("run-1", RECORDS[0])  # the retry
+        assert db.parent.stat().st_ino in [inode for inode, _ in synced]
+        assert await journal.load("run-1") == RECORDS[:1]
+
+
+@CAN_SYNC_FOLDERS
+async def test_a_folder_the_file_system_cannot_sync_is_skipped(tmp_path, monkeypatch):
+    """Some file systems answer a folder fsync with EINVAL: they cannot do it at all. That is
+    no failure; SQLite syncs the file's own data."""
+    async with asyncio.timeout(TIMEOUT_S):
+        shared.fail_syncs(monkeypatch, errno.EINVAL, only=shared.is_directory)
+        async with SqliteJournal(tmp_path / "a" / "runs.db") as journal:
+            await journal.append("run-1", RECORDS[0])
+            assert await journal.load("run-1") == RECORDS[:1]
+
+
+@pytest.mark.skipif(shared.FCNTL is None, reason="no fcntl on this platform")
+async def test_a_file_system_that_cannot_full_fsync_a_folder_gets_a_plain_fsync(
+    tmp_path, monkeypatch
+):
+    """Network and FUSE file systems may answer F_FULLFSYNC with ENOTSUP. The folder is then
+    synced as far as the file system can, with fsync, and the write succeeds. (SQLite falls
+    back the same way for its own files.)"""
+    command = shared.FULL_FSYNC if shared.FULL_FSYNC is not None else 51  # macOS's number
+    monkeypatch.setattr(journal_sqlite, "_FULL_FSYNC", command)  # pretend, off macOS
+    real_fcntl, real_fsync = shared.FCNTL.fcntl, os.fsync
+    refused: list[int] = []
+    fsynced: list[int] = []
+
+    def fcntl(fd: int, cmd: int, *args: Any) -> Any:
+        if cmd == command:
+            refused.append(os.fstat(fd).st_ino)
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+        return real_fcntl(fd, cmd, *args)
+
+    def fsync(fd: int) -> None:
+        fsynced.append(os.fstat(fd).st_ino)
+        real_fsync(fd)
+
+    monkeypatch.setattr(shared.FCNTL, "fcntl", fcntl)
+    monkeypatch.setattr(os, "fsync", fsync)
+    path = tmp_path / "a" / "runs.db"
+    async with asyncio.timeout(TIMEOUT_S), SqliteJournal(path, full_fsync=True) as journal:
+        await journal.append("run-1", RECORDS[0])
+        assert await journal.load("run-1") == RECORDS[:1]
+    assert refused == fsynced == [tmp_path.stat().st_ino, (tmp_path / "a").stat().st_ino]
 
 
 async def test_a_retry_that_finds_its_record_commits_it_again_before_it_returns(new_journal, db):
@@ -464,6 +612,381 @@ async def test_a_retry_that_finds_its_record_commits_it_again_before_it_returns(
         await new_journal().append("run-1", RECORDS[1].model_copy(update={"at": T0 + 3600}))
         assert wal.stat().st_size > before
         assert await new_journal().load("run-1") == RECORDS[:2]
+
+
+# ---- 3c. Files it did not make, and storage that fails ---------------------------------------------
+# The rules JsonlJournal keeps for its logs, for every file SQLite opens: the file, and its
+# -wal, -shm and -journal (the rollback journal) beside it. Only regular files, each with one
+# name (the three beside the file on a load too); to write, files that belong to this user,
+# made 0600 first. A failure of the storage itself is StorageError, caused by the OSError or
+# sqlite3 error, so callers can tell it from a bad log and retry once the cause is fixed. The
+# checks look at the path with os.stat only: opening the file would drop this process's
+# SQLite locks on it (see 3b).
+
+POSIX_FILES = pytest.mark.skipif(os.name != "posix", reason="hard links, FIFOs and file modes")
+NOT_ROOT = pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="POSIX permissions, which root ignores"
+)
+
+
+def journal_path(tmp_path: Path, linked: bool) -> tuple[Path, Path]:
+    """(the path a journal is given, the file SQLite opens for it), in tmp_path/data. When
+    `linked`, the path is a symbolic link, and SQLite keeps -wal, -shm and -journal beside the
+    file the link names: those are the names a planted file must take to be opened."""
+    (tmp_path / "data").mkdir()
+    db = tmp_path / "data" / "runs.db"
+    if not linked:
+        return db, db
+    (tmp_path / "link.db").symlink_to(db)
+    return tmp_path / "link.db", db
+
+
+LINKED = pytest.mark.parametrize(
+    "linked", [False, True], ids=["a path", "a path that is a symbolic link"]
+)
+# The names SQLite opens: the file, and beside it the WAL, the WAL's shared memory, and the
+# rollback journal, which every new connection looks for at its first read.
+PLANTED_AT = pytest.mark.parametrize(
+    "where",
+    ["", "-wal", "-shm", "-journal"],
+    ids=["at the file's path", "at its WAL's", "at its -shm's", "at its rollback journal's"],
+)
+
+
+@POSIX_FILES
+@LINKED
+@PLANTED_AT
+async def test_a_hard_link_planted_at_a_journal_path_is_refused_and_its_target_kept(
+    tmp_path, where, linked
+):
+    """Whoever can write to the journal's folder could link one of its names to a file of
+    yours, so that SQLite would write pages, WAL frames, its shared memory or a rollback
+    journal into it, or play the file back as a rollback journal and delete its name. The
+    journal lets SQLite open only files with one name beside the file: the target keeps
+    every byte and its name, and nothing else is created. A load is no exception: its
+    read-only connection opens -wal and -shm to write, and writes -shm, where every reader
+    records what it reads."""
+    path, db = journal_path(tmp_path, linked)
+    if where:
+        async with SqliteJournal(path) as seeded:  # a journal whose writer has gone: no WAL
+            await seeded.append("run-1", RECORDS[0])
+    victim = tmp_path / "git-credentials"
+    victim.write_bytes(b"https://user:token123@example.com")
+    os.link(victim, Path(f"{db}{where}"))
+    async with asyncio.timeout(TIMEOUT_S), SqliteJournal(path) as journal:
+        if where:
+            with pytest.raises(StorageError, match="hard links") as caught:
+                await journal.load("run-1")
+            assert isinstance(caught.value.__cause__, OSError)
+        with pytest.raises(StorageError, match="hard links") as caught:
+            await journal.append("run-1", RECORDS[1 if where else 0])
+        assert isinstance(caught.value.__cause__, OSError)
+    assert victim.read_bytes() == b"https://user:token123@example.com"
+    assert victim.stat().st_nlink == 2
+    assert names_in(db.parent) == sorted({"runs.db", f"runs.db{where}"})
+
+
+@POSIX_FILES
+@LINKED
+@PLANTED_AT
+async def test_a_fifo_planted_at_a_journal_path_is_refused_at_once(tmp_path, where, linked):
+    """Opening a FIFO waits for a writer that never comes, and journal work cannot be
+    cancelled: the run, and every load, would hang for good. The journal looks before
+    SQLite opens anything, at the names SQLite opens, and refuses whatever is not a regular
+    file."""
+    path, db = journal_path(tmp_path, linked)
+    if where:
+        async with SqliteJournal(path) as seeded:
+            await seeded.append("run-1", RECORDS[0])
+    with shared.planted_fifo(Path(f"{db}{where}")):
+        started = time.monotonic()
+        async with asyncio.timeout(TIMEOUT_S), SqliteJournal(path) as journal:
+            with pytest.raises(StorageError, match="not a regular file"):
+                await journal.load("run-1")
+            with pytest.raises(StorageError, match="not a regular file") as caught:
+                await journal.append("run-1", RECORDS[1 if where else 0])
+            assert isinstance(caught.value.__cause__, OSError)
+            with pytest.raises(StorageError, match="not a regular file"):
+                async with journal.lease("run-1"):
+                    pass
+        assert time.monotonic() - started < TIMEOUT_S / 4
+
+
+@POSIX_FILES
+@pytest.mark.parametrize(
+    "where",
+    ["-wal", "-shm", "-journal"],
+    ids=["at its WAL's path", "at its -shm's", "at its rollback journal's"],
+)
+async def test_a_symbolic_link_planted_beside_the_file_is_refused_and_changes_nothing(
+    tmp_path, where
+):
+    """SQLite never follows a symbolic link at -wal, -shm or -journal (it opens them with
+    O_NOFOLLOW), and neither does the journal's check: the link is refused before SQLite
+    opens anything, and nothing is changed through it, not even the mode of the file it
+    names, which a write would make 0600 if it followed the link."""
+    db = tmp_path / "runs.db"
+    async with SqliteJournal(db) as seeded:  # a journal whose writer has gone: no WAL
+        await seeded.append("run-1", RECORDS[0])
+    notes = tmp_path / "notes.txt"
+    notes.write_bytes(b"my notes")
+    os.chmod(notes, 0o644)
+    os.symlink(notes, f"{db}{where}")
+    async with asyncio.timeout(TIMEOUT_S), SqliteJournal(db) as journal:
+        with pytest.raises(StorageError, match="not a regular file"):
+            await journal.load("run-1")
+        with pytest.raises(StorageError, match="not a regular file") as caught:
+            await journal.append("run-1", RECORDS[1])
+        assert isinstance(caught.value.__cause__, OSError)
+    assert notes.read_bytes() == b"my notes"
+    assert stat.S_IMODE(notes.stat().st_mode) == 0o644
+
+
+@POSIX_FILES
+async def test_files_that_other_users_can_read_are_made_private_before_a_write(new_journal, db):
+    """A file made before the first run with a mode that lets every user read it would leak
+    the run's prompts and tool output, and so would the -wal and -shm that a read gives the
+    file's mode. The journal makes each of them 0600 before it writes."""
+    db.write_bytes(b"")  # an empty file is a new database
+    os.chmod(db, 0o666)
+    async with asyncio.timeout(TIMEOUT_S):
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[0])
+            assert stat.S_IMODE(db.stat().st_mode) == 0o600
+        os.chmod(db, 0o644)
+        assert await new_journal().load("run-1") == RECORDS[:1]  # makes -wal and -shm
+        for name in ("runs.db-wal", "runs.db-shm"):
+            assert stat.S_IMODE((db.parent / name).stat().st_mode) == 0o644, name
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[1])
+            for name in ("runs.db", "runs.db-wal", "runs.db-shm"):
+                assert stat.S_IMODE((db.parent / name).stat().st_mode) == 0o600, name
+        assert await new_journal().load("run-1") == RECORDS[:2]
+
+
+@POSIX_FILES
+async def test_a_file_that_belongs_to_another_user_is_never_written(tmp_path, monkeypatch):
+    """Another local user could plant a journal, with a forged approval in it, in a shared
+    folder. The journal writes, and leases, only files of the user it runs as. (Reading is
+    still allowed: the strict reader and the fold judge what such a file says.)"""
+    db = tmp_path / "runs.db"
+    async with asyncio.timeout(TIMEOUT_S):
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[0])
+        stored = query(db, "SELECT * FROM records")
+        owner = db.stat().st_uid
+        monkeypatch.setattr(os, "geteuid", lambda: owner + 1)  # as if someone else made it
+        async with SqliteJournal(db) as journal:
+            with pytest.raises(StorageError, match="belongs to another user"):
+                await journal.append("run-1", RECORDS[1])
+            with pytest.raises(StorageError, match="belongs to another user"):
+                async with journal.lease("run-1"):
+                    pass
+            assert await journal.load("run-1") == RECORDS[:1]
+    assert query(db, "SELECT * FROM records") == stored
+
+
+def pages_of(path: Path) -> bytes:
+    """Every page of a journal's file, read through sqlite3: this process never opens a
+    journal's file itself."""
+    conn = _connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        return conn.serialize()
+    finally:
+        conn.close()
+
+
+def rollback_journal(pages: bytes) -> bytes:
+    """A hot rollback journal that holds `pages` (a whole database) as the pages to put back,
+    in SQLite's documented format (https://www.sqlite.org/fileformat.html, "The Rollback
+    Journal"): a header padded to a sector, then each page's number, bytes and checksum."""
+    page_size = int.from_bytes(pages[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size  # how the header writes 64 KiB
+    count, sector, nonce = len(pages) // page_size, 4096, 0x5EED5EED
+    fields = (0xFFFFFFFF, nonce, count, sector, page_size)  # -1 records: up to the file's end
+    header = bytes.fromhex("d9d505f920a163d7") + b"".join(f.to_bytes(4, "big") for f in fields)
+    journal = bytearray(header.ljust(sector, b"\0"))
+    for number in range(1, count + 1):
+        page = pages[(number - 1) * page_size : number * page_size]
+        checksum = nonce + sum(page[i] for i in range(page_size - 200, 0, -200))
+        journal += number.to_bytes(4, "big") + page + (checksum % 2**32).to_bytes(4, "big")
+    return bytes(journal)
+
+
+@POSIX_FILES
+async def test_another_users_rollback_journal_is_never_played_back_into_the_file(
+    tmp_path, monkeypatch
+):
+    """SQLite plays a hot rollback journal it finds beside a database back into the file, as
+    it would undo a write that a crash cut short. So whoever may create a file in the
+    journal's folder could write the log through the journal's own writer, with no race and
+    without ever opening the database: here another user's file holds every page of a log
+    of its own, with a forged record at seq 1. The writer refuses it, as it refuses every
+    file of another user, and nothing of it is read: a load may not undo a write, and says
+    so. (A rollback journal of the journal's own user is still played back: a crash in a
+    new file's first write leaves one, section 7.)"""
+    db = tmp_path / "victim" / "runs.db"
+    rollback = db.with_name("runs.db-journal")  # where SQLite looks for the file's journal
+    planted = tmp_path / "planter" / "runs.db"
+    real_stat = os.stat
+
+    def another_users(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        info = real_stat(path, *args, **kwargs)
+        if not os.fspath(path).endswith("-journal"):
+            return info
+        fields = list(info)
+        fields[4] = info.st_uid + 1  # st_uid
+        return os.stat_result(fields)
+
+    async with asyncio.timeout(TIMEOUT_S):
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[0])
+            await journal.append("run-1", RECORDS[1])
+        async with SqliteJournal(planted) as journal:
+            await journal.append("run-1", RECORDS[0])
+            await journal.append("run-1", RECORDS[2].model_copy(update={"seq": 1}))
+        before = await fingerprint(db.parent)
+        rollback.write_bytes(rollback_journal(pages_of(planted)))  # all a planter needs
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", another_users)
+            async with SqliteJournal(db) as journal:
+                with pytest.raises(StorageError, match="belongs to another user") as caught:
+                    await journal.append("run-1", RECORDS[2])
+                assert isinstance(caught.value.__cause__, OSError)
+                assert caught.value.__cause__.filename == str(rollback)
+                with pytest.raises(StorageError, match="journal holds a write that did not"):
+                    await journal.load("run-1")
+        os.remove(rollback)
+        assert await fingerprint(db.parent) == before
+        async with SqliteJournal(db) as journal:
+            assert await journal.load("run-1") == RECORDS[:2]
+
+
+@NOT_ROOT
+async def test_a_file_nobody_may_read_raises_storage_error_until_it_is_fixed(tmp_path):
+    """A file the process may not open is a storage failure, not a bad log: StorageError,
+    caused by SQLite's error, from load and from append, and the run reads again once the
+    permission is fixed."""
+    db = tmp_path / "runs.db"
+    async with asyncio.timeout(TIMEOUT_S):
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[0])
+        os.chmod(db, 0)
+        try:
+            async with SqliteJournal(db) as journal:
+                with pytest.raises(StorageError) as caught:
+                    await journal.load("run-1")
+                assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+                assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+                with pytest.raises(StorageError):
+                    await journal.append("run-1", RECORDS[1])
+        finally:
+            os.chmod(db, 0o600)
+        async with SqliteJournal(db) as journal:
+            assert await journal.load("run-1") == RECORDS[:1]
+
+
+@NOT_ROOT
+async def test_a_file_that_may_only_be_read_is_read_and_a_write_raises_storage_error(tmp_path):
+    """A journal file this process may only read (mode 0400, a read-only mount) still loads.
+    A write or a lease fails with StorageError, caused by SQLite's SQLITE_READONLY, after a
+    rollback: nothing was stored, and the same append works once the file may be written."""
+    db = tmp_path / "runs.db"
+    async with asyncio.timeout(TIMEOUT_S):
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[0])
+        os.chmod(db, 0o400)
+        try:
+            async with SqliteJournal(db) as journal:
+                assert await journal.load("run-1") == RECORDS[:1]
+                with pytest.raises(StorageError, match="can be retried") as caught:
+                    await journal.append("run-1", RECORDS[1])
+                cause = caught.value.__cause__
+                assert isinstance(cause, sqlite3.OperationalError)
+                assert cause.sqlite_errorcode & 0xFF == sqlite3.SQLITE_READONLY
+                with pytest.raises(StorageError) as caught:
+                    async with journal.lease("run-1"):
+                        pass
+                assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+        finally:
+            # The read made -wal and -shm with the file's mode, 0400: SQLite copies it.
+            for name in ("runs.db", "runs.db-wal", "runs.db-shm"):
+                if (tmp_path / name).exists():
+                    os.chmod(tmp_path / name, 0o600)
+        async with SqliteJournal(db) as journal:
+            await journal.append("run-1", RECORDS[1])
+            assert await journal.load("run-1") == RECORDS[:2]
+
+
+STORAGE_CASES = [
+    "a folder at the file's path",
+    "a file nobody may read",
+    "a folder it may not write",
+]
+
+
+@NOT_ROOT
+@pytest.mark.parametrize("case", STORAGE_CASES)
+async def test_storage_failures_raise_storage_error_from_the_journal_and_the_agent(tmp_path, case):
+    """Whatever the storage does, the caller gets StorageError, caused by the OSError or the
+    sqlite3 error, never a raw one: from load, and through the agent from aget and arun. A
+    folder it may not write fails only when a run must be written: a run never written has
+    nothing to read."""
+    folder = tmp_path / "runs"
+    db = folder / "runs.db"
+    folder.mkdir()
+    if case == "a folder at the file's path":
+        db.mkdir()
+    elif case == "a file nobody may read":
+        async with SqliteJournal(db) as seeded:
+            await seeded.append("run-1", log_of("run-1", 1)[0])
+        os.chmod(db, 0)
+    else:
+        os.chmod(folder, 0o500)
+    readable = case == "a folder it may not write"
+    try:
+        async with asyncio.timeout(TIMEOUT_S), SqliteJournal(db) as journal:
+            agent = Agent("fake", provider=FakeLLM("hi"), journal=journal)
+            if readable:
+                assert await journal.load("run-1") == []
+                assert await agent.aget("run-1") is None
+            else:
+                with pytest.raises(StorageError) as from_load:
+                    await journal.load("run-1")
+                assert isinstance(from_load.value.__cause__, OSError | sqlite3.Error)
+                with pytest.raises(StorageError):
+                    await agent.aget("run-1")
+            with pytest.raises(StorageError) as from_arun:
+                await agent.arun("hello", run_id="run-1")
+            assert isinstance(from_arun.value.__cause__, OSError | sqlite3.Error)
+    finally:
+        os.chmod(folder, 0o700)
+        if db.is_file():
+            os.chmod(db, 0o600)
+
+
+async def test_a_busy_run_is_refused_in_the_words_every_journal_uses(tmp_path):
+    """RunBusyError reads the same whichever journal holds the run: who drives it, and that
+    load() reads it with no lease. (SqliteJournal has its own copy of the words, so that it
+    imports nothing private from journal.py; this keeps the two the same.)"""
+    said: list[str] = []
+    async with asyncio.timeout(TIMEOUT_S):
+        for first, second in (
+            (SqliteJournal(tmp_path / "runs.db"), SqliteJournal(tmp_path / "runs.db")),
+            (JsonlJournal(tmp_path / "jsonl"), JsonlJournal(tmp_path / "jsonl")),
+        ):
+            async with first.lease("r"):
+                busy = await refused_at_once(second.lease("r"))
+                assert isinstance(busy, RunBusyError)
+                said.append(str(busy))
+            if isinstance(first, SqliteJournal) and isinstance(second, SqliteJournal):
+                await first.aclose()
+                await second.aclose()
+    for text in said:
+        assert text.startswith("run 'r' is being driven by "), text
+        assert text.endswith(
+            ". Wait until it is done, or read the run with load(), which needs no lease."
+        ), text
 
 
 # ---- 3b. SQLite's locks hold -------------------------------------------------------------------------
@@ -726,28 +1249,34 @@ async def test_with_no_writer_connected_load_creates_sqlites_wal_files_and_leave
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX folder modes")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes")
+@LINKED
 async def test_a_reader_that_may_not_create_files_reads_only_while_a_writer_is_connected(
-    new_journal, tmp_path
+    new_journal, tmp_path, linked
 ):
     """A reader that may not create files in the folder (a read-only mount, a folder of
     another user) reads while a writer has the file open, since -wal and -shm exist then.
-    With no writer connected, SQLite would have to create them first, and the LogError says
-    so instead of only "attempt to write a readonly database"."""
-    folder = tmp_path / "runs"
-    db = folder / "runs.db"
-    writer = new_journal(db)
+    With no writer connected, SQLite would have to create them first, and the StorageError
+    says so instead of only "attempt to write a readonly database". It names the files and
+    the folder where SQLite makes them: for a path that is a symbolic link, beside the file
+    the link names."""
+    path, db = journal_path(tmp_path, linked)
+    folder = db.parent
+    writer = new_journal(path)
     try:
         async with asyncio.timeout(TIMEOUT_S):
             await writer.append("run-1", RECORDS[0])
             folder.chmod(0o500)
-            assert await new_journal(db).load("run-1") == RECORDS[:1]
+            assert await new_journal(path).load("run-1") == RECORDS[:1]
             folder.chmod(0o700)
             await writer.aclose()
             assert names_in(folder) == ["runs.db"]
             folder.chmod(0o500)
-            with pytest.raises(LogError, match="may not create files in") as caught:
-                await new_journal(db).load("run-1")
-            assert "runs.db-wal and runs.db-shm" in str(caught.value)
+            with pytest.raises(StorageError, match="may not create files in") as caught:
+                await new_journal(path).load("run-1")
+            assert (  # tmp_path has no symbolic link in it: pytest resolves its base
+                "SQLite must create runs.db-wal and runs.db-shm beside the file to read it, "
+                f"and this process may not create files in {folder}:"
+            ) in str(caught.value)
             assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
     finally:
         folder.chmod(0o700)
@@ -835,6 +1364,25 @@ async def test_a_record_of_another_schema_version_is_never_written(new_journal, 
     assert not db.exists()
 
 
+@pytest.mark.parametrize(("event", "says"), shared.UNREADABLE_BACK)
+async def test_a_record_that_would_not_read_back_as_given_is_never_written(
+    new_journal, db, event, says
+):
+    """pydantic writes an int of any length, but json reads at most 4,300 digits, and NaN is
+    written as null. Stored, such a record would make the run unreadable, or read back as
+    something else, so the journal reads each row back before it stores it, as load would,
+    and refuses it with a plain LogError. Nothing is written, and the journal goes on."""
+    journal = new_journal()
+    async with asyncio.timeout(TIMEOUT_S):
+        await journal.append("run-1", RECORDS[0])
+        with pytest.raises(LogError, match=says) as caught:
+            await journal.append("run-1", Record(seq=1, at=T0, event=event))
+        assert not isinstance(caught.value, StorageError)
+        assert query(db, "SELECT seq FROM records") == [(0,)]
+        await journal.append("run-1", RECORDS[1])
+        assert await new_journal().load("run-1") == RECORDS[:2]
+
+
 # ---- 6. A damaged log is refused, never guessed at -------------------------------------------------
 
 DAMAGE = [
@@ -878,16 +1426,173 @@ DAMAGE = [
 @pytest.mark.parametrize(("damage", "says"), DAMAGE)
 async def test_a_damaged_log_is_refused_by_load_and_left_as_it_is(new_journal, db, damage, says):
     """A record this version cannot read exactly, or a log with a hole, is LogError: a
-    reader never guesses, and load repairs nothing (it only reads)."""
+    reader never guesses, and load repairs nothing (it only reads). It is a bad log, not a
+    failure of the storage, so it is never StorageError: a retry would not help."""
     async with asyncio.timeout(TIMEOUT_S):
         writer = new_journal()
         for record in RECORDS[:3]:
             await writer.append("run-1", record)
         edit(db, damage)
         damaged = query(db, "SELECT * FROM records ORDER BY run_id, seq")
-        with pytest.raises(LogError, match=says):
+        with pytest.raises(LogError, match=says) as caught:
             await new_journal().load("run-1")
+        assert not isinstance(caught.value, StorageError)
     assert query(db, "SELECT * FROM records ORDER BY run_id, seq") == damaged
+
+
+def damage_pages(path: Path) -> None:
+    """Overwrite every page of a database file but the first (its header and its list of
+    tables) with 0xAA bytes, as a failing disk or a stray write would. Only for a file that
+    no connection of this process has open: opening and closing a file whose SQLite locks
+    this process holds would drop them."""
+    data = bytearray(path.read_bytes())
+    page_size = int.from_bytes(data[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size  # how the header writes 64 KiB
+    data[page_size:] = b"\xaa" * (len(data) - page_size)
+    path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize(
+    ("damage", "code"),
+    [
+        pytest.param("random bytes", sqlite3.SQLITE_NOTADB, id="a file of random bytes"),
+        pytest.param("damaged pages", sqlite3.SQLITE_CORRUPT, id="a journal with damaged pages"),
+    ],
+)
+async def test_a_file_sqlite_cannot_use_is_a_plain_log_error_and_is_left_as_it_is(
+    tmp_path, damage, code
+):
+    """SQLite's own verdict on the file decides the error. A file that is not a database
+    (SQLITE_NOTADB), or a journal whose pages are damaged (SQLITE_CORRUPT), cannot be used as
+    it is: load and append raise a plain LogError caused by SQLite's error, never
+    StorageError, because a retry would fail the same way and only a person can repair the
+    file. Not a byte of it changes."""
+    db = tmp_path / "runs.db"
+    if damage == "random bytes":
+        db.write_bytes(random.Random(20261225).randbytes(8192))
+    else:
+        async with SqliteJournal(db) as seeded:  # closed: its WAL is folded into the file
+            for record in RECORDS[:3]:
+                await seeded.append("run-1", record)
+        damage_pages(db)
+    async with asyncio.timeout(TIMEOUT_S):
+        before = await fingerprint(tmp_path)
+        async with SqliteJournal(db) as journal:
+            for attempt in (
+                lambda: journal.load("run-1"),
+                lambda: journal.append("run-1", RECORDS[0]),
+            ):
+                with pytest.raises(LogError, match="cannot use the file as it is") as caught:
+                    await attempt()
+                assert not isinstance(caught.value, StorageError)
+                cause = caught.value.__cause__
+                assert isinstance(cause, sqlite3.DatabaseError)
+                assert cause.sqlite_errorcode & 0xFF == code
+        assert (await fingerprint(tmp_path))["runs.db"] == before["runs.db"]
+
+
+def coerced_rows() -> list[tuple[Any, ...]]:
+    """The 7 rows of test_shared_shapes' wrong-JSON-type test: an event, a field, and a value
+    of the wrong JSON type for it ("1" for an int, "yes" for a bool). Taken from that test's
+    own parametrize mark, so the two suites judge the same rows."""
+    test = shapes.test_a_stored_value_of_the_wrong_json_type_is_refused_not_converted
+    (mark,) = [m for m in test.pytestmark if m.name == "parametrize"]
+    rows = [tuple(getattr(row, "values", row)) for row in mark.args[1]]
+    assert len(rows) == 7
+    return rows
+
+
+def row_id(row: tuple[Any, ...]) -> str:
+    event, field, value = row
+    return f"{event.type}.{field}={value!r}"
+
+
+@pytest.mark.parametrize("row", coerced_rows(), ids=row_id)
+async def test_a_stored_value_of_the_wrong_json_type_is_refused_by_load_and_by_a_retry(
+    new_journal, db, row
+):
+    """The rows of the schema policy, stored in SQLite: an edited or foreign row that holds
+    "turn": "1" or "cache_safe": "yes" is refused by load, and by a retry of the record that
+    seq held, never converted (a lax reader would have read "yes" as True). Each row is
+    parsed with events.load_record, the strict reader every journal uses."""
+    event: Event
+    event, field, value = row
+    record = Record(seq=1, at=T0, event=event)
+    raw = json.loads(event.model_dump_json())
+    raw[field] = value
+    async with asyncio.timeout(TIMEOUT_S):
+        writer = new_journal()
+        await writer.append("run-1", RECORDS[0])
+        await writer.append("run-1", record)
+        set_event_json(db, "run-1", 1, json.dumps(raw))
+        with pytest.raises(LogError, match="does not match schema version 1") as caught:
+            await new_journal().load("run-1")
+        assert not isinstance(caught.value, StorageError)
+        with pytest.raises(LogError, match="does not match schema version 1"):
+            await new_journal().append("run-1", record)
+        set_event_json(db, "run-1", 1, event.model_dump_json())  # the stored value, put back
+        assert await new_journal().load("run-1") == [RECORDS[0], record]
+
+
+def set_event_json(path: Path, run_id: str, seq: int, event_json: str) -> None:
+    """Replace one stored event's JSON, as an editor of the file would."""
+    conn = _connect(path, isolation_level=None)
+    try:
+        conn.execute(
+            "UPDATE records SET event_json = ? WHERE run_id = ? AND seq = ?",
+            (event_json, run_id, seq),
+        )
+    finally:
+        conn.close()
+
+
+ROW_DAMAGE = [
+    pytest.param(
+        "UPDATE records SET seq = 'two' WHERE seq = 2", "seq is not a whole number", id="text seq"
+    ),
+    pytest.param(
+        "UPDATE records SET seq = 1.5 WHERE seq = 2", "seq is not a whole number", id="seq 1.5"
+    ),
+    pytest.param(
+        "UPDATE records SET at = 'noon' WHERE seq = 1", "time is not a number", id="text time"
+    ),
+    pytest.param(
+        "UPDATE records SET v = 'one' WHERE seq = 1", "schema version 'one'", id="text version"
+    ),
+    pytest.param(
+        "UPDATE records SET event_json = '[]' WHERE seq = 1", "JSON object", id="an event list"
+    ),
+    pytest.param(
+        # The event's text closes its object and goes on: a second "event" key in the line
+        # that load_record parses. JSON parsers differ in which of two keys they keep
+        # (pydantic 2.7 the first, 2.14 the last), so the row is refused, not read either way.
+        """UPDATE records SET event_json = event_json || ', "event": {"type": "run_finished",
+        "stop_reason": "answer"}' WHERE seq = 1""",
+        "not JSON",
+        id="an event that adds a second event to the record",
+    ),
+    pytest.param(
+        """UPDATE records SET event_json = event_json || ', "seq": 1' WHERE seq = 2""",
+        "not JSON",
+        id="an event that adds a second seq to the record",
+    ),
+]
+
+
+@pytest.mark.parametrize(("damage", "says"), ROW_DAMAGE)
+async def test_a_row_whose_columns_do_not_make_one_record_is_refused(new_journal, db, damage, says):
+    """SQLite keeps a value of another type in a column when it cannot convert it ('one' in
+    an INTEGER column), and the event is text that an editor can change at will. load
+    builds each record from the row's columns and its event's text, and refuses a row that
+    does not make exactly one record of this version, whatever is in it."""
+    async with asyncio.timeout(TIMEOUT_S):
+        writer = new_journal()
+        for record in RECORDS[:3]:
+            await writer.append("run-1", record)
+        edit(db, damage)
+        with pytest.raises(LogError, match=says) as caught:
+            await new_journal().load("run-1")
+        assert not isinstance(caught.value, StorageError)
 
 
 @pytest.mark.parametrize(
@@ -907,6 +1612,61 @@ async def test_a_retry_at_a_damaged_seq_is_refused(new_journal, db, damage, says
         edit(db, damage)
         with pytest.raises(LogError, match=says):
             await new_journal().append("run-1", RECORDS[1])
+
+
+# ---- 6b. The version 1 golden logs ------------------------------------------------------------------
+# tests/sdk/data holds version 1 logs that are never edited: golden-v1.jsonl and the
+# golden-v1-shapes-*.jsonl logs, which hold the other value of every optional and enum field
+# and, between them, leave out every key that has a default. They are read through
+# JsonlJournal.load, as runs are, and stored again in SQLite.
+
+GOLDEN_LOGS = [shared.GOLDEN_V1, *shared.GOLDEN_SHAPES]
+
+
+def without_defaults(event: Event) -> str:
+    """The event's JSON with every key left out whose value is its default (but "type", which
+    says what the event is), as a row written before those fields existed would hold it."""
+    slim = json.loads(event.model_dump_json(exclude_defaults=True))
+    return json.dumps({"type": event.type, **slim})
+
+
+async def test_every_golden_log_is_here():
+    """The logs are found by name, so a file that moved would leave nothing to round-trip:
+    golden-v1.jsonl and the eleven shapes logs, and every one added since."""
+    assert sorted(GOLDEN_LOGS) == sorted(shared.DATA.glob("golden-v1*.jsonl"))
+    assert len(GOLDEN_LOGS) >= 12
+    assert [path.stem for path in shared.GOLDEN_SHAPES] == sorted(shared.GOLDEN_ENDINGS)
+
+
+@pytest.mark.parametrize("path", GOLDEN_LOGS, ids=lambda path: path.stem)
+async def test_the_golden_logs_round_trip_through_sqlite_and_fold_the_same(
+    new_journal, db, tmp_path, path
+):
+    """Every version 1 golden log, stored in SQLite under its own run id, loads back record
+    for record from another journal, folds to the same state, and takes each record again
+    as a retry that changes nothing. Rows that leave out every key with a default (as an
+    older writer's would) load to the same records too. A log left open (a run that waits
+    for its provider to come back) has no run_finished, and folds to no ending here too."""
+    (tmp_path / "jsonl").mkdir()
+    records = await shared.golden_records(path, tmp_path / "jsonl")
+    run_id = path.stem
+    state = RunState.from_events([r.event for r in records])
+    assert (state.finished is not None) == (records[-1].event.type == "run_finished")
+    if state.finished is not None and path.stem in shared.GOLDEN_ENDINGS:
+        assert state.finished.stop_reason is shared.GOLDEN_ENDINGS[path.stem]
+    async with asyncio.timeout(TIMEOUT_S):
+        writer = new_journal()
+        for record in records:
+            await writer.append(run_id, record)
+        loaded = await new_journal().load(run_id)
+        assert loaded == records
+        assert RunState.from_events([r.event for r in loaded]) == state
+        for record in records:
+            await writer.append(run_id, record)  # each one a retry
+        assert query(db, "SELECT count(*) FROM records") == [(len(records),)]
+        for record in records:
+            set_event_json(db, run_id, record.seq, without_defaults(record.event))
+        assert await new_journal().load(run_id) == records
 
 
 # ---- 7. Layout versions and migrations -------------------------------------------------------------
@@ -996,6 +1756,8 @@ for _ in range(2000):
 print("inside", flush=True)
 os._exit(0)  # a crash: the file holds half a transaction, its rollback journal the way back
 """
+# What a load that meets a rollback journal says undoes it.
+UNDOES_IT = "the first append or lease of a SqliteJournal that has the file to itself undoes it"
 
 
 async def test_a_new_file_whose_first_writer_died_mid_transaction_is_rolled_back_and_used(
@@ -1005,7 +1767,8 @@ async def test_a_new_file_whose_first_writer_died_mid_transaction_is_rolled_back
     journal. A read-only connection cannot roll it back (SQLITE_READONLY_ROLLBACK), so the
     read-only check of what the file is leaves the file to the writer's connection: SQLite
     rolls the transaction back, as any program opening the file would, and the file is new
-    and empty again, so the journal makes it a journal."""
+    and empty again, so the journal makes it a journal. A load before that cannot read the
+    file, and its StorageError names the rollback journal and what undoes it."""
     db.parent.mkdir(parents=True, exist_ok=True)
     async with asyncio.timeout(TIMEOUT_S):
         async with child(DIES_IN_ITS_FIRST_WRITE, db) as program:
@@ -1015,9 +1778,43 @@ async def test_a_new_file_whose_first_writer_died_mid_transaction_is_rolled_back
             query(db, "SELECT count(*) FROM sqlite_master")  # read-only, as the check reads
         assert refused.value.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
         journal = new_journal()
+        with pytest.raises(StorageError, match=r"runs\.db-journal holds a write") as caught:
+            await journal.load("run-1")
+        assert UNDOES_IT in str(caught.value)
+        cause = caught.value.__cause__
+        assert isinstance(cause, sqlite3.OperationalError)
+        assert cause.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
+        assert names_in(db.parent) == ["runs.db", "runs.db-journal"]
         await journal.append("run-1", RECORDS[0])
         assert await journal.load("run-1") == RECORDS[:1]
     assert "runs.db-journal" not in names_in(db.parent)
+
+
+async def test_a_rollback_journal_beside_a_file_in_use_waits_for_a_journal_alone_on_it(
+    new_journal, db
+):
+    """A crash leaves a rollback journal only before the file is in WAL mode, as above. One
+    that appears beside a file in use (here this user's own, with the file's own pages, so
+    undoing it changes no record) waits: the connected writer never looks for it again, and
+    its shared lock stops another journal from undoing it, so that journal's write fails as
+    busy and can be retried. Loads fail meanwhile, and their words say what undoes it."""
+    rollback = db.with_name("runs.db-journal")
+    async with asyncio.timeout(TIMEOUT_S):
+        first, second = new_journal(), new_journal(busy_timeout=0.1)
+        await first.append("run-1", RECORDS[0])
+        await first.append("run-1", RECORDS[1])
+        rollback.write_bytes(rollback_journal(pages_of(db)))
+        with pytest.raises(StorageError, match=r"runs\.db-journal holds a write") as caught:
+            await first.load("run-1")
+        assert UNDOES_IT in str(caught.value)
+        await first.append("run-1", RECORDS[1])  # a retry, on a connection that never looks
+        assert rollback.exists()
+        with pytest.raises(StorageError, match="database is locked"):
+            await second.append("run-1", RECORDS[2])
+        await first.aclose()
+        await second.append("run-1", RECORDS[2])  # the same append: now it is alone
+        assert not rollback.exists()
+        assert await second.load("run-1") == RECORDS[:3]
 
 
 async def test_a_migration_is_all_or_nothing(new_journal, db, monkeypatch):
@@ -1060,8 +1857,8 @@ FAULTS = ["the insert is refused", "the commit is refused", "the disk is full"]
 async def test_a_failed_write_is_rolled_back_and_its_retry_stores_the_record_once(
     new_journal, monkeypatch, fault
 ):
-    """journal.py promises a failed append raises LogError (caused by the sqlite3 error) and
-    can be retried. Here the database refuses the INSERT, or the COMMIT, or runs out of room:
+    """journal.py promises a failed append raises StorageError (caused by the sqlite3 error)
+    and can be retried. Here the database refuses the INSERT, or the COMMIT, or runs out of room:
     each time the transaction is rolled back, nothing of the record is stored, and the retry
     stores it exactly once."""
     failing = threading.Event()
@@ -1096,7 +1893,7 @@ async def test_a_failed_write_is_rolled_back_and_its_retry_stores_the_record_onc
         failing.set()
         if fault == "the disk is full":
             journal = new_journal()  # the page limit is set when a connection opens
-        with pytest.raises(LogError, match="can be retried") as caught:
+        with pytest.raises(StorageError, match="can be retried") as caught:
             await journal.append("run-1", big)
         assert isinstance(caught.value.__cause__, sqlite3.Error)
         assert await new_journal().load("run-1") == RECORDS[:1]
@@ -1106,11 +1903,65 @@ async def test_a_failed_write_is_rolled_back_and_its_retry_stores_the_record_onc
         assert await new_journal().load("run-1") == [RECORDS[0], big]
 
 
+DISK_THAT_REFUSES_WRITES = """
+import asyncio, json, os, resource, signal, sys
+from meshloop.events import Record, ToolFinished
+from meshloop.journal_sqlite import SqliteJournal
+
+path = sys.argv[1]
+small = Record(seq=0, at=0.0, event=ToolFinished(turn=1, call_id="c0", name="read", output="hi"))
+output = "x" * 300_000
+big = Record(seq=1, at=1.0, event=ToolFinished(turn=1, call_id="c1", name="read", output=output))
+
+async def main():
+    said = {"raised": None}
+    async with SqliteJournal(path) as journal:
+        await journal.append("run-1", small)
+        # From here no file of this process may grow past the WAL's size plus 64 KB: the big
+        # record's WAL frames cannot all be written (EFBIG, since SIGXFSZ is ignored).
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (os.stat(path + "-wal").st_size + 65536, hard))
+        try:
+            await journal.append("run-1", big)
+        except Exception as exc:
+            said["raised"] = type(exc).__name__
+            said["cause"] = type(exc.__cause__).__name__
+            said["code"] = getattr(exc.__cause__, "sqlite_errorcode", None)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        said["stored after the failure"] = [r.seq for r in await journal.load("run-1")]
+        await journal.append("run-1", big)  # the retry, on a disk that takes writes again
+        said["stored after the retry"] = await journal.load("run-1") == [small, big]
+    print(json.dumps(said), flush=True)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a file size limit (RLIMIT_FSIZE) and SIGXFSZ")
+async def test_a_write_the_disk_refuses_is_storage_error_and_its_retry_stores_the_record(db):
+    """The commonest failure of real storage: the disk refuses a write, and SQLite says
+    SQLITE_IOERR. Here the operating system refuses it for real: a file size limit
+    (RLIMIT_FSIZE, with SIGXFSZ ignored) fails the WAL write of a big record with EFBIG,
+    which SQLite reports as SQLITE_IOERR_WRITE. The append raises StorageError caused by
+    that error, after a rollback: nothing of the record is stored, and the same append
+    works once the disk takes writes again. It runs in a second process, because the limit
+    holds for every file a process writes."""
+    async with asyncio.timeout(TIMEOUT_S), child(DISK_THAT_REFUSES_WRITES, db) as program:
+        said = json.loads(await program.line())
+    assert said["raised"] == "StorageError"
+    assert said["cause"] == "OperationalError"
+    assert said["code"] & 0xFF == sqlite3.SQLITE_IOERR
+    assert said["stored after the failure"] == [0]
+    assert said["stored after the retry"] is True
+
+
 async def test_a_write_waits_busy_timeout_for_another_writer_then_fails_and_can_be_retried(
     new_journal, db
 ):
     """Another process holds SQLite's write lock (a long transaction). The append waits
-    busy_timeout for it, then fails with LogError, writing nothing; once the lock is free
+    busy_timeout for it, then fails with StorageError, writing nothing; once the lock is free
     the retry works."""
     journal = new_journal(busy_timeout=0.2)
     async with asyncio.timeout(TIMEOUT_S):
@@ -1119,7 +1970,7 @@ async def test_a_write_waits_busy_timeout_for_another_writer_then_fails_and_can_
         other.execute("BEGIN IMMEDIATE")
         try:
             started = time.monotonic()
-            with pytest.raises(LogError, match="locked") as caught:
+            with pytest.raises(StorageError, match="locked") as caught:
                 await journal.append("run-1", RECORDS[1])
             assert time.monotonic() - started >= 0.2
             assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
@@ -1142,7 +1993,7 @@ async def test_the_first_switch_of_a_new_file_to_wal_waits_for_another_writer(ne
     try:
         async with asyncio.timeout(TIMEOUT_S):
             started = time.monotonic()
-            with pytest.raises(LogError, match="locked") as caught:
+            with pytest.raises(StorageError, match="locked") as caught:
                 await new_journal(busy_timeout=0.2).append("run-1", RECORDS[0])
             assert time.monotonic() - started >= 0.2
             assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
@@ -1380,6 +2231,18 @@ async def test_a_run_is_free_again_however_arun_ends(new_journal, db, ending):
 
 
 # ---- 10. Leases and fencing ----------------------------------------------------------------------
+
+
+async def test_fenced_error_is_a_log_error_that_a_retry_cannot_fix():
+    """A fenced write is not a storage failure: retrying it fails the same way, so it is a
+    LogError and never a StorageError, which callers retry. It is the same class wherever it
+    is imported from: meshloop.journal_sqlite, and meshloop.errors and meshloop once the
+    shared modules export it."""
+    assert issubclass(FencedError, LogError)
+    assert not issubclass(FencedError, StorageError)
+    assert getattr(meshloop.errors, "FencedError", FencedError) is FencedError
+    assert getattr(meshloop, "FencedError", FencedError) is FencedError
+    assert getattr(meshloop, "SqliteJournal", SqliteJournal) is SqliteJournal
 
 
 async def test_each_lease_gets_the_next_epoch_and_a_release_keeps_it(new_journal, db):
@@ -1670,34 +2533,163 @@ async def paused_worker_story(new_journal: Callable[..., SqliteJournal]) -> tupl
     return sent, a_ended[0]
 
 
+THE_STORY = [  # the log B leaves: A's start of the run, then B's takeover and answer
+    "run_started",
+    "model_requested",
+    "model_responded",
+    "tool_started",
+    "tool_finished",
+    "model_requested",
+    "model_responded",
+    "run_finished",
+]
+SAME_ATTEMPT = uuid.UUID(int=0x5EED)
+
+
+def same_attempt_ids(patch: pytest.MonkeyPatch) -> None:
+    """Make every attempt id the agent draws the same one, so that A's ToolStarted is the
+    very record B wrote at its seq, field for field (same call, same idempotency key, same
+    attempt id): what a journal meets when the agent's attempt ids cannot tell the two
+    workers apart. The stored log shows the patch took (see attempt_ids)."""
+    patch.setattr(uuid, "uuid4", lambda: SAME_ATTEMPT)
+
+
+def attempt_ids(records: list[Record]) -> list[str]:
+    return [r.event.attempt_id for r in records if isinstance(r.event, ToolStarted)]
+
+
 @pytest.mark.proof(FENCING)
-async def test_a_worker_paused_past_its_lease_cannot_send_the_email_again(new_journal, db):
-    """A's next record is the ToolStarted that B wrote at the same seq, field for field (same
-    call, same idempotency key). The epoch check refuses it, so A's arun raises FencedError
-    before the tool runs: the email went out once, and the log is B's, intact."""
+@pytest.mark.parametrize("attempts", ["random", "the same"], ids=lambda a: f"{a} attempt ids")
+async def test_a_worker_paused_past_its_lease_cannot_send_the_email_again(
+    new_journal, db, monkeypatch, attempts
+):
+    """A's next record is the ToolStarted of the call B already ran, at the seq where B wrote
+    its own. The epoch check runs first in the write transaction and refuses it, so A's
+    arun raises FencedError before the tool runs: the email went out once, and the log is
+    B's, intact. It holds whether or not the attempt ids tell A's start from B's."""
+    if attempts == "the same":
+        same_attempt_ids(monkeypatch)
     sent, a_ended = await paused_worker_story(new_journal)
     assert sent == ["ops@example.com"]
     assert isinstance(a_ended, FencedError)
     records = await new_journal().load("r")
-    assert [r.event.type for r in records] == [
-        "run_started",
-        "model_responded",
-        "tool_started",
-        "tool_finished",
-        "model_responded",
-        "run_finished",
-    ]
+    assert [r.event.type for r in records] == THE_STORY
+    assert (attempt_ids(records) == [SAME_ATTEMPT.hex]) is (attempts == "the same")
 
 
-async def test_without_the_fence_the_paused_worker_sends_the_email_twice(new_journal, monkeypatch):
-    """The same story with the epoch check switched off, to show the test above proves
-    something: the seq rule alone takes A's ToolStarted for a harmless retry, and A sends
-    the email a second time. A stumbles only afterwards, when its result conflicts."""
+@pytest.mark.parametrize(
+    ("attempts", "sends"),
+    [("the same", 2), ("random", 1)],
+    ids=["the same attempt ids: the email goes out twice", "random attempt ids: a conflict"],
+)
+async def test_without_the_fence_only_the_attempt_id_stands_between_the_workers(
+    new_journal, monkeypatch, attempts, sends
+):
+    """The same story with the epoch check switched off, to show what each guard does. With
+    the same attempt ids, the seq rule alone takes A's ToolStarted for a harmless retry of
+    B's, and A sends the email a second time: the fence is what the test above proves. With
+    the random attempt ids the agent writes, A's start is another record at a taken seq, a
+    conflict (a plain LogError), and A stops before its tool runs: the second guard."""
     monkeypatch.setattr(SqliteJournal, "_fence", lambda self, conn, run_id, mine: None)
+    if attempts == "the same":
+        same_attempt_ids(monkeypatch)
     sent, a_ended = await paused_worker_story(new_journal)
-    assert sent == ["ops@example.com", "ops@example.com"]
+    assert sent == ["ops@example.com"] * sends
     assert isinstance(a_ended, LogError | AssertionError)
     assert not isinstance(a_ended, FencedError)
+    if attempts == "random":
+        assert isinstance(a_ended, LogError)
+        assert "already holds a different event" in str(a_ended)
+    records = await new_journal().load("r")
+    assert [r.event.type for r in records] == THE_STORY
+
+
+async def stale_worker_first_story(
+    new_journal: Callable[..., SqliteJournal],
+) -> tuple[list[str], Any, Any]:
+    """The race that attempt ids cannot settle. Worker A freezes right before it announces
+    its send, for longer than its lease. Worker B takes the run over and freezes at the same
+    point, before its own ToolStarted. A wakes first and carries on, then B. Returns the
+    emails sent and how A and B ended."""
+    clock = Clock()
+    sent: list[str] = []
+    gates = {worker: (asyncio.Event(), asyncio.Event()) for worker in ("a", "b")}
+
+    @tool(side_effect=True)
+    async def send_email(to: str) -> str:
+        """Send an email."""
+        sent.append(to)
+        return "sent"
+
+    class Freeze(Hooks):
+        def __init__(self, worker: str) -> None:
+            self.frozen, self.wake = gates[worker]
+
+        async def before_tool(self, call, ctx):  # type: ignore[no-untyped-def]
+            self.frozen.set()
+            await self.wake.wait()
+            return None
+
+    a_journal = new_journal(clock=clock)
+    worker_a = Agent(
+        "fake",
+        provider=FakeLLM(calls(call("send_email", {"to": "ops@example.com"}, id="e1"))),
+        tools=[send_email],
+        journal=a_journal,
+        hooks=[Freeze("a")],
+    )
+    worker_b = Agent(
+        "fake",
+        provider=FakeLLM(reply("Sent.")),
+        tools=[send_email],
+        journal=new_journal(clock=clock),
+        hooks=[Freeze("b")],
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        a = asyncio.create_task(worker_a.arun("Email ops.", run_id="r"))
+        await gates["a"][0].wait()
+        clock.advance(a_journal.lease_ttl + 1)
+        b = asyncio.create_task(worker_b.arun(run_id="r"))
+        await gates["b"][0].wait()  # B holds the run (epoch 2), about to start the call
+        gates["a"][1].set()
+        (a_ended,) = await asyncio.gather(a, return_exceptions=True)
+        gates["b"][1].set()
+        (b_ended,) = await asyncio.gather(b, return_exceptions=True)
+    return sent, a_ended, b_ended
+
+
+@pytest.mark.proof(FENCING)
+async def test_a_stale_worker_that_wakes_first_is_fenced_and_the_holder_finishes_the_run(
+    new_journal,
+):
+    """A's ToolStarted would be the first record at its seq, so no seq rule and no attempt id
+    can refuse it. The epoch can: A holds epoch 1 and the run is at epoch 2, so A's arun
+    raises FencedError before its tool runs. B, the run's holder, sends the email and
+    finishes the run, and the log holds no write of A's after the takeover."""
+    sent, a_ended, b_ended = await stale_worker_first_story(new_journal)
+    assert isinstance(a_ended, FencedError)
+    assert not isinstance(b_ended, BaseException), b_ended
+    assert b_ended.stop_reason is StopReason.ANSWER
+    assert sent == ["ops@example.com"]
+    records = await new_journal().load("r")
+    assert [r.event.type for r in records] == THE_STORY
+
+
+async def test_without_the_fence_a_stale_worker_that_wakes_first_takes_the_run_from_its_holder(
+    new_journal, monkeypatch
+):
+    """The same race with the epoch check switched off. A's start lands, since its seq is
+    free, and A, which holds no lease, sends the email; B, the run's holder, then finds a
+    different record at its seq and fails with a conflict. Random attempt ids kept the
+    email to one send, but the wrong worker drove the run: only the fence keeps one driver."""
+    monkeypatch.setattr(SqliteJournal, "_fence", lambda self, conn, run_id, mine: None)
+    sent, a_ended, b_ended = await stale_worker_first_story(new_journal)
+    assert sent == ["ops@example.com"]
+    assert not isinstance(a_ended, FencedError)
+    assert isinstance(b_ended, LogError) and not isinstance(b_ended, FencedError)
+    assert "already holds a different event" in str(b_ended)
+    records = await new_journal().load("r")
+    assert [r.event.type for r in records][:5] == THE_STORY[:5]
 
 
 # ---- 12. Real processes -------------------------------------------------------------------------------
@@ -2011,6 +3003,7 @@ async def test_a_worker_frozen_past_its_lease_wakes_up_fenced(new_journal, db):
         records = await new_journal().load("r")
         assert [r.event.type for r in records] == [
             "run_started",
+            "model_requested",
             "model_responded",
             "tool_started",
             "outcome_requested",

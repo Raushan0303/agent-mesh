@@ -2,6 +2,8 @@
 
 - Status: proposed
 - Date: 2026-12-24
+- Updated: 2026-12-25, for the journal rules of the fix round (`StorageError`, the strict
+  reader, `full_fsync` on macOS, files the journal did not make, attempt ids)
 
 ## Context
 
@@ -20,14 +22,26 @@ against, step by step:
 1. Worker A drives run `r`. The model asks for `send_email`. A is paused in the
    `before_tool` hook, before it writes `tool_started`.
 2. A's lease expires. Worker B takes `r`, replays the log, gets the same model reply,
-   writes `tool_started` at seq 2, sends the email, and finishes the run.
-3. A wakes up and appends its `tool_started` at seq 2. `decide()` is pure, so A's event
+   writes `tool_started` at seq 3, sends the email, and finishes the run.
+3. A wakes up and appends its `tool_started` at seq 3. `decide()` is pure, so A's event
    equals B's field for field: same call id, same idempotency key.
 
 The journal's seq rule takes an identical event at a taken seq for a harmless retry, so
-the append "succeeds" and A sends the email a second time. The test
-`test_without_the_fence_the_paused_worker_sends_the_email_twice` runs exactly this story
-with the fence switched off, and the email goes out twice.
+the append "succeeds" and A sends the email a second time.
+
+Since the fix round, the agent puts a random `attempt_id` in every `tool_started` and
+`model_requested` (CHAOS-1), so in step 3 A's record differs from B's, and the seq rule
+refuses it as a conflict. That is a second guard, not the answer, for two reasons. It works
+only when the new holder has already written that seq: if A wakes first (B has taken the
+run but not yet written its `tool_started`), A's record is the first at its seq, it lands,
+and A, which holds no lease, sends the email; B then fails with a conflict, and the wrong
+worker drove the run. And it holds only for writers that make each start unique: a log
+written before attempt ids (`attempt_id` is `""` there), or another driver of the
+`Journal` protocol, writes identical records again. The tests run both stories with the
+fence switched off: with the attempt ids made equal, the email goes out twice
+(`test_without_the_fence_only_the_attempt_id_stands_between_the_workers`); with A waking
+first, A sends and B fails
+(`test_without_the_fence_a_stale_worker_that_wakes_first_takes_the_run_from_its_holder`).
 
 DESIGN.md already names the answer for Layer 3: each lease gets an **epoch**, and the
 journal refuses appends from an older epoch. The epoch is a fencing token, as in Martin
@@ -52,10 +66,11 @@ writer per file, so one long run would block every other run. Rejected.
 **D. Expiring leases, checked only when a lease is taken.** The story above sends the
 email twice. Rejected.
 
-**E. Expiring leases, with the seq rule as the fence.** A different record at a taken seq
-is already refused, so a stale writer usually fails. But not always: the identical
-`tool_started` passes. Rejected, and kept as the mutation test that proves the fence in A
-matters.
+**E. Expiring leases, with the seq rule (and the agent's random attempt ids) as the
+fence.** A different record at a taken seq is already refused, so a stale writer usually
+fails. But not always: an identical `tool_started` passes, and a stale writer that reaches
+a seq before the new holder does writes it. Rejected, and kept as the mutation tests that
+prove the fence in A matters.
 
 ## Recommendation: A
 
@@ -82,8 +97,9 @@ leases(run_id TEXT PRIMARY KEY, holder TEXT, epoch INTEGER NOT NULL, expires_at 
   the row, or it gets `FencedError`, even for an identical record. A journal with no lease
   on the run may write it only while nobody else holds a live lease, so the plain
   `Journal` protocol still works without leases.
-- `FencedError` is a subclass of `LogError`. Callers that catch `LogError` keep working,
-  and a caller that wants to tell "you lost the run" apart can.
+- `FencedError` is a subclass of `LogError`, and not of `StorageError`: retrying a fenced
+  write fails the same way. Callers that catch `LogError` keep working, and a caller that
+  wants to tell "you lost the run" apart can.
 
 `BEGIN IMMEDIATE` takes the write lock before the first read, so nobody can take the run
 between the check and the insert, and the wait for the lock uses the busy timeout. A
@@ -137,9 +153,16 @@ agent acts on a record as soon as `append` returns: it sends the email that a
 `tool_started` announced. If a power cut then took the `tool_started` back, the resumed
 run would not know the email went out, and could send it again. So every append is
 synced before it returns, as `JsonlJournal` promises. The cost is one fsync per append,
-measured below. `full_fsync=True` adds `F_FULLFSYNC` on macOS (SQLite's
-`PRAGMA fullfsync` and `checkpoint_fullfsync`), off by default as in SQLite and
-`JsonlJournal`.
+measured below.
+
+On macOS a plain `fsync` hands the data to the drive, which may keep it in its own cache,
+and a power cut then loses an acknowledged write. `full_fsync` (SQLite's `PRAGMA fullfsync`
+and `checkpoint_fullfsync`) makes every commit `F_FULLFSYNC`, which empties that cache. It
+is on by default on macOS, as in `JsonlJournal` since the fix round (JOURNAL-5); SQLite's
+own default is off. It costs about 4 ms a commit (see Measurements); `full_fsync=False`
+trades that for speed where losing the last writes to a power cut is acceptable. Elsewhere
+it changes nothing. A file system that cannot do `F_FULLFSYNC` gets a plain `fsync`, from
+SQLite for its files and from the journal for the folders it syncs.
 
 A retry that finds its record already stored writes the stored copy again
 (`INSERT OR REPLACE ... SELECT`), so the retry's own commit is synced and covers it. The
@@ -165,7 +188,7 @@ they exist. When none has (the last writer to close folded the WAL into the file
 removed both), SQLite creates them for the read, mode 0600 like the file, and leaves them
 for the next writer, whose last close removes them again. The file itself does not change.
 A reader that may not create files in the folder therefore reads only while a writer is
-connected, and otherwise gets a `LogError` that says so. The alternative, SQLite's
+connected, and otherwise gets a `StorageError` that says so. The alternative, SQLite's
 `immutable=1`, reads without locks, and a writer that connects during the read could
 change pages under it; it was rejected.
 
@@ -205,13 +228,61 @@ column but `at` and `holder`.)
   that opens the file: a read-only reader may create the empty `-wal` and `-shm` of a WAL
   file that has none, and a file that a crash left with a rollback journal to undo (which a
   read-only connection cannot do) is rolled back by the writer's connection before it is
-  checked. The second case is also how a new file whose first writer died in its first
-  transaction becomes usable again.
-- The file is created with mode 0600, so SQLite gives `-wal` and `-shm` the same mode:
-  logs hold prompts and tool output. The writer connects with `mode=rw`, so it can never
-  create a missing file itself, with SQLite's default mode 0644. A symbolic link to a file
-  that does not exist yet creates that file. Each new folder and the new file are synced
-  into their parents, so the names survive a power cut.
+  checked, if that rollback journal passes the file checks below. The second case is also
+  how a new file whose first writer died in its first transaction becomes usable again. A
+  load that meets such a file raises `StorageError`, which names the rollback journal and
+  says that the first append or lease of a `SqliteJournal` that has the file to itself
+  undoes it.
+- The file is created with mode 0600, so SQLite gives `-wal`, `-shm` and `-journal` the
+  same mode: logs hold prompts and tool output. New folders are 0700. The writer connects
+  with `mode=rw`, so it can never create a missing file itself, with SQLite's default mode
+  0644. A symbolic link to a file that does not exist yet creates that file. Each new
+  folder and the new file are synced into their parents, so the names survive a power cut;
+  a folder sync that fails for real (EIO) fails the write with `StorageError`, and one that
+  the file system cannot do at all (EINVAL and the like) is skipped, as in `JsonlJournal`.
+- The rules `JsonlJournal` keeps for files it did not make (JOURNAL-2) hold for every file
+  SQLite opens, before it opens them: the file, its `-wal` and `-shm`, and `-journal`, the
+  rollback journal. SQLite looks for `-journal` at the first read of every new connection,
+  and a writer that finds one holding a write that did not finish plays it back into the
+  file and deletes it; a new file's switch to WAL also writes one for a moment. Each of
+  the four must be a regular file: a FIFO would hang SQLite's open, and a thread cannot be
+  stopped. The three beside the file must have one name, on a load too, and the file
+  itself for a write, since a hard link planted at a name SQLite opens to write would let
+  it write into another file. A write may open all four to write, and a load opens `-wal`
+  and `-shm` to write: even a read-only connection opens both read-write (`lsof` shows it)
+  and records its reads in `-shm`. A load opens the file and `-journal` only to read, and
+  no `-journal` with a second name is one SQLite made. In review, a hard link planted at
+  `-shm` had its target overwritten by a load (700 bytes became 32 KB) while the rule
+  covered writes only. To write, each file must also belong to this user, and one that
+  other users may read is made 0600 first. Breaking a rule is `StorageError`. The journal
+  looks with `os.stat` and changes modes with `os.chmod` only, because a descriptor it
+  opened and closed would drop the process's SQLite locks (see "Only SQLite opens the
+  file"). Unlike `JsonlJournal`, which checks the very file it opened, it therefore sees
+  the path as it is just before SQLite opens it (see Limits).
+- `-journal` was left out of those checks until the second review, which showed what that
+  cost. A FIFO there hung `load` and `append`. A hot rollback journal planted there by
+  someone who may only create files in the folder (built from a log of its own, with a
+  forged record at seq 1) was played back by the journal's own writer, which then appended
+  after the forged record; the owner rule did not stop it, since nothing looked at that
+  name. The planter needs no race and never opens the database. Now an append or a lease
+  refuses a `-journal` of another user before SQLite opens anything. A load may not play a
+  rollback journal back: while a hot one is there, it raises `StorageError`, and it never
+  returns the journal's pages. A rollback journal of this user is still played back: this
+  user could write the file anyway, and the recovery of a new file whose first writer
+  died needs it. A crash leaves one only before the file is in WAL mode. One that appears
+  beside a file in use waits for a `SqliteJournal` that has the file to itself: a writer
+  already connected never looks for `-journal` again, and its shared lock stops another
+  from undoing it, so until then loads fail and other journals' writes fail as busy, both
+  with `StorageError`.
+- Unlike `JsonlJournal`'s logs, the path may be a symbolic link: the file is one the
+  deployment names. The checks look where SQLite looks. On POSIX, SQLite resolves the links
+  in the database's path and keeps `-wal`, `-shm` and `-journal` beside the file the path
+  names, so the names checked are the ones beside that file, not beside the link, and so
+  are the names an error message gives. (In review, a hard link planted beside the target
+  let an append write WAL frames into another file while the check looked beside the link.
+  SQLite on Windows does not resolve links, and neither does the check there.) SQLite never
+  follows a link at `-wal`, `-shm` or `-journal` (it opens them with `O_NOFOLLOW`). The
+  check does not follow one either: it refuses it, so no mode is changed through it.
 - Run ids are stored as TEXT. An id that UTF-8 cannot encode (a lone surrogate) is
   refused with `LogError`: SQLite stores text as UTF-8, and such an id has no UTF-8 form.
 
@@ -260,6 +331,39 @@ SQLite before 3.51, another worker's close leaves the WAL of a held run in place
 third worker finds the run busy. With the old line put back, all six fail on SQLite
 3.43.1, and all but the last (which runs only before 3.51) on 3.53 and 3.55.
 
+### Errors and the reader
+
+The `Journal` protocol (fix round, JOURNAL-12) separates two kinds of failure:
+
+- **`StorageError`** (a `LogError`): the storage failed, and a retry once the cause is fixed
+  is safe. Its `__cause__` is the `OSError` or `sqlite3.Error`. Every `OSError` is one, and
+  so is every SQLite error whose primary result code means the storage: `PERM`, `ABORT`,
+  `BUSY` and `LOCKED` (another process's lock held past `busy_timeout`), `NOMEM`,
+  `READONLY` (a file or folder this process may not write), `INTERRUPT`, `IOERR`, `FULL`,
+  `CANTOPEN`, `PROTOCOL`, `SCHEMA`, `NOLFS`, `AUTH`. A write is rolled back before it is
+  raised.
+- **A plain `LogError`**: the log cannot be used as it is, and a person must look. Any other
+  SQLite code (`CORRUPT`, `NOTADB`, a missing table), a file of another program, a layout
+  newer than this meshloop knows, a record that does not read back exactly, a hole in a run.
+
+`load` parses every row with `events.load_record`, the strict reader of every journal: a
+value of the wrong JSON type (`"turn": "1"`, `"cache_safe": "yes"`) or a `v` other than 1 is
+refused, never converted. The row's columns and its event's text are put into one JSON line
+for it. The event's text is first checked to be exactly one JSON object: text that closes the
+object and goes on (`}, "event": {...}`) would add a second key to the line, and JSON parsers
+differ in which of two keys they keep (pydantic 2.7 keeps the first, 2.14 the last). A
+column of the wrong type is refused too: SQLite keeps `'two'` in an INTEGER column as text.
+
+A write is refused when its record would not read back as it was given (JOURNAL-11), as in
+`JsonlJournal`: a `v` other than 1, an integer too long for JSON's reader (pydantic writes
+any length; `json` reads up to 4,300 digits), a NaN, which JSON stores as `null`. Each row is
+read back with the same reader before the transaction starts.
+
+The version 1 golden logs (`tests/sdk/data`, JOURNAL-8) load through `JsonlJournal`, are
+stored in SQLite under their own run ids, and load back record for record, fold to the same
+ending, and take every record again as a retry; rows that leave out every key with a
+default load to the same records.
+
 ## Decision (owner)
 
 > Pending.
@@ -267,10 +371,15 @@ third worker finds the run busy. With the old line put back, all six fail on SQL
 ## Consequences
 
 - `SqliteJournal(path)` is a drop-in `LeasingJournal`: `Agent(journal=SqliteJournal(...))`
-  needs no change in `agent.py`. Every shared test that runs over each kind of journal
-  (13 journal tests, 2 durability tests, and 2 agent tests: the replay of a finished run,
-  and a crash at each of the 9 writes of a run) and the failure cases of
-  `tests/conformance` also run on it, unchanged, from new test files.
+  needs no change in `agent.py`. Every shared test that runs over each kind of journal runs
+  on it, unchanged. Before the merge, the module's own files take them over (13 journal
+  tests, 2 durability tests, 2 agent tests and 2 conformance cases). At the merge, "sqlite"
+  joins the journal fixtures of `test_journal_events.py`, `test_durability.py`,
+  `test_agent.py` and `tests/conformance/test_conformance.py`, which adds two tests the
+  fix round wrote since (14 journal tests, 3 durability tests), and the 19 copies go. A test
+  in the module's file then checks that each of the four fixtures still has its "sqlite"
+  param, because a fixture that lost it would drop SQLite from those tests with every test
+  still passing.
 - Whoever makes the journal closes it (`close()`, `aclose()`, `async with`). The agent
   does not.
 - A worker that lost its run gets `FencedError` from `arun`, and stops. The run goes on
@@ -278,35 +387,57 @@ third worker finds the run busy. With the old line put back, all six fail on SQL
 - Every run of a machine is in one file, with `-wal` and `-shm` beside it while it is open.
   It is inspectable with the `sqlite3` shell, read-only.
 - `FencedError` belongs in `errors.py` with the other errors, and `SqliteJournal` and
-  `FencedError` in the package's exports. Those files belong to the lead, so the module
-  defines `FencedError` for now, and the move is listed for the merge.
+  `FencedError` in the package's exports (62 names, then 64). Those files belong to the
+  lead, so the module defines `FencedError` for now, and the move is listed for the merge:
+  `meshloop.journal_sqlite.FencedError` stays importable, the same class. The package
+  imports `SqliteJournal` on first use, so `import meshloop` still works on a Python built
+  without `sqlite3`; type checkers see a plain import. `from meshloop import *` does need
+  `sqlite3`, because `SqliteJournal` is one of the names in `__all__` it imports.
 
 ## Measurements
 
-`examples/journal_sqlite_bench.py`, on an Apple Silicon Mac with its internal SSD (APFS).
-A run of 10,000 records (a `run_started`, then `tool_started` and `tool_finished` records
-of about 150 and 400 bytes), appended one after another under a lease; then 8 runs of
-1,250 records appended at the same time through one journal; then the run loaded back.
+`examples/journal_sqlite_bench.py`, on an Apple Silicon Mac with its internal SSD (APFS),
+re-run on 2026-12-25 with the fix round's defaults. A run of records (a `run_started`, then
+`tool_started` records with a random attempt id and `tool_finished` records, of about 190
+and 400 bytes), appended one after another under a lease; then 8 runs appended at the same
+time through one journal; then the run loaded back. Each journal runs with its own default
+(on macOS, `F_FULLFSYNC` at every commit) unless `--no-full-fsync` says otherwise. Other
+test suites were running on the machine (load average 3 to 4.6 on 12 cores), so the plain
+`fsync` rows, which time the disk's cache, vary run to run; ranges are two runs.
 
 | Setup | appends/s | p50 | p99 | 8 runs at once | 1st load | load |
 |---|---|---|---|---|---|---|
-| SQLite, Python 3.14.6, SQLite 3.53.4 | 8,011 / 8,994 | 0.10 ms | 0.26-0.35 ms | 10,981 / 12,512 /s | 66-73 ms | 50-52 ms |
-| JSONL, same | 9,077 / 6,877 | 0.10-0.13 ms | 0.26-0.38 ms | 13,352 / 8,778 /s | 45-47 ms | 47-49 ms |
-| SQLite, Python 3.11.18, pydantic 2.7.0, SQLite 3.55.0 | 8,419 | 0.11 ms | 0.27 ms | 14,324 /s | 39 ms | 62 ms |
-| SQLite, `full_fsync=True`, 1,000 records | 273 | 3.9 ms | 5.1 ms | 270 /s | 8 ms | 5 ms |
-| JSONL, `full_fsync=True`, 1,000 records | 273 | 3.9 ms | 5.0 ms | 331 /s | 4 ms | 4 ms |
+| SQLite, the default (`F_FULLFSYNC`), 1,000 records, Python 3.14.6, SQLite 3.53.4 | 196 | 3.98 ms | 14.8 ms | 241 /s | 14 ms | 7 ms |
+| JSONL, the default (`F_FULLFSYNC`), same | 265 | 3.96 ms | 5.1 ms | 309 /s | 6 ms | 4 ms |
+| SQLite, the default, 1,000 records, Python 3.11.18, SQLite 3.55.0 (pydantic 2.14 / 2.7.0) | 248 / 164 | 3.98 / 4.14 ms | 8.0 / 14.1 ms | 265 / 169 /s | 13 / 17 ms | 7 / 12 ms |
+| JSONL, the default, same | 211 / 183 | 4.01 / 4.08 ms | 8.3 / 12.0 ms | 294 / 305 /s | 5 ms | 4-5 ms |
+| SQLite, `--no-full-fsync`, 10,000 records, Python 3.14.6, SQLite 3.53.4 | 5,855-9,696 | 0.10-0.11 ms | 0.21-2.5 ms | 6,746-13,016 /s | 70-73 ms | 73-79 ms |
+| JSONL, `--no-full-fsync`, same | 2,128-9,201 | 0.10-0.12 ms | 0.19-4.0 ms | 4,323-7,147 /s | 44-45 ms | 46 ms |
+| SQLite, `--no-full-fsync`, 10,000 records, Python 3.11.18, pydantic 2.7.0, SQLite 3.55.0 | 2,874-6,864 | 0.10-0.11 ms | 0.46-5.6 ms | 10,499-11,969 /s | 64-67 ms | 85-90 ms |
+| JSONL, `--no-full-fsync`, same | 8,649-9,496 | 0.10 ms | 0.20-0.22 ms | 11,995-12,688 /s | 59-62 ms | 63-65 ms |
+
+The table of 2026-12-24 (wave 1, before the fix round) had SQLite at 8,011-8,994 appends/s
+with a plain `fsync` and a load of 10,000 records in 50-52 ms, and both journals at 273
+appends/s with `F_FULLFSYNC`.
 
 What the numbers say:
 
 - An append costs what the disk's sync costs. A Mac's plain `fsync` does not flush the
-  drive's cache, which is why it is fast; `F_FULLFSYNC` does, at about 3.9 ms a commit.
-  On any machine, run the script on the disk the journal will use.
+  drive's cache, which is why it is fast; `F_FULLFSYNC` does, at about 4 ms a commit, and
+  that is now what both journals do by default on macOS: about 200 to 260 appends a second
+  from one run. On any machine, run the script on the disk the journal will use.
 - SQLite keeps pace with one file per run, so the extra WAL sync of `FULL` is affordable.
-- A load of 10,000 records takes about 50 ms, 5 microseconds a record. The query takes
-  about 6 ms of it; `json.loads` about 12 ms and pydantic's validation about 20 ms, the
-  same work `JsonlJournal` does for each line.
-- Runs at the same time do not add up: eight runs at once get about 1.3 times the appends
-  of one, not 8 times, because one writer thread makes one sync per commit.
+- Runs at the same time do not add up for SQLite: one writer thread makes one sync per
+  commit, so 8 runs at once get about the appends of one (241-265 /s with `F_FULLFSYNC`),
+  where `JsonlJournal` syncs four runs' files at once (about 300 /s). Group commit would be
+  the next step (see Limits).
+- A load of 10,000 records takes 70 to 90 ms, up from 50: the strict reader parses each row
+  three times (the event's text once, to check that it is one JSON object, then the line
+  twice inside `load_record`: `json` for the version, pydantic for the record), where wave 1
+  parsed the event once and validated a dict. Timed alone, the parse of 10,000 rows takes
+  62 ms against 32 ms before (72 against 37 on Python 3.11). That is about 6 microseconds a
+  record, under a millisecond for a run of a hundred records, and the price of one reader
+  for every journal.
 
 ## Limits
 
@@ -327,9 +458,9 @@ What the numbers say:
   since a close there drops only that process's own locks.
 - **A frozen commit blocks the file.** A process stopped while it holds SQLite's write
   lock, inside a commit, blocks every writer of the file: they wait `busy_timeout`, then
-  fail with `LogError`, and their retries work once it moves. A commit takes a tenth of a
-  millisecond here (4 ms with `F_FULLFSYNC`), so the window is small; a process frozen
-  between writes blocks nobody.
+  fail with `StorageError`, and their retries work once it moves. A commit takes about 4 ms
+  here with `F_FULLFSYNC` (the default on macOS), a tenth of a millisecond without, so the
+  window is small; a process frozen between writes blocks nobody.
 - **Renewals wait behind appends.** One writer thread does both, so a renewal waits for the
   appends queued before it, and each of those may wait `busy_timeout` for another process.
   Other processes holding the file's write lock for most of `lease_ttl` can cost a journal
@@ -337,7 +468,11 @@ What the numbers say:
 - **Readers with fewer rights.** `load` creates `-wal` and `-shm` when no writer is
   connected (see Threads), so a reader that may not create files in the folder reads only
   while a writer is connected. A reader running as another user that creates them owns
-  them, and the writer may then be unable to write them: run readers as the writer's user.
+  them, and the writer then refuses them (`StorageError`, "belongs to another user"): run
+  readers as the writer's user. SQLite gives the two files the database file's mode, so a
+  read of a file made read-only (0400) leaves a `-wal` and `-shm` of mode 0400, which a
+  writer cannot use after the file is made writable again: make them 0600 too, or remove
+  them while no process has the file open.
 - **No group commit.** Each append is its own transaction and sync, so many runs at once
   share one disk's sync rate.
 - **An unacknowledged record can survive a crash.** A writer killed after its commit
@@ -367,4 +502,15 @@ What the numbers say:
   no leases. Forking while a journal is writing is not supported.
 - **The file is trusted.** `load` checks that a run's records are whole and in order, and
   refuses what it cannot read exactly. It cannot tell an edit made by a person with write
-  access to the file from a real record.
+  access to the file from a real record. Rows carry no checksum (`JsonlJournal`'s lines do
+  since the fix round); one is planned as a layout 2 (L-J1a). An event whose text holds
+  the same key twice is read by the JSON parser's rule for that, as in `JsonlJournal`.
+- **The file checks see the path, not the open file.** The regular-file, one-name and owner
+  checks run with `os.stat` just before SQLite opens the file, since the journal may not
+  open it itself. Someone who can write to the folder and swaps the file in between is not
+  seen; `JsonlJournal`, which checks the descriptor it opened, has no such window. Keep the
+  journal's folder writable by its user only (new folders are 0700).
+- **A folder whose sync failed is not synced again.** When a new folder's name could not be
+  synced into its parent (EIO), the write fails, and the retry finds the folder there and
+  syncs only the file's own folder, as `JsonlJournal` does. A power cut before the parent
+  is synced by something else can still lose the folder's name.

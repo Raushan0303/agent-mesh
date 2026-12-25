@@ -4,13 +4,21 @@
 
 * appending the event already stored at ``seq`` changes nothing (a retried write); a
   different event there, a ``seq`` below 0, and one past the end (a gap) raise
-  ``LogError``; a first ``run_started`` must name the run it is written to;
+  ``LogError``; a first ``run_started`` must name the run it is written to; a record whose
+  ``v`` is not ``SCHEMA_VERSION``, or one that would not read back as it was given (an
+  integer too long for JSON, a NaN), is refused before anything is written;
 * an append is durable when it returns: it is one transaction, committed with
-  ``synchronous=FULL``, so SQLite has fsynced it before ``append`` returns;
-* ``load`` only reads, on a read-only connection: it writes no record and no lease, and
-  refuses a record it cannot read exactly (the ``v`` policy of ``events.load_record``);
-* a failed write is rolled back and raised as ``LogError``, with the ``sqlite3`` or ``OSError``
-  as its ``__cause__``, so retrying the same append is safe.
+  ``synchronous=FULL``, so SQLite has fsynced it before ``append`` returns. On macOS
+  ``full_fsync`` is on by default, as in ``JsonlJournal``: a plain ``fsync`` there leaves
+  the data in the drive's own cache, which a power cut empties;
+* ``load`` only reads, on a read-only connection: it writes no record and no lease, and it
+  parses each stored record with ``events.load_record``, the strict reader every journal
+  uses, so a value of the wrong JSON type or another ``v`` is a ``LogError``;
+* a failure of the storage itself (a full disk, a permission, a file that SQLite cannot
+  open, another process's lock held too long) raises ``StorageError``, with the
+  ``sqlite3.Error`` or ``OSError`` as its ``__cause__``: a write is rolled back first, so
+  retrying the same append once the cause is fixed is safe. A file that SQLite cannot use
+  as it is (damaged, not a database, another program's) is a plain ``LogError``.
 
 What it adds is a lease that is safe against a stale writer. ``lease(run_id)`` takes a run
 that is free (never leased, released, expired, or held by a process that has died) and
@@ -46,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import errno
 import functools
 import hashlib
 import json
@@ -55,6 +64,7 @@ import os
 import secrets
 import socket
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -64,17 +74,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self, TypeVar
 
-from pydantic import TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
 
-from .errors import ConfigError, LogError
-from .events import SCHEMA_VERSION, Record, RunStarted
-from .journal import _busy
+from .errors import ConfigError, LogError, RunBusyError, StorageError
+from .events import SCHEMA_VERSION, Record, RunStarted, load_record
 
 try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
+
+__all__ = ["FencedError", "SqliteJournal"]
 
 T = TypeVar("T")
 
@@ -118,7 +128,43 @@ _APPLICATION_ID = 0x6D6C6A6C
 _READERS = 4  # loads that run at once, each on its own read-only connection
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)  # a program that a tool starts inherits no descriptor
 _WRITE, _READ = "write", "read"
-_RECORD = TypeAdapter(Record)
+# SQLite's primary result codes for a failure of the storage itself: a permission, a lock
+# another connection holds, the disk, memory, a file it cannot open, a layout another
+# connection changed under a statement. Retrying once the cause is fixed is safe, so they
+# raise StorageError. Any other code (a file that is damaged or is not a database, a table
+# that is missing) means the file cannot be used as it is: a plain LogError.
+_STORAGE_FAILURES = frozenset(
+    {
+        sqlite3.SQLITE_PERM,
+        sqlite3.SQLITE_ABORT,
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_NOMEM,
+        sqlite3.SQLITE_READONLY,
+        sqlite3.SQLITE_INTERRUPT,
+        sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_FULL,
+        sqlite3.SQLITE_CANTOPEN,
+        sqlite3.SQLITE_PROTOCOL,
+        sqlite3.SQLITE_SCHEMA,
+        sqlite3.SQLITE_NOLFS,
+        sqlite3.SQLITE_AUTH,
+    }
+)
+_FULL_FSYNC: int | None = getattr(fcntl, "F_FULLFSYNC", None)  # macOS only
+# What F_FULLFSYNC answers on a file system that cannot do it: a plain fsync is the most
+# there is (as JsonlJournal does, and as SQLite does for its own files).
+_NO_FULL_FSYNC = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY}
+# What a directory fsync answers where directories cannot be synced at all; any other error
+# is a real failure, and raises.
+_NO_DIRECTORY_SYNC = {
+    errno.EINVAL,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.EBADF,
+    errno.ENOSYS,
+    errno.EACCES,
+}
 # Where Linux names this boot and this process's PID namespace (see _pid_space).
 _BOOT_ID = "/proc/sys/kernel/random/boot_id"
 _PID_NAMESPACE = "/proc/self/ns/pid"
@@ -149,6 +195,14 @@ class FencedError(LogError):
     written, and retrying fails the same way: stop driving the run. It goes on under its
     current holder, and ``load`` still reads it.
     """
+
+
+def _busy(run_id: str, holder: str) -> RunBusyError:
+    """The error for a run that another caller holds, in the words every journal uses."""
+    return RunBusyError(
+        f"run {run_id!r} is being driven by {holder}. Wait until it is done, or read the "
+        "run with load(), which needs no lease."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,9 +244,19 @@ class SqliteJournal:
     Python 3.13 and later then warn (``ResourceWarning: unclosed database``). An ``Agent``
     never closes the journal it is given, because other agents may share it.
 
-    The file is created with mode 0600 (SQLite gives its ``-wal`` and ``-shm`` files the
-    same mode), because logs hold prompts and tool output. The journal refuses a SQLite
-    file that another program made, and one written with a newer layout.
+    The file is created with mode 0600 (SQLite gives its ``-wal``, ``-shm`` and
+    ``-journal`` files the same mode), because logs hold prompts and tool output, and a new
+    folder 0700. The journal refuses a SQLite file that another program made, and one
+    written with a newer layout. Like ``JsonlJournal``, it uses only regular files, checked
+    before SQLite opens them: the file and the three that SQLite keeps beside it, ``-wal``,
+    ``-shm`` and ``-journal`` (the rollback journal: a crash in a new file's first write
+    leaves one, which SQLite then plays back into the file). A FIFO or a folder at any of
+    those names is refused, so is a symbolic link beside the file, and so is a second name
+    (a hard link) on any of them, though on the file itself only for a write, since a load
+    opens it read-only. A write also refuses a file of another user, so another user's
+    rollback journal is never played back into the file, and makes a file that other users
+    may read 0600 first. A path that is a symbolic link is checked where SQLite keeps the
+    files: the file the link names, with the three beside that file.
     """
 
     def __init__(
@@ -202,12 +266,12 @@ class SqliteJournal:
         lease_ttl: float = 30.0,
         renew_every: float | None = None,
         busy_timeout: float = 5.0,
-        full_fsync: bool = False,
+        full_fsync: bool = sys.platform == "darwin",
         clock: Callable[[], float] = time.time,
     ) -> None:
         """
         Args:
-            path: the database file. Its directory is created on the first write.
+            path: the database file. Its directory is created on the first write, 0700.
             lease_ttl: seconds a lease lasts without a renewal. A process that dies on this
                 machine frees its runs at once; one that hangs, after this long.
             renew_every: seconds from one renewal of a held lease to the next. Default
@@ -215,9 +279,14 @@ class SqliteJournal:
                 ``renew_every`` later, so with the defaults a lease outlives a renewal that
                 waited ``busy_timeout`` for another writer and failed.
             busy_timeout: seconds a write waits for another process's write to finish
-                before it fails with ``LogError``.
-            full_fsync: on macOS, make the drive flush its own cache at every commit
-                (``F_FULLFSYNC``, a few milliseconds each), as ``JsonlJournal`` does.
+                before it fails with ``StorageError``.
+            full_fsync: on macOS a plain ``fsync`` hands the data to the drive, but the
+                drive may keep it in its own cache, and a power cut then loses an
+                acknowledged write. ``F_FULLFSYNC`` makes the drive write it out, at a few
+                milliseconds per commit. On by default on macOS, as in ``JsonlJournal``;
+                turn it off for speed where losing the last writes to a power cut is
+                acceptable. Elsewhere it changes nothing. A file system that cannot do
+                ``F_FULLFSYNC`` gets a plain ``fsync``.
             clock: seconds since the epoch, for lease times. Every journal on one file must
                 read the same clock; tests pass a fake one.
         """
@@ -322,10 +391,13 @@ class SqliteJournal:
         beside the file. While a writer has the file open they exist. When none has, the
         read creates them (mode 0600, like the file) and leaves them for the next writer, so
         the reader must then be allowed to create files in the folder; if it is not, the
-        read fails with ``LogError``, which says so.
+        read fails with ``StorageError``, which says so.
 
-        A record this meshloop cannot read exactly (another ``v``, a field it does not
-        know, an event that is not JSON) and a log with a hole in it are ``LogError``.
+        Each record is parsed with ``events.load_record``: a record this meshloop cannot
+        read exactly (another ``v``, a field it does not know, a value of the wrong JSON
+        type, an event that is not JSON) and a log with a hole in it are ``LogError``. A
+        file it cannot read (a permission, a FIFO at its path, a rollback journal beside it
+        with a write to undo, which only a writer may) is ``StorageError``.
         """
         return await self._call(_READ, self._load, run_id)
 
@@ -334,9 +406,12 @@ class SqliteJournal:
 
         Raises ``FencedError`` (a ``LogError``) when the caller may not write the run: its
         lease was taken over, or another caller holds a lease and this one has none. Raises
-        ``LogError`` when the write rule refuses the record, when the record holds text
-        that UTF-8 cannot encode, or when the write fails; nothing is stored then, and the
-        same append may be retried.
+        ``LogError`` when the write rule refuses the record, or when the record would not
+        read back as it was given (another ``v``, text that UTF-8 cannot encode, an integer
+        too long for JSON, a NaN). Raises ``StorageError`` when the storage fails (a full
+        disk, a permission, another process's write that outlasts ``busy_timeout``): the
+        transaction is rolled back first, so nothing is stored, and the same append may be
+        retried once the cause is fixed.
         """
         await self._call(_WRITE, self._append, run_id, record)
 
@@ -476,13 +551,26 @@ class SqliteJournal:
     @contextlib.contextmanager
     def _writing(self, failure: str, then: str = "") -> Iterator[sqlite3.Connection]:
         """The writer connection, for one piece of work. A ``sqlite3`` or OS error, raised
-        after the transaction was rolled back, becomes a ``LogError`` caused by it, and the
-        connection is closed, so the next write starts from a fresh one."""
+        after the transaction was rolled back, becomes a ``StorageError`` or a ``LogError``
+        caused by it (see ``_failed``), and the connection is closed, so the next write
+        starts from a fresh one. ``then`` tells a caller what a retry does."""
         try:
             yield self._writer()
         except (sqlite3.Error, OSError) as exc:
             self._drop_writer()
-            raise LogError(f"{failure} in {self.path}: {exc}.{self._hint(exc)}{then}") from exc
+            raise self._failed(f"{failure} in {self.path}", exc, then) from exc
+
+    def _failed(self, what: str, exc: sqlite3.Error | OSError, then: str = "") -> LogError:
+        """The error to raise for ``exc``: ``StorageError`` when the storage failed (any
+        ``OSError``, and SQLite's codes in ``_STORAGE_FAILURES``), so a retry once the cause
+        is fixed is safe; a plain ``LogError`` when SQLite cannot use the file as it is."""
+        said = f"{what}: {exc}.{self._hint(exc)}"
+        if isinstance(exc, OSError) or (_code(exc) & 0xFF) in _STORAGE_FAILURES:
+            return StorageError(said + then)
+        return LogError(
+            f"{said} SQLite cannot use the file as it is (damaged, or not a meshloop "
+            "journal), so nothing was changed."
+        )
 
     def _writer(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -500,7 +588,8 @@ class SqliteJournal:
     def _connect(self) -> sqlite3.Connection:
         """Open the connection that writes, and bring the file to the newest layout."""
         _make_directory(self.path.parent, self.full_fsync)
-        created = _create(self.path)  # 0600, so SQLite gives -wal and -shm the same mode
+        created = _create(self.path)  # 0600: SQLite gives -wal, -shm and -journal its mode
+        _check_files(self.path, write=True)
         self._check_file()
         conn = _open(self._write_uri, self.busy_timeout)
         try:
@@ -530,7 +619,8 @@ class SqliteJournal:
         connection would when it closes as the file's last user: a database of another
         program is left as it was. A file that a crash left with a rollback journal to undo
         cannot be read read-only; the writer's connection checks it, after SQLite has rolled
-        it back, as any program opening it would."""
+        it back, as any program opening it would. (``_check_files`` has already refused a
+        rollback journal that is not this user's regular file with one name.)"""
         conn = _open(self._read_uri, self.busy_timeout)
         try:
             with _snapshot(conn):
@@ -542,13 +632,26 @@ class SqliteJournal:
             conn.close()
 
     def _hint(self, exc: BaseException) -> str:
-        """What to do about an error that SQLite's message alone does not explain."""
-        if isinstance(exc, sqlite3.Error) and _code(exc) == sqlite3.SQLITE_READONLY_DIRECTORY:
+        """What to do about an error that SQLite's message alone does not explain. It names
+        the files where SQLite keeps them (see ``_opened_as``)."""
+        code = _code(exc) if isinstance(exc, sqlite3.Error) else 0
+        if code == sqlite3.SQLITE_READONLY_DIRECTORY:
+            name = _opened_as(self.path)
             return (
-                f" With no writer connected, SQLite must create {self.path.name}-wal and "
-                f"{self.path.name}-shm beside the file to read it, and this process may not "
-                f"create files in {self.path.parent}: allow it, or read while a writer has "
-                "the file open."
+                f" With no writer connected, SQLite must create {name.name}-wal and "
+                f"{name.name}-shm beside the file to read it, and this process may not "
+                f"create files in {name.parent}: allow it, or read while a writer has the "
+                "file open."
+            )
+        if code == sqlite3.SQLITE_READONLY_ROLLBACK:
+            # A crash leaves one only in a new file's first write, before the file is in WAL
+            # mode. One that appears beside a file in use waits: a connection in WAL mode
+            # never looks for it again, and its shared lock stops any other from undoing it.
+            return (
+                f" {_opened_as(self.path)}-journal holds a write that did not finish, which "
+                "SQLite must undo before the file can be read, and a read-only connection "
+                "may not: the first append or lease of a SqliteJournal that has the file to "
+                "itself undoes it (a -journal that is not this user's is refused instead)."
             )
         return ""
 
@@ -785,9 +888,13 @@ class SqliteJournal:
     # ---- the work, on a reader thread ------------------------------------------------------
 
     def _load(self, run_id: str) -> list[Record]:
-        if not _storable(run_id) or not os.path.exists(self.path):
-            return []  # no record can be stored under this id, or nothing was ever written
+        if not _storable(run_id):
+            return []  # no record can be stored under this id
         try:
+            try:
+                _check_files(self.path, write=False)
+            except FileNotFoundError:
+                return []  # nothing was ever written
             conn = _open(self._read_uri, self.busy_timeout)
             try:
                 with _snapshot(conn):  # the checks and the rows see the same file
@@ -802,10 +909,8 @@ class SqliteJournal:
                         rows = conn.execute(_LOAD_QUERIES[version], (run_id,)).fetchall()
             finally:
                 conn.close()
-        except sqlite3.Error as exc:
-            raise LogError(
-                f"run {run_id!r}: could not read {self.path}: {exc}.{self._hint(exc)}"
-            ) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise self._failed(f"run {run_id!r}: could not read {self.path}", exc) from exc
         return _records(self.path, run_id, rows)
 
 
@@ -813,7 +918,12 @@ class SqliteJournal:
 
 
 def _encode(record: Record, run_id: str) -> str:
-    """The event as JSON text that UTF-8 can encode, or LogError before anything is written."""
+    """The event as the JSON text to store, or ``LogError`` before anything is written.
+
+    A record that would not read back as it was given is refused, as ``JsonlJournal``
+    refuses it: a log that its own reader refuses is lost, and one that reads back changed
+    has silently changed what happened. So the row is read back here, as ``load`` would.
+    """
     try:
         text = record.event.model_dump_json()
         text.encode()
@@ -823,30 +933,68 @@ def _encode(record: Record, run_id: str) -> str:
             f"cannot encode, such as a lone surrogate: {exc}. Nothing was written. Clean "
             "the text where it enters (meshloop.types.clean_text) before it is logged."
         ) from exc
+    try:
+        stored = _parse_row(record.v, record.seq, None, text)
+    except _BadRow as exc:
+        raise LogError(
+            f"run {run_id!r}: seq {record.seq} ({record.event.type}) would be stored as a "
+            f"record that this journal cannot read back ({exc}), so nothing was written."
+        ) from None
+    if stored.seq != record.seq or stored.event != record.event:
+        raise LogError(
+            f"run {run_id!r}: seq {record.seq} ({record.event.type}) holds a value that JSON "
+            "would store as another one (such as NaN), so nothing was written."
+        )
     return text
 
 
-def _record(path: Path, run_id: str, v: Any, seq: Any, at: Any, event_json: Any) -> Record:
-    """One stored row as a Record, under the rules of ``events.load_record``: any ``v`` but
-    this version's, and any field this version does not know, is a LogError, never a guess."""
-    where = f"{path}: run {run_id!r}, seq {seq!r}"
+class _BadRow(Exception):
+    """A stored row that is not a record of this schema version; its message says why."""
+
+
+def _parse_row(v: Any, seq: Any, at: Any, event_json: Any) -> Record:
+    """One row of the records table as a Record, parsed by ``events.load_record``, the strict
+    reader of every journal: any ``v`` but this version's, a field this version does not
+    know and a value of the wrong JSON type are refused, never converted. Raises
+    ``_BadRow``.
+
+    The columns go into one JSON line beside the event's text. The event's text must be one
+    JSON object, checked before it goes in: text that closed the object and went on (``}, "seq":
+    5``) would add a second ``seq``, and JSON parsers differ in which of two keys they keep.
+    """
     if type(v) is not int or v != SCHEMA_VERSION:
-        raise LogError(
-            f"{where}: the record has schema version {v!r}; this meshloop reads version "
+        raise _BadRow(
+            f"the record has schema version {v!r}; this meshloop reads version "
             f"{SCHEMA_VERSION}. A newer meshloop wrote it, or it is not a meshloop log."
         )
+    if type(seq) is not int:
+        raise _BadRow(f"its seq is not a whole number ({seq!r})")
+    if at is None:
+        stamp = "null"
+    elif type(at) is float or type(at) is int:
+        stamp = json.dumps(at)  # Infinity for an infinite time, which load_record reads
+    else:
+        raise _BadRow(f"its time is not a number ({at!r})")
     if not isinstance(event_json, str):
-        raise LogError(f"{where}: the event is not text")
+        raise _BadRow("the event is not text")
     try:
         event = json.loads(event_json)
-    except (ValueError, RecursionError) as exc:
-        raise LogError(f"{where}: the event is not JSON: {exc}") from exc
+    except (ValueError, RecursionError) as exc:  # bad JSON, a 4,300+ digit int, deep nesting
+        raise _BadRow(f"the event is not JSON: {exc}") from None
+    if not isinstance(event, dict):
+        raise _BadRow("the event is not a JSON object")
     try:
-        return _RECORD.validate_python({"v": v, "seq": seq, "at": at, "event": event})
-    except ValidationError as exc:
-        raise LogError(
-            f"{where}: the record does not match schema version {SCHEMA_VERSION}: {exc}"
-        ) from exc
+        return load_record(f'{{"v":{v},"seq":{seq},"at":{stamp},"event":{event_json}}}')
+    except LogError as exc:
+        raise _BadRow(str(exc)) from None
+
+
+def _record(path: Path, run_id: str, v: Any, seq: Any, at: Any, event_json: Any) -> Record:
+    """One stored row as a Record (see ``_parse_row``), or ``LogError``."""
+    try:
+        return _parse_row(v, seq, at, event_json)
+    except _BadRow as exc:
+        raise LogError(f"{path}: run {run_id!r}, seq {seq!r}: {exc}") from None
 
 
 def _records(path: Path, run_id: str, rows: list[Any]) -> list[Record]:
@@ -1140,29 +1288,107 @@ def _seconds(name: str, value: object, *, zero_ok: bool = False) -> float:
     return float(value)
 
 
+def _opened_as(path: Path) -> Path:
+    """The database's name as SQLite opens it, with its ``-wal``, ``-shm`` and ``-journal``
+    beside it. On POSIX, SQLite resolves the symbolic links in the database's path, so they
+    are beside the file the path names, not beside a link to it. (SQLite on Windows does
+    not resolve them.)"""
+    return path if sys.platform == "win32" else Path(os.path.realpath(path))
+
+
+def _check_files(path: Path, *, write: bool) -> None:
+    """Check, before SQLite opens them, that the database file and the ``-wal``, ``-shm``
+    and ``-journal`` files beside it are files the journal may use, as ``JsonlJournal``
+    checks its logs. SQLite opens each of them. ``-journal`` is the rollback journal: every
+    new connection looks for one at its first read, and a writer that finds one holding a
+    write that did not finish (a crash in a new file's first write leaves one) plays it
+    back into the file and deletes it. A new file's switch to WAL writes one for a moment.
+
+    * Each is a regular file. A FIFO would hang SQLite's open for good (a thread cannot be
+      stopped). A symbolic link beside the file is refused: SQLite never follows one (it
+      opens them with ``O_NOFOLLOW``), so the check does not either, and changes nothing
+      through it.
+    * The three beside the file have one name, on a load too, and the file itself has one
+      for a write: a hard link planted at a name that SQLite opens to write would let it
+      write into another file. A write may open all four to write. A load opens ``-wal``
+      and ``-shm`` to write, even on its read-only connection (``-shm`` is the shared memory
+      where every reader records what it reads); it opens the file and ``-journal`` only to
+      read, and a second name on ``-journal`` is never one SQLite made.
+    * To write, each belongs to this user, and one that other users may read is made 0600
+      first. The writer would copy the pages of another user's rollback journal into the
+      file: whoever may create a file in the folder could then write the log.
+
+    The names are the ones SQLite opens (``_opened_as``).
+
+    Raises ``OSError`` (``FileNotFoundError`` when the database file does not exist; a
+    missing ``-wal``, ``-shm`` or ``-journal`` is fine). Only ``os.stat`` and ``os.chmod``,
+    never a descriptor: closing one would drop this process's SQLite locks. So the check
+    sees the path as it is now; a file swapped in between the check and SQLite's open is
+    not seen (``JsonlJournal`` checks the file it opened instead).
+    """
+    path = _opened_as(path)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        name = Path(f"{path}{suffix}")
+        try:
+            info = os.stat(name, follow_symlinks=not suffix)
+        except FileNotFoundError:
+            if not suffix:
+                raise
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(
+                errno.EINVAL, "not a regular file, so not one the journal made", str(name)
+            )
+        if (write or suffix) and info.st_nlink != 1:
+            raise OSError(
+                errno.EMLINK,
+                f"has {info.st_nlink} names (hard links), so a write could change another file",
+                str(name),
+            )
+        if write and sys.platform != "win32":
+            if info.st_uid != os.geteuid():
+                raise OSError(errno.EPERM, "belongs to another user", str(name))
+            if info.st_mode & 0o077:
+                os.chmod(name, 0o600)
+
+
 def _make_directory(directory: Path, full_fsync: bool) -> None:
-    """Create the directory if needed. A new directory survives a power cut only once the
-    directory that holds it is synced, so each one created here is."""
+    """Create the directory if needed, 0700. A new directory survives a power cut only once
+    the directory that holds it is synced, so each one created here is."""
     if directory.is_dir():
         return
     missing = [p for p in (directory, *directory.parents) if not p.exists()]
-    directory.mkdir(parents=True, exist_ok=True)
     for created in reversed(missing):
+        with contextlib.suppress(FileExistsError):  # another writer made it first
+            created.mkdir(mode=0o700)
         _sync_directory(created.parent, full_fsync)
 
 
 def _sync_directory(directory: Path, full_fsync: bool) -> None:
-    """fsync a directory, so the names in it survive a power cut. Best effort, as in SQLite:
-    some platforms (Windows) cannot open a directory, and some file systems cannot sync one."""
+    """fsync a directory, so the names in it survive a power cut. Some platforms (Windows)
+    cannot open a directory, and some file systems cannot sync one: there is nothing more to
+    do, as in SQLite. Any other failure raises, as ``JsonlJournal``'s does."""
     try:
         fd = os.open(directory, os.O_RDONLY | _CLOEXEC)
     except OSError:
         return
     try:
-        with contextlib.suppress(OSError):
-            if full_fsync and fcntl is not None and hasattr(fcntl, "F_FULLFSYNC"):
-                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-            else:
-                os.fsync(fd)
+        _sync(fd, full_fsync)
+    except OSError as exc:
+        if exc.errno not in _NO_DIRECTORY_SYNC:
+            raise
     finally:
         os.close(fd)
+
+
+def _sync(fd: int, full_fsync: bool) -> None:
+    """``F_FULLFSYNC`` when asked for and the platform has it (macOS), else ``fsync``. A file
+    system that cannot empty the drive's cache gets a plain ``fsync``, the most it can do."""
+    if sys.platform != "win32" and full_fsync and _FULL_FSYNC is not None:
+        try:
+            fcntl.fcntl(fd, _FULL_FSYNC)
+            return
+        except OSError as exc:
+            if exc.errno not in _NO_FULL_FSYNC:
+                raise
+    os.fsync(fd)

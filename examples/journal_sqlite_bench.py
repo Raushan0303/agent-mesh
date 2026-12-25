@@ -2,10 +2,12 @@
 
 Every append is one durable commit (an fsync before it returns), so append speed is mostly
 the speed of the disk's sync: the numbers say more about the machine than about the code.
-Run it on the disk where the journal will live:
+Each journal runs with its own default for ``full_fsync`` (on macOS that is F_FULLFSYNC,
+which makes the drive empty its cache at every commit, a few milliseconds each), unless
+told otherwise. Run it on the disk where the journal will live:
 
-    python examples/journal_sqlite_bench.py                  # 10,000 records, a temp folder
-    python examples/journal_sqlite_bench.py --records 1000 --full-fsync
+    python examples/journal_sqlite_bench.py --records 1000     # the defaults, a temp folder
+    python examples/journal_sqlite_bench.py --no-full-fsync    # 10,000 records, plain fsync
     python examples/journal_sqlite_bench.py --dir /var/lib/myapp
 
 What it measures, each journal on new files:
@@ -26,6 +28,7 @@ import sqlite3
 import statistics
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +44,8 @@ OUTPUT = '{"item": "usb-c cable", "price_usd": 4.0, "in_stock": 112, "note": "' 
 
 
 def run_log(run_id: str, count: int) -> list[Record]:
-    """A run as the agent writes it: a run_started, then tool calls that start and finish."""
+    """A run as the agent writes it: a run_started, then tool calls that start and finish.
+    Each start carries a random attempt id, as the agent's do."""
     events: list[Event] = [
         RunStarted(
             run_id=run_id,
@@ -55,7 +59,12 @@ def run_log(run_id: str, count: int) -> list[Record]:
     for seq in range(1, count):
         turn, call = seq // 2, f"call_{(seq + 1) // 2}"
         if seq % 2:
-            events.append(ToolStarted(turn=turn, call_id=call, name="price", idempotency_key=call))
+            attempt = uuid.uuid4().hex
+            events.append(
+                ToolStarted(
+                    turn=turn, call_id=call, name="price", idempotency_key=call, attempt_id=attempt
+                )
+            )
         else:
             events.append(ToolFinished(turn=turn, call_id=call, name="price", output=OUTPUT))
     now = time.time()
@@ -64,6 +73,7 @@ def run_log(run_id: str, count: int) -> list[Record]:
 
 @dataclass(frozen=True)
 class Result:
+    full_fsync: bool  # what the journal used
     appends_per_s: float
     p50_ms: float
     p99_ms: float
@@ -75,6 +85,7 @@ class Result:
 async def measure(make: Callable[[Path], Journal], folder: Path, records: int, runs: int) -> Result:
     # One run, one append after another, under a lease.
     journal = make(folder / "one")
+    full_fsync = journal.full_fsync
     log = run_log("bench", records)
     took: list[float] = []
     async with journal.lease("bench"):
@@ -114,6 +125,7 @@ async def measure(make: Callable[[Path], Journal], folder: Path, records: int, r
 
     took.sort()
     return Result(
+        full_fsync=full_fsync,
         appends_per_s=records / one_by_one,
         p50_ms=1000 * statistics.median(took),
         p99_ms=1000 * took[int(0.99 * (len(took) - 1))],
@@ -128,19 +140,33 @@ async def main() -> None:
     parser.add_argument("--records", type=int, default=10_000, help="records in the run")
     parser.add_argument("--runs", type=int, default=8, help="runs appended at the same time")
     parser.add_argument("--dir", type=Path, help="folder for the files (default: a temp one)")
-    parser.add_argument("--full-fsync", action="store_true", help="F_FULLFSYNC (macOS)")
+    parser.add_argument(
+        "--full-fsync",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="F_FULLFSYNC at every commit (macOS). Default: each journal's own default",
+    )
     args = parser.parse_args()
     if args.records < 2 or args.runs < 1:
         parser.error("--records must be 2 or more, and --runs 1 or more")
-    full: bool = args.full_fsync
+    full: bool | None = args.full_fsync
+
+    def sqlite_journal(folder: Path) -> SqliteJournal:
+        path = folder / "runs.db"
+        return SqliteJournal(path) if full is None else SqliteJournal(path, full_fsync=full)
+
+    def jsonl_journal(folder: Path) -> JsonlJournal:
+        return JsonlJournal(folder) if full is None else JsonlJournal(folder, full_fsync=full)
+
     journals: dict[str, Callable[[Path], Journal]] = {
-        "SqliteJournal": lambda folder: SqliteJournal(folder / "runs.db", full_fsync=full),
-        "JsonlJournal": lambda folder: JsonlJournal(folder, full_fsync=full),
+        "SqliteJournal": sqlite_journal,
+        "JsonlJournal": jsonl_journal,
     }
+    setting = "each journal's default" if full is None else f"full_fsync={full}"
     print(
         f"{platform.system()} {platform.machine()}, Python {platform.python_version()}, "
-        f"SQLite {sqlite3.sqlite_version}, full_fsync={full}: a run of {args.records:,} "
-        f"records, and {args.runs} runs at the same time"
+        f"SQLite {sqlite3.sqlite_version}, {setting}: a run of {args.records:,} records, "
+        f"and {args.runs} runs at the same time"
     )
     results: dict[str, Result] = {}
     with tempfile.TemporaryDirectory(dir=args.dir, prefix="meshloop-bench-") as folder:
@@ -148,14 +174,15 @@ async def main() -> None:
             results[name] = await measure(make, Path(folder) / name, args.records, args.runs)
 
     header = (
-        f"{'':<15}{'appends/s':>10}{'p50 ms':>9}{'p99 ms':>9}{'at once/s':>11}"
-        f"{'1st load ms':>13}{'load ms':>9}"
+        f"{'':<15}{'full fsync':>11}{'appends/s':>10}{'p50 ms':>9}{'p99 ms':>9}"
+        f"{'at once/s':>11}{'1st load ms':>13}{'load ms':>9}"
     )
     print(f"\n{header}\n{'-' * len(header)}")
     for name, r in results.items():
         print(
-            f"{name:<15}{r.appends_per_s:>10,.0f}{r.p50_ms:>9.3f}{r.p99_ms:>9.3f}"
-            f"{r.at_once_per_s:>11,.0f}{r.first_load_ms:>13.1f}{r.load_ms:>9.1f}"
+            f"{name:<15}{'on' if r.full_fsync else 'off':>11}{r.appends_per_s:>10,.0f}"
+            f"{r.p50_ms:>9.3f}{r.p99_ms:>9.3f}{r.at_once_per_s:>11,.0f}"
+            f"{r.first_load_ms:>13.1f}{r.load_ms:>9.1f}"
         )
 
 
