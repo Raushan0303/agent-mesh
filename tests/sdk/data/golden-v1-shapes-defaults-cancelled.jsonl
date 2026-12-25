@@ -1,0 +1,8 @@
+{"v":1,"seq":0,"event":{"type":"run_started","run_id":"golden-v1-shapes-defaults-cancelled","input":"Restart the billing service.","model":"claude-sonnet-5","fingerprint":"f1dd0951bc32a37fbde8666473582418ccb728317937d80f765ea5050e207fa0"},"crc":"6fc4ca3b"}
+{"v":1,"seq":1,"event":{"type":"model_requested","turn":1,"reserved_usd":null,"attempt_id":"6fc97fcea4739ccb3b38aa5c57d55383"},"crc":"19db2aa8"}
+{"v":1,"seq":2,"event":{"type":"model_responded","turn":1,"message":{"content":"Restarting billing.","tool_calls":[{"id":"toolu_d1","name":"restart_service","arguments":"{\"service\": \"billing\"}"}]},"usage":{"input_tokens":900,"output_tokens":40,"cache_read_tokens":512},"cost_usd":0.0021,"finish_reason":"tool_calls","model":"claude-sonnet-5","latency_ms":1200.0,"prefix_hash":"59ed160939a2daf71c8af7b20cc51480c066566429292e7ca3f07f0701a56290","cache_safe":false},"crc":"b236f7a1"}
+{"v":1,"seq":3,"event":{"type":"tool_started","turn":1,"call_id":"toolu_d1","name":"restart_service","idempotency_key":"9029862dbf9873524126f94381cfa192"},"crc":"c2e34db1"}
+{"v":1,"seq":4,"event":{"type":"outcome_requested","turn":1,"call":{"id":"toolu_d1","name":"restart_service","arguments":"{\"service\": \"billing\"}"}},"crc":"33e7fb28"}
+{"v":1,"seq":5,"event":{"type":"tool_finished","turn":1,"call_id":"toolu_d1","name":"restart_service","output":"restarted at 09:14 by the on-call engineer","reported":true},"crc":"1d37f5d3"}
+{"v":1,"seq":6,"event":{"type":"cancel_requested"},"crc":"1310d935"}
+{"v":1,"seq":7,"event":{"type":"run_finished","stop_reason":"cancelled"},"crc":"47d0b9de"}
