@@ -19,10 +19,15 @@ Guarantees:
 * **Idempotent.** The key is the run id plus the run's own random nonce, so ingesting a run
   twice (a retry, or a backfill over old logs) stores it once on an idempotent backend, and a
   new run that reuses an old run id is still a new episode.
-* **Read-only on the run.** It loads the log without the run's lease and writes nothing to
-  it, so it is safe while other callers read or drive other runs.
-* **Only answers.** A run that paused, failed or is still going has no outcome to learn
-  from, and nothing is stored.
+* **Read-only on the run.** It reads the run with ``Agent.aget``: no lease, and nothing is
+  written to the log, so it is safe while other callers read or drive the run.
+* **The agent's own reading.** ``Agent.aget`` decides what the log says, so a log the agent
+  refuses (another schema version, records out of order, the log of another run, open or
+  finished) is refused here too, with the same ``LogError``, from any journal. A check the
+  agent makes later applies here with no change to this module: nothing is copied.
+* **Only answers.** A run that did not end with ``answer`` has no outcome to learn from, and
+  nothing is stored: one that paused, failed, was refused, was cut off by the token limit, or
+  is still going (an outage leaves a run open: ``provider_unavailable`` is not final).
 * **No feedback loop.** The memory block a run started with is left out, so facts that were
   recalled are not stored again as if the run had learned them.
 """
@@ -33,8 +38,7 @@ import json
 from datetime import UTC, datetime
 
 from ..agent import Agent
-from ..errors import LogError
-from ..state import RunState
+from ..events import RunStarted
 from ..types import StopReason
 from .base import Episode, Memory, check_group, check_memory, run_source
 from .context import split_input
@@ -48,34 +52,38 @@ async def remember_run(memory: Memory, agent: Agent, run_id: str, *, group: str)
     """Store the outcome of a finished run as one episode of ``group``.
 
     Returns the episode, or None when the run does not exist or did not end with an answer.
-    Raises ``ConfigError`` for a ``memory`` that is not a Memory, ``LogError`` for a log that
-    no run could have written, and whatever ``remember`` raises (``MemoryBackendError`` when
-    the store fails).
+    Raises ``ConfigError`` for a ``memory`` that is not a Memory, ``LogError`` for a log the
+    agent refuses (``Agent.aget`` raises it), whatever the journal raises on either of its two
+    reads of the log (``StorageError`` when its storage fails; nothing is stored then), and
+    whatever ``remember`` raises (``MemoryBackendError`` when the store fails).
     """
     check_memory(memory)
     group = check_group(group)
-    records = await agent.journal.load(run_id)
-    if not records:
+    # Every check of the log is the agent's, made before anything here looks at the run: a
+    # copy of them would miss the next one the agent adds, and an open log of another run
+    # must be refused, not skipped as "not finished".
+    result = await agent.aget(run_id)
+    if result is None or not result.finished:
         return None
-    for index, record in enumerate(records):
-        if record.seq != index:
-            raise LogError(f"run {run_id!r}: record {index} has seq {record.seq}")
-    state = RunState.from_events([record.event for record in records])
-    started, finished = state.started, state.finished
-    if started is None or finished is None:
+    if result.stop_reason is not StopReason.ANSWER or not result.answer:
         return None
-    if started.run_id != run_id:
-        raise LogError(f"the log opened for run {run_id!r} belongs to run {started.run_id!r}")
-    if finished.stop_reason is not StopReason.ANSWER or not finished.answer:
-        return None
+    started = result.events[0]
+    assert isinstance(started, RunStarted)  # the fold refuses a log that starts otherwise
     question = split_input(started.input)[1]
     if len(question) > QUESTION_CHARS:
         question = question[:QUESTION_CHARS].rstrip() + " [cut]"
     key = json.dumps(["meshloop/run-outcome/v1", run_id, started.nonce], separators=(",", ":"))
+    # Only the records carry times, so the log is read once more. A finished log never grows,
+    # so this is the log aget read; if a journal hands back another one after all (even an
+    # empty one: the lengths are compared first), its time is not this run's and is not used.
+    # A read that fails raises before anything is stored: a time made up now would stay, as a
+    # repeat of the key changes nothing.
+    records = await agent.journal.load(run_id)
+    same = len(records) == len(result.events) and records[-1].event == result.events[-1]
     return await memory.remember(
-        f"user: {question}\nassistant: {finished.answer}",
+        f"user: {question}\nassistant: {result.answer}",
         group=group,
-        at=_finished_at(records[-1].at),
+        at=_finished_at(records[-1].at if same else None),
         source=run_source(run_id),
         key=key,
     )
@@ -83,7 +91,8 @@ async def remember_run(memory: Memory, agent: Agent, run_id: str, *, group: str)
 
 def _finished_at(stamp: float | None) -> datetime:
     """When the run finished, from its last record's Unix time. That time is only a note for
-    people reading the log, so a missing or impossible one falls back to now."""
+    people reading the log, so a missing or impossible one (or None: the second read was not
+    the same log) falls back to now."""
     if stamp is not None:
         try:
             return datetime.fromtimestamp(stamp, UTC)

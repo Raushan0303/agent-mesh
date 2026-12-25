@@ -1,7 +1,8 @@
 # 0006: Long-term memory: what an agent recalls, where it enters the prompt, how it is recorded
 
 - Status: proposed
-- Date: 2026-12-24 (revised 2026-12-25, after the first review)
+- Date: 2026-12-24 (revised 2026-12-25, after the first review, and again on the fixed
+  base of ADR 0007: option 6, and the notes marked "fixed base")
 - Code: `src/meshloop/memory/`, tests in `tests/sdk/test_memory.py`
 
 ## Context
@@ -179,11 +180,48 @@ warning names the failure by its type. `recall_timeout_s` (default 30 s) bounds 
 first step. The query is cut to its first 1,000 characters, as `memory_search`'s is, since an
 embedding model has an input limit.
 
-The tools already degraded: a failed `memory_search` or `memory_add` is a tool error and the
-run goes on. They now do so for every exception, not only `MemoryBackendError`: memory is a
-public extension point, and a third-party backend that lets its driver's error through would
-otherwise put the error's text (a connection string, a key) in the log and the next prompt.
-The model and the logs read only the operation and the error's type.
+The tools already degraded: a `memory_search` or `memory_add` whose backend raises is a tool
+error and the run goes on. They now do so for every exception, not only `MemoryBackendError`:
+memory is a public extension point, and a third-party backend that lets its driver's error
+through would otherwise put the error's text (a connection string, a key) in the log and the
+next prompt. The model and the logs read only the operation and the error's type. A backend
+that hangs is cut off by the call's deadline instead, and the agent's rule for cut-off calls
+decides: a search is read-only, so the model reads a timeout and the run goes on; a write is
+section 6's case.
+
+### 6. What a `memory_add` whose backend failed tells the run (fixed base)
+
+The fix round (ADR 0007) made `OutcomeUnknown` public and gave `ToolContext` an `attempt`, so
+a tool can now say "this may have happened" itself, and know how often it was started.
+
+**A. Raise `OutcomeUnknown`.** The agent would start the call again under the same key, which
+is safe because the write is keyed, up to `IDEMPOTENT_ATTEMPTS` (3) starts, and then pause
+the run for a person (`outcome_unknown`). While memory is down, every run that saves a fact
+would stop and wait for a person: memory down would mean the run down (rule 4). Rejected.
+
+**B. A failure the model reads (chosen, as before).** `ToolFailure`: what failed, its type,
+"The fact may not have been saved", "carry on without it". The run goes on. A `ToolFailure`
+is never read as an unknown outcome (ADR 0007's ambiguity rule exempts it). The price: if the
+model saves the fact again, that is a new call with a new key, so a first write that landed
+after all leaves the fact stored twice (Graphiti usually merges repeated facts; the
+reference backend keeps both).
+
+B covers a backend that raises within `add_timeout_s`. A write that hangs past it never
+reaches the tool's `except`: the agent cuts the call off, and a cut-off side effect has an
+unknown outcome (ADR 0007 J), because the write may still land. So the call runs again under
+the same key (the retry waits for that same write), and after `IDEMPOTENT_ATTEMPTS` (3)
+starts, or at once on a backend that is not idempotent, the run pauses (`outcome_unknown`). A
+store that hangs on every write therefore pauses each run that saves a fact, after about
+three times `add_timeout_s` plus the back-off (see Limits). A test pins this.
+
+**C. Both, by attempt (for the owner to decide; not built).** `OutcomeUnknown` while
+`ctx.attempt < IDEMPOTENT_ATTEMPTS`, so a passing failure is retried under the same key
+inside the run, and B's failure on the last start, so a backend that raises never pauses a
+run. It would make `IDEMPOTENT_ATTEMPTS` part of the tool contract (today it is a constant of
+`meshloop.agent`), and the agent's waits between starts (0.25 to 1 s, TOOLS-18) are short
+next to an outage, so it mostly helps with blips. As written it leaves a hang to the agent's
+deadline, so a store that hangs still pauses runs; to cover that too, `memory_add` would need
+a deadline of its own, inside `add_timeout_s`, on its last start.
 
 ## Recommendation
 
@@ -201,13 +239,30 @@ The model and the logs read only the operation and the error's type.
   and `memory_add` (a side effect, idempotent when the backend is, optionally behind
   approval, at most 1,000 characters: what a reader shows of one fact). Schemas are written
   by hand, so the bytes, and the fingerprint, do not depend on the pydantic version; a test
-  pins them byte for byte.
+  pins them byte for byte. Fixed base: both tools pass their flags to `Tool.__init__`, so
+  they are fixed when the tool is made (assigning one later raises `AttributeError`). A
+  failed `memory_add` is option 6B.
 - `MemoryContext`: recall once when a run starts, with a deadline, put the block in the
   input; degrade to the unavailable block (or raise with `strict=True`); never recall when a
-  run is continued.
+  run is continued. Fixed base (ruling C-9): `MemoryContext.arun` takes every parameter
+  `Agent.arun` takes, with the same kind, default and annotation, and hands each one on. A
+  test compares the two signatures, so a keyword added to `Agent.arun` fails the memory
+  tests until `MemoryContext` takes it too, and two tests check that every keyword arrives.
+  A run that an outage left open (`provider_unavailable`, not final) is continued like any
+  other, without a second recall. The other way, where `MemoryContext` only builds the input
+  (`compose`) and the caller runs `Agent.arun` itself, is not taken now.
 - `remember_run`: after a run ends with an answer, store its question (cut to 500
   characters) and answer as one episode, sourced to `meshloop:run/<id>`, dated when the run
-  finished, keyed by run id and nonce.
+  finished, keyed by run id and nonce. Only `answer` is learned: a pause, `error`,
+  `refused`, and a run still open (`provider_unavailable`) store nothing; a structured
+  answer (`output_type`) is stored as the text the model wrote. Fixed base: it reads the run
+  with `Agent.aget` instead of repeating its checks, so it refuses exactly the logs the
+  agent refuses, with the same `LogError`, whatever journal handed them over (an open log of
+  another run included), and a check the agent adds later applies to it unchanged. Only the
+  records carry times, so it reads them once more for the finish time; a log that changed
+  between the two reads (longer, another last record, or empty) lends the episode no time
+  (it is dated now). A read that fails raises, and nothing is stored: a time made up then
+  would stay, because a repeat of the key changes nothing.
 
 ## The cache trade-off, in numbers
 
@@ -280,8 +335,12 @@ scripted, so this measures what the prompt holds, not answer quality.
   stand-in with graphiti-core's three names and a fake client with its signatures play
   Graphiti, including its option to keep no raw text; where `graphiti-core[relate]` is
   installed, five more tests run the adapter against the real library on an in-memory Relate
-  graph, with no server, network or model, two of them with `store_raw_episode_content=False`.
-  A CI job that installs the extra is needed for those five to run in CI.
+  graph, with no server, network or model, two of them with `store_raw_episode_content=False`,
+  and two run `examples/memory_graphiti.py`. A CI job that installs the extra (`memory-graphiti`)
+  runs them, and runs the example as a script with `--offline`: stand-ins for Graphiti's three
+  clients (a model that finds nothing, an embedder that hashes text, a reranker that keeps the
+  order) and FakeLLM for the agent let every step of it run with no network and no key, and
+  it turns graphiti-core's telemetry off.
 - `run_started.input` of a context run holds the memory block, or the unavailable block. Code
   that shows "what the user asked" uses `split_input(input)[1]`.
 - The tool schemas are pinned byte for byte by a test. Changing a description changes the
@@ -293,7 +352,11 @@ scripted, so this measures what the prompt holds, not answer quality.
   error's type and never its text, because database and model errors quote connection strings
   and keys. The agent integrations rely on no backend for that: whatever a backend raises,
   the model and the logs read the operation and the error's type. Context mode raises
-  `MemoryBackendError` only with `strict=True`.
+  `MemoryBackendError` only with `strict=True`. Fixed base: `MemoryBackendError`, a
+  `MeshloopError`, moves to `meshloop.errors` with every other meshloop error when this
+  module merges (M4); `meshloop.memory` and `meshloop.memory.base` re-export it, so existing
+  imports keep working. It is not in the top-level `meshloop` namespace, since no core module
+  raises it.
 
 ## Limits (not handled yet)
 
@@ -307,8 +370,20 @@ scripted, so this measures what the prompt holds, not answer quality.
   `add_timeout_s` (default 120 s) in all, the agent's limit for idempotent retries, so N
   writes queued in one turn, of E seconds each, need `add_timeout_s` of at least N x E / 3.
   Past that the run pauses for a person (`outcome_unknown`) although memory is healthy; the
-  write itself still finishes, and a resumed run reports it saved. `remember_run` after the
-  run keeps extraction off the critical path; a durable background queue is not built.
+  write itself still finishes, and a resumed run reports it saved. Between starts the agent
+  now waits a little (0.25 to 0.5 s before the second, 0.5 to 1 s before the third, TOOLS-18),
+  outside `add_timeout_s`. `remember_run` after the run keeps extraction off the critical
+  path; a durable background queue is not built.
+- **A store that hangs pauses runs.** A backend that raises never pauses a run (6B), but a
+  write that hangs past `add_timeout_s` is a cut-off side effect: it runs again under its key
+  and, after three starts, the run pauses for a person (`outcome_unknown`), about six minutes
+  in with the defaults (at once on a backend that is not idempotent). While a store hangs on
+  every write, each run that saves a fact stops that way. On `GraphitiMemory` a
+  `write_timeout_s` below `add_timeout_s` ends a write that hangs once it has its group's
+  turn as a `MemoryBackendError`, which is 6B's failure, so the run goes on; the price is
+  that a slow but healthy write fails too, and a write still queued behind others can still
+  be cut off. The default (10 minutes) outlasts the three starts, so a hang pauses. Option
+  6C, extended to hangs, would end the pause.
 - **A keyed write ignores its caller's cancellation.** It runs to the end, or to
   `write_timeout_s`, in its own task; only the event loop's shutdown stops it. A cancelled
   run's write may still land, which is what makes its retry safe.
@@ -342,7 +417,7 @@ scripted, so this measures what the prompt holds, not answer quality.
 - **A group resolver must be a pure function of the run.** A resumed run asks it again.
 - **Data goes to the model gateway.** Graphiti sends every episode to the configured model for
   extraction, and every recall's query to the embedding model; graphiti-core sends usage
-  telemetry unless `GRAPHITI_TELEMETRY_ENABLED=false`.
+  telemetry unless `GRAPHITI_TELEMETRY_ENABLED=false` (the example sets it unless you did).
 - **The integration test needs local services.** It runs against a real Neo4j and a model
   server when `MESHLOOP_TEST_NEO4J_URI` and friends are set, and is skipped otherwise; the
   tests' network guard allows loopback only, so both must run on this machine.

@@ -66,7 +66,9 @@ class Fact(Frozen):
     stopped being true, as far as memory knows (None: unknown, or still true); a time must be
     timezone-aware and is kept in UTC. ``episode_ids`` name the episodes the fact came from.
     ``score`` is the backend's relevance score: it orders the facts of one recall and means
-    nothing across recalls or backends.
+    nothing across recalls or backends. A backend escapes text that UTF-8 cannot encode before
+    it makes a fact, as both built-in backends do: validation refuses a lone surrogate in
+    ``text``.
     """
 
     id: str = Field(min_length=1)

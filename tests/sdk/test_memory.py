@@ -18,6 +18,8 @@ import contextlib
 import functools
 import gc
 import importlib
+import importlib.util
+import inspect
 import json
 import logging
 import math
@@ -41,14 +43,18 @@ import pytest
 import pytest_asyncio
 from pydantic import BaseModel, ConfigDict
 
+import meshloop.agent
 from meshloop import (
     Agent,
     ConfigError,
     JsonlJournal,
+    LogError,
     MemoryJournal,
+    ProviderError,
     ReplayError,
     RunStarted,
     StopReason,
+    StorageError,
     ToolFinished,
     ToolStarted,
     tool,
@@ -83,13 +89,14 @@ from meshloop.memory.graphiti import (
     PENDING,
     REQUIREMENT,
     STATE,
+    WRITE_TIMEOUT_S,
     episode_uuid,
     text_digest,
 )
 from meshloop.memory.ingest import QUESTION_CHARS
 from meshloop.memory.tools import SEARCH_OUTPUT_CHARS
 from meshloop.prompt import prefix_hash, render
-from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.testing import FakeLLM, call, calls, refusal, reply
 from meshloop.types import AssistantMessage, ModelRequest, ToolMessage, UserMessage
 
 pytestmark = pytest.mark.asyncio
@@ -105,6 +112,22 @@ def first_user_text(request: ModelRequest) -> str:
 
 def tool_outputs(result) -> list[str]:
     return [e.output for e in result.events if isinstance(e, ToolFinished)]
+
+
+@pytest.fixture
+def no_back_off(monkeypatch) -> list[float]:
+    """Before it runs a cut-off idempotent call again in the same arun, the agent waits (0.25
+    to 0.5 s the first time, TOOLS-18). This skips the wait and records what was asked for. A
+    test that needs a write still running when its retry starts gets that without sleeping:
+    no wait stands for a write that outlasts it, as Graphiti's extractions (tens of seconds)
+    outlast any back-off."""
+    waits: list[float] = []
+
+    async def recorded(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(meshloop.agent, "_sleep", recorded)
+    return waits
 
 
 class Spy:
@@ -598,13 +621,43 @@ async def test_text_that_cannot_be_encoded_is_escaped_once_stored(backend):
 
 
 async def test_a_fact_holds_only_aware_times_and_finite_scores():
-    """Fact refuses what would break the renderer or a sort: naive times and NaN scores."""
+    """Fact refuses what would break the renderer, a sort or the log: naive times, NaN scores, and text UTF-8 cannot encode (a backend escapes it first)."""
     with pytest.raises(ValueError, match="timezone-aware"):
         Fact(id="f", group="g", text="t", valid_at=datetime(2026, 1, 1))
     with pytest.raises(ValueError):
         Fact(id="f", group="g", text="t", score=float("nan"))
     with pytest.raises(ValueError):
         Fact(id="f", group="g", text="")
+    with pytest.raises(ValueError, match="unicode"):
+        Fact(id="f", group="g", text="caf\udce9")
+
+
+@pytest.mark.parametrize(
+    ("value", "field"),
+    [
+        pytest.param(fact("Acme prefers SMS."), "text", id="fact"),
+        pytest.param(
+            Episode(id="e1", group="acme", source="s", at=T0, created=True), "source", id="episode"
+        ),
+    ],
+)
+async def test_facts_and_episodes_cannot_be_changed_or_given_unknown_fields(value, field: str):
+    """Facts and episodes are values that a backend, a recall and a reader all share, so none of them can change one: assigning to a field raises. A field they do not have is refused when one is made, not dropped, so a misspelt name (valid_from for valid_at) cannot lose a time without a word."""
+    with pytest.raises(ValueError, match="frozen"):
+        setattr(value, field, "changed")
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        type(value)(**value.model_dump(), valid_from=T0)
+
+
+async def test_memory_backend_error_is_a_meshloop_error_that_memory_exports_not_meshloop():
+    """An application catches it as meshloop.memory.MemoryBackendError, or as any MeshloopError. Both of the old import paths keep working, and it stays out of the top-level namespace, since no core module raises it."""
+    import meshloop
+    import meshloop.memory.base
+
+    assert issubclass(MemoryBackendError, meshloop.MeshloopError)
+    assert meshloop.memory.base.MemoryBackendError is MemoryBackendError
+    assert "MemoryBackendError" not in meshloop.__all__
+    assert not hasattr(meshloop, "MemoryBackendError")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -815,6 +868,16 @@ async def test_search_is_read_only_and_add_is_an_idempotent_side_effect():
     assert guarded.requires_approval
     (only_search,) = memory_tools(InMemoryMemory(), group="acme", writable=False)
     assert only_search.name == "memory_search"
+
+
+@pytest.mark.parametrize("flag", ["requires_approval", "side_effect", "idempotent"])
+async def test_the_tools_flags_are_fixed_when_they_are_made(flag: str):
+    """The flags go to Tool.__init__, and a tool's flags cannot change afterwards: every run records them in its fingerprint, and the agent acts on them at every step, so a flag changed later would make a run act against its own record."""
+    for made in memory_tools(InMemoryMemory(), group="acme", approve_writes=True):
+        before = getattr(made, flag)
+        with pytest.raises(AttributeError, match="fixed when it is made"):
+            setattr(made, flag, not before)
+        assert getattr(made, flag) == before
 
 
 async def test_the_tool_schemas_are_the_same_bytes_every_time():
@@ -1062,6 +1125,32 @@ async def test_a_failing_backend_is_an_error_the_model_reads_and_the_run_goes_on
     ]
 
 
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (TimeoutError("read timed out"), "The memory backend could not save (TimeoutError)"),
+        (ConnectionResetError("reset"), "The memory backend could not save (ConnectionResetError)"),
+        (MemoryBackendError("Graphiti could not save (X)"), "Graphiti could not save (X)"),
+    ],
+)
+async def test_a_memory_add_whose_backend_failed_is_a_failure_the_model_reads_not_a_pause(
+    error, said, no_back_off
+):
+    """ADR 0006 option 6B. Even an error that leaves a write's outcome open (a timeout, a dropped connection: from any other side effect the agent would take it as an unknown outcome, ADR 0007 J) reaches the model once, as "may not have been saved": the call is not started again, and the run does not stop for a person while memory is down."""
+    backend = Scripted(error=error)
+    llm = FakeLLM(
+        calls(call("memory_add", {"fact": "Acme moved to 9 Oak Ave."})), reply("Not saved, sorry.")
+    )
+    agent = Agent("fake", provider=llm, tools=memory_tools(backend, group="acme"))
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Remember that we moved.")
+    assert result.ok and result.finished and backend.attempts == 1 and no_back_off == []
+    assert tool_outputs(result) == [
+        f"Error (exception): {said}. The fact may not have been saved. "
+        "Memory is unavailable for now; carry on without it."
+    ]
+
+
 SECRET = "hunter2-sk-live-51Habc"
 
 
@@ -1165,15 +1254,15 @@ async def test_a_search_that_hangs_times_out_and_the_run_goes_on():
 @pytest.mark.proof(
     "a memory write cut off by a timeout runs again with the same key and is stored once"
 )
-async def test_a_write_cut_off_by_its_timeout_is_retried_with_the_same_key():
-    """The first try stores the fact, then hangs past the timeout, so nobody knows whether it worked. The agent runs the call again with the same key, the backend drops the repeat, and the model hears it was saved."""
+async def test_a_write_cut_off_by_its_timeout_is_retried_with_the_same_key(no_back_off):
+    """The first try stores the fact, then hangs past the timeout, so nobody knows whether it worked. The agent waits its back-off, runs the call again with the same key, the backend drops the repeat, and the model hears it was saved."""
     backend = Scripted(hang_s=10)
     llm = FakeLLM(calls(call("memory_add", {"fact": "Acme likes SMS."}, id="a1")), reply("Saved."))
     tools = memory_tools(backend, group="acme", add_timeout_s=0.05)
     async with asyncio.timeout(TIMEOUT_S):
         result = await Agent("fake", provider=llm, tools=tools).arun("hi")
     starts = [e for e in result.events if isinstance(e, ToolStarted)]
-    assert result.ok and backend.attempts == 2
+    assert result.ok and backend.attempts == 2 and len(no_back_off) == 1
     assert len({s.idempotency_key for s in starts}) == 1 and len(starts) == 2
     assert len(backend.stored) == 1
     assert tool_outputs(result) == [
@@ -1190,6 +1279,78 @@ async def test_a_write_to_a_backend_that_cannot_dedupe_pauses_when_cut_off():
         result = await Agent("fake", provider=llm, tools=tools).arun("hi")
     assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
     assert [c.id for c in result.unknown_outcomes] == ["a1"] and backend.attempts == 1
+
+
+class Hangs:
+    """A store that takes every write and never answers: a database that accepts the
+    connection and then says nothing."""
+
+    idempotent = True
+
+    def __init__(self) -> None:
+        self.keys: list[str | None] = []
+
+    async def remember(self, episode, *, group, at, source, key=None):
+        self.keys.append(key)
+        await asyncio.sleep(3600)
+        raise AssertionError("a hung write never returns")
+
+    async def recall(self, query, *, group, limit=5):
+        return []
+
+
+async def test_a_memory_add_whose_store_keeps_hanging_pauses_the_run_after_three_starts(
+    no_back_off,
+):
+    """A backend that raises gives a failure the model reads (ADR 0006, 6B). A write that hangs is different: cut off by add_timeout_s, it may still land, so its outcome is unknown (ADR 0007 J). The agent runs it again under the same key, and after IDEMPOTENT_ATTEMPTS starts the run pauses for a person (outcome_unknown) instead of going on. The model has read nothing about the call; the person's report continues the run."""
+    backend = Hangs()
+    llm = FakeLLM(calls(call("memory_add", {"fact": "Acme moved."}, id="a1")), reply("Noted."))
+    tools = memory_tools(backend, group="acme", add_timeout_s=0.05)
+    agent = Agent("fake", provider=llm, tools=tools)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Remember that we moved.", run_id="r1")
+        starts = [e for e in result.events if isinstance(e, ToolStarted)]
+        assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
+        assert result.paused and not result.finished
+        assert [c.id for c in result.unknown_outcomes] == ["a1"] and tool_outputs(result) == []
+        assert len(starts) == len(backend.keys) == meshloop.agent.IDEMPOTENT_ATTEMPTS
+        assert len({s.idempotency_key for s in starts}) == 1 and len(set(backend.keys)) == 1
+        assert len(no_back_off) == meshloop.agent.IDEMPOTENT_ATTEMPTS - 1
+        report = "Not saved: memory was down."
+        done = await agent.arun(run_id="r1", outcomes={"a1": report})
+    assert done.ok and tool_outputs(done) == [report]
+
+
+@pytest.mark.parametrize("stops_first", [False, True], ids=["default", "write-timeout-first"])
+async def test_a_graphiti_write_that_hangs_pauses_the_run_unless_write_timeout_s_ends_it_first(
+    graphiti_api, no_back_off, stops_first: bool
+):
+    """With GraphitiMemory's default write_timeout_s (10 minutes, longer than three starts of add_timeout_s), an extraction that hangs pauses the run as any store that hangs does: every start joins the same write, which is extracted once. A write_timeout_s below add_timeout_s ends the write inside the call instead, as a MemoryBackendError, which is a failure the model reads (6B), and the run goes on. The price of that setting: a write that is slow but healthy fails too."""
+    default_add_s = inspect.signature(memory_tools).parameters["add_timeout_s"].default
+    # The default write_timeout_s outlasts the three starts, so with the defaults a hang pauses.
+    assert meshloop.agent.IDEMPOTENT_ATTEMPTS * default_add_s < WRITE_TIMEOUT_S
+    graphiti = FakeGraphiti(graphiti_api)
+    options = {"write_timeout_s": 0.05} if stops_first else {}  # else the default, 10 minutes
+    memory = GraphitiMemory(graphiti, context_episodes=0, **options)
+    graphiti.gate["add_episode"] = asyncio.Event()  # the extraction's model call never answers
+    llm = FakeLLM(calls(call("memory_add", {"fact": "Acme moved."}, id="a1")), reply("Noted."))
+    tools = memory_tools(memory, group="acme", add_timeout_s=2.0 if stops_first else 0.05)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await Agent("fake", provider=llm, tools=tools).arun("Remember that we moved.")
+        starts = [e for e in result.events if isinstance(e, ToolStarted)]
+        if stops_first:
+            assert result.ok and len(starts) == 1
+            assert tool_outputs(result) == [
+                "Error (exception): Graphiti did not finish a write within 0.05 seconds. The "
+                "fact may not have been saved. Memory is unavailable for now; carry on without it."
+            ]
+        else:
+            assert result.stop_reason is StopReason.OUTCOME_UNKNOWN and not result.finished
+            assert len(starts) == meshloop.agent.IDEMPOTENT_ATTEMPTS
+            assert graphiti.calls.count("add_episode") == 1  # the retries joined that write
+            graphiti.gate["add_episode"].set()  # the model call answers at last
+            await asyncio.gather(*(write.task for write in memory._writes.keyed.values()))
+    assert memory._writes.keyed == {}
 
 
 async def test_a_write_cut_off_by_a_crash_is_stored_once_after_the_resume(tmp_path):
@@ -1467,6 +1628,25 @@ async def test_continuing_with_another_question_is_a_replay_error():
     assert same.ok
 
 
+async def test_text_utf8_cannot_encode_is_escaped_once_and_the_same_question_continues_its_run():
+    """A lone surrogate (os.listdir returns them for file names that are not UTF-8) in the question or the query is escaped once, as clean_text does at every boundary: compose returns exactly the input the run records, recall is asked with the escaped query, and the same question asked again continues the run without a second recall. Compared unescaped, the question would no longer match its own run (ReplayError). A fact a backend built without validation (model_copy with update=) is rendered escaped too."""
+    question = "Is caf\udce9 open?"
+    known = fact("The cafe opens at nine.")
+    memory = Spy(Scripted([known]))
+    agent = Agent("fake", provider=FakeLLM(reply("Yes, from nine.")), journal=MemoryJournal())
+    context = MemoryContext(memory)
+    async with asyncio.timeout(TIMEOUT_S):
+        composed = await context.compose(question, group="acme", query="caf\udce9")
+        first = await context.arun(agent, question, group="acme", run_id="r1")
+        again = await context.arun(agent, question, run_id="r1")
+    assert composed == context_block([known]) + "Is caf\\udce9 open?"
+    assert first.events[0].input == composed
+    assert [query for query, _, _ in memory.recalls] == ["caf\\udce9", "Is caf\\udce9 open?"]
+    assert again.answer == first.answer == "Yes, from nine."
+    unchecked = known.model_copy(update={"text": "Caf\udce9 opens at nine."})
+    assert render_fact(unchecked) == "- Caf\\udce9 opens at nine. [since 2026-06-02]"
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -1665,6 +1845,124 @@ async def test_a_context_limit_that_cannot_work_is_a_config_error(limit):
         MemoryContext(InMemoryMemory(), limit=limit)
 
 
+def parameters(method: Any) -> dict[str, inspect.Parameter]:
+    """A method's parameters by name, ``self`` left out."""
+    found = dict(inspect.signature(method).parameters)
+    del found["self"]
+    return found
+
+
+def keyword_only(method: Any) -> list[str]:
+    return [p.name for p in parameters(method).values() if p.kind is p.KEYWORD_ONLY]
+
+
+async def test_memory_context_takes_every_parameter_that_agent_arun_takes():
+    """MemoryContext.arun stands in for Agent.arun, so it takes each of its parameters, with the same kind, default and annotation, and adds only the agent, the group and the query. When a core change gives Agent.arun a new keyword (an interrupt, a richer approval), this fails until MemoryContext takes it too, so a run through memory never quietly loses what a plain run can do."""
+    plain, through_memory = parameters(Agent.arun), parameters(MemoryContext.arun)
+    for name, wanted in plain.items():
+        assert name in through_memory, f"MemoryContext.arun has no {name}=; Agent.arun has"
+        got = through_memory[name]
+        assert (got.kind, got.default, got.annotation) == (
+            wanted.kind,
+            wanted.default,
+            wanted.annotation,
+        ), f"MemoryContext.arun has {got}, Agent.arun has {wanted}"
+    assert set(through_memory) - set(plain) == {"agent", "group", "query"}
+    returns = inspect.signature(MemoryContext.arun).return_annotation
+    assert returns == inspect.signature(Agent.arun).return_annotation
+
+
+class Forwarding(Agent):
+    """An Agent that runs nothing: ``arun`` records what reached it, and ``aget`` answers with
+    the run it was given (None: there is no such run)."""
+
+    def __init__(self, existing: Any = None) -> None:
+        self.forwarded: list[dict[str, Any]] = []  # set before Agent fixes its attributes
+        self.existing = existing
+        super().__init__("fake", provider=FakeLLM())
+
+    async def aget(self, run_id: str) -> Any:
+        return self.existing
+
+    async def arun(self, input: str | None = None, **keywords: Any) -> Any:
+        self.forwarded.append({"input": input, **keywords})
+        return "the run's result"
+
+
+async def test_memory_context_hands_every_keyword_on_when_it_continues_a_run():
+    """Taking a keyword is not enough: it must reach Agent.arun. For a run that exists, every keyword Agent.arun takes arrives as it was given, whatever its value. The question is checked against the one the run started with and is not sent again: the log holds it, behind its memory block."""
+    started = RunStarted(
+        run_id="r1", input=context_block([]) + QUESTION, model="fake", fingerprint="f"
+    )
+    agent = Forwarding(existing=SimpleNamespace(events=(started,)))
+    given: dict[str, Any] = {name: object() for name in keyword_only(Agent.arun)}
+    given["run_id"] = "r1"
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await MemoryContext(InMemoryMemory()).arun(agent, QUESTION, **given)
+    assert result == "the run's result"
+    assert agent.forwarded == [{"input": None, **given}]
+
+
+async def test_memory_context_hands_every_keyword_on_when_it_starts_a_run():
+    """For a new run the question arrives behind its memory block, and every other keyword as it was given. approvals= and outcomes= are left out: a new run has no calls to decide, so both are refused before the recall (see test_a_bad_start_raises_before_recalling_or_writing_anything), as Agent.arun refuses them."""
+    memory = Spy(await seeded_memory())
+    agent = Forwarding()
+    cancel = asyncio.Event()
+    others: dict[str, Any] = {
+        name: object()
+        for name in keyword_only(Agent.arun)
+        if name not in ("run_id", "approvals", "outcomes", "cancel")
+    }
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await MemoryContext(memory).arun(
+            agent, QUESTION, group="acme", run_id="r2", cancel=cancel, **others
+        )
+    assert result == "the run's result" and len(memory.recalls) == 1
+    (forwarded,) = agent.forwarded
+    block, question = split_input(forwarded.pop("input"))
+    assert block.startswith(BLOCK_START) and "9 Oak Ave" in block and question == QUESTION
+    assert forwarded == {"run_id": "r2", "cancel": cancel, **others}
+
+
+async def test_a_run_left_open_by_an_outage_is_continued_without_a_second_recall():
+    """A provider outage leaves the run open: provider_unavailable is not final and not a pause (result.finished and result.paused are False). Continuing it through MemoryContext reads the recorded block back: no second recall, and the request sent again is the first one, byte for byte."""
+    memory = Spy(await seeded_memory())
+    llm = FakeLLM(
+        ProviderError("overloaded", status=503, retryable=True), reply("To 9 Oak Ave, by SMS.")
+    )
+    agent = Agent("fake", provider=llm, system=SYSTEM, journal=MemoryJournal())
+    context = MemoryContext(memory)
+    async with asyncio.timeout(TIMEOUT_S):
+        left_open = await context.arun(agent, QUESTION, group="acme", run_id="r1")
+        assert left_open.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+        assert not left_open.finished and not left_open.paused
+        done = await context.arun(agent, QUESTION, run_id="r1")
+    assert done.ok and done.finished and len(memory.recalls) == 1
+    first, again = llm.requests
+    assert render(again) == render(first)
+
+
+class Delivery(BaseModel):
+    address: str
+    notify: str
+
+
+async def test_a_structured_answer_comes_back_parsed_and_is_remembered_as_written():
+    """With Agent(output_type=...), the memory block changes nothing about the answer: result.output holds the parsed object, and remember_run stores the answer's text as the model wrote it."""
+    memory = await seeded_memory()
+    answer = '{"address": "9 Oak Ave, Springfield", "notify": "sms"}'
+    agent = Agent(
+        "fake", provider=FakeLLM(reply(answer)), output_type=Delivery, journal=MemoryJournal()
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await MemoryContext(memory).arun(agent, QUESTION, group="acme", run_id="r1")
+        episode = await remember_run(memory, agent, "r1", group="acme")
+    assert result.output == Delivery(address="9 Oak Ave, Springfield", notify="sms")
+    assert episode is not None
+    stored = dict((e.id, text) for e, text in memory.episodes("acme"))[episode.id]
+    assert stored == f"user: {QUESTION}\nassistant: {answer}"
+
+
 # ---------------------------------------------------------------------------------------------
 # 6. Writing a finished run back to memory
 # ---------------------------------------------------------------------------------------------
@@ -1732,7 +2030,7 @@ async def test_a_run_id_used_again_after_its_log_was_deleted_is_a_new_episode():
 
 
 async def test_only_runs_that_ended_with_an_answer_are_ingested():
-    """A paused run, a run that failed, and a run that does not exist have no outcome to learn."""
+    """A paused run, a run that failed, a run the model refused, a run an outage left open (provider_unavailable is not final), and a run that does not exist have no outcome to learn. Nor do the two runs that end with text in `answer` but not with an answer: a reply cut off by the token limit, and one that does not match the agent's output_type."""
     memory = InMemoryMemory()
     shipping = tool(create_shipment.fn, requires_approval=True)
     paused = Agent(
@@ -1744,13 +2042,247 @@ async def test_only_runs_that_ended_with_an_answer_are_ingested():
         journal=MemoryJournal(),
     )
     failed = Agent("fake", provider=FakeLLM(reply("")), journal=MemoryJournal())
+    refused = Agent("fake", provider=FakeLLM(refusal()), journal=MemoryJournal())
+    outage = ProviderError("overloaded", status=503, retryable=True)
+    open_run = Agent("fake", provider=FakeLLM(outage), journal=MemoryJournal())
+    cut = reply("It ships to 12 El", finish_reason="length")
+    cut_off = Agent("fake", provider=FakeLLM(cut), journal=MemoryJournal())
+    mismatched = Agent(
+        "fake", provider=FakeLLM(reply("12 Elm St")), output_type=Delivery, journal=MemoryJournal()
+    )
     async with asyncio.timeout(TIMEOUT_S):
         await paused.arun("Ship it.", run_id="p")
         await failed.arun("Say nothing.", run_id="f")
+        declined = await refused.arun("Ship it anywhere.", run_id="x")
+        left_open = await open_run.arun("Ship it.", run_id="o")
+        too_long = await cut_off.arun("Where does it ship?", run_id="c")
+        not_json = await mismatched.arun("Where does it ship?", run_id="m")
+        assert declined.stop_reason is StopReason.REFUSED and declined.finished
+        assert left_open.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+        assert too_long.stop_reason is StopReason.MAX_TOKENS and too_long.answer
+        assert not_json.stop_reason is StopReason.ERROR and not_json.answer == "12 Elm St"
         assert await remember_run(memory, paused, "p", group="acme") is None
         assert await remember_run(memory, failed, "f", group="acme") is None
+        assert await remember_run(memory, refused, "x", group="acme") is None
+        assert await remember_run(memory, open_run, "o", group="acme") is None
+        assert await remember_run(memory, cut_off, "c", group="acme") is None
+        assert await remember_run(memory, mismatched, "m", group="acme") is None
         assert await remember_run(memory, failed, "missing", group="acme") is None
     assert memory.episodes("acme") == ()
+
+
+class Handed:
+    """A journal that hands back the records it is given, as a journal of another kind (a
+    database, a service) might: nothing in it checks them."""
+
+    def __init__(self, records: Sequence[Any]) -> None:
+        self.records = list(records)
+
+    async def load(self, run_id: str) -> list[Any]:
+        return list(self.records)
+
+    async def append(self, run_id: str, record: Any) -> None:
+        raise AssertionError("reading a run writes nothing to it")
+
+
+@pytest.mark.parametrize("version", [2, True, "1"])
+async def test_a_log_a_newer_meshloop_wrote_is_refused_not_remembered(version):
+    """A record of another schema version may mean something else in it, so remember_run refuses the log (LogError, as Agent.aget does) instead of storing an episode read from it, even when its journal passes it through unchecked. True and "1" are not version 1, though True == 1."""
+    memory = Spy(InMemoryMemory())
+    writer = Agent("fake", provider=FakeLLM(reply("It ships to 9 Oak Ave.")))
+    async with asyncio.timeout(TIMEOUT_S):
+        await writer.arun("Where does it ship?", run_id="r1")
+        records = await writer.journal.load("r1")
+        other = [record.model_copy(update={"v": version}) for record in records]
+        reader = Agent("fake", provider=FakeLLM(), journal=Handed(other))
+        with pytest.raises(LogError, match=f"schema version {version!r}"):
+            await remember_run(memory, reader, "r1", group="acme")
+        with pytest.raises(LogError, match=f"schema version {version!r}"):
+            await reader.aget("r1")
+        assert await remember_run(memory, writer, "r1", group="acme") is not None
+    assert len(memory.remembers) == 1  # only the run read as this version wrote it
+
+
+async def test_a_log_out_of_order_or_of_another_run_is_refused_not_remembered():
+    """The other checks Agent.aget makes, made by remember_run too: the records come in order from seq 0, and the log belongs to the run asked for. Neither log is stored."""
+    memory = Spy(InMemoryMemory())
+    writer = Agent("fake", provider=FakeLLM(reply("Done."), reply("Also done.")))
+    async with asyncio.timeout(TIMEOUT_S):
+        await writer.arun("Do it.", run_id="r1")
+        await writer.arun("Do it too.", run_id="r2")
+        first, second, *rest = await writer.journal.load("r1")
+        other_run = await writer.journal.load("r2")
+        logs = {"has seq 1": [second, first, *rest], "belongs to run 'r2'": other_run}
+        for message, records in logs.items():
+            reader = Agent("fake", provider=FakeLLM(), journal=Handed(records))
+            with pytest.raises(LogError, match=message):
+                await remember_run(memory, reader, "r1", group="acme")
+            with pytest.raises(LogError, match=message):
+                await reader.aget("r1")
+    assert memory.remembers == []
+
+
+async def test_an_open_log_of_another_run_is_refused_not_skipped_as_unfinished():
+    """The log of run r2, handed over for run r1 while r2 is still open: paused for a person, left open by an outage, or cut off mid-turn by a crash. Not being finished is no reason to skip the check: remember_run raises the very LogError Agent.aget raises, and stores nothing. Read for its own run id, each log is simply not an answer yet."""
+    memory = Spy(InMemoryMemory())
+    shipping = tool(create_shipment.fn, requires_approval=True)
+    order = {"order": "R", "address": "A", "notify": "sms"}
+    paused = Agent(
+        "fake", provider=FakeLLM(calls(call("create_shipment", order))), tools=[shipping]
+    )
+    outage = ProviderError("overloaded", status=503, retryable=True)
+    down = Agent("fake", provider=FakeLLM(outage))
+    done = Agent("fake", provider=FakeLLM(reply("Done.")))
+    async with asyncio.timeout(TIMEOUT_S):
+        assert (await paused.arun("Ship it.", run_id="r2")).stop_reason is StopReason.NEEDS_APPROVAL
+        left_open = await down.arun("Ship it.", run_id="r2")
+        assert left_open.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+        await done.arun("Do it.", run_id="r2")
+        logs = {
+            "paused": await paused.journal.load("r2"),
+            "left open by an outage": await down.journal.load("r2"),
+            "cut off by a crash": (await done.journal.load("r2"))[:2],  # asked, no reply yet
+        }
+        for name, records in logs.items():
+            reader = Agent("fake", provider=FakeLLM(), journal=Handed(records))
+            assert (await reader.aget("r2")).finished is False, name
+            assert await remember_run(memory, reader, "r2", group="acme") is None, name
+            with pytest.raises(LogError) as by_agent:
+                await reader.aget("r1")
+            with pytest.raises(LogError) as by_memory:
+                await remember_run(memory, reader, "r1", group="acme")
+            assert str(by_agent.value) == "the log opened for run 'r1' belongs to run 'r2'"
+            assert str(by_memory.value) == str(by_agent.value), name
+    assert memory.remembers == []
+
+
+class Stricter(Agent):
+    """An agent whose reader refuses a log that this meshloop's Agent accepts: what a check
+    added to ``Agent.aget`` in a later version looks like from the memory module."""
+
+    async def aget(self, run_id: str):
+        result = await super().aget(run_id)
+        if result is not None and result.answer == "It ships to 9 Oak Ave.":
+            raise LogError(f"run {run_id!r}: a check this meshloop does not make yet")
+        return result
+
+
+async def test_remember_run_refuses_what_the_agent_refuses_even_a_check_added_later():
+    """remember_run keeps no copy of the agent's checks that could fall behind: the run is read through Agent.aget, so a log the agent refuses for a reason added after this module was written is refused here too, with the agent's own LogError, and nothing is stored. The same log, read by an agent that accepts it, is stored once."""
+    memory = Spy(InMemoryMemory())
+    journal = MemoryJournal()
+    writer = Agent("fake", provider=FakeLLM(reply("It ships to 9 Oak Ave.")), journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        await writer.arun("Where does it ship?", run_id="r1")
+        stricter = Stricter("fake", provider=FakeLLM(), journal=journal)
+        with pytest.raises(LogError, match="a check this meshloop does not make yet"):
+            await remember_run(memory, stricter, "r1", group="acme")
+        assert memory.remembers == []
+        assert await remember_run(memory, writer, "r1", group="acme") is not None
+    assert len(memory.remembers) == 1
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        pytest.param(T0.timestamp(), id="the-logs-time"),
+        pytest.param(None, id="missing"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(1e20, id="out-of-range"),
+    ],
+)
+async def test_an_episode_is_dated_when_its_log_says_the_run_finished(stamp):
+    """A backfill over old logs dates each episode when its run finished, as the run's last record says, not when the backfill ran: Graphiti reads the facts as true from that time. A time that is missing or not a usable time falls back to now."""
+    memory = InMemoryMemory()
+    writer = Agent("fake", provider=FakeLLM(reply("Done.")))
+    async with asyncio.timeout(TIMEOUT_S):
+        await writer.arun("Do it.", run_id="r1")
+        *rest, last = await writer.journal.load("r1")
+        reader = Agent(
+            "fake",
+            provider=FakeLLM(),
+            journal=Handed([*rest, last.model_copy(update={"at": stamp})]),
+        )
+        before = datetime.now(UTC)
+        episode = await remember_run(memory, reader, "r1", group="acme")
+    assert episode is not None
+    if stamp == T0.timestamp():
+        assert episode.at == T0
+    else:
+        assert before <= episode.at <= datetime.now(UTC)
+
+
+class Changing(Handed):
+    """Hands back the log once, then another one: what a journal that broke the append-only
+    rule between two reads would do."""
+
+    def __init__(self, records: Sequence[Any], later: Sequence[Any]) -> None:
+        super().__init__(records)
+        self.later = list(later)
+        self.loads = 0
+
+    async def load(self, run_id: str) -> list[Any]:
+        self.loads += 1
+        return list(self.records if self.loads == 1 else self.later)
+
+
+@pytest.mark.parametrize("change", ["grew", "replaced", "gone"])
+async def test_a_log_that_changed_between_the_two_reads_lends_the_episode_no_time(change):
+    """remember_run reads the run with aget, then reads the records once more for the time, which only records carry. A finished log never changes, so the second read is the same log; if a journal hands back another one after all (longer, with another last record, or none at all), its time is not this run's: the episode is dated now, and what it stores comes from the first read, the one aget checked."""
+    memory = InMemoryMemory()
+    writer = Agent("fake", provider=FakeLLM(reply("Done."), reply("Other.")))
+    async with asyncio.timeout(TIMEOUT_S):
+        await writer.arun("Do it.", run_id="r1")
+        await writer.arun("Do it.", run_id="r2")
+        *rest, last = [
+            r.model_copy(update={"at": T0.timestamp()}) for r in await writer.journal.load("r1")
+        ]
+        other = (await writer.journal.load("r2"))[-1].model_copy(update={"at": T0.timestamp()})
+        later = {
+            "grew": [*rest, last, last.model_copy(update={"seq": last.seq + 1})],
+            "replaced": [*rest, other.model_copy(update={"seq": last.seq})],
+            "gone": [],
+        }[change]
+        reader = Agent("fake", provider=FakeLLM(), journal=Changing([*rest, last], later))
+        before = datetime.now(UTC)
+        episode = await remember_run(memory, reader, "r1", group="acme")
+    assert episode is not None and before <= episode.at <= datetime.now(UTC)
+    assert [text for _, text in memory.episodes("acme")] == ["user: Do it.\nassistant: Done."]
+
+
+class FailsOnce(Handed):
+    """Hands back the log, then fails on the next read only: a journal whose storage broke for
+    a moment between the two reads of remember_run."""
+
+    def __init__(self, records: Sequence[Any], error: Exception) -> None:
+        super().__init__(records)
+        self.error = error
+        self.loads = 0
+
+    async def load(self, run_id: str) -> list[Any]:
+        self.loads += 1
+        if self.loads == 2:
+            raise self.error
+        return list(self.records)
+
+
+async def test_a_second_read_that_fails_stores_nothing_and_the_retry_dates_the_episode_right():
+    """When the read for the time fails (a StorageError: a lost mount, say), remember_run passes the error on and stores nothing, instead of dating the episode now: a repeat of the same key changes nothing, so a wrong time stored once would stay. Called again once the journal reads, it stores the episode once, with the time the log recorded."""
+    memory = Spy(InMemoryMemory())
+    writer = Agent("fake", provider=FakeLLM(reply("Done.")))
+    async with asyncio.timeout(TIMEOUT_S):
+        await writer.arun("Do it.", run_id="r1")
+        records = [
+            r.model_copy(update={"at": T0.timestamp()}) for r in await writer.journal.load("r1")
+        ]
+        error = StorageError("the journal could not read its storage")
+        reader = Agent("fake", provider=FakeLLM(), journal=FailsOnce(records, error))
+        with pytest.raises(StorageError, match="could not read its storage"):
+            await remember_run(memory, reader, "r1", group="acme")
+        assert memory.remembers == []
+        episode = await remember_run(memory, reader, "r1", group="acme")
+    assert episode is not None and episode.created and episode.at == T0
+    assert len(memory.remembers) == 1
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2020,25 +2552,47 @@ async def test_an_unkeyed_write_stops_with_its_caller(graphiti_api):
     "memory writes that queue behind each other in one turn finish without being extracted "
     "twice: a call cut off by its deadline is run again and waits for the same write"
 )
-async def test_parallel_memory_adds_to_one_group_are_never_extracted_twice(graphiti_api):
-    """The model saves four facts in one turn. Graphiti extracts a group's episodes one at a time (30 ms each here), so the fourth waits 90 ms for the others and cannot finish inside its 100 ms deadline. It is cut off, but its write goes on; the agent runs the call again with the same key, and that attempt waits for the same write. The run answers, each fact is extracted exactly once, and no extraction overlaps another of the group."""
-    graphiti = FakeGraphiti(graphiti_api)
-    graphiti.hang["add_episode"] = 0.03
-    memory = GraphitiMemory(graphiti, context_episodes=0)
+async def test_parallel_memory_adds_to_one_group_are_never_extracted_twice(
+    graphiti_api, no_back_off
+):
+    """The model saves four facts in one turn. Graphiti extracts a group's episodes one at a time (10 ms each here), and the fourth, queued behind the others, goes on until its call has been run again: real extractions take tens of seconds, and the hold makes that certain here rather than a race a busy machine can lose. The call is cut off at its 200 ms deadline, but its write goes on; the agent runs the call again with the same key, and that attempt joins the same write, still running: it looks nothing up and extracts nothing. The run answers, each fact is extracted exactly once, and no extraction overlaps another of the group. (The agent's back-off before the retry is skipped, to keep the test short.)"""
+    rerun = asyncio.Event()
+
+    class Rerun(Spy):
+        """Sets ``rerun`` when a key comes back. Nothing runs between that and the join, so the
+        retry already waits on the write when the held extraction goes on."""
+
+        async def remember(self, episode, *, group, at, source, key=None):
+            if any(asked["key"] == key for asked in self.remembers):
+                rerun.set()
+            return await super().remember(episode, group=group, at=at, source=source, key=key)
+
+    class HoldsTheLast(FakeGraphiti):
+        async def _extract(self, *args):
+            if self.calls.count("add_episode") == 3:  # the write queued last
+                await rerun.wait()
+            return await super()._extract(*args)
+
+    graphiti = HoldsTheLast(graphiti_api)
+    graphiti.hang["add_episode"] = 0.01
+    memory = Rerun(GraphitiMemory(graphiti, context_episodes=0))
     facts = [f"Acme fact number {n}." for n in range(4)]
     llm = FakeLLM(
         calls(*(call("memory_add", {"fact": text}, id=f"a{n}") for n, text in enumerate(facts))),
         reply("Saved them all."),
     )
-    tools = memory_tools(memory, group="acme", add_timeout_s=0.1)
+    tools = memory_tools(memory, group="acme", add_timeout_s=0.2)
     async with asyncio.timeout(TIMEOUT_S):
         result = await Agent("fake", provider=llm, tools=tools).arun("Remember these.")
     starts = collections.Counter(e.call_id for e in result.events if isinstance(e, ToolStarted))
     retried = [call_id for call_id, count in starts.items() if count > 1]
     assert result.stop_reason is StopReason.ANSWER
     assert retried, "the write queued last cannot finish inside its deadline"
+    assert len(no_back_off) == starts.total() - len(starts)  # one wait before each re-run
     assert sorted(f.fact for f in graphiti.facts) == sorted(facts)
     assert len(graphiti.add_calls) == 4 and graphiti.most["acme"] == 1
+    # One look-up per first attempt: a retry that found the write done would look it up too.
+    assert graphiti.calls.count("get_by_uuid") == 4, "the retry must join the running write"
     finished = {e.call_id: e.output for e in result.events if isinstance(e, ToolFinished)}
     for call_id in retried:
         assert finished[call_id] == (
@@ -2644,6 +3198,58 @@ async def test_real_graphiti_facts_come_back_with_their_dates_and_only_for_their
     assert all(f.group == "acme" and f.score is not None for f in facts)
 
 
+def load_example() -> types.ModuleType:
+    """examples/memory_graphiti.py as a module (examples are scripts, not a package)."""
+    path = pathlib.Path(__file__).resolve().parents[2] / "examples" / "memory_graphiti.py"
+    spec = importlib.util.spec_from_file_location("memory_graphiti_example", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_the_graphiti_example_runs_offline_and_reads_no_gateway_setting(monkeypatch, capsys):
+    """What CI runs (python examples/memory_graphiti.py --offline): every step of the example, on real graphiti-core and its embedded graph, with stand-ins for Graphiti's three clients and FakeLLM for the agent. The network is blocked here, the gateway's settings (its key among them) are never read, and Graphiti's telemetry is turned off even when it was on: outside pytest, graphiti-core would send it."""
+    pytest.importorskip("graphiti_core")
+    pytest.importorskip("relate")
+    monkeypatch.setenv("GRAPHITI_TELEMETRY_ENABLED", "true")
+    example = load_example()
+
+    def no_gateway() -> tuple[str, str]:
+        raise AssertionError("--offline read the gateway's settings")
+
+    monkeypatch.setattr(example, "gateway", no_gateway)
+    async with asyncio.timeout(60):
+        await example.main(offline=True)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:3] == [
+        "Saved the first episode again with its key: created=False",
+        "No facts recalled.",
+        "(offline model) I was given 0 recalled facts.",
+    ]
+    assert len(lines) == 4 and lines[3].startswith("Remembered the run, sourced to meshloop:run/")
+    assert os.environ["GRAPHITI_TELEMETRY_ENABLED"] == "false"
+
+
+async def test_the_graphiti_example_builds_its_gateway_clients_without_sending_anything(
+    monkeypatch,
+):
+    """CI cannot run the gateway path (it needs a model server), but building its clients sends nothing (the network is blocked here), so a graphiti-core that moved or renamed one of them fails here rather than in a user's first run."""
+    pytest.importorskip("graphiti_core")
+    monkeypatch.setenv("MESHLOOP_GATEWAY_URL", "http://gateway.invalid/v1")
+    monkeypatch.setenv("MESHLOOP_GATEWAY_KEY", "MESHLOOP_EXAMPLE_TEST_KEY")
+    monkeypatch.setenv("MESHLOOP_EXAMPLE_TEST_KEY", "not-a-key")
+    monkeypatch.delenv("MESHLOOP_MODEL", raising=False)
+    example = load_example()
+    assert example.gateway() == ("http://gateway.invalid/v1", "not-a-key")
+    assert sorted(example.gateway_clients()) == ["cross_encoder", "embedder", "llm_runtime"]
+    agent = example.build_agent(offline=False)
+    try:
+        assert agent.model == "llama-3.3-70b-versatile" and agent.system == example.SYSTEM
+    finally:
+        await agent.aclose()
+
+
 # ---------------------------------------------------------------------------------------------
 # 9. Integration: a real graph database and a real model server (skipped unless configured)
 # ---------------------------------------------------------------------------------------------
@@ -2867,12 +3473,20 @@ def tokens(data: bytes) -> int:
     return math.ceil(len(data) / 4)
 
 
+def shared_start(a: bytes, b: bytes) -> int:
+    """How many leading bytes two requests share: the part a prompt cache can serve again."""
+    for i, (x, y) in enumerate(zip(a, b, strict=False)):
+        if x != y:
+            return i
+    return min(len(a), len(b))
+
+
 def cost_of(requests: list[ModelRequest]) -> dict[str, int]:
     sent = fresh = 0
     previous = b""
     for request in requests:
         current = render(request)
-        shared = len(os.path.commonprefix([previous, current]))
+        shared = shared_start(previous, current)
         sent += tokens(current)
         fresh += tokens(current[shared:])
         previous = current

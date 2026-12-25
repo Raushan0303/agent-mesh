@@ -200,6 +200,12 @@ class MemoryContext:
     ) -> RunResult:
         """Start a run with recalled facts, or continue one, as ``Agent.arun`` does.
 
+        It takes every parameter ``Agent.arun`` takes, with the same defaults, and hands each
+        one on (``input`` behind its memory block for a new run; for a continued run it is
+        checked against the question the run started with). So a run through memory can do
+        whatever a plain run can; a test compares the two signatures. ``group`` and ``query``
+        are its own.
+
         * A new run (no ``run_id``, or one with no log): recalls facts for ``query`` (default:
           the input) in ``group``, then starts the run on the memory block plus the input.
           ``input`` and ``group`` are required.

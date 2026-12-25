@@ -9,17 +9,28 @@
   ``idempotent`` is True (both built-in backends are), a call cut off by a crash or a timeout
   runs again with the same key and the fact is stored once. With any other backend the run
   pauses for a person (``outcome_unknown``), as for any side effect whose outcome is unknown.
+* Both tools' flags are fixed when they are made (passed to ``Tool.__init__``), and every run
+  records them in its fingerprint.
 
 The group is never a parameter the model sees or sends. The application binds it: a string
 (one group for every run of the agent), or a function of the call's ``ToolContext``, sync or
 async (one group per run, for an agent that serves many users). So no model, however it is
 prompted, can read or write another group.
 
-Whatever goes wrong outside the tool, the model reads only what failed and the error's type,
+Whatever a call raises outside the tool, the model reads only what failed and the error's type,
 and the run goes on without memory: a backend that raises (even its driver's own error, with
 a connection string in its text), or a group function that raises or returns an invalid id
 (whose value may be a person's email address). A warning says the same in the application's
-log, also without the error's text.
+log, also without the error's text. A ``memory_add`` whose backend raised says the fact may not
+have been saved, as a failure the model reads, and not as ``OutcomeUnknown``: that would run
+the call again and then pause the run for a person while memory is down (ADR 0006).
+
+A backend that hangs is cut off by the call's deadline, and the agent's rule for a cut-off call
+applies. A ``memory_search`` is read-only, so the model reads a timeout and the run goes on. A
+``memory_add`` may still be writing, so its outcome is unknown: the agent runs it again under
+the same key (the retry waits for that same write), and after ``IDEMPOTENT_ATTEMPTS`` (3)
+starts, or at once on a backend that is not idempotent, the run pauses for a person
+(``outcome_unknown``). So a store that hangs on every write pauses each run that saves a fact.
 
 The JSON schemas are written out by hand rather than generated, so the bytes the model sees,
 and so the agent's fingerprint, are the same under every pydantic version.
@@ -162,6 +173,11 @@ class _MemorySearch(Tool):
                 "required": ["query"],
                 "additionalProperties": False,
             },
+            # Read-only: a search changes nothing, so one cut off by a timeout or a crash can
+            # simply be made again. The flags are fixed here, when the tool is made.
+            requires_approval=False,
+            side_effect=False,
+            idempotent=False,
             timeout_s=timeout_s,
             max_output_chars=SEARCH_OUTPUT_CHARS,
         )

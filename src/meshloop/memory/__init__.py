@@ -27,7 +27,11 @@ What holds for all of it:
   ``memory_add`` cut off by a crash or a timeout is retried safely with the same key.
 * **Memory down is not the run down.** A failed or slow search is a tool error the model
   reads; a failed or slow recall at the start of a run gives a block that says memory was
-  unavailable (``MemoryContext(strict=True)`` raises instead).
+  unavailable (``MemoryContext(strict=True)`` raises instead). A save whose backend raises is
+  a tool error too. A save that hangs past its deadline may still land, so it is the one
+  exception: it runs again under its key, and after three starts (at once, on a backend that
+  is not idempotent) the run pauses for a person (``outcome_unknown``), as any cut-off side
+  effect does.
 * **Provenance.** Every episode meshloop writes names its run: ``run_source(run_id)``.
 * **No secrets.** Whatever a backend raises, the model and the logs read the step and the
   error's type, never the error's text. The built-in backends raise ``MemoryBackendError``.
