@@ -192,7 +192,8 @@ async def fresh_database() -> AsyncIterator[Database]:
 
 @contextlib.asynccontextmanager
 async def _corner(db: Database) -> AsyncIterator[None]:
-    """Makes the corner's roles and installs its journal, and drops all of it after."""
+    """Makes the corner's roles and installs its journal, and drops all of it after. The
+    dropping covers a corner whose making failed halfway too: whatever exists of it goes."""
     db.schemas.append(db.schema)
     db.roles += [db.owner, db.app]
     async with await db.admin() as admin:
@@ -203,15 +204,17 @@ async def _corner(db: Database) -> AsyncIterator[None]:
         assert row is not None
         if not row[0]:
             pytest.skip("MESHLOOP_PG_DSN must name a superuser: the tests make their own roles")
-        owner, app = sql.Identifier(db.owner), sql.Identifier(db.app)
-        await admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(owner))
-        await admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(app, sql.Literal(db.password))
-        )
-        await admin.execute(
-            sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(sql.Identifier(row[1]), owner)
-        )
+    database = sql.Identifier(row[1])
     try:
+        async with await db.admin() as admin:
+            owner, app = sql.Identifier(db.owner), sql.Identifier(db.app)
+            await admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(owner))
+            await admin.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(app, sql.Literal(db.password))
+            )
+            await _on_the_database(
+                admin, sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(database, owner)
+            )
         await install(db.as_owner(), db.schema, grant_to=db.app)
         yield
     finally:
@@ -229,7 +232,25 @@ async def _corner(db: Database) -> AsyncIterator[None]:
             cur = await admin.execute(
                 "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (db.roles,)
             )
-            roles = sql.SQL(", ").join(sql.Identifier(row[0]) for row in await cur.fetchall())
-            # DROP OWNED also takes back what was granted to the roles (CREATE on the database).
-            await admin.execute(sql.SQL("DROP OWNED BY {}").format(roles))
-            await admin.execute(sql.SQL("DROP ROLE {}").format(roles))
+            found = [row[0] for row in await cur.fetchall()]
+            if found:
+                roles = sql.SQL(", ").join(sql.Identifier(role) for role in found)
+                # DROP OWNED also takes back what was granted to the roles (CREATE on the
+                # database).
+                await _on_the_database(admin, sql.SQL("DROP OWNED BY {}").format(roles))
+                await admin.execute(sql.SQL("DROP ROLE {}").format(roles))
+
+
+async def _on_the_database(admin: psycopg.AsyncConnection[Any], statement: sql.Composed) -> None:
+    """Runs a statement that changes the database's own row in pg_database (a grant on the
+    database, or DROP OWNED taking one back). Two corners doing so at once, as when test
+    runs share the database, can fail with "tuple concurrently updated": then it is tried
+    again, a few times."""
+    for attempt in range(20):
+        try:
+            await admin.execute(statement)
+            return
+        except psycopg.errors.InternalError_ as exc:
+            if "tuple concurrently updated" not in str(exc) or attempt == 19:
+                raise
+        await asyncio.sleep(0.02 * (attempt + 1))

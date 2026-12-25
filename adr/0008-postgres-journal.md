@@ -61,6 +61,29 @@ change says what came before. One problem is only written down here, since no la
 the journal's own can fix it: any role that can connect may stall a table, or Postgres's
 own catalogs, through the lock queue (V1-2, decision 5).
 
+**Revised a fifth time, after a fourth check.** A fifth review probed the third check's
+fixes and found two more problems and two inexact texts (cited below as V2-1 to V2-4). The
+worst: a session of the application's role, with no tenant and no key, could make the
+server write every client's key into its log, on every transaction, and every record
+appended, through settings any role may give its own sessions (`debug_print_plan`, V2-2),
+or put the key into the journal's own errors and logged warnings on demand
+(`log_parameter_max_length_on_error`, V2-1). The fixes changed decisions 3, 5, 6 and 8;
+each change says what came before.
+
+**Revised a sixth time, after a fifth check.** A sixth review probed the fourth check's
+fixes, found that they hold, and found one minor problem, two gaps and two inexact texts
+(cited below as V3-1 to V3-5; the check's report calls them N1 to N5). The minor one: the
+pins at connect dropped the startup options a libpq service file gave (V3-1). The fixes
+changed decision 5; none of the five let a key or a record out.
+
+**Revised a seventh time, after a sixth check.** A seventh review probed the fifth check's
+fixes, found that they hold, and found one likely minor problem and two nits (cited below
+as V4-1 to V4-3; the check's report calls them R1 to R3). The minor one: the rule that
+keeps a role from passing its own failure off as a pooler's refusal (V3-2) gave no second
+try to a refusal sent as an `ERROR`, so every connection failed behind such a pooler
+(V4-1). The fixes changed decision 5 and the Postgres run of the conformance suite; none
+of the three let a key or a record out.
+
 ## Decisions
 
 Each one gives the choice, the options it beat, why, and what it costs.
@@ -114,8 +137,9 @@ to its row's), so a log edited by hand is `LogError`, never a wrong history.
 ### 3. One short transaction per operation, durable at COMMIT
 
 **Choice.** Each `load`, `append`, lease take, renewal and release is one transaction:
-`BEGIN ISOLATION LEVEL READ COMMITTED` (with `READ ONLY` for a load), a settings
-statement, the work, `COMMIT`. `append` returns after `COMMIT` returns.
+`BEGIN ISOLATION LEVEL READ COMMITTED` (with `READ ONLY` for a load) and, in the same
+message, the pins of what the server writes out about parameters (decision 5), then a
+settings statement, the work, `COMMIT`. `append` returns after `COMMIT` returns.
 
 **The isolation level is named.** The take and the append are written for READ
 COMMITTED, where each statement sees what other transactions had committed when it
@@ -431,10 +455,17 @@ adding keys, and replacing `tenant()` are refused.
 - **A key is the client.** Whoever holds acme's key acts as acme, with SQL of their own
   too, and such SQL can skip the journal's fence: the policies check the tenant, not the
   lease. Give a client's key only to the workers that serve that client.
-- **One worker can end another's sessions.** A role may end the other sessions of its own
-  role (`pg_terminate_backend`; checked on Postgres 16), so a compromised worker can cut
-  the others' connections. That costs liveness, never a wrong write: an ended transaction
-  rolls back, and retries are safe.
+- **One worker can end another's sessions.** A role may end, or cancel the statements of,
+  the other sessions of its own role (`pg_terminate_backend`, `pg_cancel_backend`; checked
+  on Postgres 16), so a compromised worker can cut the others' connections. A role in
+  `pg_signal_backend`, which install() and a journal accept, may do the same to the
+  sessions of every login role that is not a superuser: an install()'s, and the tables'
+  owner's, among them (checked on Postgres 16 at the fourth check: without it, "permission
+  denied"; with it, the other role's statement is cancelled, or its session ended).
+  Either costs liveness, never a wrong write: an ended transaction rolls back, and retries
+  are safe. (Until the fourth check, a cancel of the statement that carries a tenant's key
+  also put the key into the error: the parameters, below.) Until the fourth check this
+  named the role's own sessions alone, and not `pg_signal_backend` (V2-4).
 - **Any session can stall a table by asking for a lock it may not have.** Postgres queues a
   request for a lock before it checks that the session may have it, and a request that
   waits holds up every later request that conflicts with it. So two sessions of the
@@ -472,20 +503,133 @@ adding keys, and replacing `tenant()` are refused.
   printed form follows `IntervalStyle`: with `iso_8601`, psycopg could not read it, and a
   `lease()` of a busy run failed with `NotImplementedError`. A test sets each of these four
   as the role's default and checks that a client still leases, appends, loads and is told
-  a run is busy. Not pinned: `statement_timeout` and `idle_session_timeout` (and
-  `transaction_timeout`, from Postgres 17), which can only make statements fail, never a
-  wrong write, and which an administrator may set on purpose; and
+  a run is busy. The settings that decide what the server writes out about a statement's
+  parameters are pinned too, before anything is bound: the next item. Not pinned:
+  `statement_timeout` and `idle_session_timeout` (and `transaction_timeout`, from Postgres
+  17), which an administrator may set on purpose, and which make statements fail, never a
+  wrong write. Until the fourth check, a `statement_timeout` of 1 ms next to a
+  `log_parameter_max_length_on_error` of -1 also put a tenant's key into the error of a
+  statement it ended (V2-1); with the pins, such an error quotes no parameter. Nor
   `local_preload_libraries`, libraries that every new session of the role loads before its
   first statement, so a default naming one that does not exist keeps every connection of
-  the role from opening (FATAL; checked on Postgres 16). These cost liveness, as ending
-  sessions does; a role's defaults are listed by `\drds`, and reset with `ALTER ROLE ...
-  RESET ALL`.
-- **A key reaches the server as a statement parameter.** A server set to log the
-  application's statements (`log_statement = 'all'`, or `log_min_duration_statement`) logs
-  their parameters too, keys included. Do not log them. A server also logs the parameters
-  of a statement that fails when `log_parameter_max_length_on_error` says to, and any role
-  may set that for itself: a journal sets it to 0 first thing in each transaction, so only
-  a cancel that lands before that runs is logged the role's way (since the third check).
+  the role from opening (FATAL; checked on Postgres 16). The fourth check read every other
+  setting any role may set (142 on Postgres 16): planner costs and methods, memory,
+  `exit_on_error` (which ends a session at its first error), `debug_parallel_query`,
+  `client_connection_check_interval`, and the like change how a statement runs, or end a
+  session, never what is written or what is shown; `transform_null_equals` and
+  `standard_conforming_strings` change how SQL is read, and the journal's SQL compares
+  nothing with `= NULL` (it only assigns one) and holds no backslash. These cost liveness,
+  as ending sessions does; a role's defaults are listed by `\drds`, and reset with
+  `ALTER ROLE ... RESET ALL`. A failing `local_preload_libraries` cannot pass for a pooler
+  that refuses startup options either (the next item).
+- **A key reaches the server as a statement parameter, and each record as one too.** The
+  server decides what it writes out about a statement's parameters when it binds the
+  statement to its values (Bind), from the settings in force at that moment, before any of
+  the statement runs. Four of those settings any role may give its own sessions, every
+  client's workers included: `log_parameter_max_length_on_error`, how much of each
+  parameter an error, and any message raised while the statement runs, quotes in its
+  CONTEXT (-1: all of it); and `debug_print_parse`, `debug_print_rewritten` and
+  `debug_print_plan`, which log each statement's trees at LOG, a level the server log keeps
+  under the default `log_min_messages` (a statement sent with parameters is planned at
+  Bind, with their values in the plan as constants; its parse and rewritten trees are made
+  before Bind, and hold `$1`, not the value, so those two are pinned only because it costs
+  nothing, for any value ever written into a statement's text). So a journal pins all four
+  (0, off, off, off) before it binds any statement, two ways, each enough alone (a test
+  shows each alone):
+  - at connect, as libpq startup options (`-c name=value`), after any that the connection
+    string, or else `PGOPTIONS`, gives: startup options beat a role's defaults, and of two
+    values for one setting the later wins. Not where a libpq service is named (`service=`
+    in the string, or `PGSERVICE`) and the string gives no `options` of its own: libpq
+    then takes the startup options from the service file, before `PGOPTIONS`, and any
+    `options` the journal passed would replace them. So it passes none there, and libpq
+    reads the file as it would without the journal. Until the fifth check it passed the
+    pins there too, which silently dropped the service file's options, and used
+    `PGOPTIONS` in their place (V3-1). Option considered: read the service file in the
+    journal and merge. But libpq looks for it in a system folder fixed when libpq was
+    built, which Python cannot see, so the journal could read another file than libpq
+    does, or miss it. Option considered: refuse such a connection. That stops every
+    deployment that keeps its connection details in a service file. Such a connection has
+    the per-transaction pins alone, which hold alone (below);
+  - and in every transaction, with `SET LOCAL`, in the same simple-query message as its
+    `BEGIN`, which costs no round trip. A pooler in transaction mode may drop startup
+    options (PgBouncer, with `ignore_startup_parameters = options`), and its connections to
+    the server start with the role's defaults; this way reaches the server through any
+    pooler.
+
+  A pooler may also refuse startup options it does not know: PgBouncer, unless told to
+  drop them, refuses the connection ("unsupported startup parameter"). Then the journal
+  connects again without the pins, keeping the caller's own startup options, and logs a
+  warning that says how to make the pooler drop them instead. Only a refusal of a
+  connection that sent the pins is tried again, and only when the text from the message's
+  last `FATAL:` or `ERROR:` to its end names a "startup parameter", is plain ASCII, and
+  holds no quote mark (`"`, `'` or `` ` ``); any other failure is raised as it is, after
+  one try. The quotes matter: a session of the application's role, with no tenant and no
+  key, can make every new connection of its role fail with a `FATAL` that quotes a name it
+  chose (`local_preload_libraries`, above), newlines and all, and until the fifth check a
+  name that said "startup parameter" made a journal connect again without the startup
+  options and log a warning that blamed a pooler (V3-2; the per-transaction pins still
+  held). A name can hold a whole line of a pooler's refusal, under either severity, but
+  the server's closing quote always follows it: `"` in English, and in some of the
+  server's translations a mark outside ASCII (German `»…«`, French `« … »`), which is why
+  only plain ASCII counts. Until the sixth check only a `FATAL` counted, and only `"` ruled
+  a text out. So a pooler that sends its refusal as an `ERROR` (PgBouncer has, by many
+  reports; not run here) got no second try, and every connection failed (V4-1); and under
+  a translated `lc_messages` (a superuser's setting) a role's name would have passed for a
+  pooler's refusal again (V4-3; only text shaped as those translations are was tested,
+  since this server has no translations installed). Limits:
+  - The rule rests on the server quoting the name, or following it with text that is not
+    plain ASCII. A translation that did neither would let the name pass again. The cost
+    is V3-2's: a second try without the startup pins, and a warning that blames a pooler;
+    the per-transaction pins still hold.
+  - Only the last address tried counts. psycopg tries each address a host resolves to
+    (`localhost`: `::1`, then `127.0.0.1`) and joins their failures into one message, the
+    last one last, and nothing in that text marks where one address's part ends that the
+    role could not write too. So a pooler's refusal from an address tried before another
+    gets no second try (V4-1). Give the pooler's address alone (`hostaddr=`, or one host
+    that resolves to one address).
+
+  A pooler whose refusal says something else, holds a quote mark, or comes from an earlier
+  address gets no second try: the journal raises a `StorageError` that quotes it, and the
+  pooler must be set to drop the options (`ignore_startup_parameters = options`).
+  Option considered: a clear error instead. But the per-transaction pins hold alone, so
+  the second try gives up only a second wall, and a journal works behind a pooler with no
+  change to the pooler, within the limits above. (No pooler was run here: PgBouncer's
+  behaviour is taken from its documentation, and the tests stand in for a pooler that
+  refuses the options, and for one that drops them.) install() and new_tenant_key() send
+  the pins at connect too, and try again the same way; their statements carry no key
+  (new_tenant_key() sends the key's SHA-256, which is what the table keeps).
+
+  Until the fourth check, the journal set `log_parameter_max_length_on_error` to 0 inside
+  its settings statement, as its first `set_config`, and said here that only a cancel
+  landing before that ran was logged the role's way. But that statement is the one that
+  carries the key, and it is bound before any of it runs: with the role's default at -1,
+  any error in it showed the key, in the server log, in the journal's own `StorageError`,
+  and in its renewals' logged warnings. A session of the role, with no tenant and no key,
+  cancelled its role's statements and found the key in 125 of 562 of a client's errors in
+  15 s, and in 14 of 87 lines the journal logged (V2-1). And nothing pinned
+  `debug_print_plan`: with it on as the role's default, the server logged a client's key
+  in every transaction, and every record appended, with no error at all (V2-2).
+
+  **What the administrator still controls.** The settings that log statements are a
+  superuser's: `log_statement`, `log_min_duration_statement`, `log_min_duration_sample` and
+  the sample rates, `log_duration`, and `log_parameter_max_length`, how much of each
+  parameter those lines show (-1, all of it, by default). A server set to log the
+  journal's statements logs their parameters, keys and records included: do not, or set
+  `log_parameter_max_length` to 0. `log_min_error_statement` logs a failing statement's
+  text, which holds `$1`, never a value. `log_lock_waits` and `log_error_verbosity` add
+  messages and detail, and with the pins none of them quotes a parameter. `auto_explain`,
+  where a superuser loads it, logs plans under settings of its own, each a superuser's
+  (`auto_explain.log_parameter_max_length` among them); a role can load it for its own
+  sessions only if an administrator put it in `$libdir/plugins`. And who may read the
+  server's log, the administrator decides too.
+
+  **Not pinned: `client_min_messages`.** It decides which of the server's messages also
+  reach the client, here the journal's own connection, not which ones the server writes.
+  psycopg drops a message that nothing listens for, and the journal listens for none, so
+  what a role's `client_min_messages = log` sends its connections goes nowhere. With the
+  pins, none of them holds a key or a record anyway, unless an administrator logs the
+  journal's statements (above). The tests set it on the connections they listen to, to
+  hear what the server logs.
 - **A wrong key and an empty table.** A policy runs when a statement looks at a row, so SQL
   typed by hand with a wrong key may get an empty answer, rather than an error, from a
   table with no row for it to look at. It never sees a row this way. (The journal checks
@@ -507,10 +651,12 @@ adding keys, and replacing `tenant()` are refused.
   statement.
 - **What a traceback tool keeps.** A tool that records each frame's arguments or locals
   with an error (pytest's report does; so can an error tracker, set to) records the
-  connection string a journal or install() was given, and the tenant key a journal was
-  made with: whatever a frame holds. The journal's own messages and `repr` never show
-  them. Keep passwords out of connection strings (libpq reads `PGPASSWORD` and password
-  files), and do not let such a tool keep the arguments of these frames. The tests hand
+  connection string a journal or install() was given, the tenant key a journal was
+  made with, and the record an append was given: whatever a frame holds. The journal's
+  own messages and `repr` never show the first two (nor, since the fourth check, an error
+  in which the server quoted the key or a record: above).
+  Keep passwords out of connection strings (libpq reads `PGPASSWORD` and password files),
+  and do not let such a tool keep the arguments of these frames. The tests hand
   the journal keys that a `repr` does not show, so a failing test's report shows neither
   (NP-6).
 - **Not tried here.** The checks for `MAINTAIN` (Postgres 17) and for `CREATEROLE` (before
@@ -546,8 +692,9 @@ tables. A journal never makes tables itself: on a schema without them, every ope
   so that one wait had none: a session of the application's role took the lock, and
   install() waited as long as it held it (New 3). Now install() gives up after 5 s with
   `StorageError` (its cause `LockNotAvailable`), having changed nothing. The application's
-  role, which may only read the layout table, can still hold up a turn on it: Postgres
-  takes a statement's locks before it checks the statement's privileges, so a `PREPARE`
+  role, which may only read the layout table, can still hold up a turn on it, and would
+  need no privilege on it at all (`USAGE` on the schema is enough): Postgres takes a
+  statement's locks before it checks the statement's privileges, so a `PREPARE`
   of an `UPDATE`, a `DELETE` or an `INSERT` on the table, never run, keeps `ROW EXCLUSIVE`
   on it until its transaction ends (V1-1), and any session may queue a request behind
   such a lock (decision 5). So install() takes its turn only to change something (below).
@@ -697,7 +844,8 @@ at the cost of one connection per lease held; skipping a locked row costs none.
 pool (`psycopg_pool`) would add a dependency, background tasks and a lifecycle to manage,
 for throughput nobody needs yet. Need more? Make more journals (each is one connection),
 or put PgBouncer in front: every setting the journal needs is set inside each transaction
-and it prepares no statements, so it works through a pooler in transaction mode.
+and it prepares no statements, so it works through a pooler in transaction mode. Its
+startup options are a second wall only, which a pooler may drop or refuse (decision 5).
 
 **Event loops and fork.** A journal works on one event loop at a time. When the loop
 changes (each `asyncio.run` makes a new one), it opens a new connection there; while
@@ -770,6 +918,15 @@ from a password file of that test's own (`passfile=`, with `password=''`, which 
 test makes install(), new_tenant_key() and a journal each fail, and checks pytest's full
 report of each for every password and key.
 
+The conformance suite runs again on Postgres
+(`tests/conformance/test_conformance_postgres.py`) with every row of its table, each with
+a deadline of at least the suite's own 5 s. One row gives itself 1 s, for a log in memory
+or in a file, since the bug it looks for is a hang. On Postgres every step of a story
+opens a new journal on a connection of its own, and on a loaded machine that second ran
+out in about half the runs, on the code before the sixth check and after it alike (V4-2):
+with 30 ms added to each round trip, the row fails at 1 s and passes at 5 s, as the
+suite's other rows do. A hang still runs past 5 s.
+
 ## What it does not do
 
 - No pool, no LISTEN/NOTIFY, no streaming of new records to readers.
@@ -819,7 +976,9 @@ at the second check, one statement asking whether the role may create objects in
 schema), the key (with a tenant), and COMMIT. Pipeline mode could cut round trips; it was
 not needed. No check's fixes add a round trip to an append, a take, a renewal or a load
 (the third check's add three settings to the settings statement, and `READ WRITE` to the
-BEGIN of a transaction that writes), and they were not measured again. install() of a
+BEGIN of a transaction that writes; the fourth check's add four `SET LOCAL`s to the BEGIN's
+message, and take one `set_config` out of the settings statement), and they were not
+measured again. install() of a
 current schema writes nothing, and since the third check it takes no turn either: one
 transaction that only reads.
 
@@ -885,7 +1044,19 @@ From the fix round's spec (section 3.1, with the addendum):
 - Operations should watch for sessions that wait long for a lock, and for defaults set on
   the application's role: either can stall every client, though neither can make a wrong
   write (decision 5).
+- Behind PgBouncer, a journal (and install()) logs a warning at each new connection unless
+  the pooler drops startup options it does not know (`ignore_startup_parameters =
+  options`); either way, every transaction pins what the server writes out about
+  parameters. Never let the server log the journal's statements with their parameters
+  (`log_statement`, `log_min_duration_statement`, with `log_parameter_max_length` above 0 or
+  -1): they hold the tenants' keys and the records (decision 5).
+- A connection string that names a libpq service, and gives no `options` of its own, gets
+  the service file's startup options, as libpq reads them, and not the journal's pins at
+  connect; every transaction still pins them (decision 5).
+- Behind a pooler that refuses startup options, give the pooler's address alone: a
+  refusal from an address psycopg tried before another one gets no second try, and the
+  journal raises a `StorageError` (decision 5).
 
 ## Decision (owner)
 
-To be filled in by the owner.
+The decisions above, as written: default taken 2026-12-25, owner to confirm.

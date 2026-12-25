@@ -51,6 +51,15 @@ What these tests pin down
   whatever the role's default; no default the role sets for its own sessions stops a client
   (read-only transactions, row-level security off, intervals in ISO 8601, names quoted);
   and pytest's report of a failing call shows no password.
+* Keys and records stay out of what the server writes out: no default the role sets for its
+  own sessions puts a tenant's key into an error, a line the journal logs, or a notice, not
+  even when the statement that carries the key is cancelled while it runs, nor a record
+  into the error of an append that waits too long, and no tree the server logs holds a key
+  or a record. The journal pins that at connect and again in every transaction, and each
+  way holds alone; through a pooler that refuses startup options, it connects again without
+  them, and only for that refusal, which a role's own failing connections cannot fake. A
+  libpq service file's startup options are left to libpq, as a connection string's and
+  PGOPTIONS are kept.
 * Real processes: two race for one lease and one wins; kill -9 in the middle of an append
   leaves no part of it, and kill -9 at any moment leaves a clean prefix; a worker frozen
   with SIGSTOP past its lease wakes up fenced; a fork() child gets a connection of its own
@@ -2882,9 +2891,12 @@ async def test_what_a_transaction_sets_ends_with_it_and_an_append_waits_for_the_
     synchronous_commit is turned back on in the journal's transactions even where the role
     turned it off: an append must be on disk when it returns. And what the role may set for
     its own sessions and would break the journal is set back inside each transaction, here
-    all at once: a transaction that may write, row-level security on, names printed
-    unquoted, and no parameter of a failing statement (the key, a record) in the server's
-    log."""
+    all at once: a transaction that may write, row-level security on, and names printed
+    unquoted. What the server writes out about a statement's parameters (the key, a record)
+    is pinned for the whole session, at connect, and again in each transaction before its
+    first statement is bound: no parameter quoted in an error, and no tree logged. (That
+    each pin holds alone, against the statement that carries the key, the tests after
+    test_a_failing_call_shows_no_password_even_in_pytests_report show.)"""
     role_defaults = [
         "synchronous_commit = off",
         "search_path = public",
@@ -2892,6 +2904,7 @@ async def test_what_a_transaction_sets_ends_with_it_and_an_append_waits_for_the_
         "row_security = off",
         "quote_all_identifiers = on",
         "log_parameter_max_length_on_error = -1",
+        "debug_print_plan = on",
     ]
     async with await db.admin() as admin:
         for default in role_defaults:
@@ -2905,7 +2918,7 @@ async def test_what_a_transaction_sets_ends_with_it_and_an_append_waits_for_the_
         " current_setting('meshloop.tenant_key', true) = %s, current_setting('search_path'),"
         " current_setting('transaction_read_only'), current_setting('row_security'),"
         " current_setting('quote_all_identifiers'),"
-        " current_setting('log_parameter_max_length_on_error')"
+        " current_setting('log_parameter_max_length_on_error'), current_setting('debug_print_plan')"
     )
     key = db.key("acme")
     seen: list[Any] = []
@@ -2918,11 +2931,12 @@ async def test_what_a_transaction_sets_ends_with_it_and_an_append_waits_for_the_
     monkeypatch.setattr(journal, "_fence", fence_and_look)
     async with asyncio.timeout(TIMEOUT_S):
         await journal.append("run-1", RECORDS[0])
-        inside = ("acme", "on", "5s", "5s", True, "pg_catalog, pg_temp", "off", "on", "off", "0")
+        inside = ("acme", "on", "5s", "5s", True, "pg_catalog, pg_temp", "off", "on", "off")
+        inside += ("0", "off")
         assert seen == [inside]  # inside the append's transaction
         assert journal._work.conn is not None
         after = await (await journal._work.conn.execute(settings, (key,))).fetchone()
-        session = ("", "off", "0", "0", False, "public", "on", "off", "on", "-1")
+        session = ("", "off", "0", "0", False, "public", "on", "off", "on", "0", "off")
         assert after == session  # the session, once it committed
 
 
@@ -3028,6 +3042,625 @@ async def test_a_failing_call_shows_no_password_even_in_pytests_report(db):
             assert "conninfo = " in report, name  # the strings were printed
             assert passwords_in(report, db) == [], name
         await journal.aclose()
+
+
+# ---- What the server writes out about a statement's parameters ------------------------------
+# The tenant's key is a parameter of the statement that opens every journal transaction
+# (_SETTINGS), and each record is one of its append. Postgres decides what it writes out
+# about parameters (in an error's CONTEXT, in a logged plan) when it binds a statement, from
+# settings any role may set for itself. The journal pins them before it binds anything, two
+# ways (_PINS): in the startup options, and in the message that BEGINs each transaction.
+
+# How the journal's connections reach the server, for the tests below: each way of pinning
+# alone, and a pooler that refuses startup options (PgBouncer, unless told to drop them).
+PIN_PATHS = [
+    pytest.param("both", id="both"),
+    pytest.param("startup", id="startup options alone"),
+    pytest.param("transaction", id="per-transaction statement alone"),
+    pytest.param("refused", id="a pooler refuses the startup options"),
+]
+REFUSED = (  # PgBouncer's, as libpq reports it
+    'connection failed: connection to server at "127.0.0.1", port 6432 failed:'
+    " FATAL:  unsupported startup parameter: options"
+)
+REFUSED_AS_ERROR = REFUSED.replace("FATAL:", "ERROR:")  # the severity older releases give it
+BARE_BEGIN = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"
+BARE_BEGIN_READ_ONLY = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
+# Sent only on the connections the tests listen to (in their connection string), never as a
+# role's default: the server then sends them what it logs, as notices.
+LISTEN = "-c client_min_messages=log"
+
+
+def flat(text: str) -> str:
+    return "".join(text.split())
+
+
+def as_node_dump(text: str) -> str:
+    """How the server prints a text constant in a logged tree: each byte as a signed decimal.
+    Without whitespace, since the printer breaks its long lines anywhere, even in a number."""
+    return flat(" ".join(str(b if b < 128 else b - 256) for b in text.encode()))
+
+
+def secrets_shown(text: str, db: Database, *records: str) -> list[str]:
+    """Which secrets ``text`` shows, by name, as text or as a logged tree prints them, never
+    the secrets themselves (an assert prints both sides): every password and key, and the
+    text of each of ``records``."""
+    found = passwords_in(text, db)
+    found += [
+        f"{tenant}'s key, in a tree"
+        for (_, tenant), key in db.keys.items()
+        if as_node_dump(key) in flat(text)
+    ]
+    found += [
+        f"record {i}"
+        for i, record in enumerate(records)
+        if record in text or as_node_dump(record) in flat(text)
+    ]
+    return found
+
+
+def observe(monkeypatch: pytest.MonkeyPatch, path: str, refusal: str = REFUSED) -> list[str]:
+    """Every notice the server sends the journal's connections, from the moment each opens:
+    the list returned fills as they come (an observer that sends nothing). And ``path``, the
+    way the journal's connections pin what the server writes out about parameters:
+    "startup" leaves the per-transaction statement out (a BEGIN alone); "transaction" takes
+    the pins out of the startup options, as a pooler that drops startup options does;
+    "refused" refuses a connection whose startup options hold them, as PgBouncer does, with
+    ``refusal``."""
+    heard: list[str] = []
+    real = psycopg.AsyncConnection.connect.__func__
+
+    async def connect(cls: Any, conninfo: str = "", **kwargs: Any) -> Any:
+        # Only the journal's connections (install()'s, new_tenant_key()'s and a journal's)
+        # are touched: the test's own, a corner's teardown among them, go through as they are.
+        journals = kwargs.get("application_name") == "meshloop-journal"
+        options = kwargs.get("options", "")
+        if journals and module._PIN_OPTIONS and module._PIN_OPTIONS in options:
+            if path == "transaction":
+                kwargs["options"] = options.replace(module._PIN_OPTIONS, "").strip()
+            elif path == "refused":
+                raise psycopg.OperationalError(refusal)
+        conn = await real(cls, conninfo, **kwargs)
+        if journals:
+            conn.add_notice_handler(
+                lambda d: heard.append(f"{d.message_primary} {d.message_detail} {d.context}")
+            )
+        return conn
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(connect))
+    if path == "startup":
+        monkeypatch.setattr(module, "_BEGIN", BARE_BEGIN)
+        monkeypatch.setattr(module, "_BEGIN_READ_ONLY", BARE_BEGIN_READ_ONLY)
+    return heard
+
+
+async def set_for_my_role(db: Database, *defaults: str) -> None:
+    """A session of the application's role, with no tenant and no key, makes ``defaults``
+    the defaults of every new session of its role (dropped with the role)."""
+    async with await psycopg.AsyncConnection.connect(db.as_app(), autocommit=True) as app:
+        for default in defaults:
+            await app.execute(sql.SQL("ALTER ROLE CURRENT_USER SET " + default))
+
+
+@contextlib.asynccontextmanager
+async def cancelling_sleepers(db: Database) -> AsyncIterator[Callable[[int], Awaitable[None]]]:
+    """A session of the application's role, with no tenant and no key, that cancels its
+    role's statements while they sleep (pg_cancel_backend: a role may cancel its own
+    role's sessions). ``await cancel(n)`` returns once it has cancelled n more of them."""
+    wanted = asyncio.Queue[tuple[int, asyncio.Future[None]]]()
+
+    async def canceller() -> None:
+        async with await psycopg.AsyncConnection.connect(db.as_app(), autocommit=True) as app:
+            while True:
+                count, done = await wanted.get()
+                while count > 0:
+                    cur = await app.execute(
+                        "SELECT count(*) FILTER (WHERE pg_cancel_backend(pid))"
+                        " FROM pg_stat_activity WHERE usename = current_user"
+                        " AND pid <> pg_backend_pid() AND wait_event = 'PgSleep'"
+                    )
+                    row = await cur.fetchone()
+                    count -= row[0] if row is not None else 0
+                    await asyncio.sleep(0.01)
+                done.set_result(None)
+
+    async def cancel(count: int) -> None:
+        done = asyncio.get_running_loop().create_future()
+        await wanted.put((count, done))
+        await done
+
+    task = asyncio.create_task(canceller())
+    try:
+        yield cancel
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.parametrize("path", PIN_PATHS)
+async def test_a_cancel_of_the_statement_that_carries_the_key_shows_it_nowhere(
+    db, monkeypatch, caplog, path
+):
+    """log_parameter_max_length_on_error decides how much of each parameter an error quotes
+    ("unnamed portal with parameters: $1 = ..."), and any role may set it for itself: here
+    a session of the application's role, with no tenant and no key, makes -1 (all of it)
+    the default of every session of the role. Then it cancels the statement that hands the
+    tenant's key to the server while it runs. Postgres builds the quoted text when it binds
+    the statement, so until the fourth check, which set the pin inside that very statement,
+    the key reached the journal's StorageError, its logged warnings, and the server's log,
+    which logs the same error (V2-1). To land each cancel inside that statement, the test
+    makes it sleep at its end, after every set_config of it has run. The cancelled
+    statements: a journal's first, while it checks its new connection, and then its
+    renewals'. The key is in no error (nor its cause, nor pytest's full report of it), no
+    line the journal logs, and no notice the server sends, by each way of pinning alone."""
+    await set_for_my_role(db, "log_parameter_max_length_on_error = -1")
+    heard = observe(monkeypatch, path)
+    monkeypatch.setattr(module, "_SETTINGS", module._SETTINGS + ", pg_catalog.pg_sleep(0.2)")
+    journal = PostgresJournal(
+        db.as_app(options=LISTEN),
+        schema=db.schema,
+        tenant="acme",
+        tenant_key=db.key("acme"),
+        lease_ttl=5.0,
+        renew_every=0.3,
+        lock_timeout=1.0,
+    )
+    try:
+        with caplog.at_level(logging.DEBUG, logger="meshloop.journal_postgres"):
+            async with asyncio.timeout(TIMEOUT_S), cancelling_sleepers(db) as cancel:
+                loading = asyncio.create_task(journal.load("run-1"))
+                await cancel(1)
+                with pytest.raises(StorageError) as caught:
+                    await loading
+                assert isinstance(caught.value.__cause__, psycopg.errors.QueryCanceled)
+                shown = "".join(traceback.format_exception(caught.value))
+                assert secrets_shown(shown, db) == []
+                assert secrets_shown(caught.value.__cause__.diag.context or "", db) == []
+                assert secrets_shown(str(caught.getrepr(**FULL_REPORT)), db) == []
+
+                async with journal.lease("run-1"):
+                    await cancel(2)  # two renewals, each on a new connection's check
+                    await renewals_open(journal)  # a third went through
+        failed = [r.getMessage() for r in caplog.records if "could not renew" in r.getMessage()]
+        assert len(failed) >= 2 and all("canceling statement" in line for line in failed)
+        assert secrets_shown(caplog.text, db) == []
+        assert secrets_shown("\n".join(heard), db) == []
+        refused = "refused the journal's startup options" in caplog.text
+        assert refused == (path == "refused")
+    finally:
+        await journal.aclose()
+
+
+@pytest.mark.parametrize("path", PIN_PATHS)
+async def test_no_tree_the_server_logs_holds_a_key_or_a_record(db, monkeypatch, caplog, path):
+    """debug_print_plan (and debug_print_parse, debug_print_rewritten) makes the server log
+    each statement's tree at LOG, which its log keeps, and any role may set it for itself.
+    Postgres plans a statement sent with parameters when it binds it, with their values in
+    the plan as constants. So until the fourth check a session of the application's role,
+    with no tenant and no key, could make the server log every client's key, in every
+    transaction, and every record appended, with no error at all (V2-2). Here it makes all
+    three the default of its role's sessions. The test hears what the server logs on the
+    connections it listens to (client_min_messages=log in their connection string): a plain
+    connection of the role hears the plan of its statement, with the parameter's value in
+    it, and a journal's connections, through a lease, its renewals, an append and its
+    retry, and a load, hear neither the key nor the record, by each way of pinning alone."""
+    await set_for_my_role(
+        db, "debug_print_parse = on", "debug_print_rewritten = on", "debug_print_plan = on"
+    )
+    heard = observe(monkeypatch, path)
+    value, control = "a value that only a logged plan shows", list[str]()
+    async with asyncio.timeout(TIMEOUT_S):
+        async with await psycopg.AsyncConnection.connect(
+            db.as_app(options=LISTEN), autocommit=True
+        ) as plain:
+            plain.add_notice_handler(lambda d: control.append(f"{d.message_detail}"))
+            await plain.execute("SELECT %s::text", (value,))
+        assert secrets_shown("\n".join(control), db, value) == ["record 0"]  # it hears plans
+
+        journal = PostgresJournal(
+            db.as_app(options=LISTEN),
+            schema=db.schema,
+            tenant="acme",
+            tenant_key=db.key("acme"),
+            lease_ttl=3.0,
+            renew_every=0.2,
+            lock_timeout=0.5,
+        )
+        try:
+            with caplog.at_level(logging.WARNING, logger="meshloop.journal_postgres"):
+                async with journal.lease("run-1"):
+                    await journal.append("run-1", RECORDS[0])
+                    await journal.append("run-1", RECORDS[0])  # a retry: compared, not written
+                    await renewals_open(journal)
+                    assert await journal.load("run-1") == RECORDS[:1]
+        finally:
+            await journal.aclose()
+    assert secrets_shown("\n".join(heard), db, dump_record(RECORDS[0])) == []
+    if path in ("both", "startup"):
+        assert heard == []  # the pins came with the connection: the server logs no tree
+    refused = "refused the journal's startup options" in caplog.text
+    assert refused == (path == "refused")
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param(REFUSED, id="FATAL"),
+        pytest.param(REFUSED_AS_ERROR, id="ERROR"),
+    ],
+)
+async def test_install_and_a_new_key_work_through_a_pooler_that_refuses_startup_options(
+    db, monkeypatch, caplog, refusal
+):
+    """install() and new_tenant_key() send the pins at connect too, and connect again
+    without them, as a journal does, when a pooler refuses startup options, with either
+    severity: until the sixth check a refusal sent as an ERROR got no second try, and
+    every connection failed (V4-1). The owner's own startup option (it becomes the owner
+    with -c role=...) is kept on both tries. The journal after them goes through the same
+    pooler."""
+    observe(monkeypatch, "refused", refusal)
+    tries: list[str] = []
+    refusing = psycopg.AsyncConnection.connect.__func__
+
+    async def connect(cls: Any, conninfo: str = "", **kwargs: Any) -> Any:
+        tries.append(kwargs.get("options", ""))
+        return await refusing(cls, conninfo, **kwargs)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(connect))
+    async with asyncio.timeout(TIMEOUT_S):
+        with caplog.at_level(logging.WARNING, logger="meshloop.journal_postgres"):
+            assert await install(db.as_owner(), db.schema, grant_to=db.app) == LAYOUT
+            key = await new_tenant_key(db.as_owner(), "initech", db.schema)
+        assert caplog.text.count("refused the journal's startup options") == 2
+        becomes = f"-c role={db.owner}"
+        assert tries == [f"{becomes} {module._PIN_OPTIONS}", becomes] * 2
+        journal = PostgresJournal(db.as_app(), schema=db.schema, tenant="initech", tenant_key=key)
+        try:
+            await journal.append("run-1", RECORDS[0])
+        finally:
+            await journal.aclose()
+        async with await db.admin() as admin:
+            cur = await admin.execute(
+                sql.SQL("SELECT tableowner FROM pg_tables WHERE schemaname = %s"), (db.schema,)
+            )
+            assert {row[0] for row in await cur.fetchall()} == {db.owner}
+
+
+async def test_a_connection_refused_for_any_other_reason_is_tried_once(db, monkeypatch):
+    """Only a refusal of startup options is tried again: a wrong database, or a wrong
+    password, is one try, as it was."""
+    journal = PostgresJournal(
+        db.as_app(dbname=f"no_database_{db.tag}"),
+        schema=db.schema,
+        tenant="acme",
+        tenant_key=db.key("acme"),
+    )
+    tries: list[str] = []
+    real = psycopg.AsyncConnection.connect.__func__
+
+    async def connect(cls: Any, conninfo: str = "", **kwargs: Any) -> Any:
+        tries.append(kwargs.get("options", ""))
+        return await real(cls, conninfo, **kwargs)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(connect))
+    async with asyncio.timeout(TIMEOUT_S):
+        with pytest.raises(StorageError, match="could not read its log"):
+            await journal.load("run-1")
+    assert tries == [module._PIN_OPTIONS]
+    await journal.aclose()
+
+
+async def test_the_callers_startup_options_are_kept_and_the_pins_win(db, monkeypatch):
+    """A connection string's startup options (options=...), or else PGOPTIONS, are sent
+    as they are, with the pins after them: of two values for one setting, the later wins,
+    so a caller's own option cannot undo a pin. The pins hold for the whole session, not
+    only inside the journal's transactions, whatever the role's defaults."""
+    await set_for_my_role(db, "log_parameter_max_length_on_error = -1", "debug_print_plan = on")
+    look = (
+        "SELECT current_setting('statement_timeout'), current_setting('application_name'),"
+        " current_setting('log_parameter_max_length_on_error'),"
+        " current_setting('debug_print_plan')"
+    )
+    given = {
+        "the connection string": db.as_app(
+            options="-c statement_timeout=12345 -c log_parameter_max_length_on_error=-1"
+        ),
+        "PGOPTIONS": db.as_app(),
+    }
+    monkeypatch.setenv("PGOPTIONS", "-c statement_timeout=54321 -c debug_print_plan=on")
+    seen = {}
+    async with asyncio.timeout(TIMEOUT_S):
+        for where, conninfo in given.items():
+            journal = PostgresJournal(
+                conninfo, schema=db.schema, tenant="acme", tenant_key=db.key("acme")
+            )
+            try:
+                await journal.load("run-1")
+                assert journal._work.conn is not None
+                seen[where] = await (await journal._work.conn.execute(look)).fetchone()
+            finally:
+                await journal.aclose()
+    assert seen == {
+        "the connection string": ("12345ms", "meshloop-journal", "0", "off"),
+        "PGOPTIONS": ("54321ms", "meshloop-journal", "0", "off"),
+    }
+
+
+@pytest.mark.parametrize("path", PIN_PATHS)
+async def test_an_error_in_a_transaction_that_writes_shows_neither_the_key_nor_the_record(
+    db, monkeypatch, caplog, path
+):
+    """The same as the cancel above, in a transaction that writes, on a connection already
+    checked: the statement that carries the key is cancelled while it runs in an append, and
+    then an append waits for a row that another session inserted at its seq and has not
+    committed, and gives up after lock_timeout, in the statement that carries the record.
+    With the role's default of -1, each error would quote what its statement carries (the
+    fifth check found no test of the pins of a transaction that writes, V3-3). Neither the
+    key nor the record is in the errors, the lines the journal logs, or the notices."""
+    await set_for_my_role(db, "log_parameter_max_length_on_error = -1")
+    heard = observe(monkeypatch, path)
+    settings, text = module._SETTINGS, dump_record(RECORDS[0])
+    journal = PostgresJournal(
+        db.as_app(options=LISTEN),
+        schema=db.schema,
+        tenant="acme",
+        tenant_key=db.key("acme"),
+        lock_timeout=0.5,
+    )
+
+    def shown(caught: pytest.ExceptionInfo[StorageError]) -> list[str]:
+        """The secrets the error, its cause, and pytest's full report of it show. (That
+        report shows each frame's locals, the record among them, so in it only the key,
+        which a repr does not show, is looked for: ADR 0008, decision 5.)"""
+        cause = caught.value.__cause__
+        assert isinstance(cause, psycopg.Error)
+        error = "".join(traceback.format_exception(caught.value)) + (cause.diag.context or "")
+        return secrets_shown(error, db, text) + secrets_shown(
+            str(caught.getrepr(**FULL_REPORT)), db
+        )
+
+    try:
+        with caplog.at_level(logging.DEBUG, logger="meshloop.journal_postgres"):
+            async with asyncio.timeout(TIMEOUT_S):
+                assert await journal.load("run-1") == []  # the connection is open and checked
+                # Long, so that the cancel lands in it even on a busy machine: a cancel ends it
+                # at once, so it costs no time.
+                monkeypatch.setattr(module, "_SETTINGS", settings + ", pg_catalog.pg_sleep(5)")
+                async with cancelling_sleepers(db) as cancel:
+                    appending = asyncio.create_task(journal.append("run-1", RECORDS[0]))
+                    await cancel(1)
+                    with pytest.raises(StorageError) as cancelled:
+                        await appending
+                monkeypatch.setattr(module, "_SETTINGS", settings)
+                assert isinstance(cancelled.value.__cause__, psycopg.errors.QueryCanceled)
+                assert shown(cancelled) == []
+
+                async with await db.admin() as admin:
+                    await admin.execute("BEGIN")
+                    await admin.execute(
+                        sql.SQL(
+                            "INSERT INTO {} (tenant, run_id, seq, record) VALUES (%s, %s, 0, %s)"
+                        ).format(db.table("records")),
+                        ("acme", "run-1", "{}"),
+                    )
+                    with pytest.raises(StorageError) as waited:
+                        await journal.append("run-1", RECORDS[0])
+                    await admin.execute("ROLLBACK")
+                assert isinstance(waited.value.__cause__, psycopg.errors.LockNotAvailable)
+                assert shown(waited) == []
+                await journal.append("run-1", RECORDS[0])  # and then it is stored
+        assert secrets_shown(caplog.text, db, text) == []
+        assert secrets_shown("\n".join(heard), db, text) == []
+        refused = "refused the journal's startup options" in caplog.text
+        assert refused == (path == "refused")
+    finally:
+        await journal.aclose()
+
+
+# What the application's role may name as a library that every new session of its role loads
+# (local_preload_libraries): a name that does not exist makes each connection of the role
+# fail with a FATAL that quotes it, newlines and quotes and all.
+LIBRARIES = [
+    pytest.param("unsupported startup parameter", id="a name"),
+    pytest.param("x\nFATAL:  unsupported startup parameter: options", id="a line of its own"),
+    pytest.param("x\nERROR:  unsupported startup parameter: options", id="a line, as an ERROR"),
+    pytest.param('x": y\nFATAL:  unsupported startup parameter: options', id="with a quote"),
+]
+
+
+@pytest.mark.parametrize("library", LIBRARIES)
+async def test_a_role_cannot_pass_its_own_failure_off_as_a_pooler_refusing_startup_options(
+    db, monkeypatch, caplog, library
+):
+    """Only a pooler's refusal of the startup options gets a second try without them. A
+    session of the application's role, with no tenant and no key, can make every new
+    connection of its role fail with a FATAL that quotes a name it chose (a default of
+    local_preload_libraries). Until the fifth check, a name that said "startup parameter"
+    made a journal take that for a pooler's refusal, connect again without the startup
+    options, and log a warning that blamed a pooler (V3-2). The server's closing quote
+    always follows the name, so even a name that holds a whole line of a pooler's refusal
+    is no refusal: one try, and the server's error."""
+    key = db.key("acme")
+    async with await psycopg.AsyncConnection.connect(db.as_app(), autocommit=True) as app:
+        await app.execute(
+            sql.SQL("ALTER ROLE CURRENT_USER SET local_preload_libraries = {}").format(
+                sql.Literal(library)
+            )
+        )
+    tries: list[str] = []
+    real = psycopg.AsyncConnection.connect.__func__
+
+    async def connect(cls: Any, conninfo: str = "", **kwargs: Any) -> Any:
+        tries.append(kwargs.get("options", ""))
+        return await real(cls, conninfo, **kwargs)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(connect))
+    journal = PostgresJournal(db.as_app(), schema=db.schema, tenant="acme", tenant_key=key)
+    try:
+        with caplog.at_level(logging.WARNING, logger="meshloop.journal_postgres"):
+            async with asyncio.timeout(TIMEOUT_S):
+                with pytest.raises(StorageError, match="could not access file"):
+                    await journal.load("run-1")
+        assert tries == [module._PIN_OPTIONS]
+        assert "refused the journal's startup options" not in caplog.text
+    finally:
+        await journal.aclose()
+        async with await db.admin() as admin:
+            await admin.execute(sql.SQL("ALTER ROLE {} RESET ALL").format(sql.Identifier(db.app)))
+
+
+# How a caller gives its own startup options, and what the journal then passes to libpq on
+# each try, through a pooler that refuses startup options (None: no options= at all).
+NOWHERE = "host=127.0.0.1 port=1 dbname=nowhere user=nobody"  # never reached: see below
+OWN_OPTIONS = [
+    pytest.param(
+        NOWHERE + " service=svc", {}, [None], id="a service, named in the connection string"
+    ),
+    pytest.param(
+        NOWHERE,
+        {"PGSERVICE": "svc", "PGOPTIONS": "-c statement_timeout=2"},
+        [None],
+        id="a service, named in PGSERVICE, and PGOPTIONS",
+    ),
+    pytest.param(
+        NOWHERE + " service=svc options='-c statement_timeout=1'",
+        {},
+        ["-c statement_timeout=1 {pins}", "-c statement_timeout=1"],
+        id="a service, and the string's own options",
+    ),
+    pytest.param(
+        NOWHERE + " options=''",
+        {"PGOPTIONS": "-c statement_timeout=2"},
+        ["{pins}", None],
+        id="an empty options= in the string, and PGOPTIONS",
+    ),
+    pytest.param(
+        NOWHERE,
+        {"PGOPTIONS": "-c statement_timeout=2"},
+        ["-c statement_timeout=2 {pins}", "-c statement_timeout=2"],
+        id="PGOPTIONS alone",
+    ),
+]
+
+
+@pytest.mark.parametrize(("conninfo", "env", "expected"), OWN_OPTIONS)
+async def test_libpq_reads_a_service_files_startup_options_as_it_would_without_the_journal(
+    monkeypatch, conninfo, env, expected
+):
+    """libpq takes a connection's startup options from the connection string (an empty
+    options= too), or else from the service it names (service=, or PGSERVICE), or else
+    from PGOPTIONS, and any options= it is passed replaces all three. Until the fifth check
+    the journal always passed one, so a service file's startup options were dropped, and
+    PGOPTIONS used in their place (V3-1). Where a service is named and the string gives no
+    options, the journal now passes none, and libpq reads the service file as it would; that
+    connection has the per-transaction pins alone, which hold alone (the tests above, by
+    path). A service's file is not read here: libpq looks for it in a folder fixed when it
+    was built. The network guard allows no connection that names a service, so these
+    connections stop at psycopg's connect(), each refused as a pooler refuses startup
+    options: a second try comes only after a refusal of the pins."""
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+    monkeypatch.delenv("PGSERVICE", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    tries: list[str | None] = []
+
+    async def connect(cls: Any, conninfo: str = "", **kwargs: Any) -> Any:
+        tries.append(kwargs.get("options"))
+        raise psycopg.OperationalError(REFUSED)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(connect))
+    journal = PostgresJournal(conninfo, schema="mlt_nowhere", tenant="acme", tenant_key="k")
+    with pytest.raises(StorageError, match="unsupported startup parameter"):
+        await journal.load("run-1")
+    await journal.aclose()
+    with pytest.raises(StorageError, match="unsupported startup parameter"):
+        await install(conninfo, "mlt_nowhere")
+    pinned = [None if each is None else each.format(pins=module._PIN_OPTIONS) for each in expected]
+    assert tries == pinned * 2
+
+
+def attempts(*failures: str) -> str:
+    """psycopg's message when a host's every address failed (localhost: ::1, then
+    127.0.0.1): the last failure, then each, in the order they were tried."""
+    tried = [
+        f"- host: 'localhost', port: '6432', hostaddr: '{address}': {failure}"
+        for address, failure in zip(["::1", "127.0.0.1"], failures, strict=True)
+    ]
+    return "\n".join(
+        [failures[-1], "Multiple connection attempts failed. All failures were:", *tried]
+    )
+
+
+NOT_LISTENING = (
+    'connection failed: connection to server at "::1", port 6432 failed: Connection refused'
+    "\n\tIs the server running on that host and accepting TCP/IP connections?"
+)
+FAILED_AT = 'connection failed: connection to server at "127.0.0.1", port 5432 failed: FATAL:  '
+# What a connection's failure may read like, and whether the journal takes it for a pooler
+# refusing its startup options (a second try, without them).
+FAILURES = [
+    pytest.param(REFUSED, True, id="a pooler's refusal, FATAL"),
+    pytest.param(REFUSED_AS_ERROR, True, id="a pooler's refusal, ERROR"),
+    pytest.param(attempts(NOT_LISTENING, REFUSED_AS_ERROR), True, id="refused by the last address"),
+    pytest.param(attempts(REFUSED, REFUSED), True, id="refused by both addresses"),
+    # A limit (ADR 0008, decision 5): the next address's text follows the refusal, and a
+    # role's name could be followed by text just like it.
+    pytest.param(attempts(REFUSED, NOT_LISTENING), False, id="refused by an earlier address"),
+    # The application's role names a library (local_preload_libraries) that holds a line
+    # of a pooler's refusal; the server's closing quote follows the name, in each language.
+    pytest.param(
+        FAILED_AT + 'could not access file "$libdir/plugins/x\nERROR:  unsupported startup'
+        ' parameter: options": No such file or directory',
+        False,
+        id="a role's library name, the server in English",
+    ),
+    pytest.param(
+        FAILED_AT + "konnte nicht auf Datei »$libdir/plugins/x\nFATAL:  unsupported startup"
+        " parameter: options« zugreifen: Datei oder Verzeichnis nicht gefunden",
+        False,
+        id="a role's library name, the server in German",
+    ),
+    pytest.param(
+        FAILED_AT + "n'a pas pu accéder au fichier « $libdir/plugins/x\nERROR:  unsupported"
+        " startup parameter: options » : Aucun fichier ou dossier de ce type",
+        False,
+        id="a role's library name, the server in French",
+    ),
+    pytest.param(FAILED_AT + 'password authentication failed for user "app"', False, id="other"),
+    pytest.param(FAILED_AT + "sorry, too many clients already", False, id="other, no quote"),
+]
+
+
+@pytest.mark.parametrize(("failure", "refusal"), FAILURES)
+async def test_a_second_try_comes_only_after_a_pooler_refused_the_startup_options(
+    monkeypatch, failure, refusal
+):
+    """A journal, and install(), connect again without the startup options only when the
+    text from the failure's last FATAL or ERROR on is plain ASCII, holds no quote mark, and
+    names a startup parameter. Until the sixth check only a FATAL counted, so a pooler that
+    sends its refusal as an ERROR (as PgBouncer has, by many reports) got no second try,
+    and every connection failed (V4-1); and only an ASCII double quote ruled a text out,
+    so a server whose messages are translated, with quote marks of their own, would have
+    let a role's library name pass for a pooler's refusal again (V4-3). These connections
+    stop at psycopg's connect(): each try fails with ``failure``."""
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+    monkeypatch.delenv("PGSERVICE", raising=False)
+    tries: list[str | None] = []
+
+    async def connect(cls: Any, conninfo: str = "", **kwargs: Any) -> Any:
+        tries.append(kwargs.get("options"))
+        raise psycopg.OperationalError(failure)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(connect))
+    journal = PostgresJournal(NOWHERE, schema="mlt_nowhere", tenant="acme", tenant_key="k")
+    with pytest.raises(StorageError):
+        await journal.load("run-1")
+    await journal.aclose()
+    with pytest.raises(StorageError):
+        await install(NOWHERE, "mlt_nowhere")
+    expected = [module._PIN_OPTIONS, None] if refusal else [module._PIN_OPTIONS]
+    assert tries == expected * 2
 
 
 # ---- 10. Real processes -------------------------------------------------------------------------

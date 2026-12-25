@@ -429,16 +429,53 @@ _ORDER = (  # how problems are listed: objects, then privileges
 # by psycopg.sql as quoted identifiers; each %s is a parameter, sent apart from the
 # statement. So no schema name, tenant, key or run id ever becomes part of the SQL.
 
+# What the server may write out about a statement's parameters, and so about a tenant's key
+# (a parameter of _SETTINGS) and every record's text (a parameter of each append). Postgres
+# decides it when it binds the statement to its values (Bind), from the settings in force at
+# that moment, before any of the statement runs:
+# * log_parameter_max_length_on_error: how much of each parameter an error, and any message
+#   raised while the statement runs, quotes in its CONTEXT ("unnamed portal with
+#   parameters: $1 = ..."). That error reaches the server log, and the journal's own
+#   StorageError and its logged warnings. 0 quotes none;
+# * debug_print_parse, debug_print_rewritten, debug_print_plan: whether the server logs each
+#   statement's trees, at LOG, which the server log keeps. Postgres plans a statement sent
+#   with parameters at Bind, with their values in the plan as constants, so a logged plan
+#   holds the key and the record. (The parse and rewritten trees are made before Bind, and
+#   hold $1, not the value; those two are pinned as well, since it costs nothing, for any
+#   value that is ever written into a statement's text.)
+# Any role may set all four for itself, also as the default of every new session of the role
+# (ALTER ROLE CURRENT_USER SET ...), every client's workers included, and so may a session of
+# the application's role that holds no key at all. So the journal pins them before it binds
+# any statement, twice over:
+# * at connect, in libpq's startup options (_connect_options), which beat a role's defaults
+#   (not where a libpq service is named and the string gives no options of its own);
+# * and at the start of every transaction, in the same message as BEGIN (_BEGIN): a pooler
+#   in transaction mode may drop the startup options, or refuse them (_open), and its server
+#   connections start with the role's defaults. That statement has no parameters, so it
+#   costs no extra round trip, and it holds until the transaction ends.
+# Setting them inside _SETTINGS instead, as until the fourth check, came too late for the
+# statement that carries the key: it is bound before any of its set_config calls runs (V2-1).
+_PINS: tuple[tuple[str, str], ...] = (
+    ("log_parameter_max_length_on_error", "0"),
+    ("debug_print_parse", "off"),
+    ("debug_print_rewritten", "off"),
+    ("debug_print_plan", "off"),
+)
+_PIN_OPTIONS = " ".join(f"-c {name}={value}" for name, value in _PINS)
+_PIN: LiteralString = "; ".join(f"SET LOCAL {name} = {value}" for name, value in _PINS)
+
 # Every transaction pins READ COMMITTED, whatever the role's or the database's default: each
 # statement then sees what other transactions committed before it started, which the take
 # and the append below rely on. (Under REPEATABLE READ or SERIALIZABLE, a lease race or two
 # appends to different runs could fail with a serialization error instead.) And each says
 # whether it writes: a role may make its sessions read-only by default
-# (default_transaction_read_only), and every write would fail.
-_BEGIN: LiteralString = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE"
-_BEGIN_READ_ONLY: LiteralString = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
+# (default_transaction_read_only), and every write would fail. Then the pins above, in the
+# same message (psycopg sends a statement without parameters as one simple query).
+_BEGIN: LiteralString = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE; " + _PIN
+_BEGIN_READ_ONLY: LiteralString = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; " + _PIN
 
-# Run first in every transaction, for that transaction alone (the "true" of set_config):
+# Run in every transaction right after BEGIN and the pins, for that transaction alone (the
+# "true" of set_config):
 # * a search_path of pg_catalog's only (pg_temp, last, holds no function), so that each
 #   function and operator the transaction's statements name is pg_catalog's, whatever the
 #   role's own search_path holds. The statement itself names each in full, since it is read
@@ -457,15 +494,14 @@ _BEGIN_READ_ONLY: LiteralString = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONL
 #   them; so one worker could stop them all. With row_security off, every statement on the
 #   tables fails (closed: no row is shown). With quote_all_identifiers on, the catalog
 #   prints names quoted, and a new connection's checks find tables install() did not make.
-#   With log_parameter_max_length_on_error at -1, the server logs the parameters of every
-#   statement that fails: the records' text and, for this very statement, the key. That one
-#   is set first, so it holds for the rest of the transaction; only a cancel that lands in
-#   this statement before it runs is still logged the role's way. (statement_timeout, and
-#   the timeouts that end a whole session, are left alone: an administrator's own limits
-#   look the same. ADR 0008, decision 5, lists what a role can still do to its sessions.)
+#   What the server writes out about parameters is not set here: this statement carries
+#   the key, and it would be bound before any of its set_config calls ran. That is pinned
+#   before it (_PINS). (statement_timeout, and the timeouts that end a whole session, are
+#   left alone: an administrator's own limits look the same, and with the pins a statement
+#   they end shows no parameter. ADR 0008, decision 5, lists what a role can still do to
+#   its sessions.)
 _SETTINGS: LiteralString = (
-    "SELECT pg_catalog.set_config('log_parameter_max_length_on_error', '0', true),"
-    " pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),"
+    "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),"
     " pg_catalog.set_config('row_security', 'on', true),"
     " pg_catalog.set_config('quote_all_identifiers', 'off', true),"
     " pg_catalog.set_config('meshloop.tenant', %s, true),"
@@ -652,9 +688,7 @@ async def install(conninfo: str, schema: str = "meshloop", *, grant_to: str | No
     if grant_to is not None:
         names["role"] = sql.Identifier(_check_role(grant_to))
     try:
-        conn = await psycopg.AsyncConnection.connect(
-            conninfo, autocommit=True, **_connect_options(params)
-        )
+        conn = await _open(conninfo, _connect_options(params))
     except psycopg.Error as exc:
         raise StorageError(f"could not connect to install the journal: {exc}") from exc
     try:
@@ -780,9 +814,7 @@ async def new_tenant_key(conninfo: str, tenant: str, schema: str = "meshloop") -
     table = sql.Identifier(_check_schema(schema), "tenant_keys")
     key = secrets.token_urlsafe(32)  # 256 random bits
     try:
-        conn = await psycopg.AsyncConnection.connect(
-            conninfo, autocommit=True, **_connect_options(params)
-        )
+        conn = await _open(conninfo, _connect_options(params))
         try:
             await conn.execute(
                 sql.SQL(
@@ -1045,13 +1077,14 @@ async def _take_turns(
 
     Once the tables are made, they take turns on the layout table (SHARE ROW EXCLUSIVE, which
     conflicts with itself): a lock that no journal waits for, since a journal only reads
-    that table. The application's role can hold it up, though, with SELECT alone: a
-    statement it may never run, only PREPAREd (an UPDATE of the layout, say), keeps the lock
-    of its parse (ROW EXCLUSIVE) until its transaction ends, and Postgres checks the
-    privilege only when the statement runs. So a repair or a migration may wait its 5 s and
-    fail, and is tried again. Before the tables are made, there is no table to take turns
-    on, so installs take an advisory lock. Any role may take any advisory lock, and so keep
-    the first install of a schema failing, after 5 s each time, but no install after it."""
+    that table. The application's role can hold it up, though, with no privilege on the
+    table at all (USAGE on the schema is enough): a statement it may never run, only
+    PREPAREd (an UPDATE of the layout, say), keeps the lock of its parse (ROW EXCLUSIVE)
+    until its transaction ends, and Postgres checks the privilege only when the statement
+    runs. So a repair or a migration may wait its 5 s and fail, and is tried again. Before
+    the tables are made, there is no table to take turns on, so installs take an advisory
+    lock. Any role may take any advisory lock, and so keep the first install of a schema
+    failing, after 5 s each time, but no install after it."""
     if not await _has_layout(conn, schema):
         await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_install_key(schema),))
         if not await _has_layout(conn, schema):  # still the first install
@@ -1296,9 +1329,14 @@ class PostgresJournal:
     Connect it as the role that ``install(grant_to=...)`` names, never as the tables' owner
     or a superuser: a journal refuses a schema in which its role may create objects.
 
-    Every setting a transaction needs is set inside it, for it alone (``set_config(...,
-    true)``), and the journal prepares no statements, so it also works through a connection
-    pooler in transaction mode (PgBouncer, Supavisor).
+    Every setting a transaction needs is set inside it, for it alone (``SET LOCAL`` and
+    ``set_config(..., true)``), and the journal prepares no statements, so it also works
+    through a connection pooler in transaction mode (PgBouncer, Supavisor). It also sends
+    the settings that keep the tenant's key and the records out of the server's log and out
+    of errors as startup options (``-c ...``, after any the connection string, or else
+    ``PGOPTIONS``, gives; none when a libpq service is named and the string gives none, so
+    that the service file's own are used); a pooler that refuses those gets a second
+    connection without them, and a warning.
 
     Close it when you are done: ``await journal.aclose()``, or ``async with
     PostgresJournal(...) as journal``. An ``Agent`` never closes the journal it is given,
@@ -1767,9 +1805,7 @@ class PostgresJournal:
         if line.conn is None:
             # autocommit: the journal sends BEGIN and COMMIT itself. No prepared statements,
             # which a pooler in transaction mode cannot keep.
-            conn = await psycopg.AsyncConnection.connect(
-                self._conninfo, autocommit=True, prepare_threshold=None, **self._options
-            )
+            conn = await _open(self._conninfo, self._options, prepare=False)
             try:
                 await self._check_schema(conn)
             except BaseException:
@@ -1978,7 +2014,91 @@ def _connect_options(params: dict[str, Any]) -> dict[str, Any]:
     options: dict[str, Any] = {"client_encoding": "UTF8"}
     if "application_name" not in params:  # shows a person which connections are the journal's
         options["application_name"] = _APPLICATION_NAME
+    # The pins (_PINS), as startup options, which beat the role's defaults, after the
+    # caller's own startup options, which are kept: of two values for one setting, the later
+    # wins. libpq takes the caller's from the connection string (an empty options= too); if
+    # the string has none, from the service it names (service=, or else PGSERVICE), if that
+    # service gives some; and else from PGOPTIONS. Any options= the journal passes replaces
+    # all three. So the journal merges what the string, or else PGOPTIONS, gives. Where a
+    # service is named and the string gives none, it sends no startup options at all, and
+    # libpq reads them from the service file, as it would without the journal: libpq looks
+    # for that file in a system folder fixed when libpq was built, which nothing here can
+    # see, so no reader of the file here could be sure to read the same one. That
+    # connection then has the per-transaction pins alone (_BEGIN), as through a pooler that
+    # drops startup options, and they hold alone (ADR 0008, decision 5).
+    if "options" in params:
+        given = params["options"]
+    elif "service" in params or "PGSERVICE" in os.environ:
+        return options
+    else:
+        given = os.environ.get("PGOPTIONS", "")
+    options["options"] = f"{given} {_PIN_OPTIONS}".strip()
     return options
+
+
+def _refuses_startup_options(message: str) -> bool:
+    """Whether a connection's error is a pooler refusing startup options it does not know.
+    PgBouncer: "FATAL:  unsupported startup parameter: options", or the same with "ERROR:"
+    (the severity older releases give it). What counts: the text from the message's last
+    "FATAL:" or "ERROR:" to its end names a startup parameter, is plain ASCII, and holds
+    no quote mark. That matters: the application's role, with no tenant and no key, can
+    make every new connection of its role fail with a FATAL that quotes a name it chose,
+    newlines and all (a default of local_preload_libraries: 'could not access file
+    "$libdir/plugins/<name>": No such file or directory'), and such a message must not pass
+    for a pooler's. A name can hold a whole line of a pooler's refusal, under either
+    severity, but the server's closing quote always follows it: '"' in English, a mark
+    outside ASCII in some of the server's translations (German », French «). Only the last
+    attempt counts: psycopg joins the failures of every address it tried into one message,
+    the last one last, and nothing there marks where one address's text ends that the role
+    could not write too. So a refusal from an address tried before another gets no second
+    try (ADR 0008, decision 5). (No regex: a few linear scans of the text, however long a
+    name the role chose.)"""
+    at = max(message.rfind("FATAL:"), message.rfind("ERROR:"))
+    if at < 0:
+        return False
+    last = message[at:]
+    return (
+        last.isascii()
+        and not any(quote in last for quote in "\"'`")
+        and "startup parameter" in last.lower()
+    )
+
+
+async def _open(
+    conninfo: str, options: dict[str, Any], *, prepare: bool = True
+) -> psycopg.AsyncConnection[TupleRow]:
+    """A new connection, in autocommit, with ``options`` (_connect_options).
+
+    A pooler may refuse startup options it does not know: PgBouncer refuses the connection
+    ("unsupported startup parameter"), unless told to drop them (``ignore_startup_parameters
+    = options``). Then this connects again without the pins, and logs a warning: every
+    transaction of a journal pins them itself before it binds anything (_BEGIN), and that is
+    what the journal relies on; the startup options are a second wall, where the server is
+    reached directly. The caller's own startup options are kept, so a pooler that refuses
+    those refuses the second try too. Only such a refusal of a connection that sent the
+    pins is tried again (_refuses_startup_options); any other failure is raised as it is."""
+    extra: dict[str, Any] = {} if prepare else {"prepare_threshold": None}
+    pinned = options.get("options", "")
+    try:
+        return await psycopg.AsyncConnection.connect(conninfo, autocommit=True, **extra, **options)
+    except psycopg.OperationalError as exc:
+        if not pinned.endswith(_PIN_OPTIONS) or not _refuses_startup_options(str(exc)):
+            raise
+    # Out here, not in the except block, so that the refusal does not ride along as the
+    # second try's __context__.
+    given = pinned.removesuffix(_PIN_OPTIONS).strip()
+    unpinned = {name: value for name, value in options.items() if name != "options"}
+    if given:
+        unpinned["options"] = given
+    logger.warning(
+        "the database, or a pooler in front of it, refused the journal's startup options "
+        "(%s), so it connected without them. A journal still sets them in each of its "
+        "transactions, before it sends a key or a record (install() and new_tenant_key() "
+        "send neither). To stop this warning with PgBouncer, set ignore_startup_parameters "
+        "= options.",
+        _PIN_OPTIONS,
+    )
+    return await psycopg.AsyncConnection.connect(conninfo, autocommit=True, **extra, **unpinned)
 
 
 def _check_id(run_id: object) -> None:

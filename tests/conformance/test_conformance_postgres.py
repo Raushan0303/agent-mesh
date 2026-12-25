@@ -11,13 +11,15 @@ with its key, so row-level security applies to every statement of every case
 (tests/throwaway_postgres.py).
 
 The suite's tests are taken as they are, so this file can never drift from the table: only
-the `journals` fixture below differs. A test the suite marks as a known bug stays a strict
-xfail here too. Without MESHLOOP_PG_DSN every test here skips.
+the `journals` fixture below differs, and a deadline under the suite's DEADLINE_S, which is
+raised to it here (below). A test the suite marks as a known bug stays a strict xfail here
+too. Without MESHLOOP_PG_DSN every test here skips.
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 
 import pytest
 import pytest_asyncio
@@ -61,9 +63,26 @@ async def journals() -> AsyncIterator[Callable[[], Journal]]:
                 await journal_.aclose()
 
 
-test_failure_case_ends_in_a_defined_stop_reason = (
-    suite.test_failure_case_ends_in_a_defined_stop_reason
-)
+# Every row of the table, each with a deadline of at least the suite's DEADLINE_S. A row may
+# give itself less, for a log in memory or in a file: tool-raises-cancelled-error gives 1 s,
+# since the bug it looks for is a hang. Here every step of a story opens a new journal on a
+# connection of its own, and on a loaded machine that one second ran out in about half the
+# runs, the code no different (the sixth check, V4-2). A hang still runs past DEADLINE_S.
+CASES = [
+    suite.as_param(replace(case, deadline_s=max(case.deadline_s, suite.DEADLINE_S)))
+    for case in suite.CASES
+]
+
+
+@pytest.mark.proof(suite.HEADLINE)
+@pytest.mark.parametrize("case", CASES)
+async def test_failure_case_ends_in_a_defined_stop_reason(
+    case: suite.Case, journals: Callable[[], Journal]
+) -> None:
+    """Every failure ends in its stop reason with an intact log, so callers can handle it."""
+    await suite.test_failure_case_ends_in_a_defined_stop_reason(case, journals)
+
+
 test_a_late_approval_cannot_change_a_finished_run = (
     suite.test_a_late_approval_cannot_change_a_finished_run
 )
