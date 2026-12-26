@@ -1207,13 +1207,13 @@ async def test_complete_returns_what_stream_ends_with():
         ("stop_sequence", "stop"),
         ("tool_use", "tool_calls"),
         ("max_tokens", "length"),
-        ("model_context_window_exceeded", "length"),
+        ("model_context_window_exceeded", "context_window"),
         ("pause_turn", "pause_turn"),
     ],
 )
 @pytest.mark.asyncio
 async def test_stop_reasons_are_normalised(stop_reason, finish_reason):
-    """The agent reads "length" as cut off and "stop" as done, whatever the provider called them."""
+    """The agent reads "length" as cut off and "stop" as done, whatever the provider called them. CTX-5: a full context window has a name of its own, since it read as the output-token limit and the advice that goes with that (raise max_output_tokens) makes it worse."""
     provider, _ = make_provider(FakeServer(reply(text(0, "Hi"), stop_reason=stop_reason)))
     response = await bounded(provider.complete(HELLO))
     assert response.finish_reason == finish_reason
@@ -2570,6 +2570,34 @@ async def test_through_the_agent_an_attempt_lost_to_a_500_is_charged_at_the_rese
     (responded,) = [e for e in result.events if e.type == "model_responded"]
     assert (result.answer, responded.lost_attempts, len(server.requests)) == ("Hello!", 1, 2)
     assert result.cost_usd == pytest.approx(20 * 30.0 / 1_000_000 + 0.03)
+
+
+@pytest.mark.asyncio
+async def test_through_the_agent_a_call_with_fallbacks_reserves_for_every_model_it_may_bill():
+    """C-7 end to end: Claude declines part way, a fallback finishes the reply, and the API bills both (usage.iterations). The agent reads the provider's fallbacks= and had reserved for both before it sent the call, so the cost of the two together stays within the reservation."""
+    server = FakeServer(FALLBACK_TURN, HI)
+    provider, _ = make_provider(server, fallbacks=["claude-opus-4-8"])
+    # Output prices only: the bound is then the output limit of each model, 1,000 tokens.
+    prices = {
+        MODEL: Price(input=0, output=30, cache_write=0),
+        "claude-opus-4-8": Price(input=0, output=50),
+    }
+
+    @tool
+    def get_price(item: str) -> float:
+        """Price of one unit of an item, in USD."""
+        return 4.0
+
+    agent = Agent(
+        MODEL, provider=provider, tools=[get_price], prices=prices, max_output_tokens=1000
+    )
+    result = await bounded(agent.arun("What does a cost?"))
+
+    requested = next(e for e in result.events if e.type == "model_requested")
+    replied = next(e for e in result.events if e.type == "model_responded")
+    assert result.answer == "Hello!"
+    assert requested.reserved_usd == pytest.approx((1000 * 30 + 1000 * 50) / 1_000_000)
+    assert replied.cost_usd == pytest.approx((10 * 30 + 50 * 50) / 1_000_000)
 
 
 @pytest.mark.asyncio

@@ -17,11 +17,14 @@ import itertools
 import json
 import logging
 import time
+import uuid
 from collections import Counter
+from collections.abc import Iterable
+from typing import Any
 
 import httpx
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from meshloop import (
     Agent,
@@ -37,6 +40,7 @@ from meshloop import (
     OpenAICompatible,
     Price,
     ProviderError,
+    Record,
     ReplayError,
     RunFinished,
     RunResult,
@@ -1073,7 +1077,7 @@ async def test_copies_of_one_idempotent_side_effect_in_one_reply_share_the_first
 
 
 async def test_copies_that_share_a_key_run_one_after_another():
-    """HN1: two attempts under one key at the same moment get "key in use" from a receiver like Stripe, and a copy started while the first is still unsettled could act twice. So the copies of one idempotent call run in the order asked, each after the one before has its result, while calls with other arguments (their own keys) still run at the same time as them."""
+    """HN1: two attempts under one key at the same moment get "key in use" from a receiver like Stripe, and a copy started while the first is still unsettled could act twice. So the copies of one idempotent call run in the order asked, each after the one before has its result, while calls with other arguments (their own keys) still run at the same time as them, in an agent that lets side effects overlap."""
     active: list[str] = []
     overlaps: list[tuple[str, ...]] = []
     keys: dict[str, str] = {}
@@ -1097,7 +1101,7 @@ async def test_copies_that_share_a_key_run_one_after_another():
         ),
         reply("Charged."),
     )
-    agent = Agent("fake", provider=llm, tools=[charge_card])
+    agent = Agent("fake", provider=llm, tools=[charge_card], sequential_side_effects=False)
     async with asyncio.timeout(TIMEOUT_S):
         result = await agent.arun("Charge both.")
 
@@ -1131,6 +1135,249 @@ async def test_a_copy_waits_while_the_first_copy_is_cut_off():
     assert result.stop_reason is StopReason.ANSWER
     assert attempts == ["p0#1", "p0#2", "p1#1"]
     assert [c for c, _ in started] == ["p0", "p0", "p1"] and len({k for _, k in started}) == 1
+
+
+SAME_CHARGE = [  # one call, as a model may spell it (N7)
+    {"cents": 10},
+    {"cents": 10.0},
+    {"cents": 10, "currency": "usd"},
+    '{"currency": "usd", "cents": 1e1}',
+]
+
+
+async def test_copies_written_differently_share_one_key():
+    """N7: 10, 10.0 and a default spelled out are the same call once parsed and validated, but copies were matched on the arguments as sent, so each got its own key and the card was charged once per spelling. They now share the first copy's key, and the log reads back."""
+    charges: dict[str, float] = {}
+
+    @tool(idempotent=True)
+    def charge_card(cents: float, ctx: ToolContext, currency: str = "usd") -> str:
+        """Charge the customer's card. The payment API drops a repeat of a key."""
+        charges.setdefault(ctx.idempotency_key, cents)
+        return f"charged {cents} {currency}"
+
+    asked = [call("charge_card", a, id=f"p{i}") for i, a in enumerate(SAME_CHARGE)]
+    other = call("charge_card", {"cents": 10, "currency": "eur"}, id="other")
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(*asked, other), reply("Charged.")),
+        tools=[charge_card],
+        journal=MemoryJournal(),
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Charge 10 cents.", run_id="r")
+        reread = await agent.aget("r")
+
+    keys = {e.call_id: e.idempotency_key for e in result.events if isinstance(e, ToolStarted)}
+    assert result.stop_reason is StopReason.ANSWER
+    assert len({keys[c.id] for c in asked}) == 1 and keys["other"] != keys["p0"]
+    assert len(charges) == 2  # usd once, eur once
+    assert reread is not None and reread.events == result.events
+
+
+async def test_copies_written_differently_wait_for_a_person_when_not_idempotent():
+    """N7, the other rule for copies: a side effect that is not idempotent asks a person about each copy after the first, and a copy spelled another way is a copy too."""
+    sent: list[float] = []
+
+    @tool(side_effect=True)
+    def charge_card(cents: float, currency: str = "usd") -> str:
+        """Charge the customer's card."""
+        sent.append(cents)
+        return "charged"
+
+    asked = [call("charge_card", a, id=f"p{i}") for i, a in enumerate(SAME_CHARGE)]
+    agent = Agent("fake", provider=FakeLLM(calls(*asked)), tools=[charge_card])
+    async with asyncio.timeout(TIMEOUT_S):
+        paused = await agent.arun("Charge 10 cents.")
+
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL and sent == []
+    assert [c.id for c in paused.pending_approvals] == ["p1", "p2", "p3"]
+
+
+async def test_calls_that_only_look_alike_keep_their_own_keys():
+    """N7: matching must never go too far, because a receiver drops a call whose key it has seen: a real second action would be lost. True is not 1, a secret is compared by its value (its text is always "**********"), and arguments that do not validate are compared as written."""
+
+    class Card(BaseModel):
+        token: SecretStr
+
+    @tool(idempotent=True)
+    def act(value: Any = None, card: Card | None = None) -> str:
+        """Do it."""
+        return "done"
+
+    asked = [
+        call("act", {"value": 1}),
+        call("act", {"value": True}),
+        call("act", {"value": "1"}),
+        call("act", {"card": {"token": "tok_a"}}),
+        call("act", {"card": {"token": "tok_b"}}),
+        call("act", {"value": [1, 2]}),
+        call("act", {"value": [2, 1]}),
+        call("act", {"value": {"a": 1}}),
+        call("act", {"value": {"a": None}}),
+        call("act", {"nope": 1}),
+    ]
+    agent = Agent("fake", provider=FakeLLM(calls(*asked), reply("Done.")), tools=[act])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Go.")
+
+    keys = [e.idempotency_key for e in result.events if isinstance(e, ToolStarted)]
+    assert result.stop_reason is StopReason.ANSWER
+    assert len(keys) == len(asked) == len(set(keys))
+
+
+class Fresh(BaseModel):
+    """A charge whose reference is made while the arguments are parsed, so no two parses of
+    one text are equal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cents: int
+    ref: str = Field(default_factory=lambda: uuid.uuid4().hex)
+
+
+async def with_a_fresh_default(charge: Fresh) -> str:
+    """Charge the customer's card."""
+    return "charged"
+
+
+async def with_a_lazy_list(to: Iterable[str]) -> str:
+    """Email everyone. Pydantic hands over a new iterator each time it parses a list."""
+    return "sent"
+
+
+NEVER_PARSED_ALIKE = [
+    pytest.param(with_a_fresh_default, {"charge": {"cents": 500}}, id="a default factory"),
+    pytest.param(with_a_lazy_list, {"to": ["a@x.test"]}, id="an iterable"),
+]
+
+
+@pytest.mark.parametrize(("act", "arguments"), NEVER_PARSED_ALIKE)
+async def test_identical_copies_share_a_key_even_when_they_never_parse_alike(
+    act: Any, arguments: Any
+):
+    """N7, HN1: some arguments parse to a new value each time (a default factory, a lazy iterator, a type without equality). Matched on the parsed value alone, two calls with the very same text were no copies, and the card was charged twice. The same text is the same call, whatever it parses to."""
+    asked = [call("act", arguments, id=f"p{i}") for i in range(3)]
+    llm = FakeLLM(calls(*asked), reply("Done."))
+    agent = Agent("fake", provider=llm, tools=[tool(name="act", idempotent=True)(act)])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Go.")
+
+    keys = [e.idempotency_key for e in result.events if isinstance(e, ToolStarted)]
+    assert result.stop_reason is StopReason.ANSWER and len(keys) == 3 and len(set(keys)) == 1
+
+
+@pytest.mark.parametrize(("act", "arguments"), NEVER_PARSED_ALIKE)
+async def test_identical_copies_wait_for_a_person_even_when_they_never_parse_alike(
+    act: Any, arguments: Any
+):
+    """N7, CORE-8: the same for a side effect that is not idempotent. The second of two identical emails used to go out without anyone being asked."""
+    asked = [call("act", arguments, id=f"p{i}") for i in range(2)]
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(*asked)),
+        tools=[tool(name="act", side_effect=True)(act)],
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        paused = await agent.arun("Go.")
+
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    assert [c.id for c in paused.pending_approvals] == ["p1"]
+    assert not any(isinstance(e, ToolStarted) for e in paused.events)
+
+
+async def test_one_number_written_two_ways_is_one_call_where_no_type_says_so():
+    """N7: a tool known only by its JSON schema (every MCP tool) or with an untyped parameter gets 10 and 10.0 as they were written, an int and a float, since no declared type turns one into the other. JSON has one kind of number, so they are still one call."""
+
+    class Pay(Tool):
+        async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> str:
+            return "paid"
+
+    schema = {"type": "object", "properties": {"cents": {"type": "number"}}}
+
+    @tool(idempotent=True)
+    def untyped(cents: Any) -> str:
+        """Pay."""
+        return "paid"
+
+    pay = Pay(name="pay", description="Pay.", parameters=schema, idempotent=True)
+    asked = [call(name, {"cents": n}) for name in ("pay", "untyped") for n in (10, 10.0, 11)]
+    agent = Agent("fake", provider=FakeLLM(calls(*asked), reply("Done.")), tools=[pay, untyped])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Pay.")
+
+    keys = [e.idempotency_key for e in result.events if isinstance(e, ToolStarted)]
+    assert result.stop_reason is StopReason.ANSWER and len(keys) == 6
+    assert keys[0] == keys[1] and keys[3] == keys[4]
+    assert len(set(keys)) == 4  # 10 and 11, for each tool
+
+
+async def test_a_field_left_out_and_the_same_field_sent_as_null_are_two_calls():
+    """N7: a tool that updates only the fields it was sent (model_dump(exclude_unset=True)) does different things for {"id": 1} and {"id": 1, "note": null}. Under one key the receiver dropped the second, and the note was never cleared. A model tells its tool which fields were sent, so that counts."""
+
+    class Patch(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        id: int
+        note: str | None = None
+
+    applied: dict[str, dict[str, Any]] = {}
+
+    @tool(idempotent=True)
+    def update(patch: Patch, ctx: ToolContext) -> str:
+        """Update the fields that were sent."""
+        applied.setdefault(ctx.idempotency_key, patch.model_dump(exclude_unset=True))
+        return "updated"
+
+    asked = [call("update", {"patch": p}) for p in ({"id": 1}, {"id": 1, "note": None})]
+    agent = Agent("fake", provider=FakeLLM(calls(*asked), reply("Done.")), tools=[update])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Clear the note.")
+
+    assert result.stop_reason is StopReason.ANSWER
+    assert list(applied.values()) == [{"id": 1}, {"id": 1, "note": None}]
+
+
+async def test_a_call_that_started_keeps_the_key_its_log_holds():
+    """N7: which copies match depends on today's code (a validator, a default), so a deploy between a crash and the resume could match a cut-off copy differently. Its first attempt went out under the key in the log, and only that key makes the receiver drop the repeat, so the log's key is used again."""
+    seen: list[tuple[str, str]] = []
+
+    @tool(idempotent=True)
+    def charge_card(cents: float, ctx: ToolContext) -> str:
+        """Charge the customer's card."""
+        seen.append((ctx.call_id, ctx.idempotency_key))
+        return "charged"
+
+    journal = MemoryJournal()
+    agent = Agent("fake", provider=FakeLLM(reply("Done.")), tools=[charge_card], journal=journal)
+    own = idempotency_key("r", "p1")  # how an older meshloop started the second spelling
+    asked = calls(
+        call("charge_card", {"cents": 10}, id="p0"), call("charge_card", {"cents": 10.0}, id="p1")
+    )
+    events = [
+        RunStarted(run_id="r", input="Go.", model="fake", fingerprint=agent.fingerprint),
+        ModelResponded(
+            turn=1,
+            message=asked.message,
+            usage=asked.usage,
+            cost_usd=None,
+            finish_reason="tool_calls",
+            model=None,
+            latency_ms=1.0,
+            prefix_hash="p",
+            cache_safe=True,
+        ),
+        ToolStarted(
+            turn=1, call_id="p0", name="charge_card", idempotency_key=idempotency_key("r", "p0")
+        ),
+        ToolFinished(turn=1, call_id="p0", name="charge_card", output="charged"),
+        ToolStarted(turn=1, call_id="p1", name="charge_card", idempotency_key=own),
+    ]
+    for seq, event in enumerate(events):
+        await journal.append("r", Record(seq=seq, event=event))
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun(run_id="r")
+
+    assert result.stop_reason is StopReason.ANSWER and seen == [("p1", own)]
 
 
 class Repo:

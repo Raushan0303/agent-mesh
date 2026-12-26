@@ -697,6 +697,7 @@ async def cache_check(ctx: Context, price: Price) -> dict[str, Any]:
         system=system,
         tools=[next_step],
         tool_choice="required",  # a forced call skips thinking on Haiku 5.5: short replies
+        reset_tool_choice=False,  # forced on every call: the check compares like with like
         parallel_tool_calls=False,
         max_turns=3,
         max_output_tokens=256,

@@ -4,6 +4,8 @@ A run is one question asked over and over: given the log so far, what happens ne
 
     decide(state) ->  CallModel     ask the model; record its reply
                       RunTools      run the calls the last reply asked for; record each result
+                      FinishStored  a crash fell between a long output and its result: write
+                                    the result from the log
                       AskApproval   some of those calls need a person's decision first
                       AwaitOutcome  a call that changes the outside world was cut off and
                                     nobody knows whether it took effect: a person must say
@@ -27,7 +29,6 @@ import asyncio
 import contextlib
 import dataclasses
 import inspect
-import json
 import logging
 import math
 import os
@@ -44,6 +45,18 @@ from typing import Any, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ValidationError
 
+from ._copies import first_copies
+from ._offload import OFFLOAD_LEAST, ReadResult
+from .context import (
+    _MARGIN_TOKENS,
+    READ_RESULT,
+    READ_RESULT_SCHEMA,
+    TokenEstimate,
+    _last_call,
+    estimate_tokens,
+    handle_for,
+    preview,
+)
 from .errors import ConfigError, LogError, ProviderError, ReplayError, RunBusyError
 from .events import (
     SCHEMA_VERSION,
@@ -60,6 +73,7 @@ from .events import (
     RunStarted,
     ToolErrorKind,
     ToolFinished,
+    ToolOutputStored,
     ToolStarted,
 )
 from .journal import Journal, LeasingJournal, MemoryJournal
@@ -73,9 +87,10 @@ from .prompt import (
 )
 from .providers import Provider, StreamingProvider, resolve
 from .result import RunResult
-from .state import RunState, Turn, call_signature
+from .state import RunState, Turn
 from .tools import (
     DEFAULT_MAX_OUTPUT_CHARS,
+    OFFLOAD_CEILING,
     InFlight,
     Tool,
     Toolbox,
@@ -88,7 +103,6 @@ from .tools import (
 )
 from .types import (
     AssistantMessage,
-    Message,
     ModelRequest,
     ModelResponse,
     NamedToolChoice,
@@ -122,6 +136,10 @@ CUT_BY_LIMIT = (
     "being written, so its arguments may be incomplete, and it did not run. Make the call "
     "again, whole, if it is still needed."
 )
+CUT_BY_WINDOW = (
+    "Error (bad_arguments): the model's context window filled up while this call was being "
+    "written, so its arguments may be incomplete, and it did not run."
+)
 # How many times an idempotent call that keeps being cut off is started before a person has
 # to look at it. Each start is a ToolStarted event, so the count survives crashes.
 IDEMPOTENT_ATTEMPTS = 3
@@ -129,13 +147,14 @@ IDEMPOTENT_ATTEMPTS = 3
 # that stays down, or a crash on every attempt) before the run ends with ``error``. Each
 # request is a model_requested event, so the count survives the crashes it counts.
 MODEL_ATTEMPTS = 5
-# Added to a request's size in UTF-8 bytes when its worst case is reserved: the tokens a
-# server puts around what it was sent (a chat template, a tool-use system prompt).
-RESERVATION_SLACK_TOKENS = 2048
+# In every reservation: the tokens a server puts around what it was sent (a chat template, a
+# tool-use system prompt). One number with the context limit's, so the two agree.
+RESERVATION_SLACK_TOKENS = _MARGIN_TOKENS
 # A count beyond any real call (a petatoken). A usage holding one is read as unknown: such
 # a number could overflow a cost, and one of over 4,300 digits makes the log unreadable,
 # since Python refuses to parse it (CHAOS-13).
 _MAX_COUNT = 10**15
+_WINDOW = "context_window"  # the finish_reason of a reply that filled the model's window
 _TOOL_CHOICES = ("auto", "none", "required")
 _EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 # A cache write's price as a multiple of input, by the lifetime a provider's ``cache_ttl``
@@ -167,6 +186,7 @@ _DecisionStep = Literal[
     "refused",  # 1  the model declined, or the content filter stopped the reply
     "final",  # 2  a reply with no calls: answer, max_tokens, or error
     "model_failed",  # 3  a model failure that will not pass
+    "finish_stored",  # 3b an output is stored, and a crash took the call's result
     "cut_off",  # 4  a cut-off call only a person can settle
     "cost_unknown",  # 5  a budget is set and a cost is unknown
     "cancelled",  # 6  a cancel, asked for now or in the log
@@ -176,7 +196,8 @@ _DecisionStep = Literal[
     "run_tools",  # 10 calls wait for their results
     "max_turns",  # 11 max_turns model calls were made
     "breaker",  # 12 MODEL_ATTEMPTS requests of one turn got no reply
-    "call_model",  # 13 otherwise
+    "context_full",  # 13 the next request could be too long
+    "call_model",  # 14 otherwise
 ]
 _DECISION_ORDER: tuple[_DecisionStep, ...] = get_args(_DecisionStep)
 # Why a cut-off call that could run again (idempotent) waits for a person instead, by the
@@ -217,7 +238,8 @@ class Hooks:
         ``outcome.output`` already has the secrets URLs tend to carry redacted from error
         text (a user and password before the host, every query value), since HTTP clients
         quote the whole URL in their errors. Each hook gets the text the one before it
-        returned."""
+        returned. With ``Agent(offload_over_chars=...)`` a long result comes here whole, up
+        to 1,000,000 characters, since the whole of it is stored."""
         return None
 
     def after_tool(
@@ -247,6 +269,11 @@ class RunTools:
 
 
 @dataclass(frozen=True, slots=True)
+class FinishStored:
+    outputs: tuple[ToolOutputStored, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AskApproval:
     turn: int
     calls: tuple[ToolCall, ...]
@@ -267,7 +294,7 @@ class Finish:
     error: str | None = None
 
 
-Action = CallModel | RunTools | AskApproval | AwaitOutcome | Finish
+Action = CallModel | RunTools | FinishStored | AskApproval | AwaitOutcome | Finish
 
 
 class Agent:
@@ -305,10 +332,14 @@ class Agent:
         prices: Mapping[str, Price] | None = None,
         approve: Approve | None = None,
         loop_limit: int | None = 3,
+        max_context_tokens: int | None = None,
+        offload_over_chars: int | None = None,
         max_output_tokens: int | None = None,
         temperature: float | None = None,
         tool_choice: ToolChoice | None = None,
+        reset_tool_choice: bool = True,
         parallel_tool_calls: bool | None = None,
+        sequential_side_effects: bool = True,
         output_type: type[BaseModel] | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         metadata: Mapping[str, str] | None = None,
@@ -351,11 +382,32 @@ class Agent:
                 last ``loop_limit`` of them got the same result. A repeat whose result
                 changed (run the tests after each edit) is progress, not a loop. ``None``
                 turns the check off; ``max_turns`` still ends a run that never stops.
+            max_context_tokens: the most tokens one request may hold. Before each model call
+                the agent works out the most the request can be, and a run whose next one
+                could pass this stops with ``context_full`` instead of sending it. The
+                estimate starts from the provider's own count of the last request and never
+                guesses low (one token per new byte), so a first request of plain English
+                counts at about four times its real size: leave room. None sends any size.
+            offload_over_chars: a successful tool result longer than this (2,500 or more)
+                is kept whole in the log, up to 1,000,000 characters, and the model reads a
+                preview: its start, its end and a handle. The built-in tool ``read_result``,
+                added to the agent's tools, pages through the rest. A result over the tool's
+                own ``max_output_chars`` is kept too, instead of being cut; a tool whose
+                ``max_output_chars`` is under 2,500 keeps its short results. None cuts long
+                results, as ``max_output_chars`` says.
             max_output_tokens: the most tokens one reply may have.
             temperature: sampling temperature, 0 or more; None leaves the provider's default.
             tool_choice: ``"auto"``, ``"none"``, ``"required"`` (at least one tool call per
                 reply), or ``NamedToolChoice(name=...)`` to make the model call that tool.
+            reset_tool_choice: a choice that forces a call (``"required"``, a named tool) is
+                sent only until a reply has called a tool, then ``"auto"``, so the model can
+                answer. False forces a call on every turn: such a run ends only at a limit.
+                Recorded when the run starts, and the log's value holds on a resume.
             parallel_tool_calls: False asks for at most one tool call per reply.
+            sequential_side_effects: the calls of one reply that change the outside world
+                run one at a time, in the order asked, and none starts after one whose
+                outcome is unknown. Read-only calls next to each other still run together.
+                False runs every call of a reply at the same time.
             output_type: a pydantic model the final answer must match. The reply is asked
                 for as JSON of that shape, and ``result.output`` holds the parsed answer; an
                 answer that does not match ends the run with ``error`` (``result.answer``
@@ -410,6 +462,12 @@ class Agent:
             raise ConfigError(
                 f"parallel_tool_calls must be True, False or None, not {parallel_tool_calls!r}"
             )
+        for name, flag in (
+            ("reset_tool_choice", reset_tool_choice),
+            ("sequential_side_effects", sequential_side_effects),
+        ):
+            if not isinstance(flag, bool):
+                raise ConfigError(f"{name} must be True or False, not {flag!r}")
         if reasoning_effort is not None and reasoning_effort not in _EFFORTS:
             raise ConfigError(
                 f"reasoning_effort must be one of {', '.join(map(repr, _EFFORTS))}, or None; "
@@ -423,7 +481,12 @@ class Agent:
                 f"not {output_type!r}"
             )
         try:
-            limits = RunLimits(max_turns=max_turns, budget_usd=budget_usd, loop_limit=loop_limit)
+            limits = RunLimits(
+                max_turns=max_turns,
+                budget_usd=budget_usd,
+                loop_limit=loop_limit,
+                max_context_tokens=_checked_count("max_context_tokens", max_context_tokens, 1),
+            )
         except ValidationError as exc:
             raise ConfigError(
                 f"max_turns and loop_limit must be whole numbers, budget_usd a number: {exc}"
@@ -432,6 +495,14 @@ class Agent:
         self.system = clean_text(system) if system is not None else None
         self.toolbox = tools if isinstance(tools, Toolbox) else Toolbox(tools)
         self.tool_choice = _checked_tool_choice(tool_choice, self.toolbox)
+        self.offload_over_chars = _checked_count(
+            "offload_over_chars", offload_over_chars, OFFLOAD_LEAST
+        )
+        if self.offload_over_chars is not None and READ_RESULT in self.toolbox:
+            raise ConfigError(
+                f"a tool is named {READ_RESULT!r}, the name of the tool the agent adds with "
+                "offload_over_chars=: rename yours"
+            )
         self._owns_provider = provider is None  # ADR 0007 H: close only what it made
         if provider is None:
             provider, self._wire_model = resolve(
@@ -445,15 +516,19 @@ class Agent:
                 f"{type(provider).__name__} has no stream() method"
             )
         self.provider = provider
+        self._fallbacks = _fallbacks_of(provider)  # read once, so a run never meets a bad one
         self.max_turns = max_turns
         self.budget_usd = budget_usd
         self.loop_limit = loop_limit
+        self.max_context_tokens = max_context_tokens
         self.limits = limits  # recorded in run_started; a resume can only tighten them
         self.prices: Mapping[str, Price] = MappingProxyType(dict(prices or {}))
         self.approve = approve
         self.max_output_tokens = max_output_tokens
         self.temperature = temperature
+        self.reset_tool_choice = reset_tool_choice
         self.parallel_tool_calls = parallel_tool_calls
+        self.sequential_side_effects = sequential_side_effects
         self.output_type = output_type
         self.reasoning_effort = reasoning_effort
         self.metadata: Mapping[str, str] = MappingProxyType(_checked_metadata(metadata))
@@ -470,6 +545,9 @@ class Agent:
         self.on_event = on_event
         self.on_delta = on_delta
         self._schemas = self.toolbox.schemas()
+        if self.offload_over_chars is not None:  # from the first call on: the list never changes
+            offered = (*self._schemas, READ_RESULT_SCHEMA)
+            self._schemas = tuple(sorted(offered, key=lambda schema: schema.name))
         self._response_format = response_format_for(output_type) if output_type else None
         self.fingerprint = fingerprint(
             model=model,
@@ -482,6 +560,7 @@ class Agent:
                 "response_format": self._response_format,
             },
         )
+        self._check_fallbacks()
         self._check_budget()
         self._check_cache_prices()
         self._frozen = True
@@ -497,8 +576,8 @@ class Agent:
     def _rules(self) -> dict[str, dict[str, bool]]:
         rules: dict[str, dict[str, bool]] = {}
         for schema in self._schemas:
-            tool = self.toolbox.get(schema.name)
-            assert tool is not None  # the schemas come from the toolbox
+            tool = ReadResult({}) if schema is READ_RESULT_SCHEMA else self.toolbox.get(schema.name)
+            assert tool is not None  # every other schema comes from the toolbox
             rules[schema.name] = {
                 "requires_approval": tool.requires_approval,
                 "side_effect": tool.side_effect,
@@ -541,6 +620,34 @@ class Agent:
                 "with error. Set max_output_tokens= to bound each call.",
                 self.model,
             )
+        elif self._serving_prices() is None:
+            _warn_once(
+                ("no fallback price", self.model),
+                "budget_usd is set for model %r, and its provider may run a fallback model "
+                "(fallbacks=%r) that prices= has no price for. A reply it serves, or a call "
+                "whose reply is lost, then has an unknown cost, and the run stops with error. "
+                "Add a price for every model the provider may fall back to.",
+                self.model,
+                self._fallbacks,
+            )
+
+    def _check_fallbacks(self) -> None:
+        """Say so when the provider has a ``fallbacks`` the agent cannot read. It is the
+        provider's own name for something, or a mistake, and nobody can tell which: the runs
+        work as they would without it, and only a reservation could be too small. The value
+        is not shown: it may hold a client or a key."""
+        if self._fallbacks is not None or not self.prices:  # read only to reserve money
+            return
+        name = type(self.provider).__qualname__
+        _warn_once(
+            ("unreadable fallbacks", name),
+            "%s.fallbacks is neither None, 'default' nor a list of model names, so the agent "
+            "does not use it: each call is reserved at the price of model %r alone. If the "
+            "server may run other models in the same call, a lost call can cost more than was "
+            "reserved for it: give their names, and a price for each in prices=.",
+            name,
+            self.model,
+        )
 
     def _check_cache_prices(self) -> None:
         """A cache-write price at the other lifetime's rate miscounts every write: Anthropic
@@ -626,8 +733,12 @@ class Agent:
           same report again is a harmless repeat; a different one raises. A call whose
           thread is still running in this process (a sync tool past its timeout) takes no
           report until it ends, and then its own outcome is recorded instead.
-        * ``cancel``: set the event to stop the run cleanly before its next step
-          (``stop_reason="cancelled"``). A call cut off with an unknown outcome comes first:
+        * ``cancel``: set the event to stop the run cleanly before its next step, or before
+          the next call of a reply starts (the first one too, when a ``before_tool`` hook was
+          still being asked): a call that is running ends and keeps its result, and those
+          that wait their turn never start (``stop_reason="cancelled"``). With
+          ``sequential_side_effects=False`` the calls of a reply start together, so few are
+          left to stop. A call cut off with an unknown outcome comes first:
           the run writes that a cancel is waiting, pauses for a person, and once every such
           call has a result it ends with ``cancelled`` without being cancelled again.
           Cancelling the task instead (``task.cancel()``) stops at the next await and
@@ -670,7 +781,8 @@ class Agent:
             await run.begin(input, approvals or {}, outcomes or {})
             while run.state.finished is None:
                 before = len(run.state.events)
-                action = self._decide(run.state, cancelled=cancel is not None and cancel.is_set())
+                cancelled = _is_set(cancel)
+                action = self._decide(run.state, cancelled=cancelled)
                 match action:
                     case Finish():
                         await run.finish(action)
@@ -680,13 +792,17 @@ class Agent:
                     case AwaitOutcome():
                         if await self._await_outcome(run, action):
                             return run.result()
+                    case FinishStored():
+                        await self._finish_stored(run, action)
                     case RunTools():
-                        await self._run_tools(run, action)
+                        await self._run_tools(run, action, cancel)
                     case CallModel():
                         await self._call_model(run)
                         if _outage(run.state):  # stays open: a later arun asks again
                             return run.result()
-                if len(run.state.events) == before:  # every step must add to the log
+                # Every step must add to the log, except one that a cancel stopped before
+                # anything started: that cancel is new, and the next decision reads it.
+                if len(run.state.events) == before and (cancelled or not _is_set(cancel)):
                     await run.finish(
                         Finish(
                             StopReason.ERROR,
@@ -757,6 +873,9 @@ class Agent:
         failure = state.model_failure
         if failure is not None and not failure.retryable:
             return "model_failed", Finish(StopReason.ERROR, error=_failure_text(failure))
+        stored = state.unfinished_outputs()
+        if stored:
+            return "finish_stored", FinishStored(stored)
         # A cancel asked for before is in the log (cancel_requested): it holds whoever
         # continues the run, with or without the event.
         stop = self._stop(state, limits, cancelled=cancelled or state.cancel_requested)
@@ -803,6 +922,9 @@ class Agent:
             return "max_turns", Finish(StopReason.MAX_TURNS, error=used)
         if state.unanswered_requests >= MODEL_ATTEMPTS:  # the breaker (ADR 0007 A)
             return "breaker", Finish(StopReason.ERROR, error=_breaker_note(state))
+        full = self._context_full(state, limits)
+        if full is not None:
+            return "context_full", full
         return "call_model", CallModel()
 
     def _stop(
@@ -823,6 +945,23 @@ class Agent:
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
             return "budget", Finish(StopReason.BUDGET, error=spent)
         return None
+
+    def _context_full(self, state: RunState, limits: RunLimits) -> Finish | None:
+        """How a run ends whose next request is, or could be, too long, or None: found here,
+        so it is never sent (ADR 0009). A reply that filled the model's own window ends the
+        run too: the next request holds all of that reply, and more."""
+        if state.last_turn is not None and state.last_turn.response.finish_reason == _WINDOW:
+            return Finish(StopReason.CONTEXT_FULL, error=_window_note("the next request"))
+        if limits.max_context_tokens is None:
+            return None
+        most = self._size(state, self._request(state)).most
+        if most <= limits.max_context_tokens:
+            return None
+        return Finish(
+            StopReason.CONTEXT_FULL,
+            error=f"the next request could hold up to {most:,} tokens, which is over "
+            f"max_context_tokens={limits.max_context_tokens:,}, so it was not sent",
+        )
 
     def _unknown_cost(self, state: RunState) -> str:
         if any(t.response.cost_usd is None for t in state.turns):
@@ -850,21 +989,16 @@ class Agent:
 
     def _repeated_side_effects(self, turn: Turn) -> set[str]:
         """Ids of the calls that repeat an earlier call of the same reply (same tool, same
-        arguments) to a tool that changes the outside world and is not idempotent. Four
-        dice rolled at once simply run; each copy after the first of an identical email
-        needs a person's OK, since one reply asking twice is more likely a glitch than a
-        plan (CORE-8)."""
-        seen: set[str] = set()
-        repeated: set[str] = set()
-        for call in turn.calls:
-            tool = self.toolbox.get(call.name)
-            if tool is None or not tool.side_effect or tool.idempotent:
-                continue
-            signature = call_signature(call)
-            if signature in seen:
-                repeated.add(call.id)
-            seen.add(signature)
-        return repeated
+        arguments, however they are written: see ``_copies``) to a tool that changes the
+        outside world and is not idempotent. Four dice rolled at once simply run; each copy
+        after the first of an identical email needs a person's OK, since one reply asking
+        twice is more likely a glitch than a plan (CORE-8)."""
+        firsts = first_copies(turn.calls, self.toolbox)
+        return {
+            c.id
+            for c in turn.calls
+            if c.id in firsts and firsts[c.id] is not c and not self._idempotent(c)
+        }
 
     def _final(self, turn: Turn) -> Finish:
         message, finish_reason = turn.response.message, turn.response.finish_reason
@@ -873,6 +1007,12 @@ class Agent:
                 StopReason.MAX_TOKENS,
                 answer=message.content or None,
                 error="the reply was cut off by the output-token limit",
+            )
+        if finish_reason == _WINDOW:
+            return Finish(
+                StopReason.CONTEXT_FULL,
+                answer=message.content or None,
+                error=_window_note("the rest of the reply"),
             )
         content = message.content or ""
         if not content.strip():
@@ -905,32 +1045,21 @@ class Agent:
         tool = self.toolbox.get(call.name)
         return tool is not None and tool.requires_approval
 
+    def _side_effect(self, call: ToolCall) -> bool:
+        tool = self.toolbox.get(call.name)
+        return tool is not None and tool.side_effect
+
     def _idempotent(self, call: ToolCall) -> bool:
         tool = self.toolbox.get(call.name)
         return tool is not None and tool.idempotent
 
-    def _key_owner(self, turn: Turn, call: ToolCall) -> ToolCall:
-        """The call whose idempotency key ``call`` uses. A copy of a call to an idempotent
-        side effect (same tool, same arguments, same reply) uses the first copy's key, so
-        the receiver drops the repeats and the effect happens once (HN1, T-2: the tool said
-        a repeat under one key is safe). Every other call owns its key."""
-        if not self._idempotent(call):
-            return call
-        signature = call_signature(call)
-        return next((c for c in turn.calls if call_signature(c) == signature), call)
-
-    def _key_groups(self, turn: Turn, calls: Iterable[ToolCall]) -> list[list[ToolCall]]:
-        """``calls`` grouped by the key they run under, each group in the order asked. A
-        group of copies runs one call after another: two attempts under one key at once
-        get "key in use" from the receiver, or worse, act twice."""
-        groups: dict[str, list[ToolCall]] = {}
-        for call in calls:
-            groups.setdefault(self._key_owner(turn, call).id, []).append(call)
-        return list(groups.values())
-
     # ---- the steps that touch the outside world ---------------------------------------
 
-    def _request(self, messages: list[Message]) -> ModelRequest:
+    def _request(self, state: RunState, *, last: bool = False) -> ModelRequest:
+        """The run's next model call, built from its log; ``last``: the call the last reply
+        answered, built again."""
+        messages = state.messages_before_last_turn() if last else state.messages()
+        replies = state.turns[:-1] if last else state.turns
         return build_request(
             model=self._wire_model,
             system=self.system,
@@ -938,17 +1067,29 @@ class Agent:
             messages=messages,
             max_output_tokens=self.max_output_tokens,
             temperature=self.temperature,
-            tool_choice=self.tool_choice,
+            tool_choice=self._tool_choice_after(state, replies),
             parallel_tool_calls=self.parallel_tool_calls,
             response_format=self._response_format,
             reasoning_effort=self.reasoning_effort,
             metadata=self.metadata,
         )
 
+    def _forces_a_call(self) -> bool:
+        return self.tool_choice == "required" or isinstance(self.tool_choice, NamedToolChoice)
+
+    def _tool_choice_after(self, state: RunState, replies: Iterable[Turn]) -> ToolChoice | None:
+        """The tool choice of the call that follows ``replies``. A forced one has done its
+        work once a reply called a tool: sent again, it would keep the model from ever
+        answering (HN6). Whether it is let go is the run's own rule, from its log."""
+        resets = state.started is not None and state.started.reset_tool_choice
+        if resets and self._forces_a_call() and any(turn.calls for turn in replies):
+            return "auto"
+        return self.tool_choice
+
     async def _call_model(self, run: _Run) -> None:
         state = run.state
         turn = len(state.turns) + 1
-        request = self._request(state.messages())
+        request = self._request(state)
         rendered = render(request)
         sent_prefix = prefix_hash(request)  # before sending: what was sent, as built
         # Write it down, then act (ADR 0007 A). Once this is stored the call counts as spent,
@@ -956,7 +1097,7 @@ class Agent:
         await run.append(
             ModelRequested(
                 turn=turn,
-                reserved_usd=self._reservation(request, rendered),
+                reserved_usd=self._reservation(state, request),
                 attempt_id=uuid.uuid4().hex,
             )
         )
@@ -1025,22 +1166,78 @@ class Agent:
             "end with the whole reply (see StreamingProvider)"
         )
 
-    def _reservation(self, request: ModelRequest, rendered: bytes) -> float | None:
-        """The most this call can cost (ADR 0007 A), or None when that cannot be bounded: no
-        price for the model, or no ``max_output_tokens``.
+    def _reservation(self, state: RunState, request: ModelRequest) -> float | None:
+        """The most this call can cost (ADR 0007 A, ADR 0009), or None when that cannot be
+        bounded: no ``max_output_tokens``, or no price for a model that may serve the call.
 
-        A token is at least one byte, so the request's size in UTF-8 bytes bounds its input
-        tokens, and the slack covers what a server adds around them. An output schema is
-        counted once more: a server turns it into prompt text of its own, which the
-        request's bytes do not bound."""
-        price = self._price(self._wire_model)
-        if price is None or request.max_output_tokens is None:
+        With server-side fallbacks on, one call can bill several models (C-7). A model that
+        declines part way through its reply is billed for its prompt and for what it wrote;
+        the next one is billed for the prompt, that text and its own reply. So each model's
+        worst case counts, one after the other, not only the dearest one's."""
+        most_out = request.max_output_tokens
+        serving = self._serving_prices()
+        if most_out is None or serving is None:
             return None
-        schema = request.response_format
-        extra = len(json.dumps(schema.json_schema).encode()) if schema is not None else 0
-        tokens_in = len(rendered) + extra + RESERVATION_SLACK_TOKENS
-        reserved = price.ceiling(tokens_in, request.max_output_tokens)
+        tokens_in = self._reserved_input(state, request, may_fall_back=len(serving) > 1)
+        reserved = 0.0
+        for before, prices in enumerate(serving):
+            read = tokens_in + before * most_out
+            reserved += max(price.ceiling(read, most_out) for price in prices)
         return reserved if math.isfinite(reserved) else None
+
+    def _reserved_input(
+        self, state: RunState, request: ModelRequest, *, may_fall_back: bool
+    ) -> int:
+        """The most prompt tokens ``request`` can hold (L-C16). When another model may read
+        it, the last request's count bounds nothing, since tokenizers differ: every byte of
+        the whole request then counts as a token."""
+        size = estimate_tokens(request) if may_fall_back else self._size(state, request)
+        return size.most
+
+    def _size(self, state: RunState, request: ModelRequest) -> TokenEstimate:
+        """How many tokens ``request``, the next call of this run, can hold: what the
+        provider counted for the last one, when this one continues it, and what is new. When
+        another model answered the last one, or nothing continues, the whole request is
+        estimated from its bytes.
+
+        A forced tool choice that has just become "auto" changes the settings, not the
+        conversation. The few tokens a server adds for one or the other are within the
+        margin, so the request is measured as if the choice had stayed."""
+        last = state.last_turn
+        counted_by = last.response.model if last is not None else None
+        if counted_by is not None and not _same_model(counted_by, self._wire_model):
+            return estimate_tokens(request)
+        sent = self._tool_choice_after(state, state.turns[:-1])
+        request = request.model_copy(update={"tool_choice": sent})
+        previous, usage = _last_call(state, request)
+        if usage is not None and usage.input_tokens == 0:  # no prompt is empty: not a count
+            usage = None
+        return estimate_tokens(request, previous=previous, usage=usage)
+
+    def _serving_prices(self) -> list[list[Price]] | None:
+        """The prices of the models one call may bill, in the order they would run: the
+        model it is sent to, then each server-side fallback the provider turned on
+        (``provider.fallbacks``). An entry with several prices is one model, not known
+        which: ``"default"`` lets the API pick, so it can be any other model in ``prices=``.
+        None when one of them has no price."""
+        price = self._price(self._wire_model)
+        if price is None:
+            return None
+        serving = [[price]]
+        fallbacks = self._fallbacks
+        if fallbacks == "default":
+            own = (self.model, self._wire_model)
+            others = [other for name, other in self.prices.items() if name not in own]
+            if not others:
+                return None
+            serving.append(others)
+            return serving
+        for name in fallbacks or ():  # None: not readable, see _check_fallbacks
+            fallback = self._price(name)
+            if fallback is None:
+                return None
+            serving.append([fallback])
+        return serving
 
     def _cost(self, response: ModelResponse, usage: Usage | None) -> float | None:
         """The call's cost: what the provider reported, else priced from its tokens. A
@@ -1182,7 +1379,7 @@ class Agent:
             return f"started {starts} times and cut off each time; another try will not help"
         return action.stopping
 
-    async def _run_tools(self, run: _Run, action: RunTools) -> None:
+    async def _run_tools(self, run: _Run, action: RunTools, cancel: asyncio.Event | None) -> None:
         turn = action.turn
         # 1. Everything that needs no tool comes first: denials, then every hook. No call
         #    is marked as started until all of it has passed, so a hook that raises leaves
@@ -1196,7 +1393,9 @@ class Agent:
                 skipped.append(_tool_result(turn, call, DENIED, "denied"))
                 continue
             if call.id == cut:
-                skipped.append(_tool_result(turn, call, CUT_BY_LIMIT, "bad_arguments"))
+                finish_reason = run.state.turns[turn - 1].response.finish_reason
+                why = CUT_BY_WINDOW if finish_reason == _WINDOW else CUT_BY_LIMIT
+                skipped.append(_tool_result(turn, call, why, "bad_arguments"))
                 continue
             reason = await self._blocked(call, run.context(call, turn))
             if reason and call.id in run.state.started_calls:
@@ -1219,11 +1418,12 @@ class Agent:
         for finished in skipped:
             await run.append(finished)
 
-        # 2. Run the rest at the same time. A side effect is announced (ToolStarted) right
-        #    before it runs, and each result is stored the moment it is ready, so a crash
-        #    loses no finished result. An exception from an observer (after_tool, on_event)
-        #    waits until every call of the batch has its result: raising it at once would
-        #    cut the other calls off mid-flight (CORE-10).
+        # 2. Run the rest, one batch after another: side effects one at a time, read-only
+        #    calls next to each other at the same time (HN5). A side effect is announced
+        #    (ToolStarted) right before it runs, and each result is stored the moment it is
+        #    ready, so a crash loses no finished result. An exception from an observer
+        #    (after_tool, on_event) waits until every call has its result: raising it at
+        #    once would cut the other calls off mid-flight (CORE-10).
         errors: list[Exception] = []
 
         async def run_one(call: ToolCall) -> None:
@@ -1245,6 +1445,8 @@ class Agent:
                     entry.forget()
                 await self._back_off(run, call)
             if tool is not None and tool.side_effect:
+                if _is_set(cancel):  # it came while this call waited to start (a back-off)
+                    return
                 await run.append(
                     ToolStarted(
                         turn=turn,
@@ -1258,7 +1460,7 @@ class Agent:
                     hook_errors=errors,
                 )
                 run.started_here.add(call.id)
-            outcome = await self.toolbox.run(call, ctx)
+            outcome = await self._toolbox_for(call, run.state).run(call, ctx)
             if outcome.unknown:
                 return  # no result: the call stays open, and the next step pauses or retries
             await self._record(run, call, turn, outcome, ctx, errors)
@@ -1271,28 +1473,53 @@ class Agent:
                 if call.id not in results:
                     return  # cut off: no later copy starts under its key until it has a result
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                for calls in self._key_groups(run.state.turns[turn - 1], ready):
-                    group.create_task(run_in_order(calls))
-        except BaseExceptionGroup as group_error:
-            # A write refused because an earlier one failed only follows that failure.
-            failures = [e for e in group_error.exceptions if not isinstance(e, _RunUnusable)]
-            failures = failures or list(group_error.exceptions)
-            if len(failures) == 1:  # surface a single failure as itself, with its own cause
-                failure = failures[0]
-                raise failure from failure.__cause__
-            raise
+        ran: list[ToolCall] = []
+        for batch in self._batches(ready):
+            # Asked before the first batch too: the hooks may have taken long to answer.
+            if _is_set(cancel):
+                break  # these calls stay unstarted, and the next step ends the run
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for calls in run.key_groups(turn, batch):
+                        group.create_task(run_in_order(calls))
+            except BaseExceptionGroup as group_error:
+                # A write refused because an earlier one failed only follows that failure.
+                failures = [e for e in group_error.exceptions if not isinstance(e, _RunUnusable)]
+                failures = failures or list(group_error.exceptions)
+                if len(failures) == 1:  # surface a single failure as itself, with its own cause
+                    failure = failures[0]
+                    raise failure from failure.__cause__
+                raise
+            ran += batch
+            if any(call.id not in results and self._side_effect(call) for call in batch):
+                break  # nobody knows what it did: no later call of the reply acts on a guess
         _raise_first(errors, run.run_id)
 
         # 3. To TaskGroup, a task that ends by cancelling itself (a tool that re-raises a
         #    CancelledError it caught) is cancelled, not failed, so it can end without a
         #    result. A read-only call would then run again at every step, forever: record
         #    it. A side effect stays open, and the next step treats it as cut off.
-        for call in ready:
-            tool = self.toolbox.get(call.name)
-            if call.id not in results and (tool is None or not tool.side_effect):
+        for call in ran:
+            if call.id not in results and not self._side_effect(call):
                 await run.append(_tool_result(turn, call, CANCELLED_INSIDE, "exception"))
+
+    def _batches(self, calls: list[ToolCall]) -> list[list[ToolCall]]:
+        """``calls`` as the batches they run in, one after another and in the order asked: a
+        side effect alone, read-only calls next to each other together (HN5)."""
+        if not self.sequential_side_effects:
+            return [calls]
+        batches: list[list[ToolCall]] = []
+        together = False  # the last batch holds read-only calls, and takes another
+        for call in calls:
+            if self._side_effect(call):
+                batches.append([call])
+                together = False
+            elif together:
+                batches[-1].append(call)
+            else:
+                batches.append([call])
+                together = True
+        return batches
 
     async def _left_running(
         self, call: ToolCall, ctx: ToolContext, *, wait: bool
@@ -1327,31 +1554,96 @@ class Agent:
         ``errors``, an exception from a hook is kept there instead of raised."""
         kept = errors if errors is not None else []
         try:
-            finished = await self._finished(call, turn, outcome, ctx)
+            text = await self._shown(call, outcome, ctx)
         except Exception as exc:
             if errors is None:
                 raise
             errors.append(exc)  # no result: the call stays open, as after a crash here
             return
-        await run.append(finished, hook_errors=kept)
+        over = self._offload_over(call, outcome)
+        if over is not None and len(text) > over:
+            stored = ToolOutputStored(
+                turn=turn,
+                call_id=call.id,
+                name=call.name,
+                handle=handle_for(run.run_id, call.id),
+                text=text,
+                duration_ms=outcome.duration_ms,
+            )
+            await run.append(stored, hook_errors=kept)
+            finished = _finished_from(stored)
+        else:
+            finished = ToolFinished(
+                turn=turn,
+                call_id=call.id,
+                name=call.name,
+                output=text,
+                error=outcome.error,
+                duration_ms=outcome.duration_ms,
+            )
+        await self._finish_call(run, call, finished, ctx, kept)
+        if errors is None:
+            _raise_first(kept, run.run_id)
+
+    async def _finish_call(
+        self,
+        run: _Run,
+        call: ToolCall,
+        finished: ToolFinished,
+        ctx: ToolContext,
+        errors: list[Exception],
+    ) -> None:
+        """Store a call's result and show it to every ``after_tool``; a hook's exception is
+        kept in ``errors``."""
+        await run.append(finished, hook_errors=errors)
         for hook in self.hooks:
             try:
                 await _maybe_await(hook.after_tool(call, finished, ctx))
             except Exception as exc:
-                kept.append(exc)
-        if errors is None:
-            _raise_first(kept, run.run_id)
+                errors.append(exc)
 
-    async def _finished(
-        self, call: ToolCall, turn: int, outcome: ToolOutcome, ctx: ToolContext
-    ) -> ToolFinished:
-        """The result to store for ``outcome``: an error's text with the secrets of the URLs
-        in it redacted, then each ``on_tool_result`` hook's version (TOOLS-11)."""
+    async def _finish_stored(self, run: _Run, action: FinishStored) -> None:
+        """Write the results a crash took between a stored output and its ``tool_finished``,
+        from the log: the tool returned, so it never runs again, and the ``on_tool_result``
+        hooks have seen the text that is stored."""
+        errors: list[Exception] = []
+        for stored in action.outputs:
+            call = run.state.turns[stored.turn - 1].call(stored.call_id)
+            assert call is not None  # the fold refuses an output of a call nobody made
+            ctx = _of_last_start(run, run.context(call, stored.turn))
+            await self._finish_call(run, call, _finished_from(stored), ctx, errors)
+        _raise_first(errors, run.run_id)
+
+    def _toolbox_for(self, call: ToolCall, state: RunState) -> Toolbox:
+        """The tools ``call`` runs in: the agent's own, or for ``read_result`` that tool over
+        the outputs this run has stored."""
+        if self.offload_over_chars is not None and call.name == READ_RESULT:
+            return Toolbox(ReadResult(state.stored_outputs))
+        return self.toolbox
+
+    def _offload_over(self, call: ToolCall, outcome: ToolOutcome) -> int | None:
+        """The length above which this result is stored whole, or None when it never is: an
+        error (short already), a page of ``read_result``, and a tool that asks for results
+        shorter than a preview."""
+        tool = self.toolbox.get(call.name)
+        if self.offload_over_chars is None or tool is None or outcome.error is not None:
+            return None
+        if tool.max_output_chars < OFFLOAD_LEAST:
+            return None
+        return min(self.offload_over_chars, tool.max_output_chars)
+
+    async def _shown(self, call: ToolCall, outcome: ToolOutcome, ctx: ToolContext) -> str:
+        """The text to store for ``outcome``: an error's text with the secrets of the URLs
+        in it redacted, then each ``on_tool_result`` hook's version (TOOLS-11). Where a long
+        result is offloaded it is the whole text, so a hook that takes secrets out covers
+        every page the model may read later."""
         text = _redact_urls(outcome.output) if outcome.error is not None else outcome.output
         tool = self.toolbox.get(call.name)
         limit = tool.max_output_chars if tool is not None else DEFAULT_MAX_OUTPUT_CHARS
+        if self._offload_over(call, outcome) is not None:
+            text, limit = outcome.full_output or text, OFFLOAD_CEILING
         for hook in self.hooks:
-            shown = dataclasses.replace(outcome, output=text)
+            shown = dataclasses.replace(outcome, output=text, full_output=None)
             replaced = await _maybe_await(hook.on_tool_result(call, shown, ctx))
             if replaced is None:
                 continue
@@ -1361,14 +1653,7 @@ class Agent:
                     f"(for call {call.id!r} to {call.name!r})"
                 )
             text = cap(clean_text(replaced), limit)
-        return ToolFinished(
-            turn=turn,
-            call_id=call.id,
-            name=call.name,
-            output=clean_text(text),
-            error=outcome.error,
-            duration_ms=outcome.duration_ms,
-        )
+        return clean_text(text)
 
     async def _blocked(self, call: ToolCall, ctx: ToolContext) -> str | None:
         for hook in self.hooks:
@@ -1421,9 +1706,10 @@ class _Run:
         self._lock = asyncio.Lock()
         self._failed_write: BaseException | None = None
         self.started_here: set[str] = set()  # calls this drive has started (see _back_off)
+        self._first_copies: dict[int, dict[str, ToolCall]] = {}  # by turn: see key_of
         self.previous_render: bytes | None = None
         if self.state.turns:  # resuming: rebuild what the last model call was sent
-            self.previous_render = render(agent._request(self.state.messages_before_last_turn()))
+            self.previous_render = render(agent._request(self.state, last=True))
 
     @classmethod
     async def open(cls, agent: Agent, run_id: str) -> _Run:
@@ -1445,6 +1731,7 @@ class _Run:
                     nonce=uuid.uuid4().hex,
                     system=agent.system,
                     limits=agent.limits,
+                    reset_tool_choice=agent.reset_tool_choice and agent._forces_a_call(),
                 )
             )
         for call_id, approved in decisions:
@@ -1650,21 +1937,44 @@ class _Run:
 
     def context(self, call: ToolCall, turn: int) -> ToolContext:
         """The call's context. ``attempt`` counts the starts the log holds, plus the one
-        about to happen: 1 for a call that never started, 2 for its first re-run. The key is
-        the key owner's (``Agent._key_owner``): the first copy's, for a copy of a call to an
-        idempotent side effect."""
-        started = self.state.started
-        turns = self.state.turns
-        owner = self.agent._key_owner(turns[turn - 1], call) if 0 < turn <= len(turns) else call
+        about to happen: 1 for a call that never started, 2 for its first re-run."""
         return ToolContext(
             run_id=self.run_id,
             call_id=call.id,
             turn=turn,
-            idempotency_key=idempotency_key(
-                self.run_id, owner.id, started.nonce if started is not None else ""
-            ),
+            idempotency_key=self.key_of(call, turn),
             attempt=self.state.attempts[call.id] + 1,
         )
+
+    def key_of(self, call: ToolCall, turn: int) -> str:
+        """The idempotency key ``call`` runs under. A copy of a call to an idempotent side
+        effect (same tool, same arguments, same reply) uses the first copy's key, so the
+        receiver drops the repeats and the effect happens once (HN1, T-2: the tool said a
+        repeat under one key is safe). Every other call has its own.
+
+        A call that started keeps the key its log holds: that is the key its first attempt
+        went out under, whatever today's code makes of its arguments."""
+        logged = self.state.started_calls.get(call.id)
+        if logged is not None:
+            return logged.idempotency_key
+        owner = call
+        if self.agent._idempotent(call) and 0 < turn <= len(self.state.turns):
+            if turn not in self._first_copies:  # a reply never changes: work it out once
+                calls = self.state.turns[turn - 1].calls
+                self._first_copies[turn] = first_copies(calls, self.agent.toolbox)
+            owner = self._first_copies[turn].get(call.id, call)
+        started = self.state.started
+        nonce = started.nonce if started is not None else ""
+        return idempotency_key(self.run_id, owner.id, nonce)
+
+    def key_groups(self, turn: int, calls: Iterable[ToolCall]) -> list[list[ToolCall]]:
+        """``calls`` grouped by the key they run under, each group in the order asked. A
+        group of copies runs one call after another: two attempts under one key at once
+        get "key in use" from the receiver, or worse, act twice."""
+        groups: dict[str, list[ToolCall]] = {}
+        for call in calls:
+            groups.setdefault(self.key_of(call, turn), []).append(call)
+        return list(groups.values())
 
     def result(self) -> RunResult:
         return _run_result(self.agent, self.run_id, self.state)
@@ -1770,11 +2080,11 @@ def _in_flight_of(call: ToolCall, ctx: ToolContext) -> InFlight | None:
 
 
 def _cut_by_limit(state: RunState) -> str | None:
-    """The id of the call that the output-token limit may have cut short in the last reply:
-    its last one, when the reply ended with finish_reason "length" (V8). Its arguments can
-    still read as whole JSON (a call cut before any of its input came reads "{}", which a
-    tool whose parameters all have defaults would run with), so it never runs, and nobody is
-    asked to approve it. The calls before it were written in full.
+    """The id of the call that the output-token limit, or the model's context window, may
+    have cut short in the last reply: its last one, when the reply was cut (V8, CTX-5). Its
+    arguments can still read as whole JSON (a call cut before any of its input came reads
+    "{}", which a tool whose parameters all have defaults would run with), so it never runs,
+    and nobody is asked to approve it. The calls before it were written in full.
 
     A log written before this rule may have acted on that call already: started it, asked a
     person to approve it, or recorded a decision. Then the log decides, as for any call: a
@@ -1783,7 +2093,7 @@ def _cut_by_limit(state: RunState) -> str | None:
     old request would leave it pending beside the call's result, and a decision a person
     then gave for it could make the log unreadable."""
     turn = state.last_turn
-    if turn is None or turn.response.finish_reason != "length" or not turn.calls:
+    if turn is None or not turn.cut_short or not turn.calls:
         return None
     last = turn.calls[-1].id
     if last in state.started_calls or last in state.requested or last in state.decisions:
@@ -1796,6 +2106,15 @@ def _outage(state: RunState) -> bool:
     try: the run stays open, and a later ``arun`` asks the model again (ADR 0007 C)."""
     failure = state.model_failure
     return failure is not None and failure.retryable and state.unanswered_requests < MODEL_ATTEMPTS
+
+
+def _window_note(lost: str) -> str:
+    """Why a run whose model filled its own window ends: not the output-token limit, whose
+    remedy (a higher ``max_output_tokens``) would leave even less room (CTX-5)."""
+    return (
+        f"the conversation filled the model's context window, so there is no room for {lost}. "
+        "Raising max_output_tokens will not help; a shorter input or shorter tool results will"
+    )
 
 
 def _failure_text(failure: ModelFailed) -> str:
@@ -1893,6 +2212,29 @@ def _checked_tool_choice(choice: ToolChoice | None, toolbox: Toolbox) -> ToolCho
     )
 
 
+def _fallbacks_of(provider: Provider) -> tuple[str, ...] | Literal["default"] | None:
+    """The models ``provider`` says its server may run after the one a call names, as names
+    (none: an empty tuple), or ``"default"``. None when it has a ``fallbacks`` that says
+    neither: the attribute is optional, so a provider may use the name for something else."""
+    fallbacks = getattr(provider, "fallbacks", None)
+    if fallbacks is None:
+        return ()
+    if isinstance(fallbacks, str):
+        return "default" if fallbacks == "default" else None
+    if isinstance(fallbacks, list | tuple) and all(isinstance(f, str) for f in fallbacks):
+        return tuple(fallbacks)
+    return None
+
+
+def _checked_count(name: str, value: int | None, least: int) -> int | None:
+    """``value`` as a whole number of at least ``least``, or None (the setting is off)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < least:
+        raise ConfigError(f"{name} must be a whole number of at least {least:,}, or None")
+    return value
+
+
 def _checked_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
     checked: dict[str, str] = {}
     for key, value in (metadata or {}).items():
@@ -1900,6 +2242,10 @@ def _checked_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
             raise ConfigError(f"metadata holds string pairs only; got {key!r}: {value!r}")
         checked[clean_text(key)] = clean_text(value)
     return checked
+
+
+def _is_set(cancel: asyncio.Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
 
 
 def _raise_first(errors: list[Exception], run_id: str) -> None:
@@ -1930,6 +2276,17 @@ def _waiting_note(state: RunState, asked: tuple[ToolCall, ...]) -> str | None:
             0, "cancel requested: the run ends with cancelled once these calls have a result"
         )
     return "; ".join(parts) or None
+
+
+def _finished_from(stored: ToolOutputStored) -> ToolFinished:
+    """The result of a call whose output is stored: the model reads a preview of it."""
+    return ToolFinished(
+        turn=stored.turn,
+        call_id=stored.call_id,
+        name=stored.name,
+        output=preview(stored.text, stored.handle),
+        duration_ms=stored.duration_ms,
+    )
 
 
 def _tool_result(turn: int, call: ToolCall, output: str, error: ToolErrorKind) -> ToolFinished:

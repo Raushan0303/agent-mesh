@@ -57,6 +57,7 @@ import pytest
 from meshloop import (
     Agent,
     JsonlJournal,
+    ModelRequested,
     ModelResponded,
     Record,
     RunResult,
@@ -2309,7 +2310,7 @@ async def call_once(provider: OpenAICompatible, streaming: bool) -> Any:
 async def test_a_reply_the_gateway_says_may_be_billed_is_never_retried(
     billed: str, says: str, status: int, streaming: bool
 ):
-    """The billing contract: a 502, 503 or 504 used to be retried up to twice, and each retry of a call the provider had already charged for was paid again. With X-InferRoute-Billed maybe or yes the call is never retried, even when x-should-retry invites it: the ProviderError says the call may have been billed, is not retryable, and counts the attempt as lost, so the agent charges it and the run ends by its usual rules."""
+    """The billing contract: a 502, 503 or 504 used to be retried up to twice, and each retry of a call the provider had already charged for was paid again. With X-InferRoute-Billed maybe or yes the call is never retried, even when x-should-retry invites it: the ProviderError says the call may have been billed, and counts the attempt as lost, so the agent charges it. It is marked retryable (N2): the same request can still succeed, so whether to pay for it again is the caller's choice, not the provider's."""
     reply = gateway_error(status, billed, code="upstream_timeout_maybe_billed")
     reply.headers["x-should-retry"] = "true"
     server = FakeServer(reply, ok("again"), ok("again"))
@@ -2319,7 +2320,7 @@ async def test_a_reply_the_gateway_says_may_be_billed_is_never_retried(
         await call_once(provider, streaming)
 
     assert (len(server.requests), delays) == (1, [])
-    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (status, False, 1)
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (status, True, 1)
     assert "X-InferRoute-Billed" in str(info.value)
 
 
@@ -2353,17 +2354,114 @@ async def test_a_reply_without_the_billed_header_keeps_todays_retry_rule(streami
     assert final.lost_attempts == 1
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize("status", [400, 429, 501, 504])
 @pytest.mark.asyncio
-async def test_a_run_whose_model_call_may_have_been_billed_ends_without_a_retry():
-    """The billing contract through the agent: the provider's error is final, so the run ends with error after one request, its message says the call may have been billed, and the lost attempt is in the log."""
-    server = FakeServer(gateway_error(504, "maybe"), ok("never sent"))
+async def test_a_billed_failure_can_be_tried_again_whatever_its_status(
+    status: int, streaming: bool
+):
+    """N2: the header, not the status, says what happened: a provider worked on the request and its reply was lost. Even a status whose own rule is final leaves the choice to try again with the caller."""
+    server = FakeServer(gateway_error(status, "yes"), ok("never sent"))
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError) as info:
+        await call_once(provider, streaming)
+
+    assert (len(server.requests), delays) == (1, [])
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+
+
+def error_in_a_200() -> httpx.Response:
+    return httpx.Response(200, json={"error": {"message": "upstream failed", "code": 503}})
+
+
+def error_in_a_stream() -> httpx.Response:
+    data = b'data: {"error": {"message": "upstream failed", "code": 503}}\n\n'
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=data)
+
+
+def cut_off_stream() -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"")
+
+
+@pytest.mark.parametrize("billed", ["maybe", "yes"])
+@pytest.mark.parametrize(
+    ("answer", "streaming"),
+    [
+        pytest.param(error_in_a_200, False, id="error object, complete"),
+        pytest.param(error_in_a_200, True, id="error object, stream"),
+        pytest.param(error_in_a_stream, True, id="error event"),
+        pytest.param(cut_off_stream, True, id="cut off before any event"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_failed_200_the_gateway_says_may_be_billed_is_never_retried(
+    answer: Callable[[], httpx.Response], streaming: bool, billed: str
+):
+    """The billing contract covers every reply, whatever its status: a 200 whose body is an error, or whose stream was cut off, was sent again although its header said that a provider may have charged for it. Each of these is retried without the header, which the second half checks."""
+    marked = answer()
+    marked.headers["X-InferRoute-Billed"] = billed
+    server = FakeServer(marked, ok("never sent"))
+    provider, delays = make_provider(server)
+    with pytest.raises(ProviderError, match="may have been billed") as info:
+        await call_once(provider, streaming)
+    assert (len(server.requests), delays) == (1, [])
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+
+    unmarked = FakeServer(answer(), ok("recovered"))
+    provider, _ = make_provider(unmarked)
+    await call_once(provider, streaming)
+    assert len(unmarked.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_long_error_body_never_cuts_off_the_note_that_it_may_be_billed():
+    """The billing contract: the note is what tells a person that trying again may be paid twice. It stood after the server's text, so a long error page pushed it past the cut."""
+    page = httpx.Response(502, headers={"X-InferRoute-Billed": "maybe"}, text="x" * 50_000)
+    provider, _ = make_provider(FakeServer(page))
+    with pytest.raises(ProviderError, match="may have been billed"):
+        await call_once(provider, streaming=False)
+
+
+@pytest.mark.parametrize("billed", ["maybe", "yes"])
+@pytest.mark.asyncio
+async def test_a_run_whose_model_call_may_have_been_billed_stays_open_and_resumes(billed: str):
+    """N2: one maybe-billed 504 in the middle of a run used to finish it with error for good, and a new run would repeat every paid call and side effect before it, under new keys. Now the lost attempt is charged at its reservation, the run stops open (provider_unavailable) after that one request, and a later arun continues it from the log: the tool is not run again, and the second try is the caller's choice."""
+    usage = {"prompt_tokens": 10, "completion_tokens": 5}
+    asked = ok(None, tool_calls=[tool_call('{"cents": 5}', name="charge")], usage=usage)
+    server = FakeServer(asked, gateway_error(504, billed), ok("paid", usage=usage))
     provider, _ = make_provider(server)
-    agent = Agent("inferroute/auto", provider=provider)
+    charged: list[int] = []
 
-    result = await bounded(agent.arun("Say hello."))
+    @tool(side_effect=True)
+    def charge(cents: int) -> str:
+        """Charge the card."""
+        charged.append(cents)
+        return "charged"
 
-    assert result.stop_reason is StopReason.ERROR and len(server.requests) == 1
-    assert result.error is not None and "may have been billed" in result.error
+    agent = Agent(
+        "m",
+        provider=provider,
+        tools=[charge],
+        prices={"m": Price(input=1.0, output=1.0)},
+        max_output_tokens=100,
+        budget_usd=1.0,
+    )
+    stopped = await bounded(agent.arun("Charge 5 cents.", run_id="r"))
+
+    assert (stopped.stop_reason, stopped.finished) == (StopReason.PROVIDER_UNAVAILABLE, False)
+    assert len(server.requests) == 2 and charged == [5]
+    assert stopped.error is not None and "may have been billed" in stopped.error
+    lost = next(e for e in reversed(stopped.events) if isinstance(e, ModelRequested))
+    replied = next(e for e in stopped.events if isinstance(e, ModelResponded))
+    assert lost.reserved_usd is not None and replied.cost_usd is not None
+    assert stopped.cost_usd == pytest.approx(replied.cost_usd + lost.reserved_usd)
+
+    resumed = await bounded(agent.arun(run_id="r"))
+
+    assert (resumed.stop_reason, resumed.answer) == (StopReason.ANSWER, "paid")
+    assert len(server.requests) == 3 and charged == [5]
+    assert resumed.cost_usd is not None and resumed.cost_usd > stopped.cost_usd
 
 
 @pytest.mark.asyncio

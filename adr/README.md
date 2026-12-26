@@ -17,4 +17,5 @@ but it is not settled until the line is filled in.
 | [0006](0006-memory.md) | Long-term memory: what an agent recalls, where it enters the prompt, how it is recorded | proposed |
 | [0007](0007-shared-shapes-for-the-fix-round.md) | Shared shapes for the fix round: reservations, limits on resume, provider state, request settings, streaming | proposed |
 | [0008](0008-postgres-journal.md) | A Postgres journal with fenced leases and a tenant on every row | proposed |
+| [0009](0009-context-and-loop-shapes.md) | Context and loop shapes: a context limit, long results kept in the log, one side effect at a time | proposed |
 | [0010](0010-security-modules.md) | Security modules: the egress guard and the threat model | proposed |

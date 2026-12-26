@@ -95,7 +95,7 @@ _FINISH = {
     "stop_sequence": "stop",
     "tool_use": "tool_calls",
     "max_tokens": "length",
-    "model_context_window_exceeded": "length",
+    "model_context_window_exceeded": "context_window",  # not "length": more output cannot help
     "refusal": "refusal",
 }
 # An error inside a stream that began with HTTP 200 names only its type: the status that

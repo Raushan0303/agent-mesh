@@ -5,8 +5,8 @@ How to read this file: a stored tool result is kept whole in the log; the model 
 preview of it, and reads more through ``read_result`` one page at a time. Each section pins
 one piece to its definition: the handle to its hash (section 1), the preview to its exact
 text for long and short results (section 2), a page to its slice for every offset (section
-3), and the schema to its frozen bytes (section 4). Wiring them into the agent is the
-train's part (the ``tool_output_stored`` record, the built-in tool), tested where it lands.
+3), and the schema to its frozen bytes (section 4). The agent's use of them (the
+``tool_output_stored`` record, the built-in tool) is tested in test_loop_shapes.py.
 """
 
 import hashlib

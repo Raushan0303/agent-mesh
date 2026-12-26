@@ -269,6 +269,7 @@ tools: see [Tools in DESIGN.md](DESIGN.md#tools). The stop reasons are:
 | `answer` | the model gave its final answer |
 | `max_tokens` | the final answer was cut off by the output-token limit |
 | `max_turns` | the run made `max_turns` model calls |
+| `context_full` | the conversation no longer fits: the next request could pass `max_context_tokens`, or the model's context window filled up |
 | `budget` | the spend reached `budget_usd` |
 | `loop_detected` | the model kept asking for a call whose result had stopped changing |
 | `cancelled` | the run was cancelled |
@@ -276,7 +277,7 @@ tools: see [Tools in DESIGN.md](DESIGN.md#tools). The stop reasons are:
 | `error` | the run cannot go on (for example, the provider refused the key) |
 | `needs_approval` | paused: a call waits for a person's decision |
 | `outcome_unknown` | paused: a person must say what a cut-off call did |
-| `provider_unavailable` | the provider is down for now: call `run(run_id=...)` again later |
+| `provider_unavailable` | the provider is down for now, or its reply was lost after it may have been billed: call `run(run_id=...)` again when you want another try |
 
 The last three leave the run open: `result.finished` is false, and the same run id goes on
 from where it stopped.

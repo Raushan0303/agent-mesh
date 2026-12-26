@@ -289,6 +289,13 @@ def flood() -> str:
 
 
 @tool
+def long_report() -> str:
+    """Returns 5,000 characters, more than an agent that offloads shows whole."""
+    PROBE.ran.append("long_report")
+    return "y" * 5_000
+
+
+@tool
 def structured(kind: str) -> Any:
     """Returns a dict, None or a pydantic model instead of a string."""
     PROBE.ran.append("structured")
@@ -413,6 +420,7 @@ TOOLS = [
     hang,
     hang_sync,
     flood,
+    long_report,
     structured,
     send_email,
     delete_file,
@@ -1109,6 +1117,40 @@ CASES: list[Case] = [
         ran=("add", "add"),
         tool_errors=(None, None),
         checks=(stop_says("used all 2 model calls"),),
+    ),
+    # -- The conversation gets too long ----------------------------------------------------
+    Case(
+        "next-request-over-the-context-limit",
+        "the run stops before the provider is sent a request that could be too long",
+        script=(calls(call("long_report")),),
+        agent={"max_context_tokens": 10_000},
+        expect=StopReason.CONTEXT_FULL,
+        turns=1,
+        ran=("long_report",),
+        checks=(model_was_called(1), stop_says("max_context_tokens=10,000")),
+    ),
+    Case(
+        "model-context-window-full",
+        "a reply cut by the model's own window is not reported as the output-token limit",
+        script=(reply("The answer is", finish_reason="context_window"),),
+        expect=StopReason.CONTEXT_FULL,
+        turns=1,
+        checks=(answer_is("The answer is"), stop_says("context window")),
+    ),
+    Case(
+        "stored-result-asked-for-by-a-wrong-handle",
+        "a long result is stored, and a page asked for under a handle nobody gave is an error "
+        "the model can read",
+        script=(
+            calls(call("long_report")),
+            calls(call("read_result", {"handle": "r-000000000000"})),
+            reply("I could not read the rest."),
+        ),
+        agent={"offload_over_chars": 2_500},
+        tool_errors=(None, "bad_arguments"),
+        ran=("long_report",),
+        turns=3,
+        checks=(tool_says("no stored result has the handle"),),
     ),
     # -- Money -----------------------------------------------------------------------------
     Case(
