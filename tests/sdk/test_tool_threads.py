@@ -99,14 +99,15 @@ def release() -> Iterator[threading.Event]:
 
 @pytest.fixture
 def fetch(release: threading.Event) -> FunctionTool[..., str]:
-    """A read-only sync tool whose server never answers, with a 0.05 s timeout."""
+    """A read-only sync tool whose server never answers. Its timeout is long enough for a slow
+    machine to start the thread first: these tests need the call hung on it, not in the queue."""
 
     def fetch(url: str) -> str:
         """Fetch a URL."""
         release.wait(timeout=5)
         return "late"
 
-    return FunctionTool(fetch, timeout_s=0.05)
+    return FunctionTool(fetch, timeout_s=0.5)
 
 
 # ---------------------------------------------------------------------------------------
@@ -238,17 +239,17 @@ async def test_a_sync_tool_whose_result_could_not_be_drained_in_time_was_cut_off
         sent.append(to)
         return rows_once_the_thread_is_taken()
 
-    t = FunctionTool(send_report, timeout_s=0.3, **settings)
+    t = FunctionTool(send_report, timeout_s=1.5, **settings)
     outcome = await run(t, {"to": "boss@example.com"}, "c2")
     assert sent == ["boss@example.com"]
     assert (outcome.error, outcome.unknown) == ("timeout", unknown)
-    assert outcome.output.startswith("Error (timeout): the tool did not finish within 0.3 s")
+    assert outcome.output.startswith("Error (timeout): the tool did not finish within 1.5 s")
     assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
     assert registry == {}  # the drain never started, so no thread of the call runs on
     busy = [r.getMessage() for r in caplog.records if "were busy" in r.getMessage()]
     assert busy == [
         "tool 'send_report' (run run-1, call c2) ran, but its result could not be collected "
-        "within 0.3 s: all 1 tool threads were busy, 1 of them with calls past their timeout"
+        "within 1.5 s: all 1 tool threads were busy, 1 of them with calls past their timeout"
     ]
 
 
@@ -346,7 +347,7 @@ async def test_a_call_left_running_is_logged_with_how_many_threads_run_late(pool
     messages = [r.getMessage() for r in caplog.records if r.name == "meshloop.tools"]
     assert len(messages) == 2
     for message in messages:
-        assert "stopped waiting for its thread (its timeout of 0.05 s passed)" in message
+        assert "stopped waiting for its thread (its timeout of 0.5 s passed)" in message
         assert "but the thread runs on: Python cannot stop a thread." in message
     counts = sorted(m.removesuffix(".").rsplit(" ", 1)[1] for m in messages)
     assert counts == ["1", "2"]

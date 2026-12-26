@@ -75,7 +75,7 @@ from meshloop.types import (
 
 pytestmark = pytest.mark.asyncio
 
-TIMEOUT_S = 5.0  # every test takes well under a second; this only turns a hang into a failure
+TIMEOUT_S = 20.0  # generous: an fsync on a busy CI disk can be slow; it only catches a hang
 
 
 def user_text(request: ModelRequest) -> str:

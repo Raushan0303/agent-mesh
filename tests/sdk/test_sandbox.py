@@ -46,6 +46,9 @@ no_daemon = {
     "not-allowed": "permission denied while trying to connect to the Docker daemon socket at unix:///x.sock",
 }.get(mode)
 
+for stream in (sys.stdout, sys.stderr):  # Docker passes bytes on: not Windows' code page
+    stream.reconfigure(encoding="utf-8", newline="")
+
 def say(text, stream=sys.stdout):
     stream.write(text)
     stream.flush()

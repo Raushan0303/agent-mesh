@@ -2010,14 +2010,14 @@ def crashing_after_a_reply(script: Script, armed: dict[str, bool]) -> Suite:
 
 
 async def test_a_runs_time_limit_counts_the_time_it_used_before_a_crash(tmp_path):
-    """timeout_s bounds the run, not each process's share of it. Three replies of 0.2 s each cannot finish within 0.5 s. Cut off by a crash after the first, the run continues with the 0.3 s its log has not used, and times out all the same: a crash in between does not change the verdict."""
+    """timeout_s bounds the run, not each process's share of it. Three replies of 0.5 s each cannot finish within 1.25 s. Cut off by a crash after the first, the run continues with the 0.75 s its log has not used, and times out all the same: a crash in between does not change the verdict."""
     script = Script(lookup_order_in_task, lookup_order_in_task, "Order 1 shipped.")
-    script.delay = 0.2
+    script.delay = 0.5
     suite = crashing_after_a_reply(script, {"on": True})
     with pytest.raises(Crash):
-        await run(suite, store=tmp_path, timeout_s=0.5)
-    result = (await run(suite, store=tmp_path, timeout_s=0.5)).cases[0].results[0]
-    assert result.outcome is Outcome.TIMEOUT and "within 0.5 seconds" in (result.error or "")
+        await run(suite, store=tmp_path, timeout_s=1.25)
+    result = (await run(suite, store=tmp_path, timeout_s=1.25)).cases[0].results[0]
+    assert result.outcome is Outcome.TIMEOUT and "within 1.25 seconds" in (result.error or "")
     assert script.calls <= 3
 
 
