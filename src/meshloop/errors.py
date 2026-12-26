@@ -2,7 +2,9 @@
 
 The rule: a failure the run can handle becomes a stop reason or a tool error message the
 model can read, never an exception. Exceptions are for mistakes in how the SDK is used
-(bad configuration, resuming a run with different settings) and for bugs.
+(bad configuration, resuming a run with different settings) and for bugs. meshloop.net's
+EgressDenied is the exception: a refusal a tool may let out, which the run records as a
+tool error.
 """
 
 from __future__ import annotations
@@ -144,3 +146,22 @@ class MemoryBackendError(MeshloopError):
     ``__context__`` for local debugging; tracebacks do not print it. Import it from
     ``meshloop.memory``: no core module raises it, so it is not in ``meshloop.__all__``.
     """
+
+
+# meshloop.net's error. meshloop.net imports it from here (``from meshloop.net import
+# EgressDenied`` keeps working), and meshloop itself does not export it (ADR 0010).
+class EgressDenied(MeshloopError):
+    """A guarded client (``meshloop.net``) refused to send a request: its URL, its Host
+    header, a request extension or an address its host resolves to is outside the client's
+    ``EgressPolicy``. Nothing of the refused request was sent.
+
+    ``reason`` names the rule: ``"scheme"``, ``"userinfo"``, ``"host"``, ``"port"``,
+    ``"address"``, ``"header"``, ``"extension"`` or ``"socket"``. ``url`` is where the
+    request was going, as ``scheme://host:port`` (``host:port`` when a connection was
+    refused): never the path or the query, which can hold secrets.
+    """
+
+    def __init__(self, message: str, *, reason: str = "", url: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.url = url

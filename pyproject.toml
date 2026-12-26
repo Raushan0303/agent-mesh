@@ -23,6 +23,11 @@ classifiers = [
 ]
 dependencies = [
     "httpx>=0.27",
+    # meshloop.net imports these two itself: httpcore with the bound httpx 0.27 to 0.29 sets,
+    # and anyio from 4, the floor httpcore sets for its asyncio backend. They keep
+    # meshloop.net importable if a later httpx drops them.
+    "anyio>=4",
+    "httpcore==1.*",
     "pydantic>=2.7",
 ]
 

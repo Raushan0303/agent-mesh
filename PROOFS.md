@@ -5,7 +5,7 @@ Each claim below is backed by tests that ran and passed, not by a description.
 `@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs
 `python scripts/proofs.py --check`, which fails when this file is out of date.
 
-45 claims, backed by 486 test cases. A test function
+48 claims, backed by 750 test cases. A test function
 with several cases (a parametrized test, or a test run once per journal) counts
 each case.
 
@@ -13,12 +13,15 @@ each case.
 |---|---|---|
 | 30+ failure cases end in a defined stop reason; 0 hangs, 0 crashes | `tests/conformance/test_conformance.py::test_failure_case_ends_in_a_defined_stop_reason` (228 cases)<br>`tests/conformance/test_conformance.py::test_the_table_has_at_least_30_cases` | holds: 229 of 229 passed |
 | A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown | `tests/sdk/test_mcp.py::test_a_side_effect_cut_off_by_a_dead_server_pauses_the_run_and_never_repeats`<br>`tests/sdk/test_mcp.py::test_a_side_effect_that_times_out_pauses_the_run_and_is_cancelled_on_the_server`<br>`tests/sdk/test_mcp.py::test_a_side_effect_whose_http_stream_breaks_pauses_the_run`<br>`tests/sdk/test_mcp.py::test_a_side_effect_whose_session_ends_mid_call_pauses_the_run` | holds: 4 of 4 passed |
+| THREAT_MODEL.md has one row for each OWASP id, and every test it names exists | `tests/sdk/test_threat_model.py::test_every_owasp_id_has_exactly_one_row`<br>`tests/sdk/test_threat_model.py::test_every_test_the_page_names_exists_and_runs` | holds: 2 of 2 passed |
 | The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools | `tests/sdk/test_mcp.py::test_an_agent_runs_mcp_tools_over_every_transport_and_era` (4 cases) | holds: 4 of 4 passed |
 | a crash at any write resumes without repeating work the log records | `tests/sdk/test_agent.py::test_a_crash_at_any_write_resumes_without_repeating_logged_work` (36 cases)<br>`tests/sdk/test_durability.py::test_a_crash_right_after_a_reply_is_stored_never_asks_the_model_for_it_again`<br>`tests/sdk/test_durability.py::test_a_torn_last_record_is_dropped_and_its_step_worked_out_again` | holds: 38 of 38 passed |
 | a crashed eval resumes without buying any model reply twice | `tests/sdk/test_evals.py::test_a_crash_mid_suite_resumes_without_buying_a_reply_twice`<br>`tests/sdk/test_evals.py::test_an_eval_killed_with_sigkill_resumes_without_buying_a_reply_twice` | holds: 2 of 2 passed |
 | a decision belongs to one run's log and can be repeated but never changed | `tests/sdk/test_agent.py::test_a_decision_can_be_repeated_but_never_changed` (4 cases)<br>`tests/sdk/test_agent.py::test_two_concurrent_paused_runs_never_share_an_approval` | holds: 5 of 5 passed |
 | a finished run is answered from its log, with no model or tool call | `tests/sdk/test_agent.py::test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing` (3 cases) | holds: 3 of 3 passed |
 | a flipped bit in a JSONL log is a LogError, never a different event | `tests/sdk/test_journal_events.py::test_a_flipped_bit_that_leaves_valid_json_is_caught`<br>`tests/sdk/test_journal_events.py::test_no_single_flipped_bit_makes_a_log_say_something_else` | holds: 2 of 2 passed |
+| a guarded client connects only to public addresses it checked, so DNS cannot move it | `tests/sdk/test_net.py::test_a_name_that_rebinds_cannot_move_a_later_connection` (2 cases)<br>`tests/sdk/test_net.py::test_a_name_that_resolves_to_an_address_that_is_not_public_is_refused` (54 cases) | holds: 56 of 56 passed |
+| a guarded client reaches only allowed hosts, redirects and streams included | `tests/sdk/test_net.py::test_a_bypass_is_refused_before_any_byte_is_sent` (132 cases)<br>`tests/sdk/test_net.py::test_a_streamed_request_is_refused_before_its_body_is_read` (2 cases)<br>`tests/sdk/test_net.py::test_a_trace_callback_added_after_the_check_never_reaches_the_wire` (2 cases)<br>`tests/sdk/test_net.py::test_every_redirect_hop_is_checked_before_it_is_sent` (70 cases) | holds: 206 of 206 passed |
 | a keyed memory write is stored once even when Graphiti keeps no raw episode text (store_raw_episode_content=False) | `tests/sdk/test_memory.py::test_a_keyed_repeat_holds_when_graphiti_keeps_no_raw_text` | holds: 1 of 1 passed |
 | a keyed memory write is stored once, however many times it is retried | `tests/sdk/test_memory.py::test_a_repeated_key_stores_nothing_new` (2 cases) | holds: 2 of 2 passed |
 | a log no run could have written is refused, and the agent never writes one | `tests/sdk/test_durability.py::test_a_log_that_breaks_the_shape_of_a_run_is_refused` (18 cases)<br>`tests/sdk/test_durability.py::test_a_run_goes_on_writing_after_one_of_its_events_is_refused`<br>`tests/sdk/test_durability.py::test_an_event_the_log_cannot_take_is_refused_before_it_is_stored` (18 cases) | holds: 37 of 37 passed |

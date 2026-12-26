@@ -71,7 +71,7 @@ import httpcore
 import httpx
 from anyio import fail_after, getaddrinfo, to_thread  # httpx's own dependency, as httpcore's
 
-from .errors import ConfigError, MeshloopError
+from .errors import ConfigError, EgressDenied
 
 __all__ = ["EgressDenied", "EgressPolicy", "guarded_client"]
 
@@ -873,27 +873,3 @@ def _shown(url: httpx.URL) -> str:
 def _authority(host: str, port: int) -> str:
     shown = host[:120] + ("..." if len(host) > 120 else "")
     return f"[{shown}]:{port}" if ":" in shown else f"{shown}:{port}"
-
-
-# ---- The error ---------------------------------------------------------------------------
-#
-# Every meshloop error class belongs in errors.py, and this one moves there when L-S2 merges
-# (ADR 0010); ``from meshloop.net import EgressDenied`` keeps working. It is defined last so
-# that the move changes no line above.
-
-
-class EgressDenied(MeshloopError):
-    """A guarded client refused to send a request: its URL, its Host header, a request
-    extension or an address its host resolves to is outside the ``EgressPolicy``. Nothing of
-    the refused request was sent.
-
-    ``reason`` names the rule: ``"scheme"``, ``"userinfo"``, ``"host"``, ``"port"``,
-    ``"address"``, ``"header"``, ``"extension"`` or ``"socket"``. ``url`` is where the
-    request was going, as ``scheme://host:port`` (``host:port`` when a connection was
-    refused): never the path or the query, which can hold secrets.
-    """
-
-    def __init__(self, message: str, *, reason: str = "", url: str = "") -> None:
-        super().__init__(message)
-        self.reason = reason
-        self.url = url

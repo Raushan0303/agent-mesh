@@ -16,6 +16,8 @@ from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "THREAT_MODEL.md"
 
@@ -26,6 +28,8 @@ PACKAGE = re.compile(r"\bL-[A-Z]+[0-9]+[a-z]?\b")  # a package key of the plan: 
 NODE = re.compile(r"`(tests/[\w/.-]+\.py)::([\w:]+)(\[[^\]`]*\])?`")
 # The folders CI runs (.github/workflows/ci.yml: pytest tests/sdk tests/conformance).
 COLLECTED = ("tests/sdk/", "tests/conformance/")
+# The claim two tests below prove; scripts/proofs.py writes it into PROOFS.md.
+PROVEN = "THREAT_MODEL.md has one row for each OWASP id, and every test it names exists"
 CODE = re.compile(r"`([\w./-]+\.(?:py|toml|yml|yaml|md)):([0-9]+)`")
 
 
@@ -248,8 +252,9 @@ def node_problems(
 
 def code_problems(table: list[dict[str, str]]) -> list[str]:
     """Each ``path:line`` must name a line of a file in the repository. The lines are those
-    of the commit the page names, and other changes move them, so this cannot check what a
-    line holds: it catches a file that is gone or renamed, and a line past a file's end."""
+    of the tree the page was last re-pointed to (its "How to read a row" note), and later
+    changes move them, so this cannot check what a line holds: it catches a file that is
+    gone or renamed, and a line past a file's end."""
     problems = []
     for row in table:
         for path, line in CODE.findall(row.get("Defence today", "")):
@@ -295,11 +300,13 @@ def page_rows() -> list[dict[str, str]]:
     return rows(PAGE.read_text(encoding="utf-8"))
 
 
+@pytest.mark.proof(PROVEN)
 def test_every_owasp_id_has_exactly_one_row() -> None:
     """LLM01:2025 to LLM10:2025, then ASI01 to ASI10, each once, each row with six cells."""
     assert id_problems(page_rows()) == []
 
 
+@pytest.mark.proof(PROVEN)
 def test_every_test_the_page_names_exists_and_runs() -> None:
     table = page_rows()
     assert sum(len(NODE.findall(row["Tests"])) for row in table) > 0
@@ -325,7 +332,7 @@ def test_each_check_catches_the_fault_it_is_for() -> None:
     broken = broken.replace(
         "test_the_schema_forbids_extra_fields`", "test_the_schema_forbids_extra_feelds`"
     )
-    broken = broken.replace("`src/meshloop/agent.py:835`", "`src/meshloop/agent.py:99999`")
+    broken = broken.replace("`src/meshloop/agent.py:867`", "`src/meshloop/agent.py:99999`")
     broken = broken.replace("| partial: planned in L-S4", "| partial: planned later", 1)
     table = rows(broken)
     assert id_problems(table) == ["ASI07 has 0 rows"]

@@ -36,7 +36,7 @@ import httpcore
 import httpx
 import pytest
 
-from meshloop import ConfigError, MeshloopError, Toolbox, ToolContext, ToolFailure, tool
+from meshloop import ConfigError, MeshloopError, Toolbox, ToolContext, ToolFailure, errors, tool
 from meshloop.net import EgressDenied, EgressPolicy, guarded_client
 from meshloop.types import ToolCall
 
@@ -44,6 +44,10 @@ ALLOWED = "api.supplier.com"
 PUBLIC = "93.184.215.14"  # an address on the public internet; no packet is ever sent to it
 
 SYNC = pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+
+# The claims these tests prove; scripts/proofs.py writes them into PROOFS.md.
+EGRESS = "a guarded client reaches only allowed hosts, redirects and streams included"
+ADDRESSES = "a guarded client connects only to public addresses it checked, so DNS cannot move it"
 
 
 class Sent(list[httpx.Request]):
@@ -312,6 +316,7 @@ CATALOGUE = [
 ]
 
 
+@pytest.mark.proof(EGRESS)
 @SYNC
 @pytest.mark.parametrize("case", CATALOGUE, ids=lambda case: case.name)
 def test_a_bypass_is_refused_before_any_byte_is_sent(case: Bypass, sync: bool) -> None:
@@ -374,6 +379,7 @@ REDIRECTS = [
 ]
 
 
+@pytest.mark.proof(EGRESS)
 @SYNC
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 @pytest.mark.parametrize(("location", "reason"), REDIRECTS)
@@ -447,6 +453,7 @@ def test_a_body_is_never_sent_on_to_another_host(sync: bool) -> None:
     assert [request.url.host for request in sent] == ["api.supplier.com"]
 
 
+@pytest.mark.proof(EGRESS)
 @SYNC
 def test_a_streamed_request_is_refused_before_its_body_is_read(sync: bool) -> None:
     """``stream()`` and ``send(stream=True)`` go through the same check, and the body of a
@@ -755,6 +762,7 @@ def test_a_trace_callback_that_could_rewrite_the_request_is_refused(
     assert len(target.seen) == 1
 
 
+@pytest.mark.proof(EGRESS)
 @SYNC
 def test_a_trace_callback_added_after_the_check_never_reaches_the_wire(sync: bool) -> None:
     """httpcore keeps the request's extensions dict, the caller's own, and reads a trace
@@ -1078,6 +1086,7 @@ NOT_PUBLIC_ANSWERS = [
 ]
 
 
+@pytest.mark.proof(ADDRESSES)
 @SYNC
 @pytest.mark.parametrize("answers", NOT_PUBLIC_ANSWERS, ids=lambda answers: " ".join(answers))
 def test_a_name_that_resolves_to_an_address_that_is_not_public_is_refused(
@@ -1117,6 +1126,7 @@ def test_a_connection_goes_to_the_address_that_was_checked(sync: bool) -> None:
     assert resolver.asked == [("api.supplier.com", 443)]
 
 
+@pytest.mark.proof(ADDRESSES)
 @SYNC
 def test_a_name_that_rebinds_cannot_move_a_later_connection(sync: bool) -> None:
     """DNS rebinding: the first answer is public, the next is the metadata service. Each new
@@ -1711,6 +1721,7 @@ def test_egress_denied_is_a_meshloop_error_and_neither_a_tool_failure_nor_an_htt
     assert issubclass(EgressDenied, MeshloopError)
     assert not issubclass(EgressDenied, ToolFailure)
     assert not issubclass(EgressDenied, httpx.HTTPError)
+    assert EgressDenied is errors.EgressDenied  # it lives in errors.py, and both paths work
 
 
 def test_the_error_says_where_a_request_was_going_and_never_its_secrets() -> None:

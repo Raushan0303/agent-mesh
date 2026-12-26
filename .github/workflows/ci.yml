@@ -1,6 +1,7 @@
 # Lint, test and package the SDK on every push and pull request.
 #
-# The SDK tests install the core dependencies only (httpx, pydantic) plus the test tools,
+# The SDK tests install the core dependencies only (httpx and pydantic, with anyio and
+# httpcore, httpx's own dependencies, which meshloop.net imports directly) plus the test tools,
 # except the test jobs named after what they add: "anthropic" adds the optional anthropic
 # extra (the lint job has it too, so mypy checks the Anthropic provider), "interop" and
 # "interop-legacy" add the official MCP SDK and uvicorn, for meshloop.mcp's interop tests,

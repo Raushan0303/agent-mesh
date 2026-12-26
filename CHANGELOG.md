@@ -7,6 +7,10 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `meshloop.net`: `guarded_client(EgressPolicy(...))`, an httpx client that reaches only the
+  hosts, ports and public addresses its policy allows, redirect hops, streams and DNS answers
+  included, and raises `EgressDenied` (in `meshloop.errors`) before anything is sent. See
+  [ADR 0010](adr/0010-security-modules.md) and [THREAT_MODEL.md](THREAT_MODEL.md).
 - `meshloop.verify`: `Verdict`, `happened`, `did_not_happen`, `still_unknown`, the `Verifier`
   type and `run_verifier`, which runs a verifier under a time limit and turns anything but a
   verdict into `still_unknown`: the verdicts a side-effecting tool's verifier will give when

@@ -14,8 +14,9 @@ Status: pre-alpha (version 0.1.0.dev0). The API may still change.
 
 ## Install
 
-meshloop needs Python 3.11 or later. It depends only on httpx and pydantic. Install it from
-a checkout of this repository:
+meshloop needs Python 3.11 or later. It depends on httpx and pydantic (plus anyio and
+httpcore, httpx's own dependencies, which meshloop.net imports directly). Install it from a
+checkout of this repository:
 
 ```bash
 pip install .
