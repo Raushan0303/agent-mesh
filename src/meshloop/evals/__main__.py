@@ -1,11 +1,13 @@
 """The eval reports from a shell, for CI.
 
     python -m meshloop.evals show REPORT
-    python -m meshloop.evals compare REPORT BASELINE [--max-drop 0.05]
+    python -m meshloop.evals compare REPORT BASELINE [--max-drop 0.05] [--accept FILE]
 
-``compare`` exits 0 when the pass rate held, 1 when it dropped by more than ``--max-drop``
-(or the report is incomplete, or nothing could be compared), and 2 when a report cannot be
-read.
+``compare`` exits 0 when the pass rate held, 1 when it dropped by more than ``--max-drop``,
+when one case fell beyond its noise band, when a case changed or was removed and the accept
+file does not name it (or the report is incomplete, or nothing could be compared), and 2
+when a report or the accept file cannot be read. The accept file lists one case id per
+line; blank lines and lines starting with ``#`` are skipped, so each entry can say why.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from ..errors import ConfigError
 from .report import Report
@@ -34,18 +37,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.0,
         help="the largest fall of the pass rate allowed, from 0 to 1 (default 0)",
     )
+    compare.add_argument(
+        "--accept",
+        metavar="FILE",
+        help="a file naming the changed or removed cases to accept, one case id per line",
+    )
     args = parser.parse_args(argv)
     try:
         report = Report.load(args.report)
         if args.command == "show":
             print(report.table())
             return 0
-        comparison = report.compare(Report.load(args.baseline), max_drop=args.max_drop)
+        accept = _accepted(args.accept) if args.accept is not None else ()
+        comparison = report.compare(
+            Report.load(args.baseline), max_drop=args.max_drop, accept=accept
+        )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(comparison.table())
     return 0 if comparison.ok else 1
+
+
+def _accepted(path: str) -> frozenset[str]:
+    """The case ids an accept file names: one per line, without blank lines or comments."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read the accept file {path}: {exc}") from None
+    lines = (line.strip() for line in text.splitlines())
+    return frozenset(line for line in lines if line and not line.startswith("#"))
 
 
 if __name__ == "__main__":

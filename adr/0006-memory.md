@@ -281,7 +281,8 @@ same facts can then share a cached prefix that runs through the facts, which the
 first would never allow.
 
 Measured on a scripted task (`test_recall_sends_far_fewer_tokens_than_the_full_history` and
-`test_recall_stays_flat_while_the_full_history_grows`): a support agent has had N earlier
+`test_recall_stays_flat_while_the_full_history_grows`, which print the table under `pytest -s`;
+the numbers below are from the run of 2026-12-26): a support agent has had N earlier
 conversations with one customer, each a real meshloop run (question, account lookup returning
 a JSON record, answer). Three of them hold what today's question needs. Today's task is the
 same in every mode: create the shipment, then answer. Two baselines carry the past in the
@@ -294,18 +295,18 @@ compute.
 
 | Past sessions | Mode | Model calls | Tokens sent | Fresh tokens | Sent vs full history | Sent vs all Q+A |
 |---|---|---|---|---|---|---|
-| 40 | full history in the input | 2 | 17,171 | 8,623 | 1x | 5.1x more |
-| 40 | all Q+A in the input | 2 | 3,397 | 1,736 | 5.1x fewer | 1x |
-| 40 | recall, context (5 facts) | 2 | 957 | 516 | 17.9x fewer | 3.5x fewer |
-| 40 | recall, tools (one search) | 3 | 1,619 | 698 | 10.6x fewer | 2.1x fewer |
-| 400 | full history in the input | 2 | 167,697 | 83,886 | 1x | 5.7x more |
-| 400 | all Q+A in the input | 2 | 29,639 | 14,857 | 5.7x fewer | 1x |
-| 400 | recall, context (5 facts) | 2 | 957 | 516 | 175x fewer | 31x fewer |
-| 400 | recall, tools (one search) | 3 | 1,617 | 697 | 104x fewer | 18x fewer |
+| 40 | full history in the input | 2 | 17,181 | 8,632 | 1x | 5.0x more |
+| 40 | all Q+A in the input | 2 | 3,406 | 1,745 | 5.0x fewer | 1x |
+| 40 | recall, context (5 facts) | 2 | 966 | 525 | 17.8x fewer | 3.5x fewer |
+| 40 | recall, tools (one search) | 3 | 1,647 | 716 | 10.4x fewer | 2.1x fewer |
+| 400 | full history in the input | 2 | 167,706 | 83,895 | 1x | 5.7x more |
+| 400 | all Q+A in the input | 2 | 29,649 | 14,866 | 5.7x fewer | 1x |
+| 400 | recall, context (5 facts) | 2 | 966 | 525 | 174x fewer | 31x fewer |
+| 400 | recall, tools (one search) | 3 | 1,644 | 715 | 102x fewer | 18x fewer |
 
 The headline, stated against both baselines: at 40 sessions recall sends 3.5x fewer tokens
-than every past question and answer, and 17.9x fewer than the full transcripts; at 400
-sessions, 31x and 175x. At 40 sessions most of the 17.9x (5.1x of it) comes from leaving out
+than every past question and answer, and 17.8x fewer than the full transcripts; at 400
+sessions, 31x and 174x. At 40 sessions most of the 17.8x (5.0x of it) comes from leaving out
 the tool records, which any summary of the past would also do. Recall's own share grows with
 the history, because the past grows and the five recalled facts do not. In every row the
 three facts the answer needs are in the prompt (the test fails otherwise). Prompt caching

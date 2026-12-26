@@ -7,6 +7,38 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `meshloop.evals`: `Outcome.OUTAGE`. A trial whose run stopped at its own budget while its
+  replies alone were under it (the provider's lost attempts, each charged at its reservation,
+  spent the rest) is an outage, not a failure: in no rate, never reused, started over next time,
+  and counted apart (`outages` on each case and the report, 0 in reports written before). The
+  gate fails on outages as on errors (X1; ADR 0005, amendment X1). A report without outages
+  leaves the counts out of its JSON, so an older meshloop still reads it as a baseline. Replies
+  that cost exactly the budget spent it: that run is a failure, never an outage.
+- `meshloop.evals`: the CI gate fails when one case's pass rate falls beyond its noise band (the
+  larger of `max_drop` and 1.645 pooled standard errors of the case's two pass rates), and on a
+  changed or removed case unless `Report.compare(accept=...)` or the CLI's `--accept FILE` names
+  it. A case too thin for a band (one trial per report, the eval's default, or a baseline of one
+  pass, or of two from four trials up, with the same number of trials in both) is held to `max_drop` alone, so a masked fall from pass to
+  fail at one trial per case fails the gate, and so does 2 of 40 to 1 of 40 at `max_drop=0`: give
+  such a case a `max_drop` that covers one trial. `Comparison` gains `bands`, `accepted` and `strict`. A suite that changes or drops a case now needs
+  the case accepted once (E5; ADR 0005, amendment E5).
+- Two price warnings, once each, when a cost meshloop computes from `prices=` is known to be low:
+  a reply from another model that has no price (priced at the sent model's), and a prompt past
+  Claude Haiku 5.5's 100K-token price tier priced below the rate above it, at either rate (L-K2a:
+  cost.md C-5, C-6). Only a dated snapshot of the sent model counts as the same model, so
+  `claude-opus-4-5` answering for `claude-opus-4` warns; a router's `openai/` and Bedrock's
+  `anthropic.` or `us.anthropic.` prefix do not make another model. The cost itself is unchanged. The third, C-4 (a 1-hour cache priced at the 5-minute
+  write rate), already warns when the Agent is made (`_check_cache_prices`, cost.md G6).
+- Tests: a conformance row and a proof row that spending exactly the budget stops the run (C-14);
+  two golden logs paused by meshloop f4814ea (the products' pin) and `test_upgrade.py`, which
+  continues them with today's SDK (X4); a test that feeds every golden log to every reader in
+  `meshloop.evals` and requires them to cover every event type and stop reason (E13); and
+  `test_products.py`, one test per product shape across modules: OpenTelemetry over the SQLite
+  journal, an eval over MCP tools, memory under OpenTelemetry (X5).
+- Docs: DESIGN no longer says tool outputs are offloaded (the helpers exist; the agent's use is
+  planned, L-C11: CTX-17); ADR 0006's measured table holds today's numbers (CTX-19); DESIGN says
+  a JSONL lease never expires by design, and which journals' leases do (G16).
+
 - `meshloop.context`: `estimate_tokens` (a request's size before it is sent, exact where the
   last reply's counts reach and bounded beyond), the offload helpers (`preview`, `handle_for`,
   `page`, the `read_result` tool schema) and `Compaction` (when a run summarizes, and how

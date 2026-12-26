@@ -36,7 +36,7 @@ from meshloop import (
 )
 from meshloop.prompt import render
 from meshloop.providers.openai_compat import parse_response
-from meshloop.testing import FakeLLM, reply
+from meshloop.testing import FakeLLM, call, calls, reply
 
 TIMEOUT_S = 5.0
 
@@ -524,3 +524,145 @@ async def test_a_budget_that_cannot_bound_a_lost_call_warns_once_per_model(caplo
     assert len(warnings) == 2, warnings
     assert "no price for model 'fake'" in warnings[0]
     assert "max_output_tokens is not" in warnings[1]
+
+
+# ---------------------------------------------------------------------------------------------
+# Price warnings: a cost meshloop computes from prices= that is known to be low (L-K2a)
+# ---------------------------------------------------------------------------------------------
+
+HAIKU = "claude-haiku-5-5"
+# Claude Haiku 5.5's list price for a prompt of 100K tokens or fewer (the Claude API
+# reference, models.md): $0.10 in and $0.50 out per million tokens. Above 100K the provider
+# charges $0.50 and $2.50.
+HAIKU_LOW = Price(input=0.10, output=0.50)
+
+
+def agent_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "meshloop.agent"]
+
+
+async def priced_run(model: str, prices: dict[str, Price], *replies: ModelResponse) -> Any:
+    agent = Agent(model, provider=FakeLLM(*replies), prices=prices)
+    async with asyncio.timeout(TIMEOUT_S):
+        return await agent.arun("hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "price", "warns"),
+    [
+        pytest.param(150_000, HAIKU_LOW, True, id="150K at the low tier's price: warns"),
+        pytest.param(100_000, HAIKU_LOW, False, id="exactly 100K: still the low tier"),
+        pytest.param(150_000, Price(input=0.50, output=2.50), False, id="priced at the high tier"),
+        pytest.param(150_000, Price(input=0.50, output=0.50), True, id="output at the low rate"),
+        pytest.param(150_000, Price(input=0.10, output=2.50), True, id="input at the low rate"),
+    ],
+)
+async def test_a_prompt_past_a_known_price_tier_priced_at_the_low_rate_warns_once(
+    prompt, price, warns, caplog, monkeypatch
+):
+    """C-5: Claude Haiku 5.5 costs five times as much per token once a prompt passes 100K tokens, but a Price is flat. A 150K-token prompt priced at the low rate costs $0.015 in the log against $0.075 on the bill. The cost stays what prices= says (one Price, as ADR 0001 has it); the agent warns once per model, with the rate above the tier, when a reply passes it and its price is below that rate."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    big = reply("ok", usage=usage(prompt, 10), model=HAIKU)
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        result = await priced_run(HAIKU, {HAIKU: price}, big, big)
+        await priced_run(HAIKU, {HAIKU: price}, big)
+    assert result.cost_usd == pytest.approx((prompt * price.input + 10 * price.output) / 1e6)
+    warnings = [w for w in agent_warnings(caplog) if "price tier" in w]
+    assert len(warnings) == (1 if warns else 0), warnings
+    if warns:
+        assert f"{prompt:,} prompt tokens" in warnings[0] and "100,000" in warnings[0]
+        assert "$0.5 input and $2.5 output per million" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_from_another_model_with_no_price_warns_once_per_pair(caplog, monkeypatch):
+    """C-6: a router answered a call sent to Haiku with Opus, and prices= has only Haiku's price. The call is priced at Haiku's price, 40 times low on input, as the price lookup has always done (test_agent pins it); now the agent says so, once per (sent, answered) pair. A dated name of the model that was sent (claude-haiku-5-5-20261101) is the same model and stays silent, and so does a reply whose model has its own price."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    routed = reply("ok", usage=usage(1_000_000), model="claude-opus-5-5")
+    dated = reply("ok", usage=usage(1_000_000), model=f"{HAIKU}-20261101")
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        result = await priced_run(HAIKU, {HAIKU: HAIKU_LOW}, routed, routed)
+        await priced_run(HAIKU, {HAIKU: HAIKU_LOW}, dated)
+        await priced_run(HAIKU, {HAIKU: HAIKU_LOW, "claude-opus-5-5": OPUS}, routed)
+    assert result.cost_usd == pytest.approx(0.10)  # Haiku's price, as before: only a warning
+    warnings = [w for w in agent_warnings(caplog) if "answered" in w]
+    assert len(warnings) == 1, warnings
+    assert "'claude-opus-5-5' answered a call sent to 'claude-haiku-5-5'" in warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "answered", "warns"),
+    [
+        pytest.param("claude-sonnet-5", "claude-sonnet-5-5", True, id="a newer version"),
+        pytest.param("claude-opus-4", "claude-opus-4-5", True, id="a third of the price"),
+        pytest.param("claude-opus-4-1", "claude-opus-4", True, id="an older version"),
+        pytest.param("gpt-5", "gpt-5-mini", True, id="a smaller model"),
+        pytest.param("claude-sonnet-5", "claude-sonnet-5-20261101", False, id="a dated snapshot"),
+        pytest.param("gpt-5", "gpt-5-2025-08-07", False, id="a date with dashes"),
+        pytest.param("claude-sonnet-5", "claude-sonnet-5@20261101", False, id="Vertex's date"),
+        pytest.param(
+            "claude-sonnet-5", "claude-sonnet-5-20261101-v1:0", False, id="Bedrock's version"
+        ),
+        pytest.param("gpt-5", "openai/gpt-5", False, id="a provider's prefix"),
+        pytest.param(
+            "claude-sonnet-5",
+            "anthropic.claude-sonnet-5-20261101-v1:0",
+            False,
+            id="Bedrock's model id",
+        ),
+        pytest.param(
+            "claude-sonnet-5",
+            "us.anthropic.claude-sonnet-5-20261101-v1:0",
+            False,
+            id="Bedrock's regional id",
+        ),
+        pytest.param(
+            "claude-sonnet-5",
+            "bedrock/us.anthropic.claude-sonnet-5-20261101-v1:0",
+            False,
+            id="a router's path before Bedrock's id",
+        ),
+        pytest.param(
+            "claude-sonnet-5", "anthropic.claude-sonnet-5-5-v1:0", True, id="Bedrock's newer model"
+        ),
+    ],
+)
+async def test_only_a_snapshot_of_the_sent_model_counts_as_the_same_model(
+    sent, answered, warns, caplog, monkeypatch
+):
+    """C-6, its edge: a provider may name the model that was sent with a snapshot date (or Bedrock's version), and that is the same model at the same price. A version number is not a date: claude-opus-4-5 answering for claude-opus-4 costs a third as much, and claude-sonnet-5-5 is another model than claude-sonnet-5, so a call priced at the sent model's price warns (the follow-up review, S3)."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    answer = reply("ok", usage=usage(1_000), model=answered)
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        await priced_run(sent, {sent: HAIKU_LOW}, answer)
+    warnings = [w for w in agent_warnings(caplog) if "answered" in w]
+    assert len(warnings) == (1 if warns else 0), warnings
+
+
+@pytest.mark.proof(
+    "a run that spends exactly its budget stops at it, before the tools its last reply asked for"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "costs", [pytest.param((0.5,), id="one reply"), pytest.param((0.25, 0.25), id="two replies")]
+)
+async def test_spending_exactly_the_budget_stops_the_run(costs):
+    """C-14: the budget is spent when the spend reaches it, not only when it passes it (the agent compares with >=). A planted > in its place let a run that had spent exactly $0.50 of $0.50 go on to its tools and another paid call; this row catches it."""
+    ran: list[str] = []
+
+    @tool
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found"
+
+    replies = [calls(call("lookup", {"query": "q"}), cost_usd=cost) for cost in costs]
+    llm = FakeLLM(*replies, reply("done", cost_usd=0.0))
+    agent = Agent("fake", provider=llm, tools=[lookup], budget_usd=0.5)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("hi")
+    assert result.stop_reason is StopReason.BUDGET and result.cost_usd == 0.5
+    assert len(ran) == len(costs) - 1  # the reply that reached the budget ran no tool
+    assert llm.calls_made == len(costs)

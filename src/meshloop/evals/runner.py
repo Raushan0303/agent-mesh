@@ -75,6 +75,15 @@ shows the provider's HTTP status when the log has it. An empty reply, a refusal,
 answer that does not fit the agent's output type are the model's doing, so those runs are
 graded.
 
+An agent with a budget of its own can be stopped by an outage too. Each attempt the provider
+lost after sending it may have been billed, so the SDK charges it at its call's reservation
+(often several times the real cost), and the resume can then stop at the budget before it
+calls the model. A run that stopped at its own budget while its replies alone were under it
+was stopped by those lost attempts, not by the agent's spending: its trial is an ``outage``
+(``Outcome.OUTAGE``), never a failure that would be stored and reused. Like an error it is in
+no rate and the trial starts over as ``restart-<n>`` next time, counted as inconclusive; the
+report counts outages apart, and the CI gate fails on them as on errors (it measured nothing).
+
 The budget (``budget_usd``) covers everything the suite's runs cost, the judges' included,
 across invocations: what earlier ones spent is read from the store first. The spend is the
 SDK's own count, the ``RunState`` fold of each run's log as it is written: every reply's
@@ -153,11 +162,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger("meshloop.evals")
 
 # How many attempts of one trial may end in a way that says nothing about the agent (a
-# failed model call, a pause on a side effect whose outcome is unknown, or an error after
-# its world was lost), counted across invocations, before the trial is left as an error.
-# Each attempt is a run of its own, and the count is in the trial's record.
+# failed model call, a budget the provider's lost attempts spent, a pause on a side effect
+# whose outcome is unknown, or an error after its world was lost), counted across
+# invocations, before the trial is left as an error (or an outage). Each attempt is a run
+# of its own, and the count is in the trial's record.
 RUN_ATTEMPTS = 3
 _ANSWER_CHARS = 1_000
+# Outcomes that are notes, never results: the next invocation tries the trial again.
+_NOT_JUDGED = frozenset({Outcome.ERROR, Outcome.OUTAGE})
 _BUDGET = "budget"
 _SHOWN_FAILURES = 5  # other trials' exceptions named in the notes of the one raised
 _SHOWN_CHARS = 160  # of each of them
@@ -655,8 +667,8 @@ class Runner:
         same graders. A timeout stands whatever the graders (it has no grades) while the
         limit is no longer than the one it ran out of."""
         stored, case = self._stored(plan), plan.case
-        if stored is None or stored.outcome is Outcome.ERROR:
-            return None  # an error is a note, never a result
+        if stored is None or stored.outcome in _NOT_JUDGED:
+            return None  # an error or an outage is a note, never a result
         if stored.outcome is Outcome.TIMEOUT:
             limit, before = self.settings.timeout_s, stored.timeout_s
             if limit is None or before is None or limit > before:
@@ -679,7 +691,11 @@ class Runner:
                 return False  # a new run
             self._check_log(plan, run_id, events)
             stored = self._stored(plan)
-            if _call_failed(events) or (world and _outcome_unknown(events)):
+            if (
+                _call_failed(events)
+                or _spent_by_lost_attempts(events)
+                or (world and _outcome_unknown(events))
+            ):
                 pass  # inconclusive: it says nothing about the agent
             elif world and any(reached_a_tool(e) for e in events):  # its world is gone
                 plan.kept = self._kept(plan, stored, events)
@@ -749,7 +765,7 @@ class Runner:
         attempt's error, read back for free on every later invocation."""
         note = _again(len(plan.inconclusive))
         stored = self._stored(plan)
-        if stored is not None and stored.outcome is Outcome.ERROR:
+        if stored is not None and stored.outcome in _NOT_JUDGED:
             if stored.error is not None and note in stored.error:
                 return stored
             error = note if stored.error is None else f"{stored.error}; {note}"
@@ -923,6 +939,8 @@ class Runner:
                     again = _again(len(plan.inconclusive) + 1)
                     return result, Outcome.ERROR, _unavailable(outage, again=again)
                 return result, Outcome.ERROR, _unavailable(outage)
+            if _spent_by_lost_attempts(result.events):  # X1: the provider spent it, not the agent
+                return result, Outcome.OUTAGE, _lost_budget(result, len(plan.inconclusive) + 1)
             unknown = _outcome_unknown(result.events)
             if not (unknown or _call_failed(result.events)):
                 return result, None, None
@@ -1159,6 +1177,42 @@ def _unavailable(failure: ModelFailed, *, again: str | None = None) -> str:
     if again is None:
         return f"{why}. The run stays open, and the next run of the eval continues it"
     return f"{why}. The run acted on its world, which ends with this run of the eval ({again})"
+
+
+def _spent_by_lost_attempts(events: Sequence[Event]) -> bool:
+    """Whether the run stopped at its own budget only because of attempts that got no reply:
+    it finished with ``budget`` while its replies alone cost less than that budget. Each lost
+    attempt is charged at its call's reservation, the most the call could cost, so an
+    outage can spend a budget sized near the agent's real cost without the agent spending
+    it (X1). A reply of unknown cost leaves the run's cost unknown: then this says False and
+    the run is graded, as before. The budget in ``run_started`` is the one the run stopped
+    at: a resume runs under the stricter of it and its agent's, and the eval resumes a run
+    only with an agent of the same configuration (``agent_key`` covers the budget)."""
+    last = events[-1] if events else None
+    if not (isinstance(last, RunFinished) and last.stop_reason is StopReason.BUDGET):
+        return False
+    started = events[0]
+    budget = started.limits.budget_usd if isinstance(started, RunStarted) else None
+    state = RunState.from_events(list(events))
+    if budget is None or not state.cost_known or state.reserved_usd <= 0:
+        return False
+    # The replies' own sum, added in log order as the fold adds them: cost_usd less
+    # reserved_usd can land an ulp under it, and replies that cost exactly the budget
+    # spent it (the agent stops at >=), so they must never read as an outage.
+    replies = sum(
+        e.cost_usd for e in events if isinstance(e, ModelResponded) and e.cost_usd is not None
+    )
+    return replies < budget
+
+
+def _lost_budget(result: RunResult, runs: int) -> str:
+    """The note of an outage: what spent the budget, and what happens to the trial next."""
+    spent = f" ({result.error})" if result.error else ""
+    return (
+        "the run was not graded: attempts that got no reply (the provider lost them, or a "
+        f"crash cut them off) spent the run's budget{spent}; its replies alone were under "
+        f"it, so this says nothing about the agent ({_again(runs)})"
+    )
 
 
 def _outcome_unknown(events: Sequence[Event]) -> bool:

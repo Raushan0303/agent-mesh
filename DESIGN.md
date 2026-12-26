@@ -634,6 +634,20 @@ fresh input, which can only overcount. A write with no write price makes the cos
 because a write can cost more than fresh input and any default could undercount. A reported cost that
 is negative, infinite or NaN is unknown too. A run's cost is unknown as soon as one call's is, and
 with `budget_usd` set an unknown cost stops the run with `error`, except that a final answer is kept.
+A spend that reaches the budget exactly stops the run (the check is `>=`). Proof: "a run that
+spends exactly its budget stops at it, before the tools its last reply asked for".
+
+A `Price` is flat, so two prices the agent computes are known to be low, and it warns once about
+each (L-K2a); the cost stays what `prices=` says. A reply whose model is not the one sent (a
+router, a gateway's fallback) and has no price of its own is priced at the sent model's price: the
+agent warns once per pair of models. Only a snapshot of the sent model is the same model: a date
+(`claude-haiku-5-5-20261101`, `gpt-5-2025-08-07`, `@20261101`) and then Bedrock's `-v1:0`,
+under a router's `openai/` or Bedrock's `anthropic.` or `us.anthropic.` prefix. A
+version number is not a date: `claude-opus-4-5` answering for `claude-opus-4` warns. A prompt past a known price tier priced below the rate above it: Claude Haiku
+5.5 costs $0.10 / $0.50 per million tokens up to 100K prompt tokens and $0.50 / $2.50 above
+(the Claude API reference, read 2026-12-26), and the agent warns once per model when a reply's
+prompt passes 100K tokens at a lower price. Tiered prices in `Price` itself wait for evidence that
+they are needed (cost.md C-5).
 
 AnthropicProvider caches with one lifetime for every breakpoint (`cache="5m"` by default, or `"1h"`;
 `"off"` sends none), so `Price.cache_write` is that lifetime's write price. For Claude Opus 5.5 ($4
@@ -775,7 +789,10 @@ Other file systems:
   (Azure Files over SMB, for example). The architect is deciding the design.
 
 A local lock never expires: a process that is paused (a long GC pause, `SIGSTOP`) keeps its runs,
-and nothing races.
+and nothing races. This is by design for `JsonlJournal`, not an oversight: an OS lock has no clock,
+so a frozen process keeps its lease until it wakes or dies (runtime gap G16). Where a stuck worker
+must not hold its runs, use a journal whose leases expire and fence: `SqliteJournal` on one machine
+(below), or `PostgresJournal` across machines (ADR 0008).
 
 A lock that never expires has a cost: a worker that is stopped but not dead (`SIGSTOP`, a debugger,
 a hung tool) keeps its runs until a person kills it. `SqliteJournal` (`journal_sqlite.py`) keeps
@@ -822,7 +839,18 @@ log per way a run ends.
 
 A change that stops one of them loading, or folding, is a breaking change of the log format. Proof:
 "every version 1 golden log still loads and folds". A stop reason or a defaulted field added later
-gets a new golden log of its own; an existing one is never edited. Next to them,
+gets a new golden log of its own; an existing one is never edited.
+
+Loading is not enough for a run that waits for a person: the products pin meshloop at f4814ea, and
+their stores hold runs that version paused. `golden-f4814ea-needs-approval` and
+`golden-f4814ea-outcome-unknown` were written by f4814ea itself (`tests/sdk/data/golden_f4814ea.py`)
+and are never edited either; `test_upgrade.py` answers each pause with today's SDK and checks that
+the run finishes without asking the model again for what the log holds and without running the
+cut-off side effect again (X4). Proof: "a run that meshloop f4814ea paused, today's meshloop
+continues to its end". A change that fails it strands paused runs when a product moves its pin,
+so it needs a migration. The evals read every golden log too: a test feeds each one to every
+reader in `meshloop.evals`, and between them the golden logs end in every stop reason and hold
+every event type, so a new one cannot be silently misread (E13). Next to them,
 `record-schema-v1.json` is a snapshot of the record's JSON schema, and a test compares against it,
 so any change to what a record can hold is seen and decided on (`MESHLOOP_WRITE_SCHEMA_SNAPSHOT=1`
 writes a new one to review). A journal stores only what it can read back: a record of another
@@ -1037,7 +1065,10 @@ an agent or a judge whose cost could never be known (no price, and a provider th
 is a `ConfigError` before any model call. `timeout_s` counts a run's time across invocations.
 
 An error (a trial that could not be judged) is kept in its record as a note, never reused, and
-in no pass rate. A provider outage is such an error, never a failure: the run stays open
+in no pass rate. So is an outage (`Outcome.OUTAGE`, X1): a run that stopped at its own budget
+while its replies alone were under it, because attempts the provider lost (each charged at its
+reservation) spent the rest; the trial starts over next time, and the report counts outages apart
+from errors. A provider outage is such an error, never a failure: the run stays open
 (`provider_unavailable`), and the next invocation continues it, unless the run had acted on a
 world, which ends with the invocation. An attempt that says nothing about the agent (the SDK's
 breaker gave up, the provider refused the call, an unknown side-effect outcome when the suite has a
@@ -1047,8 +1078,15 @@ answer that does not fit the `output_type` are graded: they are the model's doin
 provider did not send are never read as zero: `usage_known` says so, and the table marks the count
 as partial. Reports are JSON plus a table, with each case's pass rate, pass@k and pass^k (the
 unbiased estimators), and `Report.compare` is the CI gate: it fails on a drop larger than
-`max_drop`, and whenever it cannot measure (another suite, unfinished trials, errors in either
-report, no case in common).
+`max_drop`, and whenever it cannot measure (another suite, unfinished trials, errors or outages in
+either report, no case in common). The mean alone can hide a regression, so the gate also fails
+when one case's pass rate falls beyond its noise band (the larger of `max_drop` and 1.645 pooled
+standard errors of the case's two pass rates, a one-sided two-proportion test on its own trial
+counts; a case too thin for a band, such as one trial per report, or a baseline of one pass, or of
+two from four trials up, with the same number of trials in both, is held to `max_drop` alone), and
+when a case changed or was removed and `accept=` (the CLI's `--accept FILE`) does not
+name it (ADR 0005, amendment E5). Proof: "the eval gate fails on a per-case drop beyond its noise
+band, and on a changed or removed case unless it is accepted".
 
 ## Where each layer plugs in
 
@@ -1056,7 +1094,7 @@ report, no case in common).
 |---|---|
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
-| 4 Context | building the request from the log (`prompt.build_request`), offloading through `ToolFinished.output`; long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
+| 4 Context | building the request from the log (`prompt.build_request`); offloading large tool outputs is planned (L-C11): the helpers are in `meshloop.context` (`preview`, `handle_for`, `page`), but the agent does not offload yet, and `ToolFinished.output` holds each output whole (cut at the tool's `max_output_chars`); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
@@ -1114,6 +1152,9 @@ environment's claims only.
 | A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |
 | A provider outage is never an agent failure, and a missing token count is never zero ([Evals](#evals)) | an eval never counts a provider outage as an agent failure, and never reads missing token counts as zero |
 | A report's pass@k and pass^k are exact ([Evals](#evals)) | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials |
+| The eval gate catches a masked drop, a weakened grader and a deleted case ([Evals](#evals)) | the eval gate fails on a per-case drop beyond its noise band, and on a changed or removed case unless it is accepted |
+| Spending exactly the budget stops the run ([Usage and cost](#usage-and-cost)) | a run that spends exactly its budget stops at it, before the tools its last reply asked for |
+| A run that meshloop f4814ea paused (the products' pin) continues today ([Schema policy](#schema-policy)) | a run that meshloop f4814ea paused, today's meshloop continues to its end |
 | Recalled facts enter through the log, so a resumed run sends the same bytes ([Memory](#memory)) | a run started with recalled facts recalls once: resumed in a new process after memory changed, it reads its facts back from the log and sends byte-identical requests |
 | A keyed memory write is stored once ([Memory](#memory)) | a keyed memory write is stored once, however many times it is retried |
 | A keyed memory write is stored once on Graphiti without raw episode text | a keyed memory write is stored once even when Graphiti keeps no raw episode text (store_raw_episode_content=False) |
