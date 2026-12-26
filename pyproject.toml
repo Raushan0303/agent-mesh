@@ -41,6 +41,11 @@ graphiti = ["graphiti-core>=1.0.1,<2"]
 # meshloop.otel: a run as an OpenTelemetry trace, live or from its log. 1.30 is the first API
 # with the histogram bucket advice its metrics use; the module imports without it.
 otel = ["opentelemetry-api>=1.30"]
+# PostgresJournal (meshloop.journal_postgres): pip install "meshloop[postgres]". From 3.3:
+# the journal and its tests were run with psycopg 3.3.4, 3.3.6 and 3.3.11, never with 3.2.
+# Within 3.3 the first step of a connection moved, so the tests' network guard finds that
+# step when it is imported, and fails the run without it (tests/nonet.py).
+postgres = ["psycopg[binary]>=3.3,<4"]
 
 # Dependency groups (PEP 735) stay in the repo and are never published, unlike extras.
 # Install with `pip install --group dev` (pip 25.1+). The pre-SDK platform in app/ keeps
