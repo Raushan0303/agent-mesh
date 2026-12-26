@@ -86,6 +86,7 @@ from meshloop.otel import (
     _message,
     _Open,
     _run_ids,
+    _RunSpan,
     _sent_newest_first,
     _Settings,
     _split_model,
@@ -410,10 +411,13 @@ def test_the_trace_id_needs_the_runs_nonce():
 
 
 def kinds(ops: list[Any]) -> list[str]:
-    """Each operation as a short label: open, close, chat, tool name, or event name."""
+    """Each operation as a short label: open, close, chat, tool name, or event name. The run
+    span, sent once at the start, is left out: section 2's own test checks it."""
     labels = []
     for op in ops:
         match op:
+            case _RunSpan():
+                pass
             case _Open():
                 labels.append("open")
             case _Close():
@@ -432,7 +436,8 @@ def test_a_run_that_never_pauses_is_one_segment():
     )
     ops = fold(log)
     assert kinds(ops) == ["open", "chat llama-3.3-70b-versatile", "close"]
-    opened, chat, closed = ops
+    run, opened, chat, closed = ops
+    assert isinstance(run, _RunSpan) and run.at_ns == opened.start_ns
     assert opened.name == "invoke_agent" and opened.start_ns == ns(T0)
     assert opened.attributes["gen_ai.provider.name"] == "groq"
     assert opened.attributes["gen_ai.request.model"] == "llama-3.3-70b-versatile"
@@ -610,7 +615,7 @@ def test_a_clock_that_steps_back_never_ends_a_segment_before_its_children():
         Record(seq=1, at=T0 + 30, event=replied(1, text=ANSWER)),
         Record(seq=2, at=T0 + 20, event=RunFinished(stop_reason="answer", answer=ANSWER)),
     ]
-    opened, chat, closed = fold(log)
+    _, opened, chat, closed = fold(log)
     assert opened.start_ns == ns(T0)
     assert chat.end_ns == ns(T0 + 30) == closed.end_ns
 
@@ -1474,6 +1479,11 @@ def roots(spans: list[Any]) -> list[Any]:
     )
 
 
+def run_spans(spans: list[Any]) -> list[Any]:
+    """The spans sent with no parent: the trace's roots. A run's trace has exactly one."""
+    return [s for s in spans if s.parent is None]
+
+
 def named(spans: list[Any], name: str) -> list[Any]:
     return [s for s in spans if s.name == name]
 
@@ -1524,7 +1534,9 @@ async def test_an_exported_log_gives_the_same_spans_as_the_live_hook_across_proc
     assert trace_id == run_trace_id("order-7", log[0].event.nonce)
     assert trace_ids(live.spans()) == {trace_id}
     assert [s.name for s in roots(after.spans())] == ["invoke_agent", "invoke_agent"]
-    assert len(after.spans()) == 6  # 2 segments, 2 model calls, 2 tool calls
+    assert len(after.spans()) == 7  # the run span, 2 segments, 2 model calls, 2 tool calls
+    (run,) = run_spans(live.spans())
+    assert all(s.parent.span_id == run.context.span_id for s in roots(live.spans()))
     assert warnings_from_otel(caplog) == []
 
 
@@ -1834,7 +1846,11 @@ async def test_without_a_journal_a_gap_ends_the_open_segment_as_the_fold_knows_i
     replied_at = next(r.at for r in log if isinstance(r.event, ModelResponded))
     assert root.end_time == ns(replied_at)
     assert root.attributes["gen_ai.usage.input_tokens"] == 900
-    assert sorted(s.name for s in live.spans()) == ["chat llama-3.3-70b-versatile", "invoke_agent"]
+    assert sorted(s.name for s in live.spans()) == [
+        "chat llama-3.3-70b-versatile",
+        "invoke_agent",
+        "run",
+    ]
     warnings = warnings_from_otel(caplog)
     assert len(warnings) == 1 and "went on without this hook" in warnings[0]
 
@@ -1863,7 +1879,11 @@ async def test_two_runs_with_one_id_in_one_hook_are_reported_not_mixed(sinks, ca
     warnings = warnings_from_otel(caplog)
     assert len(warnings) == 1 and "two different runs with the id 'order-7'" in warnings[0]
     assert trace_ids(live.spans()) == {run_trace_id("order-7", nonce)}  # the first run's only
-    assert sorted(s.name for s in live.spans()) == ["chat llama-3.3-70b-versatile", "invoke_agent"]
+    assert sorted(s.name for s in live.spans()) == [
+        "chat llama-3.3-70b-versatile",
+        "invoke_agent",
+        "run",
+    ]
     assert hook._runs == {}
 
 
@@ -1908,13 +1928,17 @@ async def test_a_run_that_takes_the_id_while_the_hook_reads_the_journal_is_a_con
     (warning,) = warnings_from_otel(caplog)
     assert "two different runs with the id 'r'" in warning
     assert trace_ids(live.spans()) == {run_trace_id("r", nonce)}  # the other run's only
-    assert sorted(s.name for s in live.spans()) == ["chat llama-3.3-70b-versatile", "invoke_agent"]
+    assert sorted(s.name for s in live.spans()) == [
+        "chat llama-3.3-70b-versatile",
+        "invoke_agent",
+        "run",
+    ]
     assert hook._runs == {}
 
 
 @pytest.mark.asyncio
 async def test_the_golden_log_exports_to_one_trace_with_three_segments(sinks):
-    """The version 1 golden log (written by hand, never edited) becomes one trace: three invoke_agent segments hanging from the run's context, which is remote and sampled, with the chat and tool spans under them."""
+    """The version 1 golden log (written by hand, never edited) becomes one trace: three invoke_agent segments hanging from the run's context, which is remote and sampled, with the chat and tool spans under them. The run span is that context, sent: the trace's one root, with the run context's ids."""
     after = sinks()
     log = golden()
     trace_id = export_run(log, tracer_provider=after.provider, capture_content=True)
@@ -1926,10 +1950,13 @@ async def test_the_golden_log_exports_to_one_trace_with_three_segments(sinks):
     assert {(s.parent.span_id, s.parent.is_remote) for s in segments} == {
         (segments[0].parent.span_id, True)
     }
+    (run,) = run_spans(spans)
+    run_context = _run_ids("golden-v1", log[0].event.nonce)[1]
+    assert run.context.span_id == segments[0].parent.span_id == run_context
     assert all(s.context.trace_flags.sampled for s in spans)
     by_id = {s.context.span_id: s for s in spans}
     for child in spans:
-        if child not in segments:
+        if child not in segments and child is not run:
             assert by_id[child.parent.span_id] in segments
     events = [e.name for s in segments for e in s.events]
     assert events == [
@@ -1965,7 +1992,7 @@ async def test_every_log_the_fix_round_can_write_exports_without_error(sinks, tm
         assert segments and all(s.end_time is not None for s in spans)
         by_id = {s.context.span_id: s for s in spans}
         for child in spans:
-            if child not in segments:
+            if child not in segments and child.parent is not None:  # the run span has none
                 assert by_id[child.parent.span_id] in segments, child.name
         assert sum(s.name.startswith("chat") for s in spans) == model_calls(log)
         cancels = [e for s in segments for e in s.events if e.name == "meshloop.cancel.requested"]
@@ -1974,8 +2001,141 @@ async def test_every_log_the_fix_round_can_write_exports_without_error(sinks, tm
         assert stop == (result.stop_reason.value if result.stop_reason is not None else None)
 
 
+ROOT_CLAIM = (
+    "every exported trace has exactly one root, the run span, and every other span hangs "
+    "from it; the backend cost keys add up to the run's cost"
+)
+# The W3C Trace Context level 2 flag that says the trace id's right 7 bytes are random
+# (TraceFlags.RANDOM_TRACE_ID from SDK 1.37; older SDKs never set it).
+RANDOM_TRACE_ID_FLAG = 0x02
+
+
+def ancestors(span: Any, by_id: dict[int, Any]) -> list[Any]:
+    """The spans above ``span``, nearest first, as far as the sent spans reach."""
+    chain = []
+    while span.parent is not None and span.parent.span_id in by_id:
+        span = by_id[span.parent.span_id]
+        chain.append(span)
+    return chain
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(ROOT_CLAIM)
+@pytest.mark.parametrize("path", GOLDENS, ids=lambda path: path.stem)
+async def test_every_trace_has_one_root_that_every_span_hangs_from(sinks, tmp_path, path):
+    """Langfuse builds a trace from its root span, and LangSmith drops a span whose parent never arrives. So each frozen golden log exports with exactly one span that has no parent: the run span, zero-length at the run's start, with the run context's ids and langsmith.is_root, named for the run. Every other span reaches it through sent parents. The cost goes out again under gen_ai.usage.cost and operation.cost on the segments only, so either key summed over the trace is RunResult.cost_usd, and absent when the SDK cannot tell it."""
+    log = await stored(path, tmp_path)
+    result = await reported(path.stem, tmp_path)
+    after = sinks()
+    export_run(log, tracer_provider=after.provider, agent_name="refunds")
+    spans = after.spans()
+    start = log[0].event
+    (run,) = run_spans(spans)
+    assert run.name == "run refunds" and run.attributes["langsmith.is_root"] is True
+    assert run.start_time == run.end_time == roots(spans)[0].start_time  # where the run began
+    assert (run.context.trace_id, run.context.span_id) == _run_ids(start.run_id, start.nonce)
+    # The trace id is a hash of the run, not random bits, so no span of the trace may carry the
+    # W3C "random trace id" flag; and the root says what its segments say, whoever sent them.
+    assert {int(s.context.trace_flags) for s in spans} == {int(run.context.trace_flags)}
+    assert not int(run.context.trace_flags) & RANDOM_TRACE_ID_FLAG
+    assert run.attributes["meshloop.run.id"] == start.run_id
+    assert run.attributes["gen_ai.agent.name"] == "refunds"
+    by_id = {s.context.span_id: s for s in spans}
+    for span in spans:
+        if span is not run:
+            assert ancestors(span, by_id)[-1] is run, span.name
+    for key in ("gen_ai.usage.cost", "operation.cost"):
+        costed = [s for s in spans if key in s.attributes]
+        assert all(s.name.startswith("invoke_agent") for s in costed)
+        if result.cost_usd is None:
+            assert key not in roots(spans)[-1].attributes
+        else:
+            total = sum(s.attributes[key] for s in costed)
+            assert total == pytest.approx(result.cost_usd, rel=1e-12, abs=1e-15)
+
+
+@pytest.mark.proof(ROOT_CLAIM)
+def test_a_run_exported_inside_an_application_span_still_has_its_own_root(sinks):
+    """An export (or a run) made while the application has a span of its own open: the run span is still a root of the run's own trace, never a child of the caller's span, and the caller's span keeps its own trace."""
+    after = sinks()
+    app = after.provider.get_tracer("app")
+    with app.start_as_current_span("handle request") as outer:
+        trace_id = export_run(golden(), tracer_provider=after.provider)
+    (run,) = [s for s in after.spans() if s.name == "run"]
+    assert run.parent is None and f"{run.context.trace_id:032x}" == trace_id
+    assert outer.get_span_context().trace_id != run.context.trace_id
+
+
+def test_a_span_a_processor_starts_inside_the_run_span_gets_ids_of_its_own(sinks):
+    """The run span's ids are planted for that one span. A span processor that starts a span of its own on meshloop's tracer while the run span starts (from on_start, on the same thread) gets fresh ids, so it can never pass for the run span."""
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    after = sinks()
+    inner: list[Any] = []
+
+    class StartsOne(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            if span.name == "run" and not inner:
+                tracer = after.provider.get_tracer("meshloop", meshloop.__version__, SCHEMA_URL)
+                inner.append(tracer.start_span("from a processor"))
+                inner[0].end()
+
+    after.provider.add_span_processor(StartsOne())
+    export_run(golden(), tracer_provider=after.provider)
+    (run,) = run_spans([s for s in after.spans() if s.name != "from a processor"])
+    (made,) = named(after.spans(), "from a processor")
+    assert made.context.span_id != run.context.span_id
+
+
+@pytest.mark.parametrize("has_ids", [False, True], ids=["no id_generator", "one it ignores"])
+def test_a_tracer_whose_ids_cannot_be_chosen_sends_no_run_span_and_no_second_trace(
+    sinks, has_ids: bool
+):
+    """A tracer that is not the SDK's (here one that forwards to it) cannot give the run span the run context's ids, whether it has no id_generator or one it never draws from. Then no run span is sent, rather than one in a trace of its own: the segments hang from the run's context as before, and every span stays in the run's one trace."""
+    from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+
+    after = sinks()
+
+    class Forwarding:
+        def __init__(self, provider: Any) -> None:
+            self.provider = provider
+
+        def get_tracer(self, *args: Any, **kwargs: Any) -> Any:
+            tracer = BrokenTracer(self.provider.get_tracer(*args, **kwargs), lambda name: False)
+            if has_ids:
+                tracer.id_generator = RandomIdGenerator()
+            return tracer
+
+    trace_id = export_run(golden(), tracer_provider=Forwarding(after.provider))
+    spans = after.spans()
+    assert run_spans(spans) == [] and trace_ids(spans) == {trace_id}
+    assert [s.attributes["meshloop.run.segment"] for s in roots(spans)] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_a_hook_made_before_the_global_tracer_provider_is_set_still_sends_the_run_span(
+    sinks, monkeypatch
+):
+    """The usual order in an application: the hook is made at import, with no tracer_provider, so it holds the global provider's ProxyTracer, and the SDK provider is set as the global one later. The run span is still sent, with the run context's ids, through the tracer the proxy now forwards to, and the segment hangs from it."""
+    from opentelemetry import trace
+
+    live = sinks()
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)  # no global provider yet
+    hook = OpenTelemetryHooks(meter_provider=live.meters)
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", live.provider)  # the app sets it later
+    journal = MemoryJournal()
+    agent = refund_agent(FakeLLM(reply(ANSWER)), journal, hook)
+    async with asyncio.timeout(TIMEOUT_S):
+        assert (await agent.arun(QUESTION, run_id="r1")).ok
+    nonce = (await journal.load("r1"))[0].event.nonce
+    (run,) = run_spans(live.spans())
+    assert (run.context.trace_id, run.context.span_id) == _run_ids("r1", nonce)
+    (segment,) = roots(live.spans())
+    assert segment.parent.span_id == run.context.span_id
+
+
 def test_sampling_on_the_trace_id_keeps_or_drops_a_run_whole():
-    """A tracer provider of the hook's own with TraceIdRatioBased(0.5) keeps about half of 60 runs, each with all its segments or none, and another provider makes the same choice: the trace id decides. remote_parent_sampled=TraceIdRatioBased(0.5) does the same; a plain ParentBased(TraceIdRatioBased) keeps every run, since the run's context is sampled."""
+    """A tracer provider of the hook's own with TraceIdRatioBased(0.5) keeps about half of 60 runs, each with its run span and all its segments or nothing, and another provider makes the same choice: the trace id decides. remote_parent_sampled=TraceIdRatioBased(0.5) does the same. A known limit, pinned: a plain ParentBased(TraceIdRatioBased) keeps every segment, since the run's context is sampled, but samples the run span, which is a root, by the ratio, so about half the runs lose it."""
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -1999,8 +2159,8 @@ def test_sampling_on_the_trace_id_keeps_or_drops_a_run_whole():
         return counts
 
     own, remote = kept(half), kept(ParentBased(half, remote_parent_sampled=half))
-    assert own == remote and set(own) == {0, 7} and 15 < own.count(7) < 45
-    assert set(kept(ParentBased(half))) == {7}
+    assert own == remote and set(own) == {0, 8} and 15 < own.count(8) < 45
+    assert set(kept(ParentBased(half))) == {7, 8}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2256,7 +2416,7 @@ async def test_a_reply_without_token_counts_sends_no_token_attributes_and_no_tok
     async with asyncio.timeout(TIMEOUT_S):
         result = await agent.arun(QUESTION, run_id="r1")
     assert result.ok and result.usage is None
-    assert len(live.spans()) == 2
+    assert len(live.spans()) == 3  # the run span, the segment and the model call
     for span in live.spans():
         assert usage_keys(dict(span.attributes)) == set(), span.name
     assert live.points("gen_ai.client.token.usage") == []
@@ -2773,7 +2933,7 @@ async def test_a_runs_start_delivered_again_after_its_pause_is_a_repeat(sinks):
         log = await journal.load("r1")
         for record in log[:2]:
             await hook.on_event("r1", record)
-    assert hook._runs == {} and len(live.spans()) == 2  # the paused segment and its model call
+    assert hook._runs == {} and len(live.spans()) == 3  # the run span, the paused segment, a call
 
 
 @pytest.mark.asyncio
@@ -3177,7 +3337,7 @@ def test_one_hook_serves_many_threads_at_once(sinks, caplog):
         export_run(log, tracer_provider=after.provider)
     for run_id in logs:
         assert shape(of_run(live.spans(), run_id)) == shape(of_run(after.spans(), run_id)), run_id
-    assert len(live.spans()) == 40 * 5  # a segment, two model calls and two tool calls each
+    assert len(live.spans()) == 40 * 6  # the run span, a segment, two model and two tool calls
     assert warnings_from_otel(caplog) == []
 
 

@@ -483,6 +483,9 @@ PREFIX_CHANGES = [
 ]
 
 
+@pytest.mark.proof(
+    "each request starts with the previous one byte for byte, and each break is counted"
+)
 @pytest.mark.parametrize("change", PREFIX_CHANGES)
 async def test_a_resume_that_sends_another_prefix_counts_a_cache_break(change):
     """CORE-14, SURF-2: the request a resumed run compares against is rebuilt from today's agent, so it cannot see that the system prompt and tools are now written differently (a restarted MCP server ordering a schema's keys another way). The logged prefix_hash of what was really sent can: the first resumed call is cache_safe=False and prefix_breaks counts it."""
@@ -504,6 +507,9 @@ async def test_a_resume_that_sends_another_prefix_counts_a_cache_break(change):
     assert done.prefix_breaks == 1
 
 
+@pytest.mark.proof(
+    "each request starts with the previous one byte for byte, and each break is counted"
+)
 async def test_a_provider_that_edits_its_request_in_place_counts_a_cache_break():
     """SURF-2: within one process, a request stops extending the one before only when something changes what was already sent. A provider (or the SDK under it) that edits request.tools[0].parameters in place, here dropping a keyword its server does not take, changes that tool for every later request too, so the server's cache breaks on the next call. That call is recorded cache_safe=False and prefix_breaks counts it: the check is not a constant."""
     received: list[bytes] = []
