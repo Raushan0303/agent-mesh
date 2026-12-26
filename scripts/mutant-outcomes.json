@@ -11,6 +11,14 @@
     "result": "killed",
     "fingerprint": "8e44fca366f90d00"
   },
+  "budget-ignores-fallbacks": {
+    "result": "killed",
+    "fingerprint": "4b4c606ffc625158"
+  },
+  "budget-reserves-the-dearest-only": {
+    "result": "killed",
+    "fingerprint": "07dec8804c9376a8"
+  },
   "cache-always-safe": {
     "result": "killed",
     "fingerprint": "1dd0ce487768e3a9"
@@ -38,6 +46,14 @@
   "config-input-not-checked": {
     "result": "killed",
     "fingerprint": "331027d115a2047e"
+  },
+  "context-limit-off-by-one": {
+    "result": "killed",
+    "fingerprint": "979e4aac4a1b64bf"
+  },
+  "context-limit-uses-the-guess": {
+    "result": "killed",
+    "fingerprint": "176d2e35bf9fb216"
   },
   "context-new-part-at-the-typical-rate": {
     "result": "killed",
@@ -325,7 +341,7 @@
   },
   "once-requests-alike": {
     "result": "killed",
-    "fingerprint": "83c409e354850bde"
+    "fingerprint": "779cdf49c70a8bb3"
   },
   "once-tool-starts-alike": {
     "result": "killed",
@@ -377,7 +393,7 @@
   },
   "resume-forgets-a-started-call": {
     "result": "killed",
-    "fingerprint": "6cdbba9908ff54c8"
+    "fingerprint": "21dc707802f59ec9"
   },
   "resume-reruns-finished-calls": {
     "result": "killed",
@@ -423,6 +439,14 @@
     "result": "killed",
     "fingerprint": "3743ec2de06836c1"
   },
+  "sequential-goes-on-after-an-unknown-outcome": {
+    "result": "killed",
+    "fingerprint": "3a58071fff239ce1"
+  },
+  "sequential-side-effects-join-a-batch": {
+    "result": "killed",
+    "fingerprint": "099379aefda912a1"
+  },
   "shape-a-second-result-taken": {
     "result": "killed",
     "fingerprint": "e38463fa00191e8c"
@@ -450,6 +474,18 @@
   "storage-the-run-writes-on-after-a-failed-write": {
     "result": "killed",
     "fingerprint": "e9d7be600c08c2a3"
+  },
+  "stored-output-counts-as-cut-off": {
+    "result": "killed",
+    "fingerprint": "ac0ab3231b205166"
+  },
+  "stored-output-never-finished-from-the-log": {
+    "result": "killed",
+    "fingerprint": "4197dd26e48920e8"
+  },
+  "stored-page-skips-a-character": {
+    "result": "killed",
+    "fingerprint": "9bd7e1ceb9d4b40f"
   },
   "tool-error-loses-its-message": {
     "result": "killed",
@@ -493,6 +529,6 @@
   },
   "write-ahead-the-request-is-not-awaited": {
     "result": "killed",
-    "fingerprint": "d3575197a8ed6d4c"
+    "fingerprint": "c6b5c6f9caee1082"
   }
 }

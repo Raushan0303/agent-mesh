@@ -91,6 +91,7 @@ from .events import (
     RunFinished,
     RunStarted,
     ToolFinished,
+    ToolOutputStored,
     ToolStarted,
 )
 from .journal import Journal
@@ -153,6 +154,7 @@ FAILED_STOPS = frozenset(
         StopReason.LOOP_DETECTED,
         StopReason.REFUSED,
         StopReason.PROVIDER_UNAVAILABLE,
+        StopReason.CONTEXT_FULL,
     }
 )
 # Tool results that did not come from running the tool: they get a span, but no duration.
@@ -162,7 +164,7 @@ _NOT_RUN = frozenset({"denied", "blocked"})
 # denied it (only a tool that needs approval is asked about). An unknown tool, and a call a
 # before_tool hook blocked (hooks run before the name is looked up), may carry any name. So
 # may the agent's own record of a task that ended without a result (CANCELLED_INSIDE), and
-# its bad_arguments result for the last call of a reply the output-token limit cut off,
+# its bad_arguments result for the last call of a reply that was cut off (Turn.cut_short),
 # which it never runs (see _Trace._cut_by_limit).
 _KNOWN_TOOL: frozenset[str | None] = frozenset(
     {None, "timeout", "exception", "bad_arguments", "denied"}
@@ -1172,6 +1174,8 @@ class _Trace:
                 turn = self.state.last_turn
                 where: Attributes = {_TURN: turn.number} if turn is not None else {}
                 ops.append(_Mark(CANCEL_REQUESTED, at, where))
+            case ToolOutputStored():
+                pass  # the call's own tool_finished follows it, and is the tool's span
             case _:
                 assert_never(event)
         return ops
@@ -1330,8 +1334,8 @@ class _Trace:
         return f"execute_tool {_label(name)}" if proven else "execute_tool"
 
     def _cut_by_limit(self, call_id: str) -> bool:
-        """The call is the last one of a reply that the output-token limit cut off
-        (finish_reason "length"): its name and arguments may be cut short. The agent does not
+        """The call is the last one of a reply that the output-token limit, or the model's
+        context window, cut off (``Turn.cut_short``): its name and arguments may be cut short. The agent does not
         run such a call, and records a bad_arguments result for it whatever its name is, so
         that result proves no tool. This is read from the log, so a log written before the
         agent did so reads the same way: a bad_arguments result for that call came from the
@@ -1340,7 +1344,7 @@ class _Trace:
         turn = self.state.last_turn
         return (
             turn is not None
-            and turn.response.finish_reason == "length"
+            and turn.cut_short
             and bool(turn.calls)
             and turn.calls[-1].id == call_id
         )

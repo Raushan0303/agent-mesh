@@ -1093,6 +1093,7 @@ STOP_STATUS: dict[StopReason, str | None] = {
     StopReason.LOOP_DETECTED: "loop_detected",
     StopReason.REFUSED: "refused",
     StopReason.PROVIDER_UNAVAILABLE: "provider_unavailable",
+    StopReason.CONTEXT_FULL: "context_full",
 }
 
 # What each event becomes in a trace. Every event type must be here (R4): one added later fails
@@ -1104,6 +1105,7 @@ EVENT_SPANS = {
     "model_failed": "a chat span in error; one that may pass ends the segment",
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
     "tool_finished": "an execute_tool span, or a reported outcome on the segment",
+    "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
     "approval_requested": "an event; the last of a pause ends the segment",
     "approval_decided": "an event",
     "outcome_requested": "an event; the last of a pause ends the segment",

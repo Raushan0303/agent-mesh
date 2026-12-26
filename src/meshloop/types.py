@@ -42,6 +42,10 @@ class StopReason(StrEnum):
     # in a way that may pass (an outage, a rate limit). The log stays open, and a later
     # ``arun(run_id=...)`` calls the model again (``RunResult.finished`` is False).
     PROVIDER_UNAVAILABLE = "provider_unavailable"
+    # the conversation no longer fits: the next request could pass
+    # Agent(max_context_tokens=...), and was not sent, or the model's own window filled up.
+    # Final. A new run with a shorter input can go on; more output tokens cannot help.
+    CONTEXT_FULL = "context_full"
 
 
 def clean_text(text: str) -> str:
@@ -209,6 +213,7 @@ class RunLimits(Frozen):
     max_turns: int | None = Field(default=None, ge=1)
     budget_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     loop_limit: int | None = Field(default=None, ge=1)
+    max_context_tokens: int | None = Field(default=None, ge=1)
 
     def stricter(self, other: RunLimits) -> RunLimits:
         """Each limit at the stricter of the two values; no limit loses to any limit."""
@@ -216,6 +221,7 @@ class RunLimits(Frozen):
             max_turns=_stricter(self.max_turns, other.max_turns),
             budget_usd=_stricter(self.budget_usd, other.budget_usd),
             loop_limit=_stricter(self.loop_limit, other.loop_limit),
+            max_context_tokens=_stricter(self.max_context_tokens, other.max_context_tokens),
         )
 
 
@@ -298,8 +304,9 @@ class ModelResponse(Frozen):
     # None: the provider reported no token counts. Such a reply is never priced from
     # ``prices=``, where it would look free; its cost is unknown unless one was reported.
     usage: Usage | None = None
-    # Normalised where the provider has an equivalent: "stop", "tool_calls", "length",
-    # "content_filter", "refusal". Anything else is passed on as the provider sent it.
+    # Normalised where the provider has an equivalent: "stop", "tool_calls", "length" (the
+    # output-token limit), "context_window" (the model's own window filled up; many servers
+    # report that as "length"), "content_filter", "refusal". Anything else is passed on as the provider sent it.
     finish_reason: str | None = None
     # The model that actually answered: a router or a server-side fallback may pick another.
     model: str | None = None

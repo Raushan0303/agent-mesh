@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from pydantic import BaseModel, PydanticUserError
@@ -147,13 +147,13 @@ def _static_lines(request: ModelRequest) -> list[str]:
 def render(request: ModelRequest) -> bytes:
     """The request in reading order, one line each: system prompt, tools, the settings that
     shape the reply (when any is set), then the messages."""
-    lines = _static_lines(request)
-    lines += [
-        _sent_json(m.model_dump(mode="json"))
-        for m in request.messages
-        if not isinstance(m, SystemMessage)
-    ]
-    return _encode(lines)
+    conversation = [m for m in request.messages if not isinstance(m, SystemMessage)]
+    return _encode(_static_lines(request)) + render_messages(conversation)
+
+
+def render_messages(messages: Iterable[Message]) -> bytes:
+    """``messages`` as ``render`` writes them, one line each."""
+    return _encode([_sent_json(m.model_dump(mode="json")) for m in messages])
 
 
 def prefix_hash(request: ModelRequest) -> str:

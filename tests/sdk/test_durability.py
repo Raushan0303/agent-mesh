@@ -1326,7 +1326,10 @@ async def test_outcome_reports_sent_again_after_a_crash_between_them_finish_the_
         calls(call("send", {"to": "a"}, id="c1"), call("send", {"to": "b"}, id="c2")),
         reply("Both are out."),
     )
-    agent = Agent("fake", provider=llm, tools=[send], journal=journal)
+    # Both at once, or the second email would wait for the first one's outcome.
+    agent = Agent(
+        "fake", provider=llm, tools=[send], journal=journal, sequential_side_effects=False
+    )
     reports = {"c1": "Sent: id 1.", "c2": "Sent: id 2."}
     async with asyncio.timeout(TIMEOUT_S):
         paused = await agent.arun("email a and b", run_id="r")
@@ -2316,6 +2319,19 @@ BROKEN_LOGS = [
         ],
         "idempotency key",
         id="a copy started under the first copy's key before that copy has a result",
+    ),
+    pytest.param(
+        [
+            "start",
+            responded(1, C1, PAY_ALICE.model_copy(update={"id": "c2"})),
+            STARTED_C1,
+            FINISHED_C1,
+            ToolStarted(
+                turn=1, call_id="c2", name="pay", idempotency_key=idempotency_key("r", "c1")
+            ),
+        ],
+        "idempotency key",
+        id="a call started under the key of an ended call to another tool",
     ),
     pytest.param(
         ["start", responded(1, C1), STARTED_C1.model_copy(update={"name": "send_email"})],

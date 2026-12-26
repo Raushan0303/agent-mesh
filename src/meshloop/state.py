@@ -17,10 +17,12 @@ stopped are in the same state by construction: there is no separate "replay mode
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .context import handle_for
 from .errors import LogError
 from .events import (
     ApprovalDecided,
@@ -34,6 +36,7 @@ from .events import (
     RunFinished,
     RunStarted,
     ToolFinished,
+    ToolOutputStored,
     ToolStarted,
 )
 from .prompt import canonical_json
@@ -57,12 +60,15 @@ def call_signature(call: ToolCall) -> str:
 def _keys_for(started: RunStarted, turn: Turn, call: ToolCall) -> set[str]:
     """The keys a start of ``call`` may carry: its own, or, for a copy of an earlier call of
     the same reply, that first copy's once it has a result (HN1: copies of an idempotent call
-    share the first copy's key, and start only after it has ended). The fold cannot see the
-    tool's flags; the agent picks which of the two applies."""
-    signature = call_signature(call)
-    first = next(c for c in turn.calls if call_signature(c) == signature)
-    owners = [call] if first.id not in turn.results else [call, first]
-    return {idempotency_key(started.run_id, c.id, started.nonce) for c in owners}
+    share the first copy's key, and start only after it has ended).
+
+    Which calls are copies depends on what the tool makes of their arguments (N7: 10 and
+    10.0 are one call), and the fold cannot see the tool or its flags. So it takes the key of
+    any earlier call to the same tool that has ended, and the agent picks the one that
+    applies."""
+    earlier = itertools.takewhile(lambda c: c.id != call.id, turn.calls)
+    owners = [c for c in earlier if c.name == call.name and c.id in turn.results]
+    return {idempotency_key(started.run_id, c.id, started.nonce) for c in [call, *owners]}
 
 
 @dataclass
@@ -72,6 +78,8 @@ class Turn:
     number: int
     response: ModelResponded
     results: dict[str, ToolFinished] = field(default_factory=dict)
+    # Outputs too long to show whole, by call id. Each is stored just before its result.
+    stored: dict[str, ToolOutputStored] = field(default_factory=dict)
 
     @property
     def calls(self) -> tuple[ToolCall, ...]:
@@ -82,16 +90,23 @@ class Turn:
         """Calls of this turn that have no result yet, in the order the model asked."""
         return tuple(c for c in self.calls if c.id not in self.results)
 
+    @property
+    def cut_short(self) -> bool:
+        """The reply was cut off, by the output-token limit or by the model's context window:
+        what it was writing last (its text, or its last tool call) may be incomplete."""
+        return self.response.finish_reason in ("length", "context_window")
+
     def call(self, call_id: str) -> ToolCall | None:
         return next((c for c in self.calls if c.id == call_id), None)
 
     def outputs(self, signature: str) -> tuple[str, ...]:
         """The results of this reply's calls with ``signature``, in the order asked; a call
-        with no result yet is left out."""
+        with no result yet is left out. A stored output counts as its whole text: its
+        preview names a handle of its own, so two equal results would look different."""
         return tuple(
-            result.output
+            self.stored[c.id].text if c.id in self.stored else self.results[c.id].output
             for c in self.calls
-            if call_signature(c) == signature and (result := self.results.get(c.id)) is not None
+            if call_signature(c) == signature and c.id in self.results
         )
 
 
@@ -117,6 +132,7 @@ class RunState:
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
     outcome_requests: dict[str, OutcomeRequested] = field(default_factory=dict)
+    stored_outputs: dict[str, ToolOutputStored] = field(default_factory=dict)  # by handle
     signatures: Counter[str] = field(default_factory=Counter)  # replies asking for each one
     signature_turns: dict[str, list[int]] = field(default_factory=dict)
     call_ids: set[str] = field(default_factory=set)  # every call id the replies used
@@ -211,6 +227,9 @@ class RunState:
                 self.attempts[event.call_id] += 1
             case ToolFinished():
                 self.turns[-1].results[event.call_id] = event
+            case ToolOutputStored():
+                self.turns[-1].stored[event.call_id] = event
+                self.stored_outputs[event.handle] = event
             case ApprovalRequested():
                 self.requested[event.call.id] = event
             case ApprovalDecided():
@@ -265,10 +284,12 @@ class RunState:
                     raise LogError(
                         f"model_failed for turn {event.turn}, which has no model request open"
                     )
-            case ToolStarted() | ToolFinished():
+            case ToolStarted() | ToolFinished() | ToolOutputStored():
                 self._check_call(event.turn, event.call_id, event.type)
                 if isinstance(event, ToolStarted):
                     self._check_start(event)
+                elif isinstance(event, ToolOutputStored):
+                    self._check_handle(event)
             case ApprovalRequested():
                 self._check_call(event.turn, event.call.id, event.type)
             case OutcomeRequested():
@@ -289,6 +310,21 @@ class RunState:
             raise LogError(f"{kind} for {call_id!r}, which turn {turn_number} did not ask for")
         if call_id in turn.results:
             raise LogError(f"{kind} for {call_id!r}, which already has a result")
+        if call_id in turn.stored and kind != "tool_finished":
+            raise LogError(f"{kind} for {call_id!r}, whose output is already stored")
+
+    def _check_handle(self, event: ToolOutputStored) -> None:
+        """The handle is how the model asks for the text, so it must be the one this run
+        gives that call, and no other call's (two would hide one text behind the other)."""
+        started = self.started
+        assert started is not None  # checked by _check
+        if event.handle != handle_for(started.run_id, event.call_id):
+            raise LogError(
+                f"tool_output_stored for {event.call_id!r} has the handle {event.handle!r}, "
+                "which this run does not give that call"
+            )
+        if event.handle in self.stored_outputs:
+            raise LogError(f"handle {event.handle!r} was stored twice")
 
     def _check_call_ids(self, event: ModelResponded) -> None:
         """Results, approvals and outcome reports are keyed by call id, so a reply whose ids
@@ -349,11 +385,21 @@ class RunState:
 
     def cut_off_calls(self) -> tuple[ToolCall, ...]:
         """Calls that were started but have no result: a crash or a timeout cut them off,
-        so whether they took effect is unknown."""
+        so whether they took effect is unknown. A call whose output is stored is not one: its
+        tool returned."""
         turn = self.last_turn
         if turn is None:
             return ()
-        return tuple(c for c in turn.pending if c.id in self.started_calls)
+        return tuple(
+            c for c in turn.pending if c.id in self.started_calls and c.id not in turn.stored
+        )
+
+    def unfinished_outputs(self) -> tuple[ToolOutputStored, ...]:
+        """Stored outputs whose call has no result yet: a crash fell between the two records."""
+        turn = self.last_turn
+        if turn is None:
+            return ()
+        return tuple(turn.stored[c.id] for c in turn.pending if c.id in turn.stored)
 
     def messages(self) -> list[Message]:
         """The conversation so far, without the system prompt: the input, then each reply

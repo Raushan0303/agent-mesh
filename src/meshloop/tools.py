@@ -62,6 +62,8 @@ logger = logging.getLogger("meshloop.tools")
 
 DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_MAX_OUTPUT_CHARS = 20_000
+# The most characters of one result an agent that offloads keeps in the log (ADR 0009).
+OFFLOAD_CEILING = 1_000_000
 _ERROR_DETAIL_CHARS = 2_000
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 # Every error kind the log accepts, mapped to itself, to check the kind of a ToolFailure.
@@ -89,9 +91,12 @@ class ToolContext:
     ``idempotency_key`` stays the same when a crashed run is resumed, because the call is
     read back from the log. Pass it to the outside system (for example as an email API's
     ``Idempotency-Key`` header) so that a retried side effect happens only once. It covers
-    re-runs of the same call; a new call the model makes gets a new key, except a copy (same
-    tool, same arguments) in the same reply of a call to an ``idempotent`` tool: it gets the
-    first copy's key, so the outside system acts once, and runs after the first copy ends.
+    re-runs of the same call; a new call the model makes gets a new key, except a copy in the
+    same reply of a call to an ``idempotent`` tool: it gets the first copy's key, so the
+    outside system acts once, and runs after the first copy ends. A copy is the same tool
+    with arguments written the same, or equal once parsed: 10 and 10.0, or a parameter's own
+    default spelled out. A field's default spelled out inside a pydantic model makes another
+    call, and so does any default of a tool known only by its JSON schema (an MCP tool).
 
     ``attempt`` is 1 for a call's first start and counts up each time a call that was cut
     off is started again (``tool_started`` events in the log). A hook can tell a re-run of a
@@ -160,6 +165,9 @@ class ToolOutcome:
     # way that leaves its outcome open. The agent records no result for it and handles it
     # like a crash.
     unknown: bool = False
+    # The whole text (at most ``OFFLOAD_CEILING`` characters) when ``output`` is a result
+    # cut at the tool's ``max_output_chars``: an agent that offloads keeps it (ADR 0009).
+    full_output: str | None = None
 
 
 class Tool:
@@ -588,11 +596,14 @@ def _outcome(
     """The outcome the agent stores: the text escaped, then capped (so the cap bounds the
     text the log really stores), and the wall time since ``start``."""
     limit = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
+    text = clean_text(output)
+    cut = error is None and len(text) > limit
     return ToolOutcome(
-        output=cap(clean_text(output), limit),
+        output=cap(text, limit),
         error=error,
         duration_ms=(time.perf_counter() - start) * 1000,
         unknown=unknown,
+        full_output=cap(text, OFFLOAD_CEILING) if cut else None,
     )
 
 

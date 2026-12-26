@@ -376,6 +376,18 @@
      ],
      "default": null
     },
+    "max_context_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "max_turns": {
      "anyOf": [
       {
@@ -409,6 +421,10 @@
     "nonce": {
      "default": "",
      "type": "string"
+    },
+    "reset_tool_choice": {
+     "default": false,
+     "type": "boolean"
     },
     "run_id": {
      "type": "string"
@@ -450,7 +466,8 @@
     "error",
     "outcome_unknown",
     "refused",
-    "provider_unavailable"
+    "provider_unavailable",
+    "context_full"
    ],
    "type": "string"
   },
@@ -527,6 +544,44 @@
     "call_id",
     "name",
     "output"
+   ],
+   "type": "object"
+  },
+  "ToolOutputStored": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "duration_ms": {
+     "minimum": 0,
+     "type": "number"
+    },
+    "handle": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "text": {
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_output_stored",
+     "default": "tool_output_stored",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "handle",
+    "text",
+    "duration_ms"
    ],
    "type": "object"
   },
@@ -616,6 +671,7 @@
      "run_finished": "#/$defs/RunFinished",
      "run_started": "#/$defs/RunStarted",
      "tool_finished": "#/$defs/ToolFinished",
+     "tool_output_stored": "#/$defs/ToolOutputStored",
      "tool_started": "#/$defs/ToolStarted"
     },
     "propertyName": "type"
@@ -638,6 +694,9 @@
     },
     {
      "$ref": "#/$defs/ToolFinished"
+    },
+    {
+     "$ref": "#/$defs/ToolOutputStored"
     },
     {
      "$ref": "#/$defs/ApprovalRequested"

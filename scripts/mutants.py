@@ -201,6 +201,18 @@ GATE = (
 EXACT_BUDGET = (
     "a run that spends exactly its budget stops at it, before the tools its last reply asked for"
 )
+ONE_AT_A_TIME = (
+    "the side effects of one reply run one at a time, in the order asked, and none starts "
+    "after one whose outcome is unknown"
+)
+CONTEXT_LIMIT = (
+    "a request that could hold more than max_context_tokens is never sent: the run ends "
+    "context_full"
+)
+STORED = (
+    "a tool result stored whole in the log is read back exactly, and a crash after it is "
+    "stored never runs the tool again"
+)
 PINNED = "a run that meshloop f4814ea paused, today's meshloop continues to its end"
 
 AGENT = "src/meshloop/agent.py"
@@ -331,8 +343,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "resume-forgets-a-started-call",
         RESUME,
         STATE,
-        "        return tuple(c for c in turn.pending if c.id in self.started_calls)",
-        "        return ()",
+        "            c for c in turn.pending if c.id in self.started_calls and c.id not in turn.stored",
+        "            c for c in () if c.id in self.started_calls and c.id not in turn.stored",
         "a call a crash cut off looks never started, so a resume runs it blind",
     ),
     # Layer 7, cost: the budget bound counts what crashes and failures may have billed.
@@ -363,6 +375,80 @@ MUTANTS: tuple[Mutant, ...] = (
         """            case ModelFailed():
                 self._charge_lost(0, self.pending_request)""",
         "the attempts inside a failed call that may have been billed are not counted",
+    ),
+    Mutant(
+        "budget-ignores-fallbacks",
+        BUDGET,
+        AGENT,
+        '        fallbacks = self._fallbacks\n        if fallbacks == "default"',
+        '        fallbacks: Any = None\n        if fallbacks == "default"',
+        "a call is reserved at the main model's price although a dearer one may serve it",
+    ),
+    Mutant(
+        "budget-reserves-the-dearest-only",
+        BUDGET,
+        AGENT,
+        "            reserved += max(price.ceiling(read, most_out) for price in prices)",
+        "            reserved = max(reserved, *(p.ceiling(read, most_out) for p in prices))",
+        "a model that declined part way through its reply is billed and was not reserved",
+    ),
+    # Layer 1: the side effects of one reply, one at a time.
+    Mutant(
+        "sequential-side-effects-join-a-batch",
+        ONE_AT_A_TIME,
+        AGENT,
+        "                batches.append([call])\n                together = False",
+        "                batches.append([call])\n                together = True",
+        "a read-only call starts beside the side effect the model asked for before it",
+    ),
+    Mutant(
+        "sequential-goes-on-after-an-unknown-outcome",
+        ONE_AT_A_TIME,
+        AGENT,
+        "                break  # nobody knows what it did",
+        "                pass  # nobody knows what it did",
+        "the refund goes out although nobody knows whether the charge did",
+    ),
+    # Layer 4: the context limit, and long results kept in the log.
+    Mutant(
+        "context-limit-off-by-one",
+        CONTEXT_LIMIT,
+        AGENT,
+        "        if most <= limits.max_context_tokens:",
+        "        if most <= limits.max_context_tokens + 1:",
+        "a request one token over the limit is sent",
+    ),
+    Mutant(
+        "context-limit-uses-the-guess",
+        CONTEXT_LIMIT,
+        AGENT,
+        "        most = self._size(state, self._request(state)).most",
+        "        most = self._size(state, self._request(state)).typical",
+        "the limit is compared with a guess that can be low, not with the bound",
+    ),
+    Mutant(
+        "stored-output-counts-as-cut-off",
+        STORED,
+        "src/meshloop/state.py",
+        "c.id in self.started_calls and c.id not in turn.stored",
+        "c.id in self.started_calls",
+        "a call whose output is stored is reported as one nobody can vouch for",
+    ),
+    Mutant(
+        "stored-output-never-finished-from-the-log",
+        STORED,
+        AGENT,
+        "        stored = state.unfinished_outputs()\n",
+        "        stored = ()\n",
+        "after a crash the stored output is ignored, and the tool's result is asked for again",
+    ),
+    Mutant(
+        "stored-page-skips-a-character",
+        STORED,
+        "src/meshloop/_offload.py",
+        "        end = offset + len(shown)\n",
+        "        end = offset + len(shown) + 1\n",
+        "each page sends the model one character too far, and that character is never read",
     ),
     # Layer 3: an outage leaves the run open, and the breaker ends a turn after 5 requests.
     Mutant(
@@ -550,9 +636,9 @@ MUTANTS: tuple[Mutant, ...] = (
         "once-requests-alike",
         ONCE,
         AGENT,
-        """                reserved_usd=self._reservation(request, rendered),
+        """                reserved_usd=self._reservation(state, request),
                 attempt_id=uuid.uuid4().hex,""",
-        """                reserved_usd=self._reservation(request, rendered),
+        """                reserved_usd=self._reservation(state, request),
                 attempt_id="the-same-every-time",""",
         "two drivers write the same model_requested, so both send the model call",
     ),
@@ -858,7 +944,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "        await run.append(\n"
         "            ModelRequested(\n"
         "                turn=turn,\n"
-        "                reserved_usd=self._reservation(request, rendered),\n"
+        "                reserved_usd=self._reservation(state, request),\n"
         "                attempt_id=uuid.uuid4().hex,\n"
         "            )\n"
         "        )\n",
@@ -866,7 +952,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "            run.append(\n"
         "                ModelRequested(\n"
         "                    turn=turn,\n"
-        "                    reserved_usd=self._reservation(request, rendered),\n"
+        "                    reserved_usd=self._reservation(state, request),\n"
         "                    attempt_id=uuid.uuid4().hex,\n"
         "                )\n"
         "            )\n"

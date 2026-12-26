@@ -20,8 +20,9 @@ Networking choices, and why:
   timeouts, dropped connections, HTTP 408, 409, 429 and the 5xx a retry can fix, and a 200
   whose error object names one of those. A 400 or 401 will not get better, so it fails at
   once. A server's ``x-should-retry: true|false`` header overrides the table. An error reply
-  that InferRoute marks ``X-InferRoute-Billed: maybe`` or ``yes`` is never retried: a
-  provider may already have charged for it.
+  that InferRoute marks ``X-InferRoute-Billed: maybe`` or ``yes`` is never retried here: a
+  provider may already have charged for it. The error is still marked retryable, so the run
+  stays open and its caller decides whether to pay for another try.
 * Exponential backoff with full jitter (a random wait between 0 and the cap), so many
   clients that failed together do not retry together. A ``Retry-After`` header from the
   server overrides the computed wait.
@@ -68,7 +69,7 @@ import weakref
 import zlib
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal
@@ -149,13 +150,16 @@ _JSON_TYPES: dict[type, str] = {
 class _Failure:
     """One attempt that failed. ``message`` is already safe to show: redacted, encodable and
     cut. ``lost``: the attempt reached the server and may have been billed (ADR 0007).
-    ``retry_after``: how long the server asked to wait."""
+    ``retry_after``: how long the server asked to wait. ``retryable``: trying again could
+    help. ``resend``: this call may do that itself; False leaves the choice to the caller,
+    who alone can decide to pay for the same call twice."""
 
     message: str
     status: int | None = None
     retryable: bool = False
     lost: bool = False
     retry_after: float | None = None
+    resend: bool = True
 
     def error(self, lost_attempts: int) -> ProviderError:
         return ProviderError(
@@ -382,6 +386,8 @@ class OpenAICompatible:
                         yield item
             finally:
                 await attempt.aclose()
+            if attempt.headers is not None:
+                failure = _unless_billed(failure, attempt.headers)
             # Once a piece was shown, a retry would show the start of the reply twice.
             wait = tries.failed(failure, retry=not attempt.shown)
             if wait is None:
@@ -412,9 +418,12 @@ class OpenAICompatible:
             return sent
         try:
             if sent.status_code != 200:
-                return await self._http_error(sent, deadline)
+                return _unless_billed(await self._http_error(sent, deadline), sent.headers)
             raw, failure = await self._read(sent, self.max_response_bytes, deadline)
-            return failure if failure is not None else self._reply(raw, sent)
+            outcome = failure if failure is not None else self._reply(raw, sent)
+            if isinstance(outcome, _Failure):
+                return _unless_billed(outcome, sent.headers)
+            return outcome
         finally:
             await _close(sent)
 
@@ -442,31 +451,19 @@ class OpenAICompatible:
             )
 
     async def _http_error(self, response: httpx.Response, deadline: float) -> _Failure:
-        """A reply that is not a 200: its status decides, and its start says why, unless the
-        gateway says whether the call was billed (``X-InferRoute-Billed``, see ``_billed``)."""
+        """A reply that is not a 200: its status decides, and its start says why. A gateway
+        that says nobody was charged (``X-InferRoute-Billed: no``) is believed; what the
+        other answers mean is the same for every reply, see ``_unless_billed``."""
         raw, _ = await self._read(response, _ERROR_BODY_BYTES, deadline)
         status = response.status_code
         text = f"HTTP {status} from {self._shown}: {_decoded(raw, response.charset_encoding)}"
-        billed = _billed(response.headers)
-        if billed in ("maybe", "yes"):
-            # Final, whatever the status or x-should-retry say: a retry of a call a provider
-            # may already have charged for could be paid twice. The run then ends by its
-            # usual rules for a lost call, with this attempt charged (lost).
-            # Every message carries "may have been billed", the contract's words, so one
-            # check finds both answers; "yes" says what the gateway knows on top.
-            how = " (a provider charged for it and the reply was lost)" if billed == "yes" else ""
-            return self._fail(
-                f"{text} (X-InferRoute-Billed: {billed}: the call may have been billed{how}, "
-                "so it is not retried)",
-                status=status,
-                lost=True,
-            )
         retryable, lost = retry_rule(status)
+        free = _billed(response.headers) == "no"  # no provider was charged for this attempt
         return self._fail(
             text,
             status=status,
             retryable=retryable,
-            lost=lost and billed is None,  # "no": no provider was charged for this attempt
+            lost=lost and not free,
             headers=response.headers,
         )
 
@@ -646,12 +643,15 @@ class _Tries:
 
     def failed(self, failure: _Failure, *, retry: bool = True) -> float | None:
         """Count ``failure``, and return the wait before the next attempt, or None when
-        there is none: the failure is final, the retries are used up, the server asked for a
-        longer wait than ``max_retry_after_s`` (a quota that resets in hours: trying sooner
-        would only fail again), or the wait would end after ``max_retry_time_s``."""
+        there is none: the failure is final or not this call's to send again (``resend``),
+        the retries are used up, the server asked for a longer wait than
+        ``max_retry_after_s`` (a quota that resets in hours: trying sooner would only fail
+        again), or the wait would end after ``max_retry_time_s``."""
         self.lost += failure.lost
         provider = self._provider
-        if not (retry and failure.retryable) or self._retries >= provider.max_retries:
+        if not (retry and failure.resend and failure.retryable):
+            return None
+        if self._retries >= provider.max_retries:
             return None
         if failure.retry_after is not None and failure.retry_after > provider.max_retry_after_s:
             return None
@@ -698,6 +698,7 @@ class _Streamed:
         # sent with another content type is kept until its first event (see open()).
         self._kept: list[bytes] | None = None
         self.shown = False  # a piece went to the caller: no retry from here on
+        self.headers: httpx.Headers | None = None  # the reply's, once there is one
 
     async def open(self) -> _Failure | None:
         provider = self._provider
@@ -711,6 +712,7 @@ class _Streamed:
         if isinstance(sent, _Failure):
             return sent
         self._response = sent
+        self.headers = sent.headers
         if sent.status_code != 200:
             return await provider._http_error(sent, self._deadline)
         if _is_json(sent):  # the server ignored "stream": true and sent the whole reply
@@ -1249,6 +1251,32 @@ def _billed(headers: httpx.Headers) -> Literal["no", "maybe", "yes"] | None:
         return None
     answer = value.strip().lower()
     return "no" if answer == "no" else "yes" if answer == "yes" else "maybe"
+
+
+def _unless_billed(failure: _Failure, headers: httpx.Headers) -> _Failure:
+    """``failure``, of an attempt that got a reply with ``headers``, unless the gateway says
+    a provider may have charged for the call: then what it means is decided here, for every
+    kind of reply (an error status, an error object in a 200, a stream cut off).
+
+    Such a call is never sent again by the provider, whatever the status or x-should-retry
+    say: it could be paid twice. But the same request can still succeed, so it is retryable
+    for the caller: the run stays open with this attempt charged (lost). Finishing it instead
+    would throw away every paid reply and side effect before this call (N2)."""
+    billed = _billed(headers)
+    if billed is None or billed == "no":
+        return failure
+    # Every message carries "may have been billed", the contract's words, so one check finds
+    # both answers; "yes" says what the gateway knows on top. The note is added to a message
+    # already cut to length, so a long error page never pushes it out.
+    how = " (a provider charged for it and the reply was lost)" if billed == "yes" else ""
+    return replace(
+        failure,
+        message=f"{failure.message} (X-InferRoute-Billed: {billed}: the call may have been "
+        f"billed{how}, so it is not retried automatically)",
+        retryable=True,
+        lost=True,
+        resend=False,
+    )
 
 
 def _should_retry(value: str | None, default: bool) -> bool:

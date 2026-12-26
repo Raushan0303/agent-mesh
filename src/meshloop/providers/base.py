@@ -14,7 +14,8 @@ class Provider(Protocol):
 
     Contract:
     * Raise ``ProviderError`` for every failure the caller can do something about. Set
-      ``retryable=True`` only if trying the same request again could succeed, and
+      ``retryable=True`` only if trying the same request again could succeed (also when the
+      provider itself must not try again, because the call may already be paid for), and
       ``lost_attempts`` to the attempts that sent the request and got no usable reply
       (they may have been billed). The agent records a retryable failure as
       ``model_failed`` and leaves the run open (``stop_reason="provider_unavailable"``: no
@@ -28,12 +29,21 @@ class Provider(Protocol):
     * Report what the server reported, and nothing it did not: ``usage=None`` when the reply
       has no token counts (never zeros), ``model`` as the model that actually answered,
       ``lost_attempts`` as above. Normalise ``finish_reason`` to "stop", "tool_calls",
-      "length", "content_filter" or "refusal" where the server has an equivalent; a
-      declined reply also sets ``message.refusal``.
+      "length", "context_window", "content_filter" or "refusal" where the server has an
+      equivalent; a declined reply also sets ``message.refusal``.
     * Send back each assistant message's ``provider_state`` exactly as stored when its
       ``dialect`` is one this provider writes, and ignore it otherwise. The agent may have
       renamed tool call ids (some servers reuse them) and cleaned text that UTF-8 cannot
       encode: the message's own fields win where they differ from the state.
+
+    Optional attributes the agent reads when a provider has them:
+    * ``reports_cost``: True or False when it is known whether each reply comes with a cost.
+    * ``fallbacks``: the models the server may run after the one a call names, inside the
+      same call (a list or tuple of names, or ``"default"`` when the server picks). The agent
+      reserves money for each of them, so a provider that turns fallbacks on must say so. It
+      is read once, when the Agent is made; a value of any other shape is not used, and an
+      Agent with ``prices=`` warns about it.
+    * ``cache_ttl``: how long the cache entries it writes live (``"5m"``, ``"1h"``).
     """
 
     async def complete(self, request: ModelRequest) -> ModelResponse: ...

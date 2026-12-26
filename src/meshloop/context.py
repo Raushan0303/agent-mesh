@@ -17,9 +17,9 @@ the same answers as a run that never stopped (ADR 0009, sections 2.11 to 2.13):
   DeepSeek's reasoning, Gemini's thought signatures) was produced for the whole history
   before it, so it is never sent again after a summary replaces part of that history.
 
-Nothing here is a top-level name: import it from ``meshloop.context``. The agent's steps
-that use it (the ``context_full`` stop, the stored output, the summary call) come with the
-CORE train (L-C10 to L-C12); until then the agent does not call this module.
+Nothing here is a top-level name: import it from ``meshloop.context``. The agent uses the
+first two (``Agent(max_context_tokens=..., offload_over_chars=...)``, and the estimate for
+its budget reservations too). It does not compact yet: the summary call is L-C12.
 """
 
 from __future__ import annotations
@@ -33,15 +33,24 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, field_validator
 
 from .errors import ConfigError
-from .prompt import prefix_hash, render
-from .types import Frozen, ModelRequest, Price, SystemMessage, ToolSchema, Usage, clean_text
+from .prompt import prefix_hash, render, render_messages
+from .types import (
+    Frozen,
+    Message,
+    ModelRequest,
+    Price,
+    SystemMessage,
+    ToolSchema,
+    Usage,
+    clean_text,
+)
 
 if TYPE_CHECKING:  # state.py may import this module (handle_for), so only for the types
     from .state import RunState
 
 # Added to every estimate for the tokens a server puts around what it was sent (a chat
-# template, a tool-use system prompt). The same 2,048 the agent's reservation adds
-# (``RESERVATION_SLACK_TOKENS`` in agent.py, ADR 0007 A); a test keeps the two equal.
+# template, a tool-use system prompt). The agent's reservations add the same
+# (``RESERVATION_SLACK_TOKENS`` in agent.py, ADR 0007 A).
 _MARGIN_TOKENS = 2048
 # A fair guess for text, used only for when to compact. A limit never relies on it.
 _TYPICAL_BYTES_PER_TOKEN = 4
@@ -68,9 +77,9 @@ def estimate_tokens(
     """The size of ``request`` in tokens, before it is sent.
 
     ``previous`` is the request the last reply answered and ``usage`` that reply's token
-    counts. When both are given and ``render(request)`` starts with ``render(previous)``
-    (with the same system prompt, tools and reply settings, the same prefix hash), the
-    provider has already counted the old part, so only the new bytes are estimated::
+    counts. When both are given and ``request`` repeats ``previous`` and only adds messages
+    (the same system prompt, tools and reply settings, the same prefix hash), the provider
+    has already counted the old part, so only the new bytes are estimated::
 
         most    = usage.input_tokens + new_bytes + 2048
         typical = usage.input_tokens + ceil(new_bytes / 4) + 2048
@@ -99,18 +108,16 @@ def _estimate(
 ) -> tuple[TokenEstimate, Usage | None]:
     """``estimate_tokens``, and the count it started from: ``usage`` when the request
     continues ``previous``, else ``None`` (the whole request was estimated from its bytes)."""
-    rendered = render(request)
     if previous is not None and usage is not None:
-        before = render(previous)
-        if rendered.startswith(before) and prefix_hash(request) == prefix_hash(previous):
-            new_bytes = len(rendered) - len(before)
+        new_bytes = _added_bytes(request, previous)
+        if new_bytes is not None:
             counted = usage.input_tokens + _MARGIN_TOKENS
             estimate = TokenEstimate(
                 typical=counted + _ceil_div(new_bytes, _TYPICAL_BYTES_PER_TOKEN),
                 most=counted + new_bytes,
             )
             return estimate, usage
-    size = len(rendered) + _schema_extra(request)
+    size = len(render(request)) + _schema_extra(request)
     estimate = TokenEstimate(
         typical=_ceil_div(size, _TYPICAL_BYTES_PER_TOKEN) + _MARGIN_TOKENS,
         most=size + _MARGIN_TOKENS,
@@ -118,13 +125,29 @@ def _estimate(
     return estimate, None
 
 
+def _added_bytes(request: ModelRequest, previous: ModelRequest) -> int | None:
+    """How many bytes ``request`` adds to the end of ``previous``, or None when it does not
+    continue it. Only the added messages are rendered, never the conversation before them:
+    this runs on the event loop before every call of a run, however long the run has become."""
+    if prefix_hash(request) != prefix_hash(previous):
+        return None
+    before, now = _conversation(previous), _conversation(request)
+    if now[: len(before)] != before:
+        return None
+    return len(render_messages(now[len(before) :]))
+
+
+def _conversation(request: ModelRequest) -> list[Message]:
+    return [m for m in request.messages if not isinstance(m, SystemMessage)]
+
+
 def _ceil_div(count: int, by: int) -> int:
     return -(-count // by)  # integers only: a float would round a huge count
 
 
 def _schema_extra(request: ModelRequest) -> int:
-    """The output schema counted once more, exactly as the agent's reservation counts it
-    (``Agent._reservation``): its JSON with the default separators, in bytes."""
+    """The output schema counted once more: its JSON with the default separators, in bytes.
+    A server turns it into prompt text of its own, which the request's bytes do not bound."""
     schema = request.response_format
     return len(json.dumps(schema.json_schema).encode()) if schema is not None else 0
 

@@ -59,6 +59,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import meshloop.journal as journal_module
 from meshloop import Agent, tool
+from meshloop.context import handle_for
 from meshloop.errors import LogError, RunBusyError, StorageError
 from meshloop.events import (
     ApprovalDecided,
@@ -74,6 +75,7 @@ from meshloop.events import (
     RunStarted,
     ToolErrorKind,
     ToolFinished,
+    ToolOutputStored,
     ToolStarted,
     dump_record,
     load_record,
@@ -134,6 +136,14 @@ RUN_LOG: list[Event] = [
         call_id="call_2",
         name="send_email",
         idempotency_key=idempotency_key("run-1", "call_2", NONCE),
+    ),
+    ToolOutputStored(
+        turn=1,
+        call_id="call_1",
+        name="get_price",
+        handle=handle_for("run-1", "call_1"),
+        text="4.0",
+        duration_ms=3.25,
     ),
     ToolFinished(turn=1, call_id="call_1", name="get_price", output="4.0", duration_ms=3.25),
     OutcomeRequested(turn=1, call=EMAIL),
@@ -471,7 +481,13 @@ async def test_a_record_is_one_json_envelope_around_its_event():
             "fingerprint": "3f" * 32,
             "nonce": NONCE,
             "system": SYSTEM,
-            "limits": {"max_turns": 10, "budget_usd": 0.05, "loop_limit": 3},
+            "limits": {
+                "max_turns": 10,
+                "budget_usd": 0.05,
+                "loop_limit": 3,
+                "max_context_tokens": None,
+            },
+            "reset_tool_choice": False,
         },
     }
 
@@ -3667,6 +3683,11 @@ GOLDEN_ENDINGS = {
     # Stop reasons added in place since (ADR 0007 C and E), each with a golden log of its own.
     "golden-v1-shapes-refused": StopReason.REFUSED,
     "golden-v1-shapes-provider-unavailable": StopReason.PROVIDER_UNAVAILABLE,  # left open
+    # The shapes of ADR 0009, written by tests/sdk/data/golden_loop_shapes.py.
+    "golden-v1-shapes-tool-choice-reset": StopReason.ANSWER,
+    "golden-v1-shapes-context-full": StopReason.CONTEXT_FULL,
+    "golden-v1-shapes-context-window": StopReason.CONTEXT_FULL,
+    "golden-v1-shapes-tool-output-stored": StopReason.ANSWER,
 }
 
 
@@ -3756,7 +3777,12 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     assert {r.at is None for r in records} == {True, False}
     covers("run_started", "nonce", values=[""])
     assert kinds("run_started", "system") == {"null", "str"}
-    no_limits = {"max_turns": None, "budget_usd": None, "loop_limit": None}
+    no_limits = {
+        "max_turns": None,
+        "budget_usd": None,
+        "loop_limit": None,
+        "max_context_tokens": None,
+    }
     covers("run_started", "limits", values=[no_limits])
     assert kinds("run_started", "limits", "max_turns") == {"null", "int"}
     assert kinds("run_started", "limits", "budget_usd") == {"null", "float"}
@@ -3791,6 +3817,12 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     assert kinds("outcome_requested", "note") == {"null", "str"}
     covers("run_finished", "stop_reason", values=STORED_STOP_REASONS_V1)
     covers("run_finished", "stop_reason", values=["refused"])  # added since, a log of its own
+    # The shapes of ADR 0009, each added since with a log of its own.
+    covers("run_finished", "stop_reason", values=["context_full"])
+    covers("run_started", "reset_tool_choice", values=[True, False])
+    assert kinds("run_started", "limits", "max_context_tokens") == {"null", "int"}
+    covers("model_responded", "finish_reason", values=["context_window"])
+    assert all(values_at(records, "tool_output_stored", "text"))
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

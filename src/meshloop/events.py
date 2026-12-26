@@ -48,6 +48,10 @@ class RunStarted(Frozen):
     # The limits the run started with. A resume runs under the stricter of these and its
     # own agent's limits, so it can never loosen them (ADR 0007).
     limits: RunLimits = Field(default_factory=RunLimits)
+    # True: a forced tool_choice is sent only until a reply calls a tool, then "auto" (ADR
+    # 0009). Kept here, so whoever continues the run sends what it would have sent. False in
+    # logs written before the rule: those runs keep their forced choice.
+    reset_tool_choice: bool = False
 
 
 class ModelRequested(Frozen):
@@ -143,6 +147,22 @@ class ToolFinished(Frozen):
     reported: bool = False
 
 
+class ToolOutputStored(Frozen):
+    """A tool returned a text too long to show the model whole (``offload_over_chars``, ADR
+    0009). ``text`` is that text, as the hooks left it; the call's ``tool_finished``, written
+    right after, holds the preview the model reads, which names ``handle``. The tool has
+    returned once this is stored, so after a crash between the two records the result is
+    finished from here and the tool does not run again."""
+
+    type: Literal["tool_output_stored"] = "tool_output_stored"
+    turn: int
+    call_id: str
+    name: str
+    handle: str  # what read_result takes: context.handle_for(run_id, call_id)
+    text: str
+    duration_ms: float = Field(ge=0)  # the call's own, for the tool_finished that follows
+
+
 class ApprovalRequested(Frozen):
     """The run paused because ``call`` needs a human decision."""
 
@@ -191,6 +211,7 @@ Event = Annotated[
     | ModelFailed
     | ToolStarted
     | ToolFinished
+    | ToolOutputStored
     | ApprovalRequested
     | ApprovalDecided
     | OutcomeRequested
@@ -261,6 +282,7 @@ __all__ = [
     "RunStarted",
     "ToolErrorKind",
     "ToolFinished",
+    "ToolOutputStored",
     "ToolStarted",
     "dump_record",
     "load_record",

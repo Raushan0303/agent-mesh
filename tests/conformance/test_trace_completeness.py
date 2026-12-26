@@ -251,7 +251,10 @@ async def test_the_trace_of_every_conformance_run_is_complete(
     totals["runs"] += 1
     live, after = Sink(), Sink()
     hook = OpenTelemetryHooks(tracer_provider=live.provider, journal=journals())
-    model = Counted(case.provider() if case.provider else FakeLLM(*case.script))
+    # A row about the context limit depends on its replies' own counts: made-up ones would
+    # tell the agent that the next request fits.
+    recorder = suite.Recorder if "max_context_tokens" in case.agent else Counted
+    model = recorder(case.provider() if case.provider else FakeLLM(*case.script))
     priced = {} if "budget_usd" in case.agent else PRICED
     options = {**priced, **case.agent, "hooks": [*case.agent.get("hooks", ()), hook]}
     run_id = f"trace-{case.id}"

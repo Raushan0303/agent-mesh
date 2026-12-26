@@ -261,6 +261,10 @@ IN_KEY: Mapping[str, object] = MappingProxyType(
         "reasoning_effort": None,
         "prices": None,  # none
         "approve": None,  # whether there is an approve function, not its code
+        "reset_tool_choice": True,
+        "sequential_side_effects": True,
+        "max_context_tokens": None,
+        "offload_over_chars": None,  # the fingerprint sees only that it is on (read_result)
     }
 )
 # In the key through the provider the Agent holds, whether it made the provider from the

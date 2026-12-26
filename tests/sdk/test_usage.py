@@ -37,6 +37,7 @@ from meshloop import (
 from meshloop.prompt import render
 from meshloop.providers.openai_compat import parse_response
 from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.types import ModelUsage
 
 TIMEOUT_S = 5.0
 
@@ -368,6 +369,197 @@ async def test_attempts_lost_in_a_call_that_failed_count_against_the_budget():
     assert first.stop_reason is StopReason.PROVIDER_UNAVAILABLE
     assert first.cost_usd == pytest.approx(2 * 0.03)
     assert later.stop_reason is StopReason.BUDGET and llm.calls_made == 1
+
+
+# ---- C-7: a call that more than one model may serve ----------------------------------------
+
+
+class FallsBack(FakeLLM):
+    """A provider told to run other models when the first one declines, as
+    ``AnthropicProvider(fallbacks=...)`` says it in the same attribute."""
+
+    def __init__(self, *script: Any, fallbacks: Any = ("dear",)) -> None:
+        super().__init__(*script)
+        self.fallbacks = fallbacks
+
+
+CHEAP, DEAR = Price(input=1.0, output=5.0), Price(input=10.0, output=50.0)
+MOST_OUT = 1000
+
+
+def served_by_both(request: Any) -> ModelResponse:
+    """The worst such a call can cost: the first model reads the whole prompt, one token per
+    byte, writes to its limit and declines; the second reads the prompt and that text, and
+    writes to its own limit. Each is billed at its own rates (the Claude API reference,
+    model-migration.md: a decline part way "bills at normal rates")."""
+    size = len(render(request)) + 2048
+    parts = (
+        ModelUsage(model="cheap", usage=usage(size, MOST_OUT)),
+        ModelUsage(model="dear", usage=usage(size + MOST_OUT, MOST_OUT)),
+    )
+    return calls(
+        call("lookup", {"query": str(len(request.messages))}),
+        usage=parts[0].usage + parts[1].usage,
+    ).model_copy(update={"usage_by_model": parts, "model": "dear"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallbacks", [("dear",), ["dear"], "default"], ids=str)
+@pytest.mark.proof(
+    "spend stays within the budget plus the last call's worst case, crashes included"
+)
+async def test_spend_stays_within_the_budget_when_a_dearer_model_steps_in(fallbacks: Any):
+    """C-7: the reservation priced only the model the call was sent to. With a dearer server-side fallback one call was reserved at $0.0075 and cost $0.052, five times a $0.01 budget, so the promise "within the budget plus one call's worst case" was false. A reservation now covers every model that may bill the call. The dearest one alone is not enough: a model that declines part way through its reply is billed too."""
+    llm = FallsBack(*[served_by_both] * 9, fallbacks=fallbacks)
+    agent = Agent(
+        "cheap",
+        provider=llm,
+        tools=[tool(lookup)],
+        prices={"cheap": CHEAP, "dear": DEAR},
+        max_output_tokens=MOST_OUT,
+        budget_usd=0.1,
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("go")
+
+    requested = [e for e in result.events if isinstance(e, ModelRequested)]
+    responded = [e for e in result.events if isinstance(e, ModelResponded)]
+    assert result.stop_reason is StopReason.BUDGET and len(responded) >= 2
+    for asked, answered_by in zip(requested, responded, strict=True):
+        assert asked.reserved_usd is not None and answered_by.cost_usd is not None
+        assert answered_by.cost_usd <= asked.reserved_usd + 1e-12
+    assert result.cost_usd is not None
+    assert result.cost_usd <= 0.1 + (requested[-1].reserved_usd or 0)
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_lost_with_a_fallback_on_is_charged_for_every_model_it_may_have_used():
+    """C-7: nobody knows which models served an attempt that got no reply, so it is charged at the call's whole reservation, the fallback's part included."""
+    llm = FallsBack(ProviderError("read timeout", retryable=True, lost_attempts=1))
+    agent = Agent(
+        "cheap",
+        provider=llm,
+        prices={"cheap": CHEAP, "dear": DEAR},
+        max_output_tokens=MOST_OUT,
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("go")
+
+    tokens_in = len(render(llm.requests[0])) + 2048
+    worst = CHEAP.ceiling(tokens_in, MOST_OUT) + DEAR.ceiling(tokens_in + MOST_OUT, MOST_OUT)
+    assert result.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert result.cost_usd == pytest.approx(worst)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallbacks", [("dear", "unpriced"), "default"], ids=str)
+async def test_a_fallback_without_a_price_cannot_be_bounded_and_the_agent_says_so(
+    fallbacks: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """C-7: a call that a model without a price may serve has no worst case to reserve. Reserving the known models alone would look like a bound and be none, so the reservation is None (a lost call's cost is unknown, and a budgeted run then stops), and the agent warns when it is made."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    prices = {"cheap": CHEAP} | ({"dear": DEAR} if fallbacks != "default" else {})
+    llm = FallsBack(reply("done", usage=usage(10, 10)), fallbacks=fallbacks)
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        agent = Agent(
+            "cheap", provider=llm, prices=prices, max_output_tokens=MOST_OUT, budget_usd=1.0
+        )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("go")
+
+    (requested,) = [e for e in result.events if isinstance(e, ModelRequested)]
+    (warning,) = agent_warnings(caplog)
+    assert result.ok and requested.reserved_usd is None
+    assert "fallback" in warning and "prices=" in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "own",
+    [[{"model": "dear"}], [FakeLLM()], {"cheap": ["dear"]}, "dear", ["dear", 3]],
+    ids=["wire shape", "providers", "a map", "one name", "a name and a number"],
+)
+async def test_a_providers_own_fallbacks_attribute_never_breaks_a_run(
+    own: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """C-7: the agent began to read provider.fallbacks, and a provider written before that may use the name for something else. A list of dicts raised TypeError in the middle of the run, and a list of providers cost a budgeted run its bound. What the agent cannot read it leaves out, as it did before, and says so once, when it is made, without showing the value (it may hold a key)."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    llm = FallsBack(reply("done", usage=usage(10, 10)), fallbacks=own)
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        agent = Agent(
+            "cheap", provider=llm, prices={"cheap": CHEAP}, max_output_tokens=10, budget_usd=1.0
+        )
+        async with asyncio.timeout(TIMEOUT_S):
+            result = await agent.arun("go")
+
+    (requested,) = [e for e in result.events if isinstance(e, ModelRequested)]
+    (warning,) = agent_warnings(caplog)
+    assert result.ok
+    assert requested.reserved_usd == pytest.approx(
+        CHEAP.ceiling(len(render(llm.requests[0])) + 2048, 10)
+    )
+    assert "FallsBack.fallbacks" in warning and repr(own) not in warning
+
+
+@pytest.mark.asyncio
+async def test_a_fallbacks_attribute_the_agent_cannot_read_is_no_news_without_prices(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """C-7: the attribute is read only to reserve money, so an agent that has no prices has nothing to be warned about."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        Agent("cheap", provider=FallsBack(reply("done"), fallbacks=[{"model": "dear"}]))
+    assert agent_warnings(caplog) == []
+
+
+# ---- L-C16: a reservation that starts from what the provider counted -------------------------
+
+
+async def two_turns(**first_reply: Any) -> tuple[FallsBack, list[float]]:
+    """A run of two model calls, and what each reserved."""
+    llm = FallsBack(
+        calls(call("lookup", {"query": "a"}), **first_reply),
+        reply("done", usage=usage(60, 4)),
+        fallbacks=None,
+    )
+    agent = Agent(
+        "cheap",
+        provider=llm,
+        tools=[tool(lookup)],
+        prices={"cheap": CHEAP},
+        max_output_tokens=50,
+        system="lorem " * 1000,
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("go")
+    assert result.ok
+    return llm, [e.reserved_usd or 0 for e in result.events if isinstance(e, ModelRequested)]
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_only_adds_to_the_last_one_starts_from_the_providers_own_count():
+    """L-C16 (ADR 0009, 2.10): the provider has counted the part of the prompt it has seen, so only the new bytes are taken at one token each. A reservation used to count a long conversation at one token per byte on every call, several times its real price."""
+    llm, reserved = await two_turns(usage=usage(1500, 8))
+    before, after = (len(render(request)) for request in llm.requests)
+    assert reserved[0] == pytest.approx(CHEAP.ceiling(before + 2048, 50))
+    assert reserved[1] == pytest.approx(CHEAP.ceiling(1500 + after - before + 2048, 50))
+    assert reserved[1] < reserved[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_reply",
+    [
+        pytest.param({"usage": usage(0, 8)}, id="a count of zero is no count"),
+        pytest.param({"usage": usage(1500, 8), "model": "another"}, id="another model's count"),
+    ],
+)
+async def test_a_count_that_cannot_be_trusted_leaves_the_whole_request_at_a_token_a_byte(
+    first_reply: dict[str, Any],
+):
+    """L-C16: tokenizers differ, so another model's count of the same text (a router's pick) bounds nothing, and a server that says 0 prompt tokens counted nothing. The bytes always bound."""
+    llm, reserved = await two_turns(**first_reply)
+    assert reserved[1] == pytest.approx(CHEAP.ceiling(len(render(llm.requests[1])) + 2048, 50))
 
 
 def timing_out(times: int, attempts: list[httpx.Request]) -> httpx.MockTransport:

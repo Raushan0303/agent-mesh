@@ -2341,6 +2341,10 @@ KEY_SAMPLES: dict[str, Any] = {
     "reasoning_effort": "high",
     "prices": {"fake": Price(input=1.0, output=2.0)},
     "approve": lambda call, ctx: True,
+    "reset_tool_choice": False,
+    "sequential_side_effects": False,
+    "max_context_tokens": 100_000,
+    "offload_over_chars": 10_000,
 }
 # Made when a test asks, so no provider or journal outlives it. Each one gives the Agent a
 # provider that sends another request body (an OpenAI-compatible server's extra fields).
@@ -2389,7 +2393,11 @@ async def test_each_setting_in_the_fingerprint_or_the_key_changes_it_and_one_lef
         assert other.fingerprint != base.fingerprint and agent_key(other) != key, name
     for name, value in KEY_SAMPLES.items():
         other = agent_with(**{name: value})
-        assert other.fingerprint == base.fingerprint and agent_key(other) != key, name
+        same_tools = name != "offload_over_chars"  # it adds the read_result tool
+        assert (other.fingerprint == base.fingerprint) is same_tools, name
+        assert agent_key(other) != key, name
+    longer = agent_with(offload_over_chars=12_000)  # the length is in the key alone
+    assert agent_key(longer) != agent_key(agent_with(offload_over_chars=10_000))
     for name, settings in THROUGH_PROVIDER_SAMPLES.items():
         other = agent_with(**settings())
         assert other.fingerprint == base.fingerprint and agent_key(other) != key, name
@@ -2692,6 +2700,10 @@ async def test_the_key_format_is_frozen():
                 "reasoning_effort": None,
                 "prices": None,
                 "approve": None,
+                "reset_tool_choice": True,
+                "sequential_side_effects": True,
+                "max_context_tokens": None,
+                "offload_over_chars": None,
             },
             "tool": {"timeout_s": 30.0, "max_output_chars": 20_000},
             "provider": {
@@ -3593,6 +3605,7 @@ EVAL_READS = {
     StopReason.OUTCOME_UNKNOWN: {"error"},
     StopReason.REFUSED: {"graded"},
     StopReason.PROVIDER_UNAVAILABLE: {"error"},
+    StopReason.CONTEXT_FULL: {"graded"},  # a limit of the agent's own, like max_turns
 }
 
 

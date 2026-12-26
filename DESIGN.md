@@ -14,17 +14,18 @@ guarantees that have no proof row yet.
 
 ## The log
 
-Eleven event types (`src/meshloop/events.py`), stored as numbered records
+Twelve event types (`src/meshloop/events.py`), stored as numbered records
 `{"v": 1, "seq": n, "at": <unix seconds>, "event": {...}}`:
 
 | Event | Written when | Why it exists |
 |---|---|---|
-| `run_started` | first, once | the input, the model, the system prompt, a fingerprint of the configuration, a random nonce, and the limits the run runs under (`max_turns`, `budget_usd`, `loop_limit`) |
+| `run_started` | first, once | the input, the model, the system prompt, a fingerprint of the configuration, a random nonce, and the limits the run runs under (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`) |
 | `model_requested` | before each model call is sent | the call's worst-case cost (`reserved_usd`) and a random `attempt_id`: a call whose reply is lost still counts, the breaker can count attempts, and two drivers that reach the same call write different records, so the second write conflicts before its request is sent |
 | `model_responded` | after each model call that got a reply | the reply, tokens, cost, latency, prefix hash, cache safety, and the attempts the provider lost before the reply (`lost_attempts`) |
 | `model_failed` | a model call failed after the provider's own retries | the error, the status, `retryable`, and `lost_attempts`; a retryable failure leaves the run open (`provider_unavailable`) |
 | `tool_started` | right before a side-effecting tool runs, once per attempt | an intent record: a crash after this leaves a trace. Its random `attempt_id` makes two drivers' starts differ, so the journal refuses the second before its tool runs |
 | `tool_finished` | after each tool call, or when a person reports what a cut-off call did | exactly the text the model will read, or an error kind |
+| `tool_output_stored` | right before the `tool_finished` of a result too long to show whole (`offload_over_chars`) | the whole text and its handle; `tool_finished` then holds a preview, and `read_result` pages the text back |
 | `approval_requested` | a call needs a person's decision | the run pauses here |
 | `approval_decided` | a person (or the `approve` callback) decided | lives in this run's log only |
 | `outcome_requested` | a cut-off side effect needs a person to say what it did | the run pauses here; its `note` says why, when the pause alone does not |
@@ -42,7 +43,8 @@ with a tool call that has no id, uses one id twice, or reuses an id from an earl
 renames such ids before it stores a reply, since results, approvals and reports are keyed by call
 id); a `model_failed` with no model request open; a result, approval or outcome request for a call
 the current turn did not ask for, and an outcome request for a call that never started; a
-`tool_started` under a key this run does not give that call, or naming another tool; a second
+`tool_started` under a key this run does not give that call, or naming another tool; a stored output
+under a handle this run does not give that call, or any event but its result after one; a second
 result or decision for one call; and a call started again after a person was asked about it.
 Such a log was edited or written by something else, and continuing it could repeat or skip work.
 
@@ -85,6 +87,9 @@ state by construction: there is no separate replay mode.
 3. The last model call failed in a way that will not pass (a rejected key, a request the server
    refuses): stop with `error`.
 4. A call was cut off and only a person can say what it did: pause with `outcome_unknown`.
+   - Just before it comes `finish_stored` (3b in the code): a call whose whole output is stored
+     (`tool_output_stored`) but whose result a crash took. The tool returned, so the result is
+     written from the log and the tool does not run again.
    - This comes before the stops of steps 5 to 7 (a budget whose spend is unknown, a cancel, a
      spent budget), which would end the run and bury a call nobody has checked.
    - When one of those stops is waiting, every cut-off call pauses, an idempotent one too, since
@@ -110,11 +115,20 @@ state by construction: there is no separate replay mode.
      copy's idempotency key, so the receiver drops the repeats and the effect happens once. The
      copies run one after another, each once the one before has a result (HN1, T-2; default taken
      2026-12-26, owner to confirm).
+   - For both rules above, two calls are copies when they are written the same (key order aside),
+     or when their arguments are equal once the tool has parsed and validated them: `10`, `10.0`
+     and a parameter's default spelled out are the same call (N7, `_copies.py`). The first half
+     matters for arguments that never parse to equal values, such as a field with a default
+     factory or an `Iterable`; arguments the tool refuses have only that half. A
+     default spelled out still makes another call in two places: inside a pydantic model, since
+     the model tells its tool which fields were sent (default taken 2026-12-26, owner to
+     confirm), and for a tool known only by its JSON schema (an MCP tool), which validates
+     nothing.
    - The last call of a reply that the output-token limit cut off is never asked about (step 10),
      unless the log already holds a request or a decision for it.
 10. Calls wait for results: run them. In a reply cut off by the output-token limit (finish_reason
-    "length"), the last call may be incomplete even when its arguments read as whole JSON. A call
-    cut before any input reads "{}". So that call never runs: it gets an `Error (bad_arguments)`
+    "length") or by the model's context window ("context_window"), the last call may be incomplete
+    even when its arguments read as whole JSON. A call cut before any input reads "{}". So that call never runs: it gets an `Error (bad_arguments)`
     result saying so, and the model can make it again. The calls before it were written in full
     and run. A log written before this rule may have acted on that call already. Then the log
     decides, as for any call:
@@ -123,18 +137,32 @@ state by construction: there is no separate replay mode.
     - a call sent for approval waits for its decision and runs, or is denied, as decided, with
       the arguments the person saw;
     - a call already decided runs, or is denied, as decided.
+
+    Side effects run one at a time, in the order asked, and none starts after one whose outcome is
+    unknown: a refund never overlaps the charge it undoes, and never follows one nobody can vouch
+    for (HN5). Read-only calls next to each other run together, and stay on their side of a side
+    effect. A cancel (`arun(cancel=)`) that comes while one of them runs keeps the next from
+    starting: the running call ends and keeps its result, and the run ends `cancelled`. One that
+    comes while the `before_tool` hooks are asked, or during the wait before a cut-off call is tried
+    again, keeps that first call from starting too. This step may then record nothing, and the next
+    decision reads the cancel (6, or 4 for the cut-off call).
+    `Agent(sequential_side_effects=False)` runs every call of a reply at once (ADR 0009;
+    default taken 2026-12-26, owner to confirm). Proof: "the side effects of one reply run one at a
+    time, in the order asked, and none starts after one whose outcome is unknown".
 11. `max_turns` model calls were made: stop with `max_turns`.
-12. 5 requests for this turn got no reply (`MODEL_ATTEMPTS`): stop with `error`. Otherwise, call
-    the model.
+12. 5 requests for this turn got no reply (`MODEL_ATTEMPTS`): stop with `error`.
+13. The next request could hold more than `max_context_tokens`, or the last reply filled the model's
+    own context window: stop with `context_full`, before the request is sent (see
+    [The context limit](#the-context-limit)). Otherwise, call the model.
 
-Limits in 5, 7, 8 and 11 are the stricter of those in `run_started` and the Agent's own.
+Limits in 5, 7, 8, 11 and 13 are the stricter of those in `run_started` and the Agent's own.
 
-The order is written once, as `_DECISION_ORDER` in `agent.py` (13 steps: the last is "call the
+The order is written once, as `_DECISION_ORDER` in `agent.py` (15 steps: the last is "call the
 model"), and `_decide` names the step that decided. `tests/sdk/test_decision_order.py` reaches
 every step with a log made for it, so a step added without a test fails CI. It also holds a
-table of every pair of steps (66; "call the model" decides only when nothing else holds): for
-the 49 pairs that can hold at once, a log where both do, which the earlier step must decide;
-for the other 17, the reason they cannot meet (for example, a final reply has no calls, and the
+table of every pair of steps (91; "call the model" decides only when nothing else holds): for
+the 70 pairs that can hold at once, a log where both do, which the earlier step must decide;
+for the other 21, the reason they cannot meet (for example, a final reply has no calls, and the
 log refuses a model request while a call has no result). A pair missing from the table fails
 CI. Among them: a final answer or a refusal before every stop (1 and 2 before 5 to 7), a model
 failure that will not pass before every stop (3 before 5 to 7), a cut-off call before every
@@ -187,9 +215,24 @@ The rules for a resume:
 ### Budget reservations and crashes
 
 A model call lost in a crash was paid for, and its reply never recorded. So before a request is
-sent, the agent appends `model_requested` with the call's worst case, its reservation: the request's
-size in UTF-8 bytes (a token is at least one byte), plus the output schema and 2,048 tokens of slack,
-at the dearer of the input and cache-write prices, and `max_output_tokens` at the output price. The
+sent, the agent appends `model_requested` with the call's worst case, its reservation: the prompt
+tokens it can hold, at the dearer of the input and cache-write prices, and `max_output_tokens` at the
+output price. When the request only adds to the last one, and the model that answered that one is the
+model this one is sent to, its prompt is at most the tokens the provider counted then, plus one for
+each new UTF-8 byte (a token is at least one byte) and 2,048 of slack (L-C16). Otherwise it is the
+whole request's size in bytes, plus the output schema and the slack.
+
+With server-side fallbacks on (`AnthropicProvider(fallbacks=...)`), one call can bill several models:
+one that declines part way through its reply is billed for its prompt and for what it wrote, and the
+next one for the prompt, that text and its own reply. So the reservation adds up the worst case of
+every model that may serve the call, each at its own price, and a lost attempt is charged the same
+(C-7). ADR 0009 first said "the dearest of them"; that is no bound when two are billed. With
+`fallbacks="default"` the API picks the model, so the dearest other model in `prices=` stands for it.
+A fallback with no price makes the reservation unknown, and the Agent warns about it when a budget is
+set. `provider.fallbacks` is read once, when the Agent is made. Any list of strings is read as model
+names. A value that is neither a list of strings nor `"default"` (a provider of your own may use the
+name for something else) is not used, and an Agent with prices warns that each call is reserved at
+the main model's price alone (default taken 2026-12-26, owner to confirm). The
 run counts that reservation as spent until the call's next record replaces it: a reply, with the
 reply's own cost, or `model_failed`, with the cost of its lost attempts alone. A request that never
 gets either stays counted at its reservation. Attempts a provider reports as lost (`lost_attempts`:
@@ -209,10 +252,12 @@ The bound has limits, and they are stated here:
   often that can happen.
 - It assumes that a reply costs no more than its reservation. A server that counts more input
   tokens than the request has bytes, plus the slack, or a provider that reports a cost above the
-  reservation, can pass it.
+  reservation, can pass it. So can a router that serves the call with a dearer model and does not
+  say so beforehand (only `provider.fallbacks` tells the agent), and `fallbacks="default"` when the
+  API picks a model dearer than every one in `prices=`, or more than one of them.
 
-Without a price or `max_output_tokens`, a call cannot be bounded: a call that gets no reply then
-makes the cost unknown, and with a budget the run stops with `error`. The Agent warns about that
+Without a price (for the model and each fallback) or `max_output_tokens`, a call cannot be bounded:
+a call that gets no reply then makes the cost unknown, and with a budget the run stops with `error`. The Agent warns about that
 when it is made (once per model in a process). It refuses (`ConfigError`) a budget that no call
 could ever be measured against: no price, and a provider that reports no costs. A step that fails
 the same way on every resume cannot buy the call forever: after 5 requests for one turn with no
@@ -245,7 +290,8 @@ writes `outcome_requested`; from then on every reader sees `outcome_unknown`.
 
 Every run ends in exactly one `StopReason`, never in an exception, apart from one known limit (see
 [Tools](#tools)). The stop reasons are `answer`, `max_turns`, `max_tokens`, `budget`,
-`loop_detected`, `cancelled`, `refused` (the model declined, or the content filter stopped the
+`loop_detected`, `cancelled`, `context_full` (the conversation no longer fits, see
+[The context limit](#the-context-limit)), `refused` (the model declined, or the content filter stopped the
 reply), `error`, and three that leave the run open (`result.finished` is false). Those three are
 the two pauses, `needs_approval` and `outcome_unknown` (`result.paused` is true for both), and
 `provider_unavailable`, a provider that still failed after its own retries in a way that may pass.
@@ -299,6 +345,28 @@ its cause kept. Whether the record landed is unknown, so that call writes nothin
 next `arun` reads the log back and carries on. All of this holds as well for the outcome of a
 thread left running (see [Tools](#tools)).
 
+### The context limit
+
+With `Agent(max_context_tokens=...)` the agent works out, before each model call, the most tokens the
+request can hold, and ends the run with `context_full` when that passes the limit: the provider never
+sees the request, no `model_requested` is written, and the error names both numbers (L-C10). The
+number is the one a budget reservation starts from (see
+[Budget reservations and crashes](#budget-reservations-and-crashes)), so the two never disagree. It
+never guesses low for a tokenizer that works on bytes, and that makes it high for text nobody has
+counted yet: a first request in plain English counts at about four times its real size. From the
+second call on, the part the provider has counted counts as it said, unless another model answered.
+
+A model can also fill its own window in the middle of a reply (Claude's
+`model_context_window_exceeded`; finish_reason "context_window"). That run ends `context_full` too, not
+`max_tokens`: raising `max_output_tokens` would leave less room, not more (CTX-5). Its text is kept as
+`answer`; its whole tool calls run, and the next request, which would hold all of that reply and more,
+is not sent. Most OpenAI-compatible servers report a full window as "length", which cannot be told from
+the output-token limit, so there it still reads `max_tokens`.
+Proof: "a request that could hold more than max_context_tokens is never sent: the run ends
+context_full".
+
+(ADR 0009; default taken 2026-12-26, owner to confirm.)
+
 ## Settings and the fingerprint
 
 An `Agent`'s settings are fixed once it is made (assigning one raises `AttributeError`). So are its
@@ -308,8 +376,12 @@ and assigning one raises `AttributeError`.
 A run that is continued keeps some settings from its start. The fingerprint covers the model, the
 system prompt, the tool schemas and their safety flags, `tool_choice`, `parallel_tool_calls` and
 `output_type`, so a resume with any of them changed raises `ReplayError`. `run_started` records the
-limits (`max_turns`, `budget_usd`, `loop_limit`), so a resume runs under the stricter of those and
-its own: it can tighten a limit, never loosen one. Everything else (prices, `temperature`,
+limits (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`), so a resume runs under the
+stricter of those and its own: it can tighten a limit, never loosen one. It also records `reset_tool_choice`, the rule for
+a forced tool choice: `"required"` or a named tool is sent until a reply has called a tool, then
+`"auto"`, so the model can answer (HN6; `Agent(reset_tool_choice=False)` keeps forcing it, and such
+a run ends only at a limit). The log's value holds on a resume, and a log from before the rule keeps
+forcing (ADR 0009; default taken 2026-12-26, owner to confirm). Everything else (prices, `temperature`,
 `max_output_tokens`, `reasoning_effort`, `metadata`, `approve`, hooks and callbacks) comes from the
 Agent that continues the run.
 
@@ -352,8 +424,9 @@ for again. The model reads, in order: system prompt, tool definitions, the setti
 reply (`tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, when any is set),
 messages. So (`prompt.py`):
 
-1. The system prompt, the tools and those settings come first and never change during a run. Tools
-   are sorted by name.
+1. The system prompt, the tools and those settings come first and never change during a run, with
+   one exception: a forced `tool_choice` becomes `"auto"` after the first tool turn. That is one
+   real break, counted as one. Tools are sorted by name.
 2. Messages are only appended. This holds by construction, because requests are built from an
    append-only log.
 3. It is also checked: each request is rendered as JSON lines in reading order. Call N is
@@ -422,6 +495,26 @@ and any `Exception`, even one whose `str()` raises. It holds as well for a `Syst
 `KeyboardInterrupt` or `StopIteration` from the tool's own code, and for a `GeneratorExit` from
 code that runs on a tool thread (a sync tool, or a generator that a tool returned). Results are
 capped at `max_output_chars`, and text that cannot be encoded is escaped.
+
+With `Agent(offload_over_chars=...)` (2,500 or more), a longer successful result is not cut but kept
+whole in the log, up to 1,000,000 characters, as `tool_output_stored`, and the model reads a preview:
+the first 1,500 characters, the last 500, and a handle (L-C11). The built-in tool `read_result(handle,
+offset, limit)`, in the tool list from the first call on, pages the rest back, 8,000 characters at a
+time, from the log's fold. It is read-only, and its pages are never stored again.
+
+- `on_tool_result` hooks see the whole text before it is stored, so a secret they take out is on no
+  page either.
+- Errors are never stored. Nor are the results of a tool whose `max_output_chars` is under 2,500: a
+  preview would be longer than what it allows.
+- The loop check compares stored texts, not previews: each preview names its own handle, so two
+  equal results would look different.
+- A crash between the two records loses nothing: the result is written from the log. Proof: "a tool
+  result stored whole in the log is read back exactly, and a crash after it is stored never runs
+  the tool again".
+- A tool of your own named `read_result` is a `ConfigError` while this is on. The tool is part of the
+  fingerprint, so a run is not continued by an agent that lacks it; the length is not.
+
+(ADR 0009; default taken 2026-12-26, owner to confirm.)
 
 So a tool's failure does not stop a run, not even a `SystemExit` from a command-line library. A
 side effect whose outcome is unknown (one cut off by its timeout, say) is handled another way: it
@@ -543,10 +636,13 @@ run id (after its log was deleted) gets new keys. Pass the key to the outside sy
 `Idempotency-Key` header, for example) and a retried send happens once. The key covers re-runs of
 the same call. A new call the model makes gets a new key, which is why a side effect that may have
 happened is never handed back to the model as an ordinary error. One exception: a copy (same tool,
-same arguments) in the same reply of a call to an `idempotent` tool uses the first copy's key, since
-the tool declared that a repeat under one key is safe. It starts only after the first copy has a
-result, so two attempts never run under one key at once; the fold refuses a log in which one does
-(HN1, default taken 2026-12-26, owner to confirm).
+same arguments once parsed) in the same reply of a call to an `idempotent` tool uses the first copy's
+key, since the tool declared that a repeat under one key is safe. It starts only after the first copy
+has a result, so two attempts never run under one key at once; the fold refuses a log in which one
+does (HN1, default taken 2026-12-26, owner to confirm). The fold cannot see how a tool reads its
+arguments, so it accepts the key of any earlier call of the reply to the same tool that has a result
+(N7); the agent picks the right one. A call that already started keeps the key its log holds, even
+when a deploy changed how its arguments are read.
 
 A side-effecting call with `tool_started` but no `tool_finished` was **cut off**, and nobody knows
 whether it took effect. A crash, a hard cancel or a timeout stopped it, or it failed in a way that
@@ -852,7 +948,7 @@ one, raises `LogError`. A reader never guesses. So any change to what is stored 
 new optional field, and a newer meshloop keeps reading every older version by converting it as it
 reads.
 
-`tests/sdk/data/golden-v1.jsonl` and the thirteen `golden-v1-shapes-*.jsonl` logs are version 1 logs
+`tests/sdk/data/golden-v1.jsonl` and the seventeen `golden-v1-shapes-*.jsonl` logs are version 1 logs
 that are never edited. Together they hold the other value of every optional and enum field, in one
 log per way a run ends.
 
@@ -863,6 +959,9 @@ log per way a run ends.
 - `golden-v1-shapes-defaults-answer` and `golden-v1-shapes-defaults-cancelled` leave out every key
   that has a default; a test reads those keys from the record schema and requires some golden line
   to leave out each one.
+
+- `golden-v1-shapes-tool-choice-reset`, `-context-full`, `-context-window` and `-tool-output-stored`
+  hold the shapes of ADR 0009 (`tests/sdk/data/golden_loop_shapes.py` wrote them).
 
 A change that stops one of them loading, or folding, is a breaking change of the log format. Proof:
 "every version 1 golden log still loads and folds". A stop reason or a defaulted field added later
@@ -889,13 +988,15 @@ Version 1 has not been released, so fields and events were added to it in place:
 `reported` and `outcome_requested`, and then ADR 0007's `model_requested`, `model_failed` and
 `cancel_requested` events and its `run_started.limits`, `model_responded.lost_attempts`,
 `tool_started.attempt_id` and `outcome_requested.note` fields, with `model_responded.usage` allowed
-to be null. `record-schema-v1.json` shows them all. After the first release, the same change needs
+to be null, and ADR 0009's `tool_output_stored` event, `context_full` stop reason and
+`run_started.reset_tool_choice` and `limits.max_context_tokens` fields. `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
 The set of logs the fold accepts can also grow with no change to a record's shape, and an older
 meshloop then refuses a log a newer one wrote. HN1 did that: a copy of an idempotent call may now
 start under the first copy's key, which meshloop before HN1 refuses with a `LogError`, even in
-`aget`. Before the first release a note is enough: do not roll back to an older meshloop over runs
+`aget`. N7 did it again: a copy may be written differently from the first one. ADR 0009's event, stop
+reason and fields do it too. Before the first release a note is enough: do not roll back to an older meshloop over runs
 that are still open (default taken 2026-12-26, owner to confirm). After it, such a change bumps `v`
 like any other.
 
@@ -936,9 +1037,13 @@ The billing contract with InferRoute (its package 6 builds the other side): on e
 InferRoute sends `X-InferRoute-Billed` with `no` (no provider was charged), `maybe` (a timeout or a
 cut after the request was sent) or `yes` (charged, and the reply was lost); the status stays as it
 is, so an older client keeps working, and the body's code says the same (for example
-`upstream_timeout_maybe_billed`). With `maybe` or `yes`, `OpenAICompatible` never retries, whatever
-the status or `x-should-retry` say: the `ProviderError` says the call may have been billed, is not
-retryable, and counts the attempt as lost, so the run ends with `error` and the attempt charged. A
+`upstream_timeout_maybe_billed`). With `maybe` or `yes`, `OpenAICompatible` never sends the call
+again itself, whatever the status or `x-should-retry` say, and a 200 that fails (an error object in
+its body, a stream cut off) counts as an error reply here: the `ProviderError` says the call may have
+been billed and counts the attempt as lost. It is marked retryable, so the attempt is charged at its
+reservation and the run stops open, with `provider_unavailable`: whether to pay for another try is
+the caller's decision, and `arun(run_id=...)` makes it, continuing from the log (N2; default taken
+2026-12-26, owner to confirm). `MODEL_ATTEMPTS` still bounds how often one turn can be tried. A
 value outside the three counts as `maybe`. With `no`, the status's retry rule holds, and the
 attempt is not counted as lost. A reply without the header (any other gateway) keeps the rule
 above.
@@ -1151,7 +1256,7 @@ band, and on a changed or removed case unless it is accepted".
 |---|---|
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
-| 4 Context | building the request from the log (`prompt.build_request`); offloading large tool outputs is planned (L-C11): the helpers are in `meshloop.context` (`preview`, `handle_for`, `page`), but the agent does not offload yet, and `ToolFinished.output` holds each output whole (cut at the tool's `max_output_chars`); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
+| 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
@@ -1207,6 +1312,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A model call is written down before it is sent ([The loop](#the-loop)) | no model call is sent before the log has stored its request |
 | A provider outage leaves the run open; the breaker ends a turn after 5 requests | a provider outage leaves the run open; 5 requests for one turn with no reply end it |
 | The decision order ([The decision order](#the-decision-order)) | the decision order is pinned: every step is reached, and where two steps could both decide, the earlier one does |
+| Side effects of one reply never overlap ([The decision order](#the-decision-order), step 10) | the side effects of one reply run one at a time, in the order asked, and none starts after one whose outcome is unknown |
+| The context limit stops a run before the provider does ([The context limit](#the-context-limit)) | a request that could hold more than max_context_tokens is never sent: the run ends context_full |
+| A long tool result is kept whole ([Tools](#tools)) | a tool result stored whole in the log is read back exactly, and a crash after it is stored never runs the tool again |
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
 | One driver per run ([One driver per run](#one-driver-per-run)) | two callers that reach the same step perform it once |
 | A log no run could have written is refused, and the agent never writes one ([The log](#the-log)) | a log no run could have written is refused, and the agent never writes one |

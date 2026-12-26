@@ -25,6 +25,55 @@ change is listed under "Unreleased".
   arm. The committed result is in `benchmarks/results/`, and ADR 0004 shows it (L-B5).
 - ADR 0004 has a version policy for the names of spans' attributes and events, and a test that
   fails when one is added, renamed or dropped without a decision (O-8).
+- `Agent(max_context_tokens=...)`: a run stops with the new stop reason `context_full` before it
+  sends a request that could hold more tokens than that, instead of ending in the provider's 400.
+  The limit is recorded with the run's others (`run_started.limits`), so a resume can tighten it and
+  never loosen it. Off by default (L-C10, ADR 0009).
+- A reply that Claude ends with `model_context_window_exceeded` has the finish_reason
+  `context_window`, and its run ends `context_full` with an error that says the window is full. It
+  read as `max_tokens`, "cut off by the output-token limit", whose usual remedy makes it worse
+  (CTX-5). Code that looks for `max_tokens` after such a reply must look for `context_full`.
+- `Agent(offload_over_chars=...)`: a long tool result is kept whole in the log (the new event
+  `tool_output_stored`, up to 1,000,000 characters), the model reads a preview of it, and the
+  built-in read-only tool `read_result` pages the rest back. A crash between the stored output and
+  the call's result never runs the tool again. Off by default (L-C11, ADR 0009).
+  `ToolOutputStored` is imported from `meshloop.events`.
+- Older logs load and fold as they did. The other way round does not work: every run started from
+  now on records two new fields (`limits.max_context_tokens`, `reset_tool_choice`), so an older
+  meshloop refuses its log. Do not roll back over open runs (ADR 0009).
+- Side effects of one reply run one at a time, in the order the model asked, and none starts after
+  one whose outcome is unknown; read-only calls next to each other still run together. Before, a
+  refund could overlap the charge it undoes. A cancel while one runs keeps the next from starting,
+  and one that comes while `before_tool` hooks are asked, or while a cut-off call waits to be tried
+  again, keeps the first from starting. `Agent(sequential_side_effects=False)` runs every call of a
+  reply at once, as before (HN5, ADR 0009). A reply with several slow side effects takes longer by
+  default.
+- A forced tool choice (`"required"` or a named tool) becomes `"auto"` once a reply has called a
+  tool. Before, it was sent on every call, so the model could never answer and the run went on to
+  `max_turns`. `run_started` records it as `reset_tool_choice` (absent in older logs, which keep
+  their old behaviour), and `Agent(reset_tool_choice=False)` keeps forcing (HN6, ADR 0009). It
+  costs one prefix-cache break, counted in `prefix_breaks`.
+- A model call's reservation covers every model that may bill it. With server-side fallbacks on
+  (`AnthropicProvider(fallbacks=...)`), it adds the worst case of each fallback to the main
+  model's, at its own price, since the API bills a model that declines part way and the one that
+  takes over; a lost attempt is charged the same. Before, only the main model was priced, and one
+  call with a dearer fallback could spend five times the budget (C-7). A fallback with no price
+  makes the reservation unknown, and the Agent warns. Budgets with fallbacks on therefore reach
+  `budget` sooner after a lost attempt. The Agent now reads an attribute named `fallbacks` from
+  any provider, once, when it is made: a list of model names or `"default"`. Any list
+  of strings is read as model names, so rename the attribute if yours means something else by it;
+  a value of any other shape is not used, and an Agent with prices warns.
+- A reservation starts from the provider's own token count of the last request when the new one
+  only adds to it, instead of counting the whole conversation at one token per byte, so a lost call
+  is charged much closer to its real price (L-C16). Only the added messages are rendered for it,
+  so a long conversation is still rendered once per call.
+- Copies of a side effect in one reply are matched on their parsed, validated arguments too, not
+  only on their text, so `10`, `10.0` and a parameter's default spelled out are one call: copies
+  of an idempotent call share the first copy's key (they got one key per spelling, and the card
+  was charged once each), and copies of any other side effect wait for a person. Calls with the
+  same text are always copies, whatever they parse to. `True` is never `1`, and inside a pydantic
+  model a field left out is not the same as one sent with its default. A call that already started
+  keeps the key in its log (N7).
 - `meshloop.evals`: `Outcome.OUTAGE`. A trial whose run stopped at its own budget while its
   replies alone were under it (the provider's lost attempts, each charged at its reservation,
   spent the rest) is an outage, not a failure: in no rate, never reused, started over next time,
@@ -170,9 +219,14 @@ change is listed under "Unreleased".
   back) does not, so a slow caller never cuts a healthy stream. `stream_timeout_s` is a
   wall-clock limit and counts the caller's time too.
 - `OpenAICompatible` reads InferRoute's `X-InferRoute-Billed` header on an error reply. With
-  `maybe` or `yes` the call is never retried, even on a 502, 503 or 504: the `ProviderError`
-  says the call may have been billed, is not retryable and counts the attempt as lost, so a
-  call a provider already charged for is not paid again. With `no` the status's retry rule
+  `maybe` or `yes` the call is never retried automatically, even on a 502, 503 or 504: the
+  `ProviderError` says the call may have been billed and counts the attempt as lost, so a call
+  a provider already charged for is not paid again unasked. The run then stops open, with
+  `provider_unavailable` and the attempt charged at its reservation, and `arun(run_id=...)`
+  continues it from its log; it used to finish with `error`, and starting over meant paying
+  for every earlier call and repeating every side effect (N2). The same holds for a 200 that
+  fails with the header on it (an error object in the body, a stream cut off), and a long error
+  page no longer cuts the note off the message. With `no` the status's retry rule
   holds and the attempt is not counted as lost. A reply without the header keeps today's rule.
 - CI pins every GitHub Action to a full commit SHA, with its version in a comment, and
   Dependabot (`.github/dependabot.yml`) proposes updates to the actions and the Python

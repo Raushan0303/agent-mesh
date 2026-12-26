@@ -59,11 +59,13 @@ from meshloop.agent import (
     AwaitOutcome,
     CallModel,
     Finish,
+    FinishStored,
     RunTools,
     _DecisionStep,
     _declined,
 )
-from meshloop.events import Event
+from meshloop.context import handle_for
+from meshloop.events import Event, ToolOutputStored
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM
 from meshloop.tools import idempotency_key
@@ -160,6 +162,20 @@ class Log:
         self.events.append(ToolFinished(turn=turn, call_id=call.id, name=call.name, output=output))
         return self
 
+    def store(self, turn: int, call: ToolCall) -> "Log":
+        """The call's long output is in the log; a crash took the result that follows it."""
+        self.events.append(
+            ToolOutputStored(
+                turn=turn,
+                call_id=call.id,
+                name=call.name,
+                handle=handle_for("r", call.id),
+                text="x" * 3_000,
+                duration_ms=1.0,
+            )
+        )
+        return self
+
     def start(self, turn: int, call: ToolCall) -> "Log":
         self.events.append(
             ToolStarted(
@@ -244,6 +260,12 @@ STEPS: dict[str, Case] = {
     ),
     "final": Case(lambda: Log().reply(1, text="Refunded."), stops(StopReason.ANSWER)),
     "model_failed": Case(lambda: Log().turn(1).fail(2, retryable=False), stops(StopReason.ERROR)),
+    "finish_stored": Case(
+        lambda: Log().reply(1, lookup_call(1)).store(1, lookup_call(1)),
+        lambda action: (
+            isinstance(action, FinishStored) and [o.call_id for o in action.outputs] == ["c1"]
+        ),
+    ),
     "cut_off": Case(
         lambda: Log().reply(1, EMAIL).start(1, EMAIL),
         lambda action: isinstance(action, AwaitOutcome) and action.calls == (EMAIL,),
@@ -272,6 +294,11 @@ STEPS: dict[str, Case] = {
         lambda: Log().turn(1).turn(2), stops(StopReason.MAX_TURNS), settings={"max_turns": 2}
     ),
     "breaker": Case(breaker_log, stops(StopReason.ERROR)),
+    "context_full": Case(
+        lambda: Log().turn(1),
+        stops(StopReason.CONTEXT_FULL),
+        settings={"max_context_tokens": 1},
+    ),
     "call_model": Case(lambda: Log().turn(1), lambda action: isinstance(action, CallModel)),
 }
 
@@ -422,6 +449,7 @@ SHAPE: dict[str, Callable[[Any], bool]] = {
         and action.reason in (StopReason.ANSWER, StopReason.MAX_TOKENS, StopReason.ERROR)
     ),
     "model_failed": stops(StopReason.ERROR),
+    "finish_stored": lambda action: isinstance(action, FinishStored),
     "cut_off": lambda action: isinstance(action, AwaitOutcome),
     "cost_unknown": stops(StopReason.ERROR),
     "cancelled": stops(StopReason.CANCELLED),
@@ -431,6 +459,7 @@ SHAPE: dict[str, Callable[[Any], bool]] = {
     "run_tools": lambda action: isinstance(action, RunTools),
     "max_turns": stops(StopReason.MAX_TURNS),
     "breaker": stops(StopReason.ERROR),
+    "context_full": stops(StopReason.CONTEXT_FULL),
 }
 
 # How each stop of steps 5 to 7 is made: the cost of one reply, cancelled now, the settings.
@@ -506,6 +535,7 @@ AFTER_THE_END = (
     "failure and no unanswered request can follow one"
 )
 NOT_STARTED = "the calls of a declined reply are never started (ADR 0007 E), so none is cut off"
+NOTHING_STORED = "the calls of a declined reply never run (ADR 0007 E), so no output is stored"
 NO_CALLS = "a final reply has no calls: none can be cut off, repeated, put to a person or run"
 CALLS_OPEN = (
     "the fold refuses a model request while a call of the last reply has no result, so a model "
@@ -519,6 +549,7 @@ CALLS_OPEN = (
 PAIRS: dict[tuple[str, str], Meet | str] = {
     ("refused", "final"): Meet(STEPS["refused"].log),
     ("refused", "model_failed"): AFTER_THE_END,
+    ("refused", "finish_stored"): NOTHING_STORED,
     ("refused", "cut_off"): NOT_STARTED,
     **{
         ("refused", stop): with_stop(stop, lambda cost: refusal(1, cost)(Log()))
@@ -532,6 +563,7 @@ PAIRS: dict[tuple[str, str], Meet | str] = {
     ("refused", "max_turns"): Meet(lambda: refusal(2)(Log().turn(1)), settings={"max_turns": 2}),
     ("refused", "breaker"): AFTER_THE_END,
     ("final", "model_failed"): AFTER_THE_END,
+    ("final", "finish_stored"): NO_CALLS,
     ("final", "cut_off"): NO_CALLS,
     **{
         ("final", stop): with_stop(stop, lambda cost: Log().reply(1, text="Done.", cost_usd=cost))
@@ -566,6 +598,26 @@ PAIRS: dict[tuple[str, str], Meet | str] = {
         settings={"max_turns": 1},
     ),
     ("model_failed", "breaker"): Meet(rejected_after_crashes),
+    ("model_failed", "finish_stored"): CALLS_OPEN,
+    ("finish_stored", "cut_off"): Meet(
+        lambda: Log().reply(1, EMAIL, lookup_call(1)).start(1, EMAIL).store(1, lookup_call(1))
+    ),
+    **{
+        ("finish_stored", stop): with_stop(
+            stop,
+            lambda cost: Log().reply(1, lookup_call(1), cost_usd=cost).store(1, lookup_call(1)),
+        )
+        for stop in STOP_BY_STEP
+    },
+    ("finish_stored", "loop"): Meet(
+        lambda: looping().store(3, lookup_call(3)), settings={"loop_limit": 2}
+    ),
+    ("finish_stored", "approval"): Meet(
+        lambda: Log().reply(1, lookup_call(1), REFUND).store(1, lookup_call(1))
+    ),
+    ("finish_stored", "run_tools"): Meet(STEPS["finish_stored"].log),
+    ("finish_stored", "max_turns"): Meet(STEPS["finish_stored"].log, settings={"max_turns": 1}),
+    ("finish_stored", "breaker"): CALLS_OPEN,
     **{
         ("cut_off", stop): with_stop(
             stop, lambda cost: Log().reply(1, EMAIL, cost_usd=cost).start(1, EMAIL)
@@ -632,6 +684,14 @@ PAIRS: dict[tuple[str, str], Meet | str] = {
     ("max_turns", "breaker"): Meet(
         lambda: crashes(limits=RunLimits(max_turns=10)), settings={"max_turns": 1}
     ),
+    # A context limit of 1 token is passed by every request, whatever else the log says.
+    **{
+        (step, "context_full"): Meet(
+            case.log, case.cancelled, {**case.settings, "max_context_tokens": 1}
+        )
+        for step, case in STEPS.items()
+        if step not in ("context_full", "call_model")
+    },
 }
 MEETINGS = [pair for pair, row in PAIRS.items() if isinstance(row, Meet)]
 
@@ -669,6 +729,7 @@ HOLDS: dict[str, Callable[[Agent, RunState, RunLimits, bool], bool]] = {
     "model_failed": lambda ag, state, limits, cancelled: (
         state.model_failure is not None and not state.model_failure.retryable
     ),
+    "finish_stored": lambda ag, state, limits, cancelled: bool(state.unfinished_outputs()),
     "cut_off": lambda ag, state, limits, cancelled: bool(state.cut_off_calls()),
     "cost_unknown": lambda ag, state, limits, cancelled: (
         limits.budget_usd is not None and not state.cost_known
@@ -686,6 +747,9 @@ HOLDS: dict[str, Callable[[Agent, RunState, RunLimits, bool], bool]] = {
         limits.max_turns is not None and len(state.turns) >= limits.max_turns
     ),
     "breaker": lambda ag, state, limits, cancelled: state.unanswered_requests >= MODEL_ATTEMPTS,
+    "context_full": lambda ag, state, limits, cancelled: (
+        ag._context_full(state, limits) is not None
+    ),
 }
 
 
