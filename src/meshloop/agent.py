@@ -137,6 +137,9 @@ RESERVATION_SLACK_TOKENS = 2048
 _MAX_COUNT = 10**15
 _TOOL_CHOICES = ("auto", "none", "required")
 _EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
+# A cache write's price as a multiple of input, by the lifetime a provider's ``cache_ttl``
+# names (Anthropic's pricing).
+_CACHE_WRITE_RATES = {"5m": 1.25, "1h": 2.0}
 # Before an idempotent call that this process already started is started again, the agent
 # waits: 0.5 s, then twice as long each time, at most 30 s, with jitter. The receiver may
 # still be working on the last attempt and would answer "key in use" (TOOLS-18).
@@ -452,6 +455,7 @@ class Agent:
             },
         )
         self._check_budget()
+        self._check_cache_prices()
         self._frozen = True
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -509,6 +513,33 @@ class Agent:
                 "with error. Set max_output_tokens= to bound each call.",
                 self.model,
             )
+
+    def _check_cache_prices(self) -> None:
+        """A cache-write price at the other lifetime's rate miscounts every write: Anthropic
+        charges 1.25x input for a 5-minute entry and 2x for a 1-hour one (cost.md G6)."""
+        ttl = getattr(self.provider, "cache_ttl", None)
+        if not isinstance(ttl, str) or ttl not in _CACHE_WRITE_RATES:
+            return
+        rate = _CACHE_WRITE_RATES[ttl]
+        for name, price in self.prices.items():
+            if price.cache_write is None or price.input <= 0:
+                continue
+            ratio = price.cache_write / price.input
+            for other, other_rate in _CACHE_WRITE_RATES.items():
+                if other != ttl and math.isclose(ratio, other_rate, rel_tol=0.01):
+                    _warn_once(
+                        ("cache write price", name, ttl),
+                        "the provider keeps cache entries for %s, but prices= gives model %r "
+                        "the %s cache-write rate (%gx input), so every cache write is priced "
+                        "wrong: a %s write costs %gx input, cache_write=%g.",
+                        ttl,
+                        name,
+                        other,
+                        other_rate,
+                        ttl,
+                        rate,
+                        price.input * rate,
+                    )
 
     # ---- public API -------------------------------------------------------------------
 

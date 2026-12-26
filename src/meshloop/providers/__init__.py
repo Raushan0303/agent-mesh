@@ -61,7 +61,11 @@ PRESETS: dict[str, Preset] = {
     "openrouter": Preset(
         "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", True, reports_cost=True
     ),
-    "inferroute": Preset("http://localhost:8070/v1", "INFERROUTE_API_KEY", False),
+    # InferRoute reports each reply's cost (cost_usd, null when it cannot price the call) and
+    # the model it routed to (x_routing.model).
+    "inferroute": Preset(
+        "http://localhost:8070/v1", "INFERROUTE_API_KEY", False, reports_cost=True
+    ),
     "vllm": Preset("http://localhost:8000/v1", "VLLM_API_KEY", False, reports_cost=False),
     "ollama": Preset("http://localhost:11434/v1", None, False, reports_cost=False),
 }
