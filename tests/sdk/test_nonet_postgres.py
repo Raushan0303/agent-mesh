@@ -83,6 +83,24 @@ def test_a_variable_naming_another_machine_opens_nothing(monkeypatch, opened):
     assert opened == []
 
 
+ANY_ADDRESS = ["host=0.0.0.0", "host=::", "hostaddr=0.0.0.0", "host=localhost hostaddr=::"]
+
+
+@POSTGRES
+@pytest.mark.parametrize("where", ANY_ADDRESS)
+def test_the_any_address_is_not_the_database_on_this_machine(where, monkeypatch, opened):
+    """A socket connect to the "any" address (0.0.0.0, ::) reaches this machine, so the
+    socket guard allows it. The Postgres exception allows loopback only: neither the
+    variable nor the connection may name the "any" address."""
+    monkeypatch.setenv("MESHLOOP_PG_DSN", f"{where} port=5432 dbname=runs")
+    with pytest.raises(NetworkBlocked, match="must name a database on this machine"):
+        psycopg.connect(LOOPBACK)
+    monkeypatch.setenv("MESHLOOP_PG_DSN", LOOPBACK)
+    with pytest.raises(NetworkBlocked, match="not the loopback port"):
+        psycopg.connect(f"{where} port=5432 dbname=runs")
+    assert opened == []
+
+
 SERVICES = [
     pytest.param({"conninfo": "service=probe"}, "names a service", id="service= alone"),
     pytest.param({"conninfo": LOOPBACK + " service=probe"}, "names a service", id="service="),

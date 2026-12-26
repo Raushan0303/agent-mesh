@@ -87,7 +87,7 @@ pythonpath = ["src", "."]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: needs running services (Temporal, Postgres, Redis, Neo4j) or a network",
-    "proof(claim): evidence for a public claim; scripts/proofs.py writes PROOFS.md from these",
+    "proof(claim, env=...): evidence for a public claim; scripts/proofs.py writes PROOFS.md from these (env: the CI job that proves it; else an integration mark's service; else the proof environment)",
 ]
 
 [tool.mypy]

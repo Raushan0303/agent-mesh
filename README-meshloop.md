@@ -23,6 +23,7 @@ pip install ".[anthropic]"   # also installs the official anthropic SDK, for Ant
 pip install ".[evals]"       # jsonschema 4.18 or newer, for json_schema() with a JSON Schema
 pip install ".[graphiti]"    # graphiti-core 1.x, for meshloop.memory.GraphitiMemory
 pip install ".[otel]"        # the OpenTelemetry API, for meshloop.otel
+pip install ".[postgres]"    # psycopg 3.3 or newer, for meshloop.journal_postgres
 ```
 
 ## Quick start

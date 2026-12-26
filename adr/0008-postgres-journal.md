@@ -872,9 +872,9 @@ worker, or per client, is the intended use.
   create objects, an application's role that reaches more than install() gives it (or,
   for install(), less: decision 5), a record that would not read back as itself, a stored
   record that cannot be read exactly (it is never skipped: CHAOS-13).
-- `FencedError(LogError)` when the caller may not write the run. It is defined in this
-  module, as the SQLite journal defines its own; both move to `errors.py` when the modules
-  merge (spec addendum).
+- `FencedError(LogError)` when the caller may not write the run. It is the class in
+  `meshloop.errors` that the SQLite journal raises too (moved there at the merge, slot M1);
+  `meshloop.journal_postgres.FencedError` is the same class.
 - `ConfigError` for settings that cannot work, raised when the journal is made: among them
   a tenant without its key, and a key without a tenant. A key that is not the tenant's is
   `ConfigError` at the first use. A connection string libpq cannot read is refused without

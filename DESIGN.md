@@ -668,8 +668,14 @@ run. Proof: "two run ids never share a log file".
   files are 0600, and the directories it creates are 0700.
 
 `SqliteJournal` keeps every run of one machine in one SQLite file, with leases that expire and an
-epoch that fences out a stale writer. Writes and syncs, Reading and Writers describe `JsonlJournal`;
-the end of [The lease](#the-lease) describes `SqliteJournal`; Schema policy holds for every journal.
+epoch that fences out a stale writer. `PostgresJournal` (`journal_postgres.py`, the `postgres`
+extra) keeps the runs of many machines and many tenants in one Postgres database, with the same
+leases, epochs and `FencedError`, on the database's clock; each record is kept as its exact text,
+the key is `(tenant, run_id, seq)`, and row-level security with a key per tenant keeps one
+tenant's runs from another's. Writes and syncs, Reading and Writers describe `JsonlJournal`; the end
+of [The lease](#the-lease) describes `SqliteJournal`, and
+[ADR 0008](adr/0008-postgres-journal.md) describes `PostgresJournal`; Schema policy holds for every
+journal.
 
 ### Writes and syncs
 
@@ -1060,7 +1066,11 @@ writes the file only when every one of those tests passed, and CI runs `--check`
 the file no longer matches the tests. No proof rests on a test that is skipped without the
 `anthropic` extra. The MCP interop claim needs the official MCP SDK, which the `interop` group
 installs, and the OpenTelemetry claims need the OpenTelemetry SDK, which the `otel-test` group
-installs, so the CI step that runs `--check` installs both groups and the `otel` extra.
+installs, so the CI step that runs `--check` installs both groups and the `otel` extra. A proof test
+that needs a service only one CI job has is in that job's environment: the one its marker names
+(`proof(claim, env="postgres")`), or else the service its `integration("postgres")` mark names.
+The postgres job proves those with `proofs.py --check --env postgres`. PROOFS.md does not list
+them yet, since it lists the default environment's claims only.
 
 | Guarantee in this document | Proof row in PROOFS.md |
 |---|---|

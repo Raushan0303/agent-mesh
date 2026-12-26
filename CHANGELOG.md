@@ -7,6 +7,10 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `PostgresJournal` (`meshloop.journal_postgres`, the `postgres` extra): the runs of many
+  machines and many tenants in one Postgres database, with fenced leases on the database's
+  clock, the key `(tenant, run_id, seq)`, and row-level security with a key per tenant. Its
+  `FencedError` is the one in `meshloop.errors`. See [ADR 0008](adr/0008-postgres-journal.md).
 - `SqliteJournal` (`meshloop.journal_sqlite`): every run's log in one SQLite file, shared by
   the processes of one machine, with leases that expire and an epoch that fences out a
   stale writer. See [ADR 0003](adr/0003-sqlite-journal.md).

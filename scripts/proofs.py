@@ -15,6 +15,16 @@ same file anywhere, and CI can run ``--check``.
 
 The suites and the pytest settings are found from this file's own place in the repository,
 so the script gives the same result from any working directory.
+
+A proof test that only one CI job can run, because only that job has the service it needs, is
+in that job's environment: the one its marker names (``@pytest.mark.proof("<claim>",
+env="postgres")``), or else the service its ``integration("<service>")`` mark names (a test
+of tests/sdk/test_journal_postgres.py, which reuses other files' proof tests on Postgres). A
+run proves one environment, ``--env`` (``default`` when not given, the proof environment that
+writes PROOFS.md); the proof tests of every other environment are deselected, so they neither
+run nor count. A run with another ``--env`` writes nothing: it exits 1 unless every claim of its
+environment holds. Until the outcomes of every job are merged into one sheet, PROOFS.md lists
+the default environment's claims only.
 """
 
 from __future__ import annotations
@@ -30,20 +40,44 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 SUITES = [ROOT / "tests" / "sdk", ROOT / "tests" / "conformance"]
 PROOFS = ROOT / "PROOFS.md"
+DEFAULT_ENV = "default"  # the proof environment, whose claims PROOFS.md lists
+
+
+def proof_env(item: pytest.Item, proof: pytest.Mark) -> str:
+    """The environment that proves this test's claim: its marker's ``env``, else the service
+    its ``integration`` mark names, else the default."""
+    if "env" in proof.kwargs:
+        return str(proof.kwargs["env"])
+    service = item.get_closest_marker("integration")
+    if service is not None and service.args:
+        return str(service.args[0])
+    return DEFAULT_ENV
 
 
 class Collector:
     """A pytest plugin that records the claim and the outcome of every proof test."""
 
-    def __init__(self) -> None:
+    def __init__(self, env: str = DEFAULT_ENV) -> None:
+        self.env = env  # the environment this run proves
         self.claims: dict[str, str] = {}  # test id -> claim
         self.outcomes: dict[str, str] = {}  # test id -> passed | failed | skipped
 
-    def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item]
+    ) -> None:
+        kept: list[pytest.Item] = []
+        other_env: list[pytest.Item] = []
         for item in items:
             marker = item.get_closest_marker("proof")
             if marker is not None and marker.args:
+                if proof_env(item, marker) != self.env:
+                    other_env.append(item)  # another job proves it: not run, not counted
+                    continue
                 self.claims[item.nodeid] = str(marker.args[0])
+            kept.append(item)
+        if other_env:
+            config.hook.pytest_deselected(items=other_env)
+            items[:] = kept
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if report.nodeid not in self.claims:
@@ -109,9 +143,14 @@ def main() -> int:
         action="store_true",
         help="write nothing; exit 1 unless every claim holds and PROOFS.md is current",
     )
+    parser.add_argument(
+        "--env",
+        default=DEFAULT_ENV,
+        help=f"the environment to prove (default: {DEFAULT_ENV!r}, the one PROOFS.md lists)",
+    )
     args = parser.parse_args()
 
-    collector = Collector()
+    collector = Collector(args.env)
     code = pytest.main(
         [
             *(str(suite) for suite in SUITES),
@@ -127,7 +166,10 @@ def main() -> int:
         plugins=[collector],
     )
     if not collector.claims:
-        print("\nno test carries a proof marker: PROOFS.md was not written", file=sys.stderr)
+        where = "" if args.env == DEFAULT_ENV else f" for env {args.env!r}"
+        print(
+            f"\nno test carries a proof marker{where}: PROOFS.md was not written", file=sys.stderr
+        )
         return 1
     text, failing = render(collector)
     if code != pytest.ExitCode.OK or failing:
@@ -137,6 +179,9 @@ def main() -> int:
         print("PROOFS.md was not written.", file=sys.stderr)
         return 1
     claims = len(set(collector.claims.values()))
+    if args.env != DEFAULT_ENV:  # PROOFS.md lists the default environment's claims only
+        print(f"\nenv {args.env!r}: {claims} claims hold. PROOFS.md was not written.")
+        return 0
     if args.check:
         current = PROOFS.read_text(encoding="utf-8") if PROOFS.exists() else ""
         if current != text:

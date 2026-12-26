@@ -8,7 +8,9 @@
 # Schema grader's tests. The memory-graphiti job adds the graphiti extra, to test
 # meshloop.memory against the real graphiti-core.
 # The otel job adds the otel extra (the lint job has it too, so mypy checks meshloop.otel)
-# and the OpenTelemetry SDK, for meshloop.otel's tests.
+# and the OpenTelemetry SDK, for meshloop.otel's tests. The postgres job adds the postgres
+# extra (psycopg; the lint job has it too, so mypy checks meshloop.journal_postgres against
+# psycopg's types) and a throwaway Postgres server, for PostgresJournal's tests.
 # Every other job skips those tests, and that is the proof that `meshloop` needs nothing
 # else: the platform's packages in app/ are never installed here.
 name: ci
@@ -35,11 +37,12 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
-      # With the anthropic and otel extras: mypy checks the Anthropic provider against the
-      # SDK's types, and meshloop.otel against the OpenTelemetry API's.
-      - run: python -m pip install ".[anthropic,otel]" --group dev
-      - run: ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
-      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
+      # With the anthropic, otel and postgres extras: mypy checks the Anthropic provider against
+      # the SDK's types, meshloop.otel against the OpenTelemetry API's, and
+      # meshloop.journal_postgres against psycopg's (it also passes without psycopg).
+      - run: python -m pip install ".[anthropic,otel,postgres]" --group dev
+      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py
       - run: mypy  # strict, settings in pyproject.toml
       - run: MYPYPATH=src mypy examples/evals_example.py  # the example users copy, as strict as the package
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
@@ -143,6 +146,44 @@ jobs:
           python -m pip install "httpx==0.27.0" "pydantic==2.7.0"
           "opentelemetry-api==1.30.0" "opentelemetry-sdk==1.30.0"
       - run: python -m pytest tests/sdk tests/conformance -q -rs
+
+  # PostgresJournal against a real Postgres 16, a service container that lives as long as the
+  # job. MESHLOOP_PG_DSN names it; the tests make a schema and two roles of their own for each
+  # test, and drop them after (tests/throwaway_postgres.py), so the DSN's role must be a
+  # superuser, as the image's POSTGRES_USER is. The password is a throwaway, not a secret: the
+  # server takes connections from this job only. tests/nonet.py lets only tests marked
+  # integration("postgres") reach it, at its loopback port. Every other job has no psycopg or
+  # no DSN, and skips those tests. The proof tests in the postgres environment (tagged
+  # env="postgres", or marked integration("postgres")) are proven here, by
+  # `proofs.py --env postgres`; PROOFS.md lists the default environment's claims only, until
+  # the outcomes of every job are merged into it.
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: meshloop
+          POSTGRES_PASSWORD: ci-throwaway
+          POSTGRES_DB: meshloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshloop -d meshloop"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      MESHLOOP_PG_DSN: "host=127.0.0.1 port=5432 dbname=meshloop user=meshloop password=ci-throwaway"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[postgres]" --group dev
+      - run: python -m pytest tests/sdk tests/conformance -q -rs
+      # Fails when a proof test of the postgres environment fails or skips. It writes nothing.
+      - run: python scripts/proofs.py --check --env postgres
 
   package:
     runs-on: ubuntu-latest

@@ -501,6 +501,17 @@ BAD_SETTINGS = [
 ]
 
 
+async def test_fenced_error_is_the_one_every_journal_raises():
+    """One class for every journal, so one ``except FencedError`` stops a fenced-out worker
+    whichever journal it drives: the class in meshloop.errors, which the SQLite journal raises
+    too."""
+    import meshloop.errors
+
+    assert FencedError is meshloop.errors.FencedError
+    assert issubclass(FencedError, LogError)
+    assert not issubclass(FencedError, StorageError)
+
+
 @pytest.mark.parametrize(("options", "message"), BAD_SETTINGS)
 async def test_settings_that_cannot_work_are_refused_before_any_connection(options, message):
     """A wrong setting fails where it is made, not at the first append in production."""

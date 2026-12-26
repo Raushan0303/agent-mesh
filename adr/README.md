@@ -16,3 +16,4 @@ but it is not settled until the line is filled in.
 | [0005](0005-evals.md) | Evals: resumable trials, budgets and baselines | proposed |
 | [0006](0006-memory.md) | Long-term memory: what an agent recalls, where it enters the prompt, how it is recorded | proposed |
 | [0007](0007-shared-shapes-for-the-fix-round.md) | Shared shapes for the fix round: reservations, limits on resume, provider state, request settings, streaming | proposed |
+| [0008](0008-postgres-journal.md) | A Postgres journal with fenced leases and a tenant on every row | proposed |

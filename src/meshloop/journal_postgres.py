@@ -71,7 +71,14 @@ except ImportError as missing:  # the optional extra is not installed
 
 from pydantic_core import PydanticSerializationError
 
-from .errors import ConfigError, LogError, MeshloopError, RunBusyError, StorageError
+from .errors import (
+    ConfigError,
+    FencedError,
+    LogError,
+    MeshloopError,
+    RunBusyError,
+    StorageError,
+)
 from .events import SCHEMA_VERSION, Record, RunStarted, dump_record, load_record
 from .journal import _busy
 
@@ -624,16 +631,6 @@ _INSTALL_SETTINGS: LiteralString = (
     " pg_catalog.set_config('lock_timeout', %s, true)"
 )
 _INSTALL_LOCK_TIMEOUT = "5s"
-
-
-class FencedError(LogError):
-    """The journal refused a write because the caller does not hold the run's lease.
-
-    Either this caller's lease ran out and another caller took the run (with a higher
-    epoch), or another caller holds the run's lease and this caller has none. Nothing was
-    written, and retrying fails the same way: stop driving the run. It goes on under its
-    current holder, and ``load`` still reads it.
-    """
 
 
 @dataclass(frozen=True, slots=True)

@@ -74,7 +74,8 @@ CASES = [
 ]
 
 
-@pytest.mark.proof(suite.HEADLINE)
+# Proven in the postgres CI job only, the one with a database (scripts/proofs.py --env).
+@pytest.mark.proof(suite.HEADLINE, env="postgres")
 @pytest.mark.parametrize("case", CASES)
 async def test_failure_case_ends_in_a_defined_stop_reason(
     case: suite.Case, journals: Callable[[], Journal]
