@@ -39,6 +39,18 @@
     "result": "killed",
     "fingerprint": "ba04bb93d59bf1a1"
   },
+  "ci-gate-always-ok": {
+    "result": "killed",
+    "fingerprint": "e7b6a49c6fcfa737"
+  },
+  "ci-gate-ignores-a-missed-regression": {
+    "result": "killed",
+    "fingerprint": "8314b9d4a2938cc7"
+  },
+  "ci-gate-ignores-the-suite": {
+    "result": "killed",
+    "fingerprint": "053d268329297f24"
+  },
   "config-fingerprint-not-checked": {
     "result": "killed",
     "fingerprint": "6fae889005f688a1"
@@ -175,21 +187,45 @@
     "result": "killed",
     "fingerprint": "99b1318a6f2f81ef"
   },
-  "gate-band-ignored-for-a-thin-case": {
+  "gate-any-fall-of-the-mean-fails": {
     "result": "killed",
-    "fingerprint": "26c17b17f195cffd"
+    "fingerprint": "4879c0ac401f7eb8"
   },
   "gate-case-drops-not-checked": {
     "result": "killed",
-    "fingerprint": "0cc97710bb3492e4"
+    "fingerprint": "e4c826b7121630df"
   },
   "gate-changed-case-passes": {
     "result": "killed",
-    "fingerprint": "aa252bc3cd68d2ed"
+    "fingerprint": "52c263bd71f8e1fd"
+  },
+  "gate-collapse-left-to-the-tests": {
+    "result": "killed",
+    "fingerprint": "93ff9bf31a5cb315"
+  },
+  "gate-detects-with-cases-that-cannot-fall": {
+    "result": "killed",
+    "fingerprint": "6cc5012cb56d22a6"
+  },
+  "gate-no-correction-for-the-number-of-cases": {
+    "result": "killed",
+    "fingerprint": "3dca19f47550df7c"
+  },
+  "gate-one-trial-counts-as-every-trial": {
+    "result": "killed",
+    "fingerprint": "12dba1f8f9ee5177"
   },
   "gate-removed-case-passes": {
     "result": "killed",
-    "fingerprint": "ddea407bd0b29c8a"
+    "fingerprint": "a678cee48fa24a6f"
+  },
+  "gate-small-suite-may-collapse": {
+    "result": "killed",
+    "fingerprint": "8033b883c76bbf6d"
+  },
+  "gate-too-quiet": {
+    "result": "killed",
+    "fingerprint": "7d2028f1f007f757"
   },
   "golden-a-reply-needs-a-request": {
     "result": "killed",
@@ -206,6 +242,14 @@
   "inferroute-the-routed-model-ignored": {
     "result": "killed",
     "fingerprint": "d534a70357fb634c"
+  },
+  "interval-normal-approximation": {
+    "result": "killed",
+    "fingerprint": "d32bdae397fbbf5e"
+  },
+  "interval-one-sided": {
+    "result": "killed",
+    "fingerprint": "08e57325884d0d39"
   },
   "jsonl-crc-not-checked": {
     "result": "killed",

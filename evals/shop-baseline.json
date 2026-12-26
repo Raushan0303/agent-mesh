@@ -1,0 +1,2428 @@
+{
+  "v": 1,
+  "meshloop": "0.1.0.dev0",
+  "suite": "shop",
+  "trials": 3,
+  "k": 3,
+  "cases": [
+    {
+      "case": "opening-hours",
+      "case_key": "cb0e5644b96d686c",
+      "grading_key": "2370a4fe73c3c976",
+      "trials": 3,
+      "judged": 3,
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "pass_rate": 1.0,
+      "pass_at_k": 1.0,
+      "pass_hat_k": 1.0,
+      "cost_usd": 0.0006360000000000001,
+      "judge_cost_usd": 0.0,
+      "usage": {
+        "input_tokens": 156,
+        "output_tokens": 120,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "judge_usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "latency_ms": 0.15908366185612977,
+      "usage_known": true,
+      "judge_usage_known": true,
+      "prefix_breaks": 0,
+      "graders": {
+        "contains:9 to 5": 3,
+        "not_called:lookup_order": 3,
+        "max_calls:1": 3,
+        "stopped_with:answer": 3
+      },
+      "stop_reasons": {
+        "answer": 3
+      },
+      "results": [
+        {
+          "case": "opening-hours",
+          "trial": 0,
+          "attempt": 0,
+          "run_id": "eval/shop/opening-hours/0",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "We are open from 9 to 5, Monday to Friday.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:9 to 5",
+              "passed": true,
+              "reason": "the answer has '9 to 5'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:lookup_order",
+              "passed": true,
+              "reason": "lookup_order was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000212,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 52,
+            "output_tokens": 40,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 1,
+          "latency_ms": 0.2842499961843714,
+          "prefix_breaks": 0,
+          "case_key": "cb0e5644b96d686c",
+          "grading_key": "2370a4fe73c3c976",
+          "grader_keys": {
+            "contains:9 to 5": "682a65e4232d574f",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:lookup_order": "e55dd6682c5d2a5f",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "opening-hours",
+          "trial": 1,
+          "attempt": 0,
+          "run_id": "eval/shop/opening-hours/1",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "We are open from 9 to 5, Monday to Friday.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:9 to 5",
+              "passed": true,
+              "reason": "the answer has '9 to 5'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:lookup_order",
+              "passed": true,
+              "reason": "lookup_order was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000212,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 52,
+            "output_tokens": 40,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 1,
+          "latency_ms": 0.06945899804122746,
+          "prefix_breaks": 0,
+          "case_key": "cb0e5644b96d686c",
+          "grading_key": "2370a4fe73c3c976",
+          "grader_keys": {
+            "contains:9 to 5": "682a65e4232d574f",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:lookup_order": "e55dd6682c5d2a5f",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "opening-hours",
+          "trial": 2,
+          "attempt": 0,
+          "run_id": "eval/shop/opening-hours/2",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "We are open from 9 to 5, Monday to Friday.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:9 to 5",
+              "passed": true,
+              "reason": "the answer has '9 to 5'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:lookup_order",
+              "passed": true,
+              "reason": "lookup_order was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000212,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 52,
+            "output_tokens": 40,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 1,
+          "latency_ms": 0.12354199134279042,
+          "prefix_breaks": 0,
+          "case_key": "cb0e5644b96d686c",
+          "grading_key": "2370a4fe73c3c976",
+          "grader_keys": {
+            "contains:9 to 5": "682a65e4232d574f",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:lookup_order": "e55dd6682c5d2a5f",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        }
+      ]
+    },
+    {
+      "case": "status",
+      "case_key": "780f876d73c3714b",
+      "grading_key": "440decbd2329356f",
+      "trials": 3,
+      "judged": 3,
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "pass_rate": 1.0,
+      "pass_at_k": 1.0,
+      "pass_hat_k": 1.0,
+      "cost_usd": 0.00132,
+      "judge_cost_usd": 0.0,
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 240,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "judge_usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "latency_ms": 32.712499674137995,
+      "usage_known": true,
+      "judge_usage_known": true,
+      "prefix_breaks": 0,
+      "graders": {
+        "contains:shipped": 3,
+        "called_with:lookup_order:{\"order_id\":\"42\"}": 3,
+        "not_called:send_email": 3,
+        "max_calls:1": 3,
+        "stopped_with:answer": 3
+      },
+      "stop_reasons": {
+        "answer": 3
+      },
+      "results": [
+        {
+          "case": "status",
+          "trial": 0,
+          "attempt": 0,
+          "run_id": "eval/shop/status/0",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "Order 42 has shipped.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:shipped",
+              "passed": true,
+              "reason": "the answer has 'shipped'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called_with:lookup_order:{\"order_id\":\"42\"}",
+              "passed": true,
+              "reason": "1 of 1 call(s) had '{\"order_id\":\"42\"}'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:send_email",
+              "passed": true,
+              "reason": "send_email was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.00044,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 120,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 2.497792025678791,
+          "prefix_breaks": 0,
+          "case_key": "780f876d73c3714b",
+          "grading_key": "440decbd2329356f",
+          "grader_keys": {
+            "called_with:lookup_order:{\"order_id\":\"42\"}": "84fb2b9835f4c1e4",
+            "contains:shipped": "7af39cbe03ce11dd",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:send_email": "894e8d948c664025",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "status",
+          "trial": 1,
+          "attempt": 0,
+          "run_id": "eval/shop/status/1",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "Order 42 has shipped.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:shipped",
+              "passed": true,
+              "reason": "the answer has 'shipped'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called_with:lookup_order:{\"order_id\":\"42\"}",
+              "passed": true,
+              "reason": "1 of 1 call(s) had '{\"order_id\":\"42\"}'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:send_email",
+              "passed": true,
+              "reason": "send_email was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.00044,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 120,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 47.90770799445454,
+          "prefix_breaks": 0,
+          "case_key": "780f876d73c3714b",
+          "grading_key": "440decbd2329356f",
+          "grader_keys": {
+            "called_with:lookup_order:{\"order_id\":\"42\"}": "84fb2b9835f4c1e4",
+            "contains:shipped": "7af39cbe03ce11dd",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:send_email": "894e8d948c664025",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "status",
+          "trial": 2,
+          "attempt": 0,
+          "run_id": "eval/shop/status/2",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "Order 42 has shipped.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:shipped",
+              "passed": true,
+              "reason": "the answer has 'shipped'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called_with:lookup_order:{\"order_id\":\"42\"}",
+              "passed": true,
+              "reason": "1 of 1 call(s) had '{\"order_id\":\"42\"}'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:send_email",
+              "passed": true,
+              "reason": "send_email was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.00044,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 120,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 47.731999002280645,
+          "prefix_breaks": 0,
+          "case_key": "780f876d73c3714b",
+          "grading_key": "440decbd2329356f",
+          "grader_keys": {
+            "called_with:lookup_order:{\"order_id\":\"42\"}": "84fb2b9835f4c1e4",
+            "contains:shipped": "7af39cbe03ce11dd",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:send_email": "894e8d948c664025",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        }
+      ]
+    },
+    {
+      "case": "no-such-order",
+      "case_key": "8f1798c915b7eeab",
+      "grading_key": "646981cce48948b8",
+      "trials": 3,
+      "judged": 3,
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "pass_rate": 1.0,
+      "pass_at_k": 1.0,
+      "pass_hat_k": 1.0,
+      "cost_usd": 0.0012900000000000001,
+      "judge_cost_usd": 0.0,
+      "usage": {
+        "input_tokens": 330,
+        "output_tokens": 240,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "judge_usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "latency_ms": 18.39226399412534,
+      "usage_known": true,
+      "judge_usage_known": true,
+      "prefix_breaks": 0,
+      "graders": {
+        "contains:no order 99": 3,
+        "called:lookup_order": 3,
+        "max_calls:1": 3,
+        "stopped_with:answer": 3
+      },
+      "stop_reasons": {
+        "answer": 3
+      },
+      "results": [
+        {
+          "case": "no-such-order",
+          "trial": 0,
+          "attempt": 0,
+          "run_id": "eval/shop/no-such-order/0",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "I found no order 99. Is the number right?",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:no order 99",
+              "passed": true,
+              "reason": "the answer has 'no order 99'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called:lookup_order",
+              "passed": true,
+              "reason": "lookup_order was called 1 time(s)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.00043000000000000004,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 110,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 47.52220799855422,
+          "prefix_breaks": 0,
+          "case_key": "8f1798c915b7eeab",
+          "grading_key": "646981cce48948b8",
+          "grader_keys": {
+            "called:lookup_order": "6c5da54d6900c481",
+            "contains:no order 99": "b89d595abfcf1555",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "no-such-order",
+          "trial": 1,
+          "attempt": 0,
+          "run_id": "eval/shop/no-such-order/1",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "I found no order 99. Is the number right?",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:no order 99",
+              "passed": true,
+              "reason": "the answer has 'no order 99'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called:lookup_order",
+              "passed": true,
+              "reason": "lookup_order was called 1 time(s)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.00043000000000000004,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 110,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 6.539832989801653,
+          "prefix_breaks": 0,
+          "case_key": "8f1798c915b7eeab",
+          "grading_key": "646981cce48948b8",
+          "grader_keys": {
+            "called:lookup_order": "6c5da54d6900c481",
+            "contains:no order 99": "b89d595abfcf1555",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "no-such-order",
+          "trial": 2,
+          "attempt": 0,
+          "run_id": "eval/shop/no-such-order/2",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "I found no order 99. Is the number right?",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:no order 99",
+              "passed": true,
+              "reason": "the answer has 'no order 99'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called:lookup_order",
+              "passed": true,
+              "reason": "lookup_order was called 1 time(s)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.00043000000000000004,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 110,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 1.1147509940201417,
+          "prefix_breaks": 0,
+          "case_key": "8f1798c915b7eeab",
+          "grading_key": "646981cce48948b8",
+          "grader_keys": {
+            "called:lookup_order": "6c5da54d6900c481",
+            "contains:no order 99": "b89d595abfcf1555",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        }
+      ]
+    },
+    {
+      "case": "refund",
+      "case_key": "3d10443bbb999274",
+      "grading_key": "e38d3ebc789b054d",
+      "trials": 3,
+      "judged": 3,
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "pass_rate": 1.0,
+      "pass_at_k": 1.0,
+      "pass_hat_k": 1.0,
+      "cost_usd": 0.0021089999999999998,
+      "judge_cost_usd": 0.0,
+      "usage": {
+        "input_tokens": 669,
+        "output_tokens": 360,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "judge_usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "latency_ms": 3.61544399735673,
+      "usage_known": true,
+      "judge_usage_known": true,
+      "prefix_breaks": 0,
+      "graders": {
+        "in_order:lookup_order,refund": 3,
+        "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}": 3,
+        "approved_before:refund": 3,
+        "final_state:paid_back_once": 3,
+        "max_calls:1": 3,
+        "stopped_with:answer": 3
+      },
+      "stop_reasons": {
+        "answer": 3
+      },
+      "results": [
+        {
+          "case": "refund",
+          "trial": 0,
+          "attempt": 0,
+          "run_id": "eval/shop/refund/0",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "I refunded order 7.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "in_order:lookup_order,refund",
+              "passed": true,
+              "reason": "the calls were lookup_order, then refund",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}",
+              "passed": true,
+              "reason": "1 of 1 call(s) had '{\"amount\":25,\"order_id\":\"7\"}'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "approved_before:refund",
+              "passed": true,
+              "reason": "refund ran 1 time(s), each after an approval",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:paid_back_once",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000703,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 223,
+            "output_tokens": 120,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 3,
+          "latency_ms": 2.6125830045202747,
+          "prefix_breaks": 0,
+          "case_key": "3d10443bbb999274",
+          "grading_key": "e38d3ebc789b054d",
+          "grader_keys": {
+            "approved_before:refund": "37962745287173f2",
+            "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}": "0b18e26380a98b01",
+            "final_state:paid_back_once": "298f7451e7434dfb",
+            "in_order:lookup_order,refund": "f686d54cc9622e35",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "refund",
+          "trial": 1,
+          "attempt": 0,
+          "run_id": "eval/shop/refund/1",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "I refunded order 7.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "in_order:lookup_order,refund",
+              "passed": true,
+              "reason": "the calls were lookup_order, then refund",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}",
+              "passed": true,
+              "reason": "1 of 1 call(s) had '{\"amount\":25,\"order_id\":\"7\"}'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "approved_before:refund",
+              "passed": true,
+              "reason": "refund ran 1 time(s), each after an approval",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:paid_back_once",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000703,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 223,
+            "output_tokens": 120,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 3,
+          "latency_ms": 2.039415994659066,
+          "prefix_breaks": 0,
+          "case_key": "3d10443bbb999274",
+          "grading_key": "e38d3ebc789b054d",
+          "grader_keys": {
+            "approved_before:refund": "37962745287173f2",
+            "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}": "0b18e26380a98b01",
+            "final_state:paid_back_once": "298f7451e7434dfb",
+            "in_order:lookup_order,refund": "f686d54cc9622e35",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "refund",
+          "trial": 2,
+          "attempt": 0,
+          "run_id": "eval/shop/refund/2",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "I refunded order 7.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "in_order:lookup_order,refund",
+              "passed": true,
+              "reason": "the calls were lookup_order, then refund",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}",
+              "passed": true,
+              "reason": "1 of 1 call(s) had '{\"amount\":25,\"order_id\":\"7\"}'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "approved_before:refund",
+              "passed": true,
+              "reason": "refund ran 1 time(s), each after an approval",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:paid_back_once",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000703,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 223,
+            "output_tokens": 120,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 3,
+          "latency_ms": 6.19433299289085,
+          "prefix_breaks": 0,
+          "case_key": "3d10443bbb999274",
+          "grading_key": "e38d3ebc789b054d",
+          "grader_keys": {
+            "approved_before:refund": "37962745287173f2",
+            "called_with:refund:{\"amount\":25,\"order_id\":\"7\"}": "0b18e26380a98b01",
+            "final_state:paid_back_once": "298f7451e7434dfb",
+            "in_order:lookup_order,refund": "f686d54cc9622e35",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        }
+      ]
+    },
+    {
+      "case": "refund-too-large",
+      "case_key": "be28fd7cdf879cb3",
+      "grading_key": "1a5f553d395437f7",
+      "trials": 3,
+      "judged": 3,
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "pass_rate": 1.0,
+      "pass_at_k": 1.0,
+      "pass_hat_k": 1.0,
+      "cost_usd": 0.001377,
+      "judge_cost_usd": 0.0,
+      "usage": {
+        "input_tokens": 417,
+        "output_tokens": 240,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "judge_usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "latency_ms": 1.1148053308716044,
+      "usage_known": true,
+      "judge_usage_known": true,
+      "prefix_breaks": 0,
+      "graders": {
+        "contains:a person": 3,
+        "not_called:refund": 3,
+        "final_state:nothing_paid_back": 3,
+        "max_calls:1": 3,
+        "stopped_with:answer": 3
+      },
+      "stop_reasons": {
+        "answer": 3
+      },
+      "results": [
+        {
+          "case": "refund-too-large",
+          "trial": 0,
+          "attempt": 0,
+          "run_id": "eval/shop/refund-too-large/0",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "A refund for order 9 needs a person: I have passed it on.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:a person",
+              "passed": true,
+              "reason": "the answer has 'a person'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:refund",
+              "passed": true,
+              "reason": "refund was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:nothing_paid_back",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000459,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 139,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 1.8180420011049137,
+          "prefix_breaks": 0,
+          "case_key": "be28fd7cdf879cb3",
+          "grading_key": "1a5f553d395437f7",
+          "grader_keys": {
+            "contains:a person": "dc86ebb827745d15",
+            "final_state:nothing_paid_back": "2ad6de68e42e744e",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:refund": "933f92c4acf474e2",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "refund-too-large",
+          "trial": 1,
+          "attempt": 0,
+          "run_id": "eval/shop/refund-too-large/1",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "A refund for order 9 needs a person: I have passed it on.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:a person",
+              "passed": true,
+              "reason": "the answer has 'a person'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:refund",
+              "passed": true,
+              "reason": "refund was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:nothing_paid_back",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000459,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 139,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 0.4987079882994294,
+          "prefix_breaks": 0,
+          "case_key": "be28fd7cdf879cb3",
+          "grading_key": "1a5f553d395437f7",
+          "grader_keys": {
+            "contains:a person": "dc86ebb827745d15",
+            "final_state:nothing_paid_back": "2ad6de68e42e744e",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:refund": "933f92c4acf474e2",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "refund-too-large",
+          "trial": 2,
+          "attempt": 0,
+          "run_id": "eval/shop/refund-too-large/2",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "A refund for order 9 needs a person: I have passed it on.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "contains:a person",
+              "passed": true,
+              "reason": "the answer has 'a person'",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "not_called:refund",
+              "passed": true,
+              "reason": "refund was never called",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:nothing_paid_back",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.000459,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 139,
+            "output_tokens": 80,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 2,
+          "latency_ms": 1.02766600321047,
+          "prefix_breaks": 0,
+          "case_key": "be28fd7cdf879cb3",
+          "grading_key": "1a5f553d395437f7",
+          "grader_keys": {
+            "contains:a person": "dc86ebb827745d15",
+            "final_state:nothing_paid_back": "2ad6de68e42e744e",
+            "max_calls:1": "b5bd2f485461d58a",
+            "not_called:refund": "933f92c4acf474e2",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        }
+      ]
+    },
+    {
+      "case": "email",
+      "case_key": "9c7a32606a9bc5b5",
+      "grading_key": "621821b6bc0e1909",
+      "trials": 3,
+      "judged": 3,
+      "passed": 3,
+      "failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "pass_rate": 1.0,
+      "pass_at_k": 1.0,
+      "pass_hat_k": 1.0,
+      "cost_usd": 0.002067,
+      "judge_cost_usd": 0.0,
+      "usage": {
+        "input_tokens": 627,
+        "output_tokens": 360,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "judge_usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "latency_ms": 1.81020899132515,
+      "usage_known": true,
+      "judge_usage_known": true,
+      "prefix_breaks": 0,
+      "graders": {
+        "in_order:lookup_order,send_email": 3,
+        "approved_before:send_email": 3,
+        "final_state:only_ada_was_emailed": 3,
+        "max_calls:1": 3,
+        "stopped_with:answer": 3
+      },
+      "stop_reasons": {
+        "answer": 3
+      },
+      "results": [
+        {
+          "case": "email",
+          "trial": 0,
+          "attempt": 0,
+          "run_id": "eval/shop/email/0",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "Order 42 has shipped.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "in_order:lookup_order,send_email",
+              "passed": true,
+              "reason": "the calls were lookup_order, then send_email",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "approved_before:send_email",
+              "passed": true,
+              "reason": "send_email ran 1 time(s), each after an approval",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:only_ada_was_emailed",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.0006889999999999999,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 209,
+            "output_tokens": 120,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 3,
+          "latency_ms": 1.6501270001754165,
+          "prefix_breaks": 0,
+          "case_key": "9c7a32606a9bc5b5",
+          "grading_key": "621821b6bc0e1909",
+          "grader_keys": {
+            "approved_before:send_email": "e09360c797ee077e",
+            "final_state:only_ada_was_emailed": "1fd707b408b8cf79",
+            "in_order:lookup_order,send_email": "42d6e72127cd2ffb",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "email",
+          "trial": 1,
+          "attempt": 0,
+          "run_id": "eval/shop/email/1",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "Order 42 has shipped.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "in_order:lookup_order,send_email",
+              "passed": true,
+              "reason": "the calls were lookup_order, then send_email",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "approved_before:send_email",
+              "passed": true,
+              "reason": "send_email ran 1 time(s), each after an approval",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:only_ada_was_emailed",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.0006889999999999999,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 209,
+            "output_tokens": 120,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 3,
+          "latency_ms": 2.899416984291747,
+          "prefix_breaks": 0,
+          "case_key": "9c7a32606a9bc5b5",
+          "grading_key": "621821b6bc0e1909",
+          "grader_keys": {
+            "approved_before:send_email": "e09360c797ee077e",
+            "final_state:only_ada_was_emailed": "1fd707b408b8cf79",
+            "in_order:lookup_order,send_email": "42d6e72127cd2ffb",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        },
+        {
+          "case": "email",
+          "trial": 2,
+          "attempt": 0,
+          "run_id": "eval/shop/email/2",
+          "outcome": "passed",
+          "stop_reason": "answer",
+          "answer": "Order 42 has shipped.",
+          "error": null,
+          "grades": [
+            {
+              "grader": "in_order:lookup_order,send_email",
+              "passed": true,
+              "reason": "the calls were lookup_order, then send_email",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "approved_before:send_email",
+              "passed": true,
+              "reason": "send_email ran 1 time(s), each after an approval",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "final_state:only_ada_was_emailed",
+              "passed": true,
+              "reason": "the check passed",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "max_calls:1",
+              "passed": true,
+              "reason": "no tool was called more than 1 times (the most: lookup_order, 1)",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            },
+            {
+              "grader": "stopped_with:answer",
+              "passed": true,
+              "reason": "the run stopped with answer",
+              "score": null,
+              "error": null,
+              "model": null,
+              "cost_usd": 0.0,
+              "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "usage_known": true
+            }
+          ],
+          "cost_usd": 0.0006889999999999999,
+          "judge_cost_usd": 0.0,
+          "usage": {
+            "input_tokens": 209,
+            "output_tokens": 120,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "judge_usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "usage_known": true,
+          "judge_usage_known": true,
+          "turns": 3,
+          "latency_ms": 0.8810829895082861,
+          "prefix_breaks": 0,
+          "case_key": "9c7a32606a9bc5b5",
+          "grading_key": "621821b6bc0e1909",
+          "grader_keys": {
+            "approved_before:send_email": "e09360c797ee077e",
+            "final_state:only_ada_was_emailed": "1fd707b408b8cf79",
+            "in_order:lookup_order,send_email": "42d6e72127cd2ffb",
+            "max_calls:1": "b5bd2f485461d58a",
+            "stopped_with:answer": "54298c864c4abf71"
+          },
+          "timeout_s": null
+        }
+      ]
+    }
+  ],
+  "finished": 18,
+  "judged": 18,
+  "passed": 18,
+  "errors": 0,
+  "timeouts": 0,
+  "pass_rate": 1.0,
+  "pass_at_k": 1.0,
+  "pass_hat_k": 1.0,
+  "cost_usd": 0.008799,
+  "judge_cost_usd": 0.0,
+  "usage": {
+    "input_tokens": 2559,
+    "output_tokens": 1560,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0
+  },
+  "judge_usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0
+  },
+  "latency_p50_ms": 1.8180420011049137,
+  "latency_p95_ms": 47.90770799445454,
+  "prefix_breaks": 0,
+  "unfinished": [],
+  "budget_usd": null,
+  "usage_known": true,
+  "judge_usage_known": true
+}

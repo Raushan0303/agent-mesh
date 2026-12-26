@@ -4,14 +4,17 @@
     python examples/evals_example.py --baseline baseline.json --max-drop 0.05
                                                           # also exit 1 on a regression
 
+The scripted agent gives the same result on every run, so any drop beyond --max-drop is real
+(compare(exact=True)). Without exact, as for a real model, the gate tells a drop from luck.
+
 Run it twice with the same --store and the second run pays for nothing: every trial is read
 back from the store. Kill it halfway (Ctrl-C, kill -9) and run it again: it resumes.
 
 It needs no API key and no network. A scripted model (``meshloop.testing.FakeLLM``) plays
 the agent and a scripted judge plays the grader, so the numbers are the same on every
 machine. To evaluate a real model, set MODEL to a "provider/model" string such as
-"groq/llama-3.3-70b-versatile" (and its API key), drop provider=, and set JUDGE_MODEL to a
-pinned judge model.
+"groq/llama-3.3-70b-versatile" (and its API key), drop provider=, set JUDGE_MODEL to a
+pinned judge model, and drop exact=True.
 """
 
 from __future__ import annotations
@@ -31,9 +34,10 @@ from meshloop.evals import (
     Setup,
     Suite,
     approved_before,
-    called,
+    called_with,
     contains,
     final_state,
+    in_order,
     json_schema,
     judge,
     max_calls,
@@ -187,12 +191,17 @@ SUITE = Suite(
         Case(
             "status-42",
             "Where is order 42?",
-            expect=[contains("shipped"), called("lookup_order"), not_called("send_email")],
+            expect=[
+                contains("shipped"),
+                called_with("lookup_order", {"order_id": "42"}),
+                not_called("send_email"),
+            ],
         ),
         Case(
             "notify-42",
             "Order 42 has shipped: please email the customer.",
             expect=[
+                in_order("lookup_order", "send_email"),
                 final_state(one_email_to_the_customer),
                 approved_before("send_email"),
                 stopped_with("answer"),
@@ -237,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     print(report.table())
     report.save(args.report)
     if args.baseline and Path(args.baseline).exists():
-        comparison = report.compare(Report.load(args.baseline), max_drop=args.max_drop)
+        comparison = report.compare(Report.load(args.baseline), max_drop=args.max_drop, exact=True)
         print(comparison.table())
         return 0 if comparison.ok else 1
     return 0 if report.complete and report.passed == report.finished else 1

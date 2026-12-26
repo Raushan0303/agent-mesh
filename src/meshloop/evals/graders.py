@@ -8,7 +8,7 @@ check the trial's world) and returns a ``Grade``. A trial passes when every grad
 * The final state of the outside world: ``final_state(check)``, where ``check`` inspects
   the world ``Suite(world=...)`` made for the trial, such as a fake inbox.
 * The trajectory, read from the log: ``approved_before``, ``max_calls``, ``called``,
-  ``not_called``, ``max_cost``, ``stopped_with``.
+  ``not_called``, ``called_with``, ``in_order``, ``max_cost``, ``stopped_with``.
 * A model's judgment against a rubric: ``judge`` (``judge.py``).
 * Anything else: ``grader`` turns a function of a ``GradeContext`` into a grader.
 
@@ -55,8 +55,8 @@ from ..events import (
 )
 from ..journal import Journal
 from ..result import RunResult
-from ..types import StopReason
-from ._util import json_copy, maybe_await, qualified_name, safe_str
+from ..types import StopReason, ToolCall
+from ._util import canonical, digest, json_copy, maybe_await, qualified_name, redacted
 from .report import Grade
 
 if TYPE_CHECKING:
@@ -404,7 +404,7 @@ async def _run_check(grader: Grader, call: Callable[[], Any]) -> Grade:
     try:
         value = await maybe_await(call())
     except AssertionError as exc:
-        return grader.verdict(False, safe_str(exc) or "an assertion failed")
+        return grader.verdict(False, redacted(exc) or "an assertion failed")
     if isinstance(value, bool):
         return grader.verdict(value, "the check passed" if value else "the check returned False")
     if isinstance(value, Grade):
@@ -521,6 +521,122 @@ class _Called(Grader):
             f"{self.tool} was called {count} time(s)" if count else f"{self.tool} was never called"
         )
         return self.verdict((count > 0) == self.expected, said)
+
+
+class _CalledWith(Grader):
+    reads_world = False
+
+    def __init__(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        exact: bool,
+        every: bool,
+        name: str | None,
+    ) -> None:
+        _check_tool("called_with", tool)
+        if not isinstance(arguments, Mapping) or not (arguments or exact):
+            raise ConfigError(
+                f"called_with() takes the arguments to expect as a non-empty dict, not "
+                f"{arguments!r}: called({tool!r}) checks that the tool was called at all"
+            )
+        self.arguments = json_copy(arguments, "called_with()'s arguments")
+        # Two of these on one tool are usual (two refunds, each with its own order), so the
+        # default name holds the arguments too, and a digest of them when they do not fit.
+        super().__init__(name if name is not None else _arguments_name(tool, self.arguments))
+        self.tool, self.exact, self.every = tool, exact, every
+
+    def spec(self) -> dict[str, Any]:
+        return {
+            "kind": "called_with",
+            "tool": self.tool,
+            "arguments": self.arguments,
+            "exact": self.exact,
+            "every": self.every,
+        }
+
+    async def grade(self, ctx: GradeContext) -> Grade:
+        asked = [
+            call.arguments
+            for turn in _requested_calls(ctx.result.events)
+            for call in turn
+            if call.name == self.tool
+        ]
+        if not asked:
+            return self.verdict(False, f"{self.tool} was never called")
+        wrong = [text for text in asked if not self._matches(text)]
+        wanted = _show(canonical(self.arguments))
+        if not wrong or (len(wrong) < len(asked) and not self.every):
+            return self.verdict(
+                True, f"{len(asked) - len(wrong)} of {len(asked)} call(s) had {wanted}"
+            )
+        return self.verdict(False, f"expected {wanted}, got {_show(wrong[0])}")
+
+    def _matches(self, text: str) -> bool:
+        try:
+            sent = json.loads(text, parse_constant=_no_constant)
+        except (ValueError, RecursionError):
+            return False  # not JSON, so the tool never ran with these arguments either
+        if not isinstance(sent, dict) or (self.exact and sent.keys() != self.arguments.keys()):
+            return False
+        return all(k in sent and _same_json(sent[k], v) for k, v in self.arguments.items())
+
+
+def _same_json(a: Any, b: Any) -> bool:
+    """Equal as JSON: 10 is 10.0, but True is not 1, as Python would have it."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_json(v, b[k]) for k, v in a.items())
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same_json, a, b))
+    return bool(a == b)
+
+
+class _InOrder(Grader):
+    reads_world = False
+
+    def __init__(self, tools: tuple[str, ...], *, exact: bool, name: str | None) -> None:
+        for tool in tools:
+            _check_tool("in_order", tool)
+        if len(tools) < 2:
+            raise ConfigError("in_order() takes two or more tool names")
+        super().__init__(name if name is not None else _name("in_order", ",".join(tools)))
+        self.tools, self.exact = tools, exact
+
+    def spec(self) -> dict[str, Any]:
+        return {"kind": "in_order", "tools": list(self.tools), "exact": self.exact}
+
+    async def grade(self, ctx: GradeContext) -> Grade:
+        turns = [[call.name for call in turn] for turn in _requested_calls(ctx.result.events)]
+        found = 0
+        for asked in turns:
+            # One step per reply: the calls of one reply run at once, so none of them came
+            # after another, or could have used its result.
+            if found < len(self.tools) and self.tools[found] in asked:
+                found += 1
+        said = "the calls were " + (_show_turns(turns) or "none")
+        if found < len(self.tools):
+            return self.verdict(False, f"{self.tools[found]} is missing or out of order: {said}")
+        if self.exact and sum(map(len, turns)) != len(self.tools):
+            return self.verdict(False, f"other calls were made too: {said}")
+        return self.verdict(True, said)
+
+
+def _requested_calls(events: tuple[Event, ...]) -> list[tuple[ToolCall, ...]]:
+    """The calls the model asked for, reply by reply; replies that asked for none are left out."""
+    return [
+        e.message.tool_calls
+        for e in events
+        if isinstance(e, ModelResponded) and e.message.tool_calls
+    ]
+
+
+def _show_turns(turns: list[list[str]]) -> str:
+    """ "lookup, then refund + send_email": a "+" joins the calls of one reply."""
+    text = ", then ".join(" + ".join(asked) for asked in turns)
+    return text if len(text) <= 4 * _SHOWN_CHARS else text[: 4 * _SHOWN_CHARS] + "..."
 
 
 class _MaxCost(Grader):
@@ -642,6 +758,29 @@ def not_called(tool: str, *, name: str | None = None) -> Grader:
     return _Called(tool, expected=False, name=name)
 
 
+def called_with(
+    tool: str,
+    arguments: Mapping[str, Any],
+    *,
+    exact: bool = False,
+    every: bool = False,
+    name: str | None = None,
+) -> Grader:
+    """The model asked for ``tool`` with these ``arguments``, compared as JSON values: 10 is
+    10.0, and ``True`` is not 1. The call may have other arguments too, unless ``exact``. One
+    such call is enough, unless ``every``: then each call of the tool must match, so a second
+    refund of the wrong order fails."""
+    return _CalledWith(tool, arguments, exact=exact, every=every, name=name)
+
+
+def in_order(*tools: str, exact: bool = False, name: str | None = None) -> Grader:
+    """The model asked for ``tools`` in this order, each in a later reply than the one before.
+    Calls of one reply run at once, so they are in no order. Other calls may come before,
+    between and after, unless ``exact``: then these were the only calls. A tool named twice
+    must be called twice."""
+    return _InOrder(tools, exact=exact, name=name)
+
+
 def max_cost(usd: float, *, name: str | None = None) -> Grader:
     """The run cost at most ``usd``. An unknown cost is an error, never a pass."""
     return _MaxCost(usd, name=name)
@@ -706,6 +845,15 @@ def _check_named(kind: str, fn: Callable[..., Any], name: str | None) -> None:
 
 def _name(kind: str, detail: str) -> str:
     return f"{kind}:{detail}"[:_NAME_CHARS]
+
+
+def _arguments_name(tool: str, arguments: Any) -> str:
+    text = canonical(arguments)
+    full = f"called_with:{tool}:{text}"
+    if len(full) <= _NAME_CHARS:
+        return full
+    mark = f"#{digest(arguments)[:8]}"
+    return full[: _NAME_CHARS - len(mark)] + mark
 
 
 def _short_name(fn: Callable[..., Any]) -> str:

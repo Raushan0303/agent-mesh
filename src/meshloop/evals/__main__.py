@@ -1,13 +1,16 @@
 """The eval reports from a shell, for CI.
 
     python -m meshloop.evals show REPORT
-    python -m meshloop.evals compare REPORT BASELINE [--max-drop 0.05] [--accept FILE]
+    python -m meshloop.evals compare REPORT BASELINE [--max-drop 0.05] [--accept FILE] [--exact]
 
-``compare`` exits 0 when the pass rate held, 1 when it dropped by more than ``--max-drop``,
-when one case fell beyond its noise band, when a case changed or was removed and the accept
-file does not name it (or the report is incomplete, or nothing could be compared), and 2
-when a report or the accept file cannot be read. The accept file lists one case id per
-line; blank lines and lines starting with ``#`` are skipped, so each entry can say why.
+``compare`` exits 0 when the pass rate held, 1 when it dropped by more than ``--max-drop``
+and by more than luck explains (the mean's or one case's), when a case went from every trial
+passing to none, when a case changed or was removed and the accept file does not name it (or
+the report is incomplete, or nothing could be compared), and 2 when a report or the accept
+file cannot be read. It prints the smallest drop it could have caught. ``--exact`` is for an
+agent on a scripted model, whose results do not vary: any drop beyond ``--max-drop`` fails.
+The accept file lists one case id per line; blank lines and lines starting with ``#`` are
+skipped, so each entry can say why.
 """
 
 from __future__ import annotations
@@ -42,6 +45,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="FILE",
         help="a file naming the changed or removed cases to accept, one case id per line",
     )
+    compare.add_argument(
+        "--exact",
+        action="store_true",
+        help="the agent's results do not vary (a scripted model), so every drop is real",
+    )
     args = parser.parse_args(argv)
     try:
         report = Report.load(args.report)
@@ -50,7 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         accept = _accepted(args.accept) if args.accept is not None else ()
         comparison = report.compare(
-            Report.load(args.baseline), max_drop=args.max_drop, accept=accept
+            Report.load(args.baseline), max_drop=args.max_drop, accept=accept, exact=args.exact
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

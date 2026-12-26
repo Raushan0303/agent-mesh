@@ -5,9 +5,10 @@ give its pass rate, pass@k and pass^k. A trial that ended in ``error`` could not
 so it is counted apart and never in a rate; so is an ``outage``, a run whose own budget the
 provider's lost attempts spent: an outage is not the agent failing. The suite's
 rates are means over its cases, so every case counts the same however many of its trials
-were judged. A saved report is the baseline for the next one: ``Report.compare`` tells CI
-whether the pass rate dropped by more than it allows, and fails when either report could
-not judge all of its trials.
+were judged. Every pass rate comes with its 95% interval, since a handful of trials says
+little. A saved report is the baseline for the next one: ``Report.compare`` tells CI whether
+the pass rate dropped by more than it allows and by more than luck explains (``stats.py``),
+and fails when either report could not judge all of its trials.
 
 Token counts can be partial: a provider may send a reply without them. Such a reply is
 graded like any other, but its tokens are unknown, never zero, so every token count here
@@ -35,18 +36,19 @@ from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from ..errors import ConfigError
 from ..types import Frozen, StopReason, Usage, clean_text
+from . import stats
 from ._util import read_file, write_atomically
 
 REPORT_VERSION = 1
 # Float noise must not decide a CI gate: a drop of exactly max_drop is allowed.
 _EPSILON = 1e-9
-# A case's own noise band, in pooled standard errors of its two pass rates: the one-sided
-# 95% point of the normal curve, since only a fall can fail the gate (ADR 0005, E5).
-CASE_DROP_Z = 1.645
+# Each of the gate's two tests, of the mean and of the cases, gets half of the error budget.
+_TEST_RATE = stats.FALSE_ALARM_RATE / 2
 
 Text = Annotated[str, AfterValidator(clean_text)]
 Cost = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 Rate = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+Interval = tuple[Rate, Rate]
 Millis = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 Count = Annotated[int, Field(ge=0)]
 
@@ -219,6 +221,11 @@ class CaseReport(Frozen):
             raise ValueError(f"case {self.case!r}: its trial counts do not add up")
         return self
 
+    @property
+    def pass_rate_interval(self) -> Interval | None:
+        """The 95% interval (Wilson) of the pass rate: 3 of 3 is 44% to 100%, not certainty."""
+        return stats.wilson(self.passed, self.judged) if self.judged else None
+
     @classmethod
     def build(
         cls,
@@ -269,11 +276,17 @@ class CaseReport(Frozen):
 
 
 class CaseChange(Frozen):
-    """A case's pass rate now and in the baseline."""
+    """A case's pass rate now and in the baseline, with the judged trials behind each.
+    ``p_value`` is how often a case that did not change would fall at least this far."""
 
     case: str
     pass_rate: Rate
     baseline: Rate
+    passed: Count
+    judged: Count
+    baseline_passed: Count
+    baseline_judged: Count
+    p_value: Rate
 
     @property
     def delta(self) -> float:
@@ -285,14 +298,23 @@ class Comparison(Frozen):
 
     ``delta`` is the mean change of those cases' pass rates. ``standard_error`` is the
     standard error of that mean (paired: each case against itself), as recommended in
-    Miller (2024), "Adding Error Bars to Evals". With few cases or trials it is large: a
-    drop smaller than about two standard errors may be noise. ``bands`` holds each compared
-    case's noise band: how far its pass rate may fall before the gate calls it a regression
-    (see ``Report.compare``). ``strict`` names the compared cases with too few passes or
-    judged trials for a noise band: each is held to ``max_drop`` alone. ``ok`` is False when the mean drop
-    is larger than ``max_drop``, when one case falls beyond its band, when a case changed or
-    was removed and is not in ``accepted``, when either report has unfinished trials or
-    trials it could not judge, or when nothing could be compared; ``problems`` says which.
+    Miller (2024), "Adding Error Bars to Evals". The two intervals are 95%.
+
+    ``ok`` is False when the pass rate fell by more than ``max_drop`` and by more than luck
+    explains, for the mean or for one case (see ``Report.compare``), when a case went from
+    every trial passing to none, when a case changed or was removed and is not in
+    ``accepted``, when either report has unfinished trials or trials it could not judge, or
+    when nothing could be compared; ``problems`` says which.
+
+    What the verdict is worth: ``p_value`` is how often an unchanged agent's mean would fall
+    at least this far. ``min_detectable_drop`` is the smallest fall of the mean, shared by
+    every case that can fall, that the gate catches four times in five;
+    ``min_detectable_case`` is the mildest fall, from every trial passing, that fails the gate
+    in one case alone, as passes and trials now. Each is None when no fall, however large,
+    would do.
+    ``false_alarm_bound`` is the most often this gate can fail an agent that did not change;
+    None when it cannot be bounded (``exact``, or too few trials or passes to test a fall), and
+    when no trial passed in the baseline, so that nothing can fall.
     """
 
     ok: bool
@@ -308,32 +330,39 @@ class Comparison(Frozen):
     added: tuple[str, ...]
     removed: tuple[str, ...]
     problems: tuple[str, ...]
-    bands: dict[str, float] = Field(default_factory=dict)  # compared case -> its noise band
     accepted: tuple[str, ...] = ()  # changed or removed cases the caller accepted by name
-    strict: tuple[str, ...] = ()  # compared cases too thin for a noise band: max_drop alone
+    exact: bool = False  # every fall beyond max_drop counted as real
+    interval: Interval | None = None
+    baseline_interval: Interval | None = None
+    p_value: Rate | None = None
+    min_detectable_drop: Rate | None = None
+    min_detectable_case: tuple[Count, Count] | None = None
+    false_alarm_bound: Rate | None = None
+    single_trial: tuple[str, ...] = ()  # compared cases with one judged trial in a report
 
     def table(self) -> str:
         """The comparison for a CI log."""
         lines = []
-        if self.delta is not None and self.pass_rate is not None:
-            assert self.baseline_pass_rate is not None
-            spread = (
-                f", standard error {_points(self.standard_error)}"
-                if self.standard_error is not None
-                else ""
-            )
-            lines.append(
-                f"pass rate {_pct(self.pass_rate, 1)} against {_pct(self.baseline_pass_rate, 1)} "
-                f"over {_many(len(self.compared), 'case')}: {_signed_points(self.delta)}{spread}; "
-                f"allowed drop {_points(self.max_drop)}"
-            )
+        if self.delta is not None:
+            lines.append(self._headline(self.delta))
         lines += [f"FAIL: {problem}" for problem in self.problems] or ["OK"]
+        if self.delta is not None:
+            lines += self._what_it_can_see(self.delta)
         if self.changes:
             rows = [
-                [c.case, _pct(c.pass_rate), _pct(c.baseline), _signed_points(c.delta)]
+                [
+                    c.case,
+                    _pct(c.pass_rate),
+                    _span(stats.wilson(c.passed, c.judged)),
+                    _pct(c.baseline),
+                    _span(stats.wilson(c.baseline_passed, c.baseline_judged)),
+                    _signed_points(c.delta),
+                    f"{c.p_value:.3f}",
+                ]
                 for c in self.changes
             ]
-            lines.append(_render(["case", "now", "baseline", "change"], rows))
+            header = ["case", "now", "interval", "baseline", "interval", "change", "by-chance"]
+            lines.append(_render(header, rows))
         if self.changed:
             lines.append(
                 "not compared, the case or its graders changed: " + ", ".join(self.changed)
@@ -346,12 +375,78 @@ class Comparison(Frozen):
             lines.append("removed cases: " + ", ".join(self.removed))
         if self.accepted:
             lines.append("accepted: " + ", ".join(self.accepted))
-        if self.strict:
-            lines.append(
-                "too few passes or trials for a noise band, so any drop beyond max_drop fails: "
-                + ", ".join(self.strict)
-            )
         return "\n".join(lines)
+
+    def _headline(self, delta: float) -> str:
+        spread = (
+            f", standard error {_points(self.standard_error)}"
+            if self.standard_error is not None
+            else ""
+        )
+        return (
+            f"pass rate {_pct(self.pass_rate, 1)} ({_span(self.interval)}) against "
+            f"{_pct(self.baseline_pass_rate, 1)} ({_span(self.baseline_interval)}) "
+            f"over {_many(len(self.compared), 'case')}: {_signed_points(delta)}{spread}; "
+            f"allowed drop {_points(self.max_drop)}"
+        )
+
+    def _what_it_can_see(self, delta: float) -> list[str]:
+        """What the verdict is worth: the smallest fall this comparison could have caught, and
+        how often it would fail an agent that did not change."""
+        if self.exact:
+            return ["exact: any fall beyond the allowed drop counts as real, never as luck"]
+        if self.baseline_pass_rate == 0:  # more trials would not help: do not ask for them
+            return ["no trial passed in the baseline, so there is no drop this gate could detect"]
+        lines = []
+        if self.ok and self.p_value is not None and -delta > self.max_drop + _EPSILON:
+            lines.append(
+                f"the fall is beyond the allowed drop, but luck alone does that in "
+                f"{_pct(self.p_value, 1)} of runs, so it does not fail the gate: more trials "
+                "would tell"
+            )
+        mean, case = self.min_detectable_drop, self.min_detectable_case
+        lines.append(
+            "smallest drop this gate can detect: "
+            + (
+                f"about {_points(mean)} of the pass rate (4 times in 5, when every case that "
+                "can fall falls alike)"
+                if mean is not None
+                else "none of the pass rate, there are too few trials or passes"
+            )
+            + "; for one case alone, "
+            + (
+                f"from every trial passing to {case[0]} of {case[1]}"
+                if case is not None
+                else "none, there are too few trials"
+            )
+        )
+        if self.false_alarm_bound is None:
+            lines.append(
+                "the suite is too small to tell a drop of the pass rate from luck, so a loss of "
+                "more than half of it fails untested, and so does any drop when the baseline "
+                "has too few passes to lose: an agent whose results vary can fail this gate "
+                "unchanged, and a smaller drop can pass it"
+            )
+        else:
+            extra = self.false_alarm_bound - stats.FALSE_ALARM_RATE
+            lines.append(
+                f"an agent that did not change fails this gate in at most "
+                f"{_pct(self.false_alarm_bound, 1)} of runs"
+                + (
+                    f" ({_pct(extra, 1)} of them because a case that goes from every trial "
+                    "passing to none always fails; more trials make that rarer)"
+                    if extra > 0.0005
+                    else ""
+                )
+            )
+        if self.single_trial:
+            lines.append(
+                f"{_many(len(self.single_trial), 'case')} had one trial in a report: one trial "
+                "cannot tell a regression from luck, so only the mean gates "
+                f"{_them(self.single_trial)}. Run more trials, or compare with exact when the "
+                "agent is scripted"
+            )
+        return lines
 
 
 class Report(Frozen):
@@ -401,6 +496,27 @@ class Report(Frozen):
         ):
             raise ValueError("the suite's trial counts do not add up to its cases' counts")
         return self
+
+    @property
+    def pass_rate_interval(self) -> Interval | None:
+        """The 95% interval of the suite's pass rate: how this agent does on these cases."""
+        judged = [c for c in self.cases if c.pass_rate is not None]
+        if not judged:
+            return None
+        return stats.mean_interval(
+            [c.passed / c.judged for c in judged], [c.judged for c in judged]
+        )
+
+    @property
+    def pass_at_k_interval(self) -> Interval | None:
+        """The 95% interval of the suite's pass@k. Each case counts as one observation, so
+        with few cases it is wide."""
+        return _interval_over_cases(c.pass_at_k for c in self.cases)
+
+    @property
+    def pass_hat_k_interval(self) -> Interval | None:
+        """The 95% interval of the suite's pass^k, as ``pass_at_k_interval``."""
+        return _interval_over_cases(c.pass_hat_k for c in self.cases)
 
     @classmethod
     def build(
@@ -454,28 +570,48 @@ class Report(Frozen):
     # ---- comparison -------------------------------------------------------------------
 
     def compare(
-        self, baseline: Report, *, max_drop: float = 0.0, accept: Collection[str] = ()
+        self,
+        baseline: Report,
+        *,
+        max_drop: float = 0.0,
+        accept: Collection[str] = (),
+        exact: bool = False,
     ) -> Comparison:
         """Compare with a baseline, for a CI gate.
 
         Only cases that both reports have, with the same input, settings and graders
         (``case_key`` and ``grading_key``), are compared: a changed case measures something
-        else. ``max_drop`` is the largest fall of the pass rate allowed, from 0 to 1 (0.05
-        is five percentage points), for the mean over the compared cases.
+        else. ``max_drop`` is the largest fall of a pass rate allowed, from 0 to 1 (0.05 is
+        five percentage points), for the mean over the compared cases and for each case.
 
-        The mean alone can hide a regression (ADR 0005, amendment E5), so three more rules
-        fail the gate. One case's pass rate falls by more than its noise band: the larger
-        of ``max_drop`` and ``CASE_DROP_Z`` pooled standard errors of its two pass rates,
-        from its own trial counts (a one-sided two-proportion test), so a fall of one trial
-        in three is noise and a fall from all to none is not. A case so thin that even a
-        fall to no pass at all would stay inside its band has no band: it is held to
-        ``max_drop`` alone and listed in ``strict``, since a band no fall can leave would
-        pass every regression. That is one trial each (the eval's default), but also a
-        baseline of one pass, or two from four trials up, at any trial count, the same in
-        both: more trials do not give it a band, a ``max_drop`` that covers one trial does. A case changed
-        since the baseline (its graders could have been weakened), or a case of the baseline is gone
-        (it could have been the failing one), unless ``accept`` names it: the person who
-        changes a case says so in the same change. A new case needs no acceptance.
+        A pass rate moves by luck, so a fall beyond ``max_drop`` fails the gate only when
+        luck does not explain it. Two exact tests decide that, and together they fail an
+        agent that did not change in at most 5% of comparisons, whatever its pass rate and
+        however many cases there are (``stats.FALSE_ALARM_RATE``; ADR 0005, amendment N1):
+
+        * the mean over all cases;
+        * each case on its own, since the mean hides a case that falls while another rises,
+          with Holm's correction for the number of cases.
+
+        A case that goes from every trial passing to none always fails, tested or not (from
+        two trials up, and as long as ``max_drop`` is under 1). An unchanged case can do that
+        too, rarely: ``false_alarm_bound`` counts it.
+
+        A gate that cannot measure does not pass. So when luck could explain even the loss of
+        every pass the baseline has (up to four passes in cases of one trial, two of two, or
+        two of three), any fall of the mean beyond ``max_drop`` fails. And when no fall of the
+        mean could be caught reliably (``min_detectable_drop`` is None), one that takes more
+        than half of it fails, tested or not. Neither has a bound on false alarms. A smaller
+        fall in such a suite passes, and the table says what the gate could not see.
+
+        ``exact`` is for an agent whose results do not vary, such as one on a scripted model:
+        every fall beyond ``max_drop`` is then real, for the mean or for one case, even at
+        one trial.
+
+        A case changed since the baseline fails the gate (its graders could have been
+        weakened), and so does one that is gone (it could have been the failing one), unless
+        ``accept`` names it: the person who changes a case says so in the same change. A new
+        case needs no acceptance.
 
         A comparison that cannot measure fails too, with the reason in ``problems``: a
         baseline of another suite, unfinished trials in either report, trials either report
@@ -493,8 +629,6 @@ class Report(Frozen):
         before = {c.case: c for c in baseline.cases}
         now = {c.case: c for c in self.cases}
         pairs: list[CaseChange] = []
-        bands: dict[str, float] = {}
-        strict: list[str] = []
         changed: list[str] = []
         unjudged: list[str] = []
         for case_id, current in now.items():
@@ -507,13 +641,7 @@ class Report(Frozen):
             if current.pass_rate is None or old.pass_rate is None:
                 unjudged.append(case_id)
                 continue
-            pairs.append(
-                CaseChange(case=case_id, pass_rate=current.pass_rate, baseline=old.pass_rate)
-            )
-            band = _noise_band(old, current)
-            if band is None:
-                strict.append(case_id)
-            bands[case_id] = max_drop if band is None else max(max_drop, band)
+            pairs.append(_change(old, current))
         removed = [c for c in before if c not in now]
         deltas = [p.delta for p in pairs]
         delta = fmean(deltas) if deltas else None
@@ -551,12 +679,7 @@ class Report(Frozen):
             problems.append(
                 "no case can be compared: each one is new, removed, changed or has no judged trial"
             )
-        elif delta < -max_drop - _EPSILON:
-            problems.append(
-                f"the pass rate dropped by {_points(-delta)}, more than the "
-                f"{_points(max_drop)} allowed"
-            )
-        problems += _case_drops(pairs, bands, strict)
+        problems += _drops(pairs, max_drop=max_drop, exact=exact)
         problems += _unaccepted(changed, removed, accept)
         return Comparison(
             ok=not problems,
@@ -572,9 +695,9 @@ class Report(Frozen):
             added=tuple(c for c in now if c not in before),
             removed=tuple(removed),
             problems=tuple(problems),
-            bands=bands,
             accepted=tuple(c for c in [*changed, *removed] if c in accept),
-            strict=tuple(strict),
+            exact=exact,
+            **_worth(pairs, max_drop=max_drop, exact=exact),
         )
 
     # ---- JSON -----------------------------------------------------------------------------
@@ -635,6 +758,7 @@ class Report(Frozen):
             "case",
             "passed",
             "rate",
+            "interval",
             f"pass@{k}",
             f"pass^{k}",
             "cost",
@@ -649,6 +773,7 @@ class Report(Frozen):
                 c.case,
                 f"{c.passed}/{c.judged}",
                 _pct(c.pass_rate),
+                _span(c.pass_rate_interval),
                 _pct(c.pass_at_k),
                 _pct(c.pass_hat_k),
                 _usd(c.cost_usd),
@@ -665,6 +790,7 @@ class Report(Frozen):
                 "all",
                 f"{self.passed}/{self.judged}",
                 _pct(self.pass_rate),
+                _span(self.pass_rate_interval),
                 _pct(self.pass_at_k),
                 _pct(self.pass_hat_k),
                 _usd(self.cost_usd),
@@ -684,6 +810,8 @@ class Report(Frozen):
         notes = [
             f"latency p50 {_seconds(self.latency_p50_ms)}, p95 {_seconds(self.latency_p95_ms)}",
             f"judges {_usd(self.judge_cost_usd)} ({judged} tokens)",
+            f"intervals are 95%: pass@{k} {_span(self.pass_at_k_interval)}, "
+            f"pass^{k} {_span(self.pass_hat_k_interval)}",
         ]
         if not (self.usage_known and self.judge_usage_known):
             notes.append("tokens with + are partial: some replies reported no token counts")
@@ -708,45 +836,93 @@ class Report(Frozen):
 _NO_OUTAGES: dict[str, Any] = {"outages": True, "cases": {"__all__": {"outages"}}}
 
 
-def _noise_band(baseline: CaseReport, now: CaseReport) -> float | None:
-    """How far a case's pass rate can fall by chance alone, or None when its passes or
-    trials are too few to tell any fall from chance: when even a fall to no pass at all
-    would stay inside the band. That is one judged trial in each report, a baseline of one
-    pass, or of two from four trials up (whatever the trial count, the same in both: the band shrinks with
-    the trials as fast as the pass rate does), or a report now with far fewer trials than
-    the baseline (3 of 6 against 3 trials). Such a band could never
-    fail the gate, and a gate that cannot measure must not pass by default (E5), so the
-    caller holds the case to ``max_drop`` alone. At least one judged trial in each report
-    is assumed (the caller checks)."""
-    worst = _two_proportion_band(baseline.judged, baseline.passed, now.judged, 0)
-    if baseline.passed and baseline.passed / baseline.judged <= worst + _EPSILON:
-        return None  # the worst fall is inside the band, and so is every smaller one
-    return _two_proportion_band(baseline.judged, baseline.passed, now.judged, now.passed)
+def _change(old: CaseReport, now: CaseReport) -> CaseChange:
+    """One compared case. Both reports judged at least one of its trials (the caller checks)."""
+    pair = stats.Pair(old.judged, old.passed, now.judged, now.passed)
+    return CaseChange(
+        case=now.case,
+        pass_rate=now.passed / now.judged,
+        baseline=old.passed / old.judged,
+        passed=now.passed,
+        judged=now.judged,
+        baseline_passed=old.passed,
+        baseline_judged=old.judged,
+        p_value=stats.drop_p_value(pair),
+    )
 
 
-def _two_proportion_band(n0: int, passed0: int, n1: int, passed1: int) -> float:
-    """``CASE_DROP_Z`` standard errors of the difference of two pass rates, pooled over
-    both reports' judged trials (the two-proportion test). Pooled, so a case that passed
-    every trial before still has a band."""
-    pooled = (passed0 + passed1) / (n0 + n1)
-    return CASE_DROP_Z * math.sqrt(pooled * (1 - pooled) * (1 / n0 + 1 / n1))
+def _pairs(changes: Sequence[CaseChange]) -> list[stats.Pair]:
+    return [stats.Pair(c.baseline_judged, c.baseline_passed, c.judged, c.passed) for c in changes]
 
 
-def _case_drops(
-    pairs: Sequence[CaseChange], bands: dict[str, float], strict: Collection[str]
-) -> list[str]:
-    """One problem per compared case whose pass rate fell beyond its band: its noise band,
-    or ``max_drop`` for a case in ``strict``."""
-    return [
-        f"case {p.case!r} dropped by {_points(-p.delta)}, beyond "
-        + (
-            f"the {_points(bands[p.case])} allowed (too few passes or trials for a noise band)"
-            if p.case in strict
-            else f"its noise band of {_points(bands[p.case])}"
+def _drops(changes: Sequence[CaseChange], *, max_drop: float, exact: bool) -> list[str]:
+    """The falls that fail the gate: of the mean, then of single cases, worst first."""
+    if not changes:
+        return []
+    pairs = _pairs(changes)
+    problems = []
+    drop = -fmean(c.delta for c in changes)
+    if drop > max_drop + _EPSILON:
+        why = "" if exact else _beyond_luck(pairs, max_drop)
+        if why is not None:
+            problems.append(
+                f"the pass rate dropped by {_points(drop)}, more than the "
+                f"{_points(max_drop)} allowed{why}"
+            )
+    significant = frozenset() if exact else stats.significant_drops(pairs, _TEST_RATE)
+    ranked = sorted(range(len(changes)), key=lambda i: (changes[i].delta, changes[i].case))
+    for i in ranked:
+        case, collapsed = changes[i], pairs[i].collapsed
+        if -case.delta <= max_drop + _EPSILON or not (exact or collapsed or i in significant):
+            continue
+        problems.append(
+            f"case {case.case!r} dropped by {_points(-case.delta)}, more than the "
+            f"{_points(max_drop)} allowed: {case.baseline_passed} of {case.baseline_judged} "
+            f"passed before, {case.passed} of {case.judged} now"
         )
-        for p in sorted(pairs, key=lambda p: (p.delta, p.case))
-        if -p.delta > bands[p.case] + _EPSILON
-    ]
+    return problems
+
+
+def _beyond_luck(pairs: Sequence[stats.Pair], max_drop: float) -> str | None:
+    """Why the fall of the mean fails the gate, or None when it may be an accident."""
+    if stats.too_small_to_judge(pairs, _TEST_RATE):
+        return " (the suite is too small to tell it from luck)"
+    p_value = stats.mean_drop_p_value(pairs)
+    if p_value <= stats.mean_test_rate(pairs, _TEST_RATE):
+        return f", and luck alone does that in only {_pct(p_value, 2)} of runs"
+    if stats.lost_most(pairs) and stats.detectable_mean_drop(pairs, _TEST_RATE, max_drop) is None:
+        return " (more than half of it is gone, and the suite is too small to call that luck)"
+    return None
+
+
+def _worth(changes: Sequence[CaseChange], *, max_drop: float, exact: bool) -> dict[str, Any]:
+    """The fields of a ``Comparison`` that say what its verdict is worth."""
+    if not changes:
+        return {}
+    pairs = _pairs(changes)
+    fields: dict[str, Any] = {
+        "interval": stats.mean_interval(
+            [c.pass_rate for c in changes], [c.judged for c in changes]
+        ),
+        "baseline_interval": stats.mean_interval(
+            [c.baseline for c in changes], [c.baseline_judged for c in changes]
+        ),
+    }
+    if exact:
+        return fields
+    detectable = stats.detectable_mean_drop(pairs, _TEST_RATE, max_drop)
+    # Without a test that can see a fall, falls fail untested (_beyond_luck): nothing to bound.
+    untested = detectable is None or stats.too_small_to_judge(pairs, _TEST_RATE)
+    return {
+        **fields,
+        "p_value": stats.mean_drop_p_value(pairs),
+        "min_detectable_drop": detectable,
+        "min_detectable_case": stats.detectable_case_drop(pairs, _TEST_RATE, max_drop),
+        "false_alarm_bound": None
+        if untested
+        else min(1.0, stats.FALSE_ALARM_RATE + stats.collapse_chance(pairs)),
+        "single_trial": tuple(c.case for c in changes if min(c.judged, c.baseline_judged) == 1),
+    }
 
 
 def _unaccepted(
@@ -794,6 +970,13 @@ def _mean(values: Iterable[float | None]) -> float | None:
     return fmean(known) if known else None
 
 
+def _interval_over_cases(values: Iterable[float | None]) -> Interval | None:
+    """The interval of a mean over cases whose values are estimates from 0 to 1. Such a value
+    varies at most as much as a pass or fail does, so each case counts as one trial."""
+    known = [v for v in values if v is not None]
+    return stats.mean_interval(known, [1] * len(known)) if known else None
+
+
 def _percentile(values: Sequence[float], percent: float) -> float | None:
     """The nearest-rank percentile: the smallest value with ``percent`` of them at or below."""
     if not values:
@@ -804,6 +987,11 @@ def _percentile(values: Sequence[float], percent: float) -> float | None:
 
 def _pct(value: float | None, digits: int = 0) -> str:
     return "-" if value is None else f"{value:.{digits}%}"
+
+
+def _span(interval: Interval | None) -> str:
+    """An interval as "44-100%": no spaces, so a column of them stays one word."""
+    return "-" if interval is None else f"{interval[0] * 100:.0f}-{interval[1]:.0%}"
 
 
 def _points(value: float | None) -> str:

@@ -55,10 +55,12 @@ What it promises (``runner.py`` has the details):
   suite has a world). A run that stopped at its own budget because attempts the provider
   lost spent it (its replies alone were under it) is an ``outage``: in no rate, counted
   apart from errors, and started over next time.
-* ``Report.compare`` is the CI gate. It fails when the mean pass rate drops by more than
-  ``max_drop``, when one case's pass rate falls beyond its noise band, when a case changed
-  or was removed and ``accept=`` (``--accept FILE``) does not name it, and while either
-  report holds errors, outages or unfinished trials.
+* ``Report.compare`` is the CI gate. It fails when the pass rate, the mean's or one case's,
+  drops by more than ``max_drop`` and by more than luck explains, when a case goes from
+  every trial passing to none, when a case changed or was removed and ``accept=``
+  (``--accept FILE``) does not name it, and while either report holds errors, outages or
+  unfinished trials. It prints the smallest drop it could have caught. An agent on a
+  scripted model does not vary: compare its reports with ``exact=True`` (``--exact``).
 * Token counts a provider did not report are never read as zero: ``usage_known`` says
   so, and the table marks such counts as partial.
 """
@@ -69,10 +71,12 @@ from .graders import (
     Grader,
     approved_before,
     called,
+    called_with,
     contains,
     exact,
     final_state,
     grader,
+    in_order,
     json_schema,
     max_calls,
     max_cost,
@@ -95,6 +99,7 @@ from .report import (
     pass_hat_k,
 )
 from .runner import Setup
+from .stats import wilson
 from .store import DirectoryStore, MemoryStore, TrialRecord, TrialStore
 from .suite import AgentFactory, Case, Suite, WorldFactory
 
@@ -122,10 +127,12 @@ __all__ = [
     "WorldFactory",
     "approved_before",
     "called",
+    "called_with",
     "contains",
     "exact",
     "final_state",
     "grader",
+    "in_order",
     "json_schema",
     "judge",
     "max_calls",
@@ -137,4 +144,5 @@ __all__ = [
     "pass_hat_k",
     "regex",
     "stopped_with",
+    "wilson",
 ]

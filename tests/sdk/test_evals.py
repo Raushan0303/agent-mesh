@@ -16,6 +16,7 @@ import importlib.util
 import inspect
 import itertools
 import json
+import logging
 import math
 import operator
 import os
@@ -77,10 +78,12 @@ from meshloop.evals import (
     _util,
     approved_before,
     called,
+    called_with,
     contains,
     exact,
     final_state,
     grader,
+    in_order,
     json_schema,
     judge,
     max_calls,
@@ -119,6 +122,11 @@ REPO = Path(__file__).resolve().parents[2]
 P1 = (
     "an eval never counts a provider outage as an agent failure, and never reads missing "
     "token counts as zero"
+)
+GATE = (
+    "the eval gate fails when one case falls from every trial passing to none, when a suite too "
+    "small to test loses more than half of its pass rate, and on a changed or removed case unless "
+    "it is accepted"
 )
 
 
@@ -277,6 +285,10 @@ def order_case(expect: Any) -> Case:
 # ---------------------------------------------------------------------------------------------
 
 CONFIG_MISTAKES = [
+    pytest.param(lambda: called_with("t", {}), "non-empty dict", id="no arguments to expect"),
+    pytest.param(lambda: called_with("t", {"a": {1}}), "JSON values", id="a set as an argument"),
+    pytest.param(lambda: in_order("lookup"), "two or more", id="an order of one tool"),
+    pytest.param(lambda: in_order("lookup", ""), "a tool name", id="an order with no name"),
     pytest.param(
         lambda: Case("has space", "x", expect=exact("x")), "case id", id="case id with a space"
     ),
@@ -681,6 +693,114 @@ async def test_counting_the_calls_the_model_asked_for():
     assert not (await called("send_email").grade(ctx)).passed
     assert not (await not_called("lookup").grade(ctx)).passed
     assert (await not_called("send_email").grade(ctx)).passed
+
+
+REFUND = {"order": "42", "amount": 10, "notify": True, "lines": [{"sku": "a"}]}
+
+
+def asked(*turns: list[ToolCall]) -> GradeContext:
+    """A run whose model asked for these calls, one list per reply."""
+    return context(
+        events=tuple(
+            ModelResponded(
+                turn=n,
+                message=AssistantMessage(content=None, tool_calls=tuple(turn)),
+                usage=None,
+                cost_usd=None,
+                finish_reason="tool_calls",
+                model=None,
+                latency_ms=1.0,
+                prefix_hash="0",
+                cache_safe=True,
+            )
+            for n, turn in enumerate(turns, start=1)
+        )
+    )
+
+
+def refunds(*arguments: Any) -> GradeContext:
+    return asked(*([call("refund", a)] for a in arguments))
+
+
+@pytest.mark.parametrize(
+    "expected, settings, passes",
+    [
+        pytest.param({"order": "42"}, {}, True, id="some of the arguments"),
+        pytest.param({"amount": 10.0}, {}, True, id="10.0 is 10, as JSON"),
+        pytest.param({"lines": [{"sku": "a"}]}, {}, True, id="a nested value"),
+        pytest.param({"order": "43"}, {}, False, id="another value"),
+        pytest.param({"order": 42}, {}, False, id="a number is not a string"),
+        pytest.param({"notify": 1}, {}, False, id="1 is not true"),
+        pytest.param({"lines": [{"sku": 1}]}, {}, False, id="another nested value"),
+        pytest.param({"currency": "usd"}, {}, False, id="an argument the call lacks"),
+        pytest.param({"order": "42"}, {"exact": True}, False, id="exact: other arguments too"),
+        pytest.param(REFUND, {"exact": True}, True, id="exact"),
+    ],
+)
+async def test_called_with_reads_the_arguments_the_model_sent(expected, settings, passes):
+    """called() passes for a refund of the wrong order. called_with() compares the arguments as JSON values."""
+    grade = await called_with("refund", expected, **settings).grade(refunds(REFUND))
+    assert grade.passed is passes and grade.error is None, grade.reason
+
+
+async def test_called_with_can_ask_for_every_call_and_never_passes_on_broken_arguments():
+    """One matching call is enough, unless every=True: then a second refund of another order fails. Arguments that are not a JSON object match nothing."""
+    right, wrong = {"order": "42"}, {"order": "7"}
+    assert (await called_with("refund", right).grade(refunds(right, wrong))).passed
+    every = called_with("refund", right, every=True)
+    assert (await every.grade(refunds(right, right))).passed
+    failed = await every.grade(refunds(right, wrong))
+    assert not failed.passed and '{"order": "7"}' in failed.reason
+    for broken in ("{", "[]", '{"order": NaN}', "null"):
+        assert not (await called_with("refund", right).grade(refunds(broken))).passed
+    never = await called_with("refund", right).grade(context())
+    assert not never.passed and never.reason == "refund was never called"
+
+
+async def test_in_order_reads_the_order_of_the_calls():
+    """A refund must follow its lookup. Calls of one reply run at once, so neither came after the other: the refund could not have used what the lookup said."""
+
+    def replies(*turns: str) -> GradeContext:
+        """One reply per turn, "a+b" for two calls in one."""
+        return asked(*([call(name) for name in turn.split("+")] for turn in turns))
+
+    ordered = in_order("lookup", "refund")
+    assert (await ordered.grade(replies("lookup", "refund"))).passed
+    assert (await ordered.grade(replies("refund", "lookup", "note", "refund"))).passed
+    backwards = await ordered.grade(replies("refund", "lookup"))
+    assert not backwards.passed
+    assert backwards.reason == (
+        "refund is missing or out of order: the calls were refund, then lookup"
+    )
+    assert not (await ordered.grade(replies("lookup+refund"))).passed
+    assert not (await ordered.grade(replies("lookup"))).passed
+    assert not (await ordered.grade(context())).passed
+    only = in_order("lookup", "refund", exact=True)
+    assert (await only.grade(replies("lookup", "refund"))).passed
+    assert not (await only.grade(replies("lookup", "note", "refund"))).passed
+    assert not (await only.grade(replies("lookup", "refund+note"))).passed
+    twice = in_order("lookup", "lookup")
+    assert (await twice.grade(replies("lookup", "lookup"))).passed
+    assert not (await twice.grade(replies("lookup", "refund"))).passed
+
+
+async def test_the_argument_and_order_graders_are_known_by_what_they_check():
+    """The spec decides when a stored trial is graded again, so it holds everything that decides the verdict; and two refunds checked in one case get names of their own."""
+    first, second = (called_with("refund", {"a": "x" * 80, "order": o}) for o in ("42", "7"))
+    assert first.name != second.name and max(len(first.name), len(second.name)) <= 64
+    assert called_with("refund", {"order": "42"}).name == 'called_with:refund:{"order":"42"}'
+    assert in_order("a", "b").name == "in_order:a,b"
+    specs = [
+        called_with("refund", {"order": "42"}),
+        called_with("refund", {"order": "7"}),
+        called_with("refund", {"order": "42"}, exact=True),
+        called_with("refund", {"order": "42"}, every=True),
+        in_order("a", "b"),
+        in_order("b", "a"),
+        in_order("a", "b", exact=True),
+    ]
+    assert len({json.dumps(g.spec(), sort_keys=True) for g in specs}) == len(specs)
+    assert not any(g.reads_world for g in specs)
 
 
 async def test_max_cost_cannot_pass_a_run_whose_cost_is_unknown():
@@ -1166,6 +1286,42 @@ async def test_errors_from_user_code_inside_a_run_or_a_grader_are_errors_never_p
     assert grade_error.outcome is Outcome.ERROR
     assert [g.passed for g in grade_error.grades] == [True, False]
     assert "KeyError" in (grade_error.grades[1].error or "")
+
+
+async def test_a_graders_error_is_logged_and_stored_without_the_keys_in_its_urls(caplog):
+    """A grader that calls a service raises errors that quote its URL, key and all (httpx's raise_for_status does), and Python prints a WARNING to stderr by default. So the log line is redacted and has no traceback (N5), and so is the error kept in the trial's record and in the report, which CI hands around."""
+    request = httpx.Request("GET", "https://ada:hunter2@score.test/v1?q=pune&key=SECRET")
+
+    @grader
+    def remote(ctx: GradeContext) -> bool:
+        httpx.Response(401, request=request).raise_for_status()
+        return True
+
+    suite = Suite("s", [order_case(remote)], agent=agent_from(Script("Order 1 shipped.")))
+    with caplog.at_level(logging.INFO):
+        report = await run(suite)
+    result = report.cases[0].results[0]
+    assert result.outcome is Outcome.ERROR
+    logged = [r for r in caplog.records if "grader 'remote' raised" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].exc_info is None
+    for text in (caplog.text, report.to_json()):
+        assert "HTTPStatusError" in text and "q=***" in text
+        assert "SECRET" not in text and "hunter2" not in text
+
+
+async def test_the_text_of_a_failed_assertion_is_stored_without_the_keys_in_its_urls():
+    """An assertion is how a check says what went wrong, and it quotes a URL as easily as an error does. Its text is the reason of the grade, which the record and the report keep."""
+
+    @grader
+    def remote(ctx: GradeContext) -> None:
+        raise AssertionError("bad reply from https://ada:hunter2@score.test/v1?key=SECRET")
+
+    suite = Suite("s", [order_case(remote)], agent=agent_from(Script("Order 1 shipped.")))
+    report = await run(suite)
+    result = report.cases[0].results[0]
+    assert result.outcome is Outcome.FAILED
+    assert result.grades[0].reason == "bad reply from https://***@score.test/v1?key=***"
+    assert "SECRET" not in report.to_json() and "hunter2" not in report.to_json()
 
 
 @pytest.mark.proof(P1)
@@ -3156,33 +3312,30 @@ async def test_tokens_partial_in_one_trial_are_partial_in_its_case_and_in_the_su
 
 COMPARISONS = [
     pytest.param(
-        {"a": [True] * 4, "b": [True] * 4},
-        {"a": [True] * 4, "b": [True, True, True, False]},
-        0.05,
-        False,
-        "dropped by 12.5 points",
-        id="a drop beyond the threshold",
+        {"a": 10, "b": 10}, {"a": 9, "b": 5}, 0.05, "dropped by 30.0 points", id="a real drop"
     ),
-    pytest.param(
-        {"a": [True] * 4, "b": [True] * 4},
-        {"a": [True] * 4, "b": [True, True, True, False]},
-        0.125,
-        True,
-        "",
-        id="a drop at the threshold",
-    ),
-    pytest.param({"a": [True, False]}, {"a": [True, True]}, 0.0, True, "", id="a rise"),
+    pytest.param({"a": 10, "b": 10}, {"a": 9, "b": 5}, 0.5, "", id="a real drop, allowed"),
+    pytest.param({"a": 10, "b": 10}, {"a": 10, "b": 7}, 0.05, "", id="a drop luck explains"),
+    pytest.param({"a": 8}, {"a": 10}, 0.0, "", id="a rise"),
 ]
 
 
-@pytest.mark.parametrize("baseline, now, max_drop, ok, says", COMPARISONS)
-async def test_a_comparison_fails_when_the_pass_rate_drops_by_more_than_allowed(
-    baseline, now, max_drop, ok, says
+def passes(counts: dict[str, int], *, trials: int = 10) -> dict[str, list[bool]]:
+    """Outcomes for ``report_of``: this many passes of ``trials`` per case."""
+    return {case: [True] * n + [False] * (trials - n) for case, n in counts.items()}
+
+
+@pytest.mark.parametrize("baseline, now, max_drop, says", COMPARISONS)
+async def test_a_comparison_fails_when_the_pass_rate_drops_beyond_max_drop_and_beyond_luck(
+    baseline, now, max_drop, says
 ):
-    comparison = report_of(now).compare(report_of(baseline), max_drop=max_drop)
-    assert comparison.ok is ok
+    """A drop fails the gate when it is larger than max_drop and larger than luck explains. A drop beyond max_drop that luck explains passes, and the table says how often luck does that."""
+    comparison = report_of(passes(now)).compare(report_of(passes(baseline)), max_drop=max_drop)
+    assert comparison.ok is not bool(says), comparison.table()
     assert says in " ".join(comparison.problems)
-    assert ("OK" in comparison.table()) is ok
+    assert ("OK" in comparison.table()) is not bool(says)
+    unsure = "luck alone does that in 10.5% of runs, so it does not fail the gate"
+    assert (unsure in comparison.table()) is (now == {"a": 10, "b": 7})
 
 
 async def test_only_unchanged_cases_are_compared_and_a_change_must_be_accepted():
@@ -3221,9 +3374,9 @@ GATE_HOLES = [
     pytest.param(
         {"a": [True], "b": [False]},
         {"a": [False], "b": [True]},
-        {},
-        "case 'a' dropped by 100.0 points, beyond the 0.0 points allowed (too few passes or trials",
-        id="the same at one trial per case, the eval's default",
+        {"exact": True},
+        "case 'a' dropped by 100.0 points",
+        id="the same at one trial per case, with a scripted agent",
     ),
     pytest.param(
         {"a": [True] * 4, "b": [True] * 4},
@@ -3242,86 +3395,190 @@ GATE_HOLES = [
 ]
 
 
-@pytest.mark.proof(
-    "the eval gate fails on a per-case drop beyond its noise band, and on a changed or removed case unless it is accepted"
-)
+@pytest.mark.proof(GATE)
 @pytest.mark.parametrize("baseline, now, made, says", GATE_HOLES)
 async def test_the_gate_catches_a_regression_hidden_by_the_mean_a_changed_grader_or_a_deletion(
     baseline, now, made, says
 ):
     """The three ways a regression used to pass the gate at max_drop=0 (probe 4.2 of the evals layer file, gap E5): masked by another case's rise, hidden by editing the case's graders in the same change, or by deleting the case. Each fails now, and says why."""
-    comparison = report_of(now, **made).compare(report_of(baseline), max_drop=0.0)
+    exact = made.get("exact", False)
+    grading = made.get("grading")
+    comparison = report_of(now, grading=grading).compare(report_of(baseline), exact=exact)
     assert not comparison.ok, comparison.table()
     assert says in " ".join(comparison.problems)
 
 
 @pytest.mark.parametrize(
-    "baseline, now, ok",
+    "trials, before, now, ok",
     [
-        pytest.param([True] * 3, [True, True, False], True, id="3 of 3 to 2 of 3: noise"),
-        pytest.param([True] * 3, [True, False, False], False, id="3 of 3 to 1 of 3"),
-        pytest.param([True] * 10, [True] * 8 + [False] * 2, True, id="10 of 10 to 8 of 10"),
-        pytest.param([True] * 10, [True] * 6 + [False] * 4, False, id="10 of 10 to 6 of 10"),
-        pytest.param(
-            [True] * 3 + [False] * 7, [True] * 2 + [False] * 8, True, id="3 of 10 to 2 of 10"
-        ),
+        pytest.param(3, 3, 2, True, id="3 of 3 to 2 of 3: luck"),
+        pytest.param(3, 3, 1, True, id="3 of 3 to 1 of 3: luck does it 1 time in 5"),
+        pytest.param(3, 3, 0, False, id="3 of 3 to 0 of 3: always fails"),
+        pytest.param(2, 2, 0, False, id="2 of 2 to 0 of 2: always fails"),
+        pytest.param(10, 10, 8, True, id="10 of 10 to 8 of 10: luck"),
+        pytest.param(10, 10, 4, False, id="10 of 10 to 4 of 10"),
+        pytest.param(10, 3, 2, True, id="3 of 10 to 2 of 10: luck"),
+        pytest.param(10, 1, 0, True, id="1 of 10 to 0 of 10: luck"),
     ],
 )
-async def test_a_per_case_drop_fails_only_beyond_the_cases_noise_band(baseline, now, ok):
-    """A case's pass rate is a handful of coin flips, so a fall of one trial in three is noise, not a regression: the band is the one-sided 95% bound of a two-proportion test on the case's own trial counts (pooled), and never less than max_drop. Another case rises so the mean does not move: only the per-case rule can fail."""
-    rises = {"a": [False] * len(baseline)}, {"a": [True] * len(now)}
-    comparison = report_of({**rises[1], "b": now}).compare(report_of({**rises[0], "b": baseline}))
-    dropped = "case 'b' dropped by" in " ".join(comparison.problems)
-    assert dropped is not ok and comparison.delta is not None and comparison.delta >= 0
-    assert comparison.bands["b"] == pytest.approx(_one_sided_band(baseline, now))
-    assert comparison.strict == () and "for a noise band" not in comparison.table()
-
-
-@pytest.mark.parametrize(
-    "baseline, now, max_drop, ok",
-    [
-        pytest.param([True], [False], 0.0, False, id="one trial: 1 of 1 to 0 of 1"),
-        pytest.param([True], [False], 1.0, True, id="one trial, any drop allowed"),
-        pytest.param([True, False], [False, False], 0.0, False, id="1 of 2 to 0 of 2"),
-        pytest.param([True, False], [False, False], 0.5, True, id="1 of 2 to 0 of 2, 50 allowed"),
-        pytest.param([True], [True], 0.0, True, id="one trial, no drop"),
-        pytest.param(
-            [True] * 2 + [False] * 8, [True] + [False] * 9, 0.0, False, id="2 of 10 to 1 of 10"
-        ),
-        pytest.param(
-            [True] * 2 + [False] * 38,
-            [True] + [False] * 39,
-            0.0,
-            False,
-            id="2 of 40 to 1 of 40: more trials give no band",
-        ),
-        pytest.param(
-            [True] * 2 + [False] * 38,
-            [True] + [False] * 39,
-            0.05,
-            True,
-            id="2 of 40 to 1 of 40, 5 allowed",
-        ),
-    ],
-)
-async def test_a_case_too_thin_for_a_noise_band_is_held_to_max_drop(baseline, now, max_drop, ok):
-    """With one trial per case (the eval's default) a band would be wider than any fall the case can show (1.645 pooled standard errors of 1 and 0 is 116 points), so no regression could ever fail the gate: probe 4.2's masked drop passed at max_drop=0. A case so thin that even a fall to no pass at all stays inside its band is held to max_drop alone instead, and the table says which cases those are. That is not only a matter of trials: a baseline of one or two passes (two from four trials up) is too thin at any trial count, so 2 of 40 to 1 of 40 fails at max_drop=0 and passes once max_drop covers one trial (ADR 0005, amendment E5; the follow-up review, F1). Another case rises so the mean does not move: only the per-case rule can fail."""
-    rises = {"a": [False] * len(baseline)}, {"a": [True] * len(now)}
-    comparison = report_of({**rises[1], "b": now}).compare(
-        report_of({**rises[0], "b": baseline}), max_drop=max_drop
+async def test_one_case_fails_the_gate_only_when_luck_does_not_explain_its_fall(
+    trials, before, now, ok
+):
+    """A case's pass rate is a handful of coin flips, so most falls of one case say nothing. One that luck does not explain fails the gate, and one from every trial passing to none always does. Another case rises so the mean does not fall: only the rule for single cases can fail."""
+    comparison = report_of(passes({"a": trials, "b": now}, trials=trials)).compare(
+        report_of(passes({"a": 0, "b": before}, trials=trials))
     )
+    assert comparison.delta is not None and comparison.delta >= 0
+    assert ("case 'b' dropped by" in " ".join(comparison.problems)) is not ok
     assert comparison.ok is ok, comparison.table()
-    assert comparison.strict == ("b",) and comparison.bands["b"] == max_drop
-    assert "too few passes or trials for a noise band, so any drop beyond max_drop fails: b" in (
+
+
+@pytest.mark.proof(GATE)
+async def test_a_collapse_fails_the_gate_however_many_cases_there_are():
+    """At 40 cases of 3 trials no test can tell one case from luck, so without a rule of its own a case that fell from 3 of 3 to 0 of 3 would pass. It always fails, and the table says what that costs: how often an unchanged case may do the same."""
+    before = {f"c{i}": 3 for i in range(40)}
+    comparison = report_of(passes({**before, "c7": 0}, trials=3)).compare(
+        report_of(passes(before, trials=3)), max_drop=0.05
+    )
+    assert comparison.problems == (
+        "case 'c7' dropped by 100.0 points, more than the 5.0 points allowed: 3 of 3 passed "
+        "before, 0 of 3 now",
+    )
+    assert comparison.false_alarm_bound == pytest.approx(0.05 + 40 / 4**3)
+    assert "62.5% of them because a case that goes from every trial passing to none" in (
         comparison.table()
     )
 
 
-def _one_sided_band(baseline: list[bool], now: list[bool]) -> float:
-    """The same band, computed by hand: 1.645 pooled standard errors."""
-    n0, n1 = len(baseline), len(now)
-    pooled = (sum(baseline) + sum(now)) / (n0 + n1)
-    return 1.645 * math.sqrt(pooled * (1 - pooled) * (1 / n0 + 1 / n1))
+async def test_one_trial_per_case_gates_the_mean_and_says_it_cannot_gate_a_case():
+    """One trial is one coin flip: at 40 cases an agent that passes 80% of the time flips several cases on every run. So a case that fell from 1 of 1 to 0 of 1 does not fail the gate, and the table says so and what to do about it. The mean still gates."""
+    before = {f"c{i}": 1 for i in range(40)}
+    flipped = report_of(passes({**before, "c0": 0, "c1": 0}, trials=1))
+    comparison = flipped.compare(report_of(passes(before, trials=1)))
+    assert comparison.ok and comparison.min_detectable_case is None
+    assert len(comparison.single_trial) == 40
+    assert "40 cases had one trial in a report" in comparison.table()
+    fallen = report_of(passes({c: int(i >= 10) for i, c in enumerate(before)}, trials=1))
+    assert not fallen.compare(report_of(passes(before, trials=1))).ok
+
+
+async def test_an_exact_comparison_counts_every_fall_as_real():
+    """A scripted agent gives the same result on every run, so a fall of one trial is a change, whatever the trial count. max_drop still allows what it allows."""
+    before, now = report_of({"a": [True] * 3}), report_of({"a": [True, True, False]})
+    two = report_of(passes({"a": 10, "b": 10})), report_of(passes({"a": 10, "b": 9}))
+    assert two[1].compare(two[0]).ok
+    comparison = two[1].compare(two[0], exact=True)
+    assert not comparison.ok and len(comparison.problems) == 2  # the mean, and case b
+    assert comparison.exact and comparison.false_alarm_bound is None
+    assert "exact: any fall beyond the allowed drop counts as real" in comparison.table()
+    assert not now.compare(before, exact=True).ok
+    assert now.compare(before, exact=True, max_drop=0.34).ok
+
+
+async def test_a_suite_too_small_to_measure_fails_on_any_drop_and_says_so():
+    """Three cases of one trial each can all go from pass to fail by luck, so no test could ever fail this gate. A gate that cannot measure does not pass: any drop beyond max_drop fails, and the table says the suite is too small."""
+    before = report_of(passes({"a": 1, "b": 1, "c": 1}, trials=1))
+    comparison = report_of(passes({"a": 0, "b": 1, "c": 1}, trials=1)).compare(before)
+    assert not comparison.ok and "too small to tell it from luck" in comparison.problems[0]
+    assert comparison.false_alarm_bound is None and comparison.min_detectable_drop is None
+    assert "too small to tell a drop" in comparison.table()
+    assert before.compare(before).ok
+    # What counts is the passes there are to lose, not the size of the suite: three of ten is as
+    # few as three of three, and ten of ten is enough to test.
+    few, less = (report_of(passes({f"c{i}": i < n for i in range(10)}, trials=1)) for n in (3, 2))
+    thin = less.compare(few)
+    assert not thin.ok and "too small to tell it from luck" in thin.problems[0]
+    assert thin.false_alarm_bound is None
+    full, nine = (report_of(passes({f"c{i}": i < n for i in range(10)}, trials=1)) for n in (10, 9))
+    assert nine.compare(full).ok
+
+
+COLLAPSES = [
+    pytest.param([1] * 6, [1, *[0] * 5], 1, 0.05, id="6 x 1, from 100% to 17%"),
+    pytest.param([1] * 10, [1] * 5 + [0] * 5, 1, 0.0, id="10 x 1, from 100% to 50%"),
+    pytest.param([1] * 3 + [0] * 7, [0] * 10, 1, 0.05, id="10 x 1, from 30% to nothing"),
+    pytest.param([1] * 5 + [0] * 35, [0] * 40, 1, 0.05, id="40 x 1, from 12% to nothing"),
+    pytest.param([1] * 4, [0] * 4, 3, 0.05, id="4 x 3, from 33% to nothing"),
+    pytest.param([3] * 2, [1] * 2, 3, 0.05, id="2 x 3, from 100% to 33%"),
+    pytest.param([4], [1], 4, 0.05, id="1 x 4, from 100% to 25%"),
+]
+
+
+@pytest.mark.proof(GATE)
+@pytest.mark.parametrize("before, now, trials, max_drop", COLLAPSES)
+async def test_a_small_suite_that_collapses_never_passes(before, now, trials, max_drop):
+    """A few trials cannot rule out luck, and the gate used to say OK for that reason: six cases of one trial could lose five and pass, next to a line that said no drop can be detected. A gate that cannot measure does not pass."""
+    old, new = (
+        report_of(passes({f"c{i}": n for i, n in enumerate(counts)}, trials=trials))
+        for counts in (before, now)
+    )
+    comparison = new.compare(old, max_drop=max_drop)
+    assert not comparison.ok, comparison.table()
+    assert comparison.problems[0].startswith("the pass rate dropped by")
+    assert old.compare(old, max_drop=max_drop).ok
+
+
+async def test_a_drop_a_small_suite_cannot_judge_passes_only_with_a_warning():
+    """What is left of the blind spot (ADR 0005): six cases of one trial that lose three. An unchanged agent does that too often to fail it, so the gate passes it and says what it could not see. No bound on false alarms is given, since a larger fall would fail untested."""
+    before = report_of(passes({f"c{i}": 1 for i in range(6)}, trials=1))
+    comparison = report_of(passes({f"c{i}": i % 2 for i in range(6)}, trials=1)).compare(before)
+    assert comparison.ok and comparison.min_detectable_drop is None
+    assert comparison.false_alarm_bound is None
+    table = comparison.table()
+    assert "luck alone does that in 12.5% of runs" in table
+    assert "none of the pass rate, there are too few trials or passes" in table
+    assert "a smaller drop can pass it" in table
+
+
+async def test_a_baseline_that_never_passes_is_not_told_to_run_more_trials():
+    """Nothing can fall from 0%, however many trials there are. The table used to say that 40 cases of 5 trials were too few, and that the suite was too small."""
+    for trials in (1, 5):
+        never = report_of(passes({f"c{i}": 0 for i in range(40)}, trials=trials))
+        comparison = never.compare(never)
+        assert comparison.ok and comparison.false_alarm_bound is None
+        table = comparison.table()
+        assert "no trial passed in the baseline, so there is no drop this gate could" in table
+        assert "too few" not in table and "too small" not in table and "more trials" not in table
+
+
+async def test_a_case_of_many_trials_is_compared(tmp_path, capsys):
+    """The number of ways to split 600 and 600 trials is too large for a float, and the comparison crashed on it, the command line too."""
+    before, now = report_of({"a": [True] * 600}), report_of({"a": [True] * 540 + [False] * 60})
+    assert before.compare(before).ok and not now.compare(before).ok
+    before.save(tmp_path / "r.json")
+    assert cli(["compare", str(tmp_path / "r.json"), str(tmp_path / "r.json")]) == 0
+    assert "over 1 case" in capsys.readouterr().out
+
+
+async def test_the_comparison_prints_the_smallest_drop_it_could_have_caught():
+    """An OK is worth what the gate could have seen, so the table says it next to the verdict, with an interval on each pass rate."""
+    before = report_of(passes({f"c{i}": 8 for i in range(40)}))
+    comparison = before.compare(before, max_drop=0.05)
+    assert comparison.ok and comparison.p_value == pytest.approx(0.5, abs=0.06)
+    drop = comparison.min_detectable_drop
+    assert drop is not None and 0.07 < drop < 0.10
+    assert comparison.min_detectable_case == (5, 10)
+    table = comparison.table()
+    assert table.splitlines()[0].startswith("pass rate 80.0% (76-84%) against 80.0% (76-84%)")
+    assert f"smallest drop this gate can detect: about {drop * 100:.1f} points" in table
+    assert "for one case alone, from every trial passing to 5 of 10" in table
+    assert "an agent that did not change fails this gate in at most 5.0% of runs" in table
+
+
+async def test_a_report_gives_every_pass_rate_its_interval():
+    """3 passes in 3 trials is not certainty: the interval is 44% to 100%. The table has one for each case and for the suite, and for the suite's pass@k and pass^k."""
+    report = report_of({"a": [True] * 3, "b": [True, False, True]})
+    a, b = report.cases
+    assert a.pass_rate_interval == pytest.approx((0.4385, 1.0), abs=1e-4)
+    assert b.pass_rate_interval == pytest.approx((0.2077, 0.9385), abs=1e-4)
+    assert report.pass_rate_interval == pytest.approx((0.4365, 0.9699), abs=1e-4)
+    assert report.pass_hat_k_interval == pytest.approx((0.0945, 0.9055), abs=1e-4)
+    rows = [line.split() for line in report.table().splitlines()]
+    assert [row[3] for row in rows[1:5]] == ["interval", "44-100%", "21-94%", "44-97%"]
+    assert "intervals are 95%: pass@3 34-100%, pass^3 9-91%" in report.table()
+    unjudged = outcomes_of(E, E)
+    assert unjudged.pass_rate_interval is None and unjudged.cases[0].pass_rate_interval is None
+    assert "interval" not in unjudged.to_json()  # worked out on reading, never stored
 
 
 async def test_a_comparison_reports_the_paired_standard_error():
@@ -3386,6 +3643,12 @@ async def test_the_command_line_gate_for_ci(tmp_path, capsys):
     assert cli(["compare", str(worse), str(good), "--max-drop", "0.1"]) == 1
     assert "FAIL: the pass rate dropped by 50.0 points" in capsys.readouterr().out
     assert cli(["compare", str(worse), str(good), "--max-drop", "0.5"]) == 0
+    many, fewer = tmp_path / "many.json", tmp_path / "fewer.json"
+    report_of(passes({"a": 10, "b": 10})).save(many)
+    report_of(passes({"a": 10, "b": 9})).save(fewer)
+    assert cli(["compare", str(fewer), str(many)]) == 0
+    assert "smallest drop this gate can detect" in capsys.readouterr().out
+    assert cli(["compare", str(fewer), str(many), "--exact"]) == 1  # a scripted agent
     assert cli(["compare", str(good), str(tmp_path / "missing.json")]) == 2
     assert "there is no report" in capsys.readouterr().err
 
