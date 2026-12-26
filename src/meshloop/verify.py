@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, ForwardRef, Literal, TypeAlias
 # The module object only: tools.py may import this module at its top, so nothing in it is
 # read until a verifier runs, when both modules are fully loaded.
 from . import tools as _tools
+from ._redact import mask_known, redact
 from .types import clean_text
 
 if TYPE_CHECKING:
@@ -129,7 +130,8 @@ async def run_verifier(
 
     A sync verifier runs on a tool thread; an async one runs on the event loop, and a sync
     one may return an awaitable, which is awaited there, all within the one deadline. The
-    verdict it gives comes back as it is (a subclass's as a plain Verdict). Anything else is
+    verdict it gives comes back as it is (a subclass's as a plain Verdict), without the secrets
+    its text quotes (``meshloop._redact``). Anything else is
     ``still_unknown``, with a note that says what happened, so a person can be asked:
 
     * an exception, or any other ``BaseException`` (a ``SystemExit``, a ``GeneratorExit``,
@@ -169,12 +171,12 @@ async def run_verifier(
     try:
         async with deadline:
             value = await _result_of(verifier, (arguments, ctx), thread)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancelled:
         if cancels.arrived():
             thread.stop_waiting("the run was cancelled", _verifier_label(ctx))
             raise  # someone is stopping the run: no verdict, the call stays unknown
         thread.stop_waiting("a CancelledError came out of it", _verifier_label(ctx))
-        logger.warning("%s raised CancelledError", _verifier_label(ctx), exc_info=True)
+        _log_raised(ctx, cancelled)
         return still_unknown(_CANCELLED_INSIDE)
     except BaseException as exc:  # every other BaseException is the verifier's failure
         if cancels.closing(exc):
@@ -246,16 +248,21 @@ def _past_deadline(
         if inspect.iscoroutine(value):
             value.close()  # cancelled while it ran, or never started: either way, it is over
     if not (isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError)):
-        logger.warning(
-            "%s raised %s once its deadline passed", label, type(exc).__name__, exc_info=exc
-        )
+        _log_raised(ctx, exc, when=" once its deadline passed")
     return still_unknown(f"it did not finish within {seconds:g} seconds")
 
 
 def _raised(ctx: ToolContext, exc: BaseException) -> Verdict:
-    shown = exc.original if isinstance(exc, _tools._Escaped) else exc
-    logger.warning("%s raised %s", _verifier_label(ctx), type(shown).__name__, exc_info=exc)
+    _log_raised(ctx, exc)
     return still_unknown(f"it raised {_error_text(exc)}")
+
+
+def _log_raised(ctx: ToolContext, exc: BaseException, *, when: str = "") -> None:
+    """Log what a verifier raised as a tool's failure is logged: one redacted line, and the
+    traceback, redacted too, at DEBUG only. A verifier asks an outside system, so its errors
+    quote URLs with keys as often as a tool's do (N5, SEC-2)."""
+    message = f"%s raised %s{when}"
+    _tools._log_failure(logging.WARNING, message, _verifier_label(ctx), exc=exc, log=logger)
 
 
 def _verdict_of(value: object, ctx: ToolContext) -> Verdict:
@@ -276,11 +283,16 @@ def _checked(verdict: Verdict, ctx: ToolContext) -> Verdict:
     try:
         plain = Verdict(kind=verdict.kind, text=verdict.text)
     except BaseException as exc:  # reading a subclass's fields runs its code: its failure
-        logger.warning(
-            "%s returned a Verdict that breaks its rules", _verifier_label(ctx), exc_info=exc
-        )
+        message = "%s returned a Verdict that breaks its rules: %s"
+        _tools._log_failure(logging.WARNING, message, _verifier_label(ctx), exc=exc, log=logger)
         return still_unknown(f"it returned a Verdict that breaks its rules: {_error_text(exc)}")
-    return verdict if type(verdict) is Verdict else plain
+    # A reason or a note often quotes the outside system's error, so it is redacted as one. A
+    # result is the call's output: only registered secrets go, and the rest stays exact.
+    hide = mask_known if plain.kind == "happened" else redact
+    text = plain.text if plain.text is None else hide(plain.text)
+    if type(verdict) is Verdict and text == plain.text:
+        return verdict
+    return Verdict(kind=plain.kind, text=text)
 
 
 def _verifier_label(ctx: object) -> str:

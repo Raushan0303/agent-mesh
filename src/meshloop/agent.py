@@ -47,6 +47,7 @@ from pydantic import BaseModel, ValidationError
 
 from ._copies import first_copies
 from ._offload import OFFLOAD_LEAST, ReadResult
+from ._redact import mask_known
 from .context import (
     _MARGIN_TOKENS,
     READ_RESULT,
@@ -76,6 +77,7 @@ from .events import (
     ToolOutputStored,
     ToolStarted,
 )
+from .guard import TaintGate, add_note
 from .journal import Journal, LeasingJournal, MemoryJournal
 from .prompt import (
     build_request,
@@ -96,6 +98,7 @@ from .tools import (
     Toolbox,
     ToolContext,
     ToolOutcome,
+    _log_failure,
     _redact_urls,
     cap,
     idempotency_key,
@@ -306,8 +309,9 @@ class Agent:
     its start and takes the others from the Agent that continues it:
 
     * The fingerprint covers the model, the system prompt, the tool schemas and their safety
-      flags, and the request settings that decide what a reply means (``tool_choice``,
-      ``parallel_tool_calls``, ``output_type``). A resume with any of them changed raises
+      flags, the taint gate's settings (when there is one), and the request settings that
+      decide what a reply means (``tool_choice``, ``parallel_tool_calls``, ``output_type``).
+      A resume with any of them changed raises
       ``ReplayError``.
     * The limits (``max_turns``, ``budget_usd``, ``loop_limit``) are recorded when the run
       starts. A resume runs under the stricter of those and its own: it can tighten a limit,
@@ -344,6 +348,7 @@ class Agent:
         reasoning_effort: ReasoningEffort | None = None,
         metadata: Mapping[str, str] | None = None,
         journal: Journal | None = None,
+        guard: TaintGate | None = None,
         hooks: Iterable[Hooks] = (),
         on_event: OnEvent | None = None,
         on_delta: OnDelta | None = None,
@@ -421,6 +426,13 @@ class Agent:
                 and ``async with``). A journal without ``lease()`` is guarded by run id
                 within this process only (a warning says so once): two processes over one
                 store could both drive a run.
+            guard: a ``meshloop.guard.TaintGate``: a call to a side effect whose arguments
+                carry text copied from outside (a web page, an email, a recalled memory) needs
+                a person's decision, as one marked ``requires_approval`` does: ``approve=`` is
+                asked, or the run pauses. ``guard.explain(records, call_id)`` says why. Unless
+                it has ``mark_untrusted=False``, results from outside also reach the model
+                between marks, and the system prompt says what they mean. Its settings are
+                part of the fingerprint.
             hooks: ``Hooks`` objects, called in order.
             on_event: called with ``(run_id, record)`` for every event once it is stored,
                 after the hooks' ``on_event``. At most once, as ``Hooks.on_event`` says: a
@@ -480,6 +492,8 @@ class Agent:
                 f"output_type must be a pydantic model class (a BaseModel subclass), "
                 f"not {output_type!r}"
             )
+        if guard is not None and not isinstance(guard, TaintGate):
+            raise ConfigError(f"guard must be a TaintGate or None, not {guard!r}")
         try:
             limits = RunLimits(
                 max_turns=max_turns,
@@ -494,6 +508,11 @@ class Agent:
         self.model = model
         self.system = clean_text(system) if system is not None else None
         self.toolbox = tools if isinstance(tools, Toolbox) else Toolbox(tools)
+        self.guard = guard
+        if guard is not None:
+            guard.check_names(self.toolbox)
+            if guard.mark_untrusted:
+                self.system = add_note(self.system)
         self.tool_choice = _checked_tool_choice(tool_choice, self.toolbox)
         self.offload_over_chars = _checked_count(
             "offload_over_chars", offload_over_chars, OFFLOAD_LEAST
@@ -554,6 +573,7 @@ class Agent:
             system=self.system,
             tools=self._schemas,
             rules=self._rules(),
+            policies={} if guard is None else {"guard": guard.fingerprint_payload()},
             request={
                 "tool_choice": self.tool_choice,
                 "parallel_tool_calls": parallel_tool_calls,
@@ -911,8 +931,13 @@ class Agent:
                 c
                 for c in turn.pending
                 if c.id != cut
-                and (self._needs_approval(c) or c.id in state.requested or c.id in repeated)
                 and c.id not in state.decisions
+                and (
+                    self._needs_approval(c)
+                    or c.id in state.requested
+                    or c.id in repeated
+                    or self._tainted(state, c)
+                )
             )
             if undecided:
                 return "approval", AskApproval(turn.number, undecided)
@@ -1049,6 +1074,13 @@ class Agent:
         tool = self.toolbox.get(call.name)
         return tool is not None and tool.side_effect
 
+    def _tainted(self, state: RunState, call: ToolCall) -> bool:
+        """Whether the taint gate wants a person for ``call``. It reads only the turns before
+        the call's own, so the answer is the same on a resume."""
+        if self.guard is None:
+            return False
+        return bool(self.guard.check(state, call, self.toolbox.get(call.name)))
+
     def _idempotent(self, call: ToolCall) -> bool:
         tool = self.toolbox.get(call.name)
         return tool is not None and tool.idempotent
@@ -1060,6 +1092,8 @@ class Agent:
         answered, built again."""
         messages = state.messages_before_last_turn() if last else state.messages()
         replies = state.turns[:-1] if last else state.turns
+        if self.guard is not None:  # in the request only: the log keeps each result as it was
+            messages = self.guard.mark_messages(messages)
         return build_request(
             model=self._wire_model,
             system=self.system,
@@ -1148,14 +1182,16 @@ class Agent:
                     continue
                 try:
                     await _maybe_await(on_delta(run_id, turn, item))
-                except Exception:
+                except Exception as exc:
                     show = False  # a display bug must not throw away a reply that was paid for
-                    logger.warning(
+                    _log_failure(
+                        logging.WARNING,
                         "on_delta raised for run %r, turn %d; the rest of this reply is not "
-                        "shown, and the reply itself is kept",
+                        "shown, and the reply itself is kept: %s",
                         run_id,
                         turn,
-                        exc_info=True,
+                        exc=exc,
+                        log=logger,
                     )
         finally:
             close = getattr(stream, "aclose", None)
@@ -1679,12 +1715,14 @@ class Agent:
                 if first is None:
                     first = exc
                     continue
-                logger.warning(
+                _log_failure(
+                    logging.WARNING,
                     "on_event raised for run %r, seq %d, after another observer had raised; "
-                    "the first exception is the one raised",
+                    "the first exception is the one raised: %s",
                     run_id,
                     record.seq,
-                    exc_info=True,
+                    exc=exc,
+                    log=logger,
                 )
         if first is not None:
             raise first
@@ -1763,7 +1801,7 @@ class _Run:
             if started.fingerprint != agent.fingerprint:
                 raise ReplayError(
                     f"run {self.run_id!r} was started with a different model, system prompt, "
-                    "tool set or tool rules, or other request settings (tool_choice, "
+                    "tool set, tool rules or taint gate, or other request settings (tool_choice, "
                     "parallel_tool_calls, output_type). Continue it with the same agent "
                     "configuration, or start a new run."
                 )
@@ -1917,13 +1955,15 @@ class _Run:
     async def _show_while_cancelled(self, record: Record) -> None:
         try:
             await self.agent._emit(self.run_id, record)
-        except Exception:
-            logger.warning(
+        except Exception as exc:
+            _log_failure(
+                logging.WARNING,
                 "on_event raised for run %r, seq %d, while the run was being cancelled; the "
-                "cancellation goes on",
+                "cancellation goes on: %s",
                 self.run_id,
                 record.seq,
-                exc_info=True,
+                exc=exc,
+                log=logger,
             )
 
     def _commit(self, record: Record) -> None:
@@ -2154,13 +2194,14 @@ def _failed(turn: int, exc: ProviderError) -> ModelFailed:
 
 
 def _describe(exc: BaseException) -> str:
-    """An exception's message, made encodable (see ``clean_text``): it is stored in the log
-    and shown in ``result.error``. Its type's name when the message is empty or broken."""
+    """An exception's message, made encodable (see ``clean_text``) and without the registered
+    secrets it quotes (``meshloop.secrets``): it is stored in the log and shown in
+    ``result.error``. Its type's name when the message is empty or broken."""
     try:
         text = str(exc)
     except Exception:  # a __str__ that raises
         text = ""
-    return clean_text(text.strip() or type(exc).__name__)
+    return clean_text(mask_known(text.strip()) or type(exc).__name__)
 
 
 def _plausible(usage: Usage | None) -> Usage | None:
@@ -2254,11 +2295,13 @@ def _raise_first(errors: list[Exception], run_id: str) -> None:
     if not errors:
         return
     for later in errors[1:]:
-        logger.warning(
+        _log_failure(
+            logging.WARNING,
             "a hook raised for run %r after an earlier hook had raised in the same step; the "
-            "first exception is the one raised",
+            "first exception is the one raised: %s",
             run_id,
-            exc_info=later,
+            exc=later,
+            log=logger,
         )
     raise errors[0]
 

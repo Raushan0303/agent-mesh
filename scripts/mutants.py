@@ -154,6 +154,32 @@ WRITE_AHEAD = "no model call is sent before the log has stored its request"
 SHAPE = "a log no run could have written is refused, and the agent never writes one"
 DECISION = "a decision belongs to one run's log and can be repeated but never changed"
 URL_SECRET = "a secret in a URL in a tool's error reaches neither the model nor the log"
+SEARCH_END = (
+    "no part of a secret at the point where the search of a long error ends is stored, sent or "
+    "logged"
+)
+LINEAR_REDACTION = "removing the secrets from an error takes time in proportion to its length"
+VERIFIER_SECRET = "a secret in a verifier's error reaches neither its verdict nor the log"
+REGISTERED = (
+    "a registered secret that a tool returns or raises never reaches the model, the run's log or "
+    "meshloop's own log lines"
+)
+COPIED = (
+    "the taint gate asks for a person when a value copied from outside text (4 characters or more, "
+    "or any number or enum value) is in a side effect's argument, on a resume too"
+)
+RUN_MODE = (
+    "in run mode, the taint gate asks for a person about every side effect asked for after the run "
+    "read outside text"
+)
+GATED = "an argument copied from outside text runs no side effect without a person's decision"
+ECHO = "a trusted tool that repeats what the model asked it, or fails, vouches for no copied value"
+OWN_MARK = "outside text cannot end its own mark"
+BOXED = (
+    "the sandbox asks Docker for a new container with no network, no privileges, a read-only root "
+    "and limits, and removes it after a normal end, a timeout and a cancel (checked with a stand-in "
+    "for Docker)"
+)
 CACHE_TOKENS = "cache read and write tokens survive the server, the log and a replay exactly"
 INFERROUTE = (
     "a run through the inferroute preset takes a budget without prices and logs each call's "
@@ -237,6 +263,11 @@ EVENTS = "src/meshloop/events.py"
 JOURNAL = "src/meshloop/journal.py"
 PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
+REDACT = "src/meshloop/_redact.py"
+VERIFY = "src/meshloop/verify.py"
+SECRETS = "src/meshloop/secrets.py"
+GUARD = "src/meshloop/guard.py"
+SANDBOX = "src/meshloop/sandbox.py"
 MCP_CLIENT = "src/meshloop/mcp/_client.py"
 REPORT = "src/meshloop/evals/report.py"
 STATS = "src/meshloop/evals/stats.py"
@@ -699,7 +730,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "tool-error-loses-its-message",
         TOOL_ERROR,
         "src/meshloop/tools.py",
-        "    detail = clean_text(_safe_str(exc))[:_ERROR_DETAIL_CHARS]",
+        "    detail = clean_text(redact_start(_safe_str(exc), _REDACTED_CHARS))[:_ERROR_DETAIL_CHARS]",
         '    detail = ""',
         "the model reads that a tool failed, but not why",
     ),
@@ -1041,10 +1072,274 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "url-secret-query-values-kept",
         URL_SECRET,
-        TOOLS,
-        '            f"{name}=***" if equals else name',
-        "            name + equals + _",
+        REDACT,
+        '        parts.append(f"{name}={MASK}" if equals else MASK if _looks_random(part) else part)',
+        "        parts.append(MASK if not equals and _looks_random(part) else part)",
         "a key in a URL's query string is kept",
+    ),
+    Mutant(
+        "url-secret-paths-kept",
+        URL_SECRET,
+        REDACT,
+        "    return _redact_path(path, hook) + mark",
+        "    return path + mark",
+        "a Telegram token or a webhook's key in a URL's path is kept",
+    ),
+    Mutant(
+        "url-secret-fragments-kept",
+        URL_SECRET,
+        REDACT,
+        '        fragment = _redact_pairs(fragment) if "=" in fragment else MASK',
+        "        pass",
+        "a sign-in token in a URL's fragment is kept",
+    ),
+    Mutant(
+        "url-secret-a-failure-is-cut-first",
+        URL_SECRET,
+        TOOLS,
+        "    message = redact_start(_safe_str(failure), searched)",
+        "    message = _safe_str(failure)",
+        "a long ToolFailure is cut before it is redacted, and keeps the start of a password",
+    ),
+    Mutant(
+        "search-end-keeps-the-start-of-one",
+        SEARCH_END,
+        REDACT,
+        "    return shown[: len(shown) - len(unfinished)].rstrip() + _NOT_SHOWN",
+        "    return shown + _NOT_SHOWN",
+        "the search limit falls inside a password, and the start of it is stored and sent",
+    ),
+    Mutant(
+        "search-end-keeps-the-rest",
+        SEARCH_END,
+        REDACT,
+        "    return shown[: len(shown) - len(unfinished)].rstrip() + _NOT_SHOWN",
+        "    return shown + text[limit:]",
+        "the search limit falls inside a password, and the end of it is stored and sent",
+    ),
+    Mutant(
+        "search-end-a-port-error-ends-at-an-inner-quote",
+        SEARCH_END,
+        REDACT,
+        '    shown = redact(start[:line] + _PORT_TO_THE_END.sub(rf"\\1{MASK}", start[line:]))',
+        "    shown = redact(start)",
+        "a password with a quote and spaces, taken for a port, keeps its words before the limit",
+    ),
+    Mutant(
+        "search-end-a-backslash-hides-the-end",
+        SEARCH_END,
+        REDACT,
+        r"""(\\?(?:\"|(?=\n)|\Z))""",
+        r"""(\\?\"|(?=\n)|\Z)""",
+        "the search limit falls inside an escape, and the quoted password before it is kept",
+    ),
+    Mutant(
+        "linear-redaction-a-pattern-for-the-user",
+        LINEAR_REDACTION,
+        REDACT,
+        """    before, _, host = segment.rpartition("@")
+    if ":" in before:
+        segment = f"{MASK}@{host}"
+""",
+        """    segment = re.sub(r"[^@]*:[^@]*@", f"{MASK}@", segment)
+""",
+        "a path of colons takes time in proportion to the cube of its length",
+    ),
+    Mutant(
+        "linear-redaction-a-scheme-of-any-length",
+        LINEAR_REDACTION,
+        REDACT,
+        '_SCHEME_AND_SLASHES = r"[A-Za-z][A-Za-z0-9+.-]{0,31}:',
+        '_SCHEME_AND_SLASHES = r"[A-Za-z][A-Za-z0-9+.-]*:',
+        "every letter of a long run of letters starts a scan to its end",
+    ),
+    Mutant(
+        "linear-redaction-closing-characters-are-searched-for",
+        LINEAR_REDACTION,
+        REDACT,
+        "        value = word.rstrip(_CLOSING)",
+        '        value = word.removesuffix(re.search(r"[.,:!?)\\]}]*\\Z", word)[0])  # type: ignore[index]',
+        "after password=, every dot of a long run of dots starts a scan to its end",
+    ),
+    # Layer 6: a verifier's errors, the registered secrets.
+    Mutant(
+        "verifier-secret-a-traceback-is-logged",
+        VERIFIER_SECRET,
+        VERIFY,
+        "    _log_raised(ctx, exc)\n    return still_unknown(",
+        '    logger.warning("%s raised", _verifier_label(ctx), exc_info=exc)\n'
+        "    return still_unknown(",
+        "a verifier's failure is logged with its raw traceback, as it was before",
+    ),
+    Mutant(
+        "verifier-secret-the-error-is-not-redacted",
+        VERIFIER_SECRET,
+        TOOLS,
+        "    detail = clean_text(redact_start(_safe_str(exc), _REDACTED_CHARS))[:_ERROR_DETAIL_CHARS]",
+        "    detail = clean_text(_safe_str(exc)[:_REDACTED_CHARS])[:_ERROR_DETAIL_CHARS]",
+        "a verifier's error is quoted in its verdict and the log with its secrets",
+    ),
+    Mutant(
+        "registered-results-are-not-masked",
+        REGISTERED,
+        TOOLS,
+        "    text = clean_text(mask_known(output))",
+        "    text = clean_text(output)",
+        "a registered secret a tool returns is stored and sent",
+    ),
+    Mutant(
+        "registered-the-cut-leaves-a-start",
+        REGISTERED,
+        TOOLS,
+        "    text = clean_text(mask_known(output))",
+        "    text = mask_known(clean_text(output)[:limit])",
+        "the output cap cuts a secret in the middle, and its first half is stored and sent",
+    ),
+    Mutant(
+        "registered-only-the-plain-form",
+        REGISTERED,
+        REDACT,
+        "form for value in _held for form in _forms(value)",
+        "form for value in _held for form in (value,)",
+        "a registered secret passes when it is percent-encoded or in base64",
+    ),
+    # Layer 6: the taint gate and marking.
+    Mutant(
+        "copied-its-own-turn-counts",
+        COPIED,
+        GUARD,
+        "                break  # this turn's results came after the call was written",
+        "                pass",
+        "a call is judged by its own turn's results too, so a crash changes the decision",
+    ),
+    Mutant(
+        "copied-short-values-pass",
+        COPIED,
+        GUARD,
+        "            if not code and len(form) < self.min_chars:",
+        "            if len(form) < self.min_chars:",
+        "a short enum value copied from outside text is not asked about",
+    ),
+    Mutant(
+        "copied-numbers-pass",
+        COPIED,
+        GUARD,
+        "        if value.number is not None:",
+        "        if False:",
+        "a number is compared as text, so 999 is not found in $999.00 or a short one at all",
+    ),
+    Mutant(
+        "copied-invisible-characters-hide-a-value",
+        COPIED,
+        GUARD,
+        '        text = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text))',
+        "        pass",
+        "a zero-width space or a look-alike letter in a page hides the copy",
+    ),
+    Mutant(
+        "run-mode-asks-as-value-mode",
+        RUN_MODE,
+        GUARD,
+        '        if sink and self.mode == "run" and not found:',
+        "        if False:",
+        "run mode asks only about copied values",
+    ),
+    Mutant(
+        "run-mode-forgets-memory",
+        RUN_MODE,
+        GUARD,
+        "            elif recalled:",
+        "            elif False:",
+        "facts from memory do not count as outside text",
+    ),
+    Mutant(
+        "echo-every-trusted-result-vouches",
+        ECHO,
+        GUARD,
+        "any(turn < passed_on and holds(text) for",
+        "any(holds(text) for",
+        "a page has a trusted tool look its address up, and the answer clears the address",
+    ),
+    Mutant(
+        "echo-an-error-vouches",
+        ECHO,
+        GUARD,
+        "                elif result.error is None:",
+        "                else:",
+        "the error of a trusted tool counts as trusted text",
+    ),
+    Mutant(
+        "echo-only-the-same-spelling",
+        ECHO,
+        GUARD,
+        "return self.holds(value) or (bool(words) and self.words.issuperset(words))",
+        "return self.holds(value)",
+        "an address passed on in two arguments is cleared when the tool joins them",
+    ),
+    Mutant(
+        "gated-the-agent-does-not-ask",
+        GATED,
+        AGENT,
+        "                    or self._tainted(state, c)\n",
+        "",
+        "the agent never asks the gate, so a copied address is mailed",
+    ),
+    Mutant(
+        "gated-a-callback-switches-the-gate-off",
+        GATED,
+        AGENT,
+        "        if self.guard is None:\n            return False",
+        "        if self.guard is None or self.approve is not None:\n            return False",
+        "an agent with approve= runs a copied call without asking it",
+    ),
+    Mutant(
+        "own-mark-tags-are-kept",
+        OWN_MARK,
+        GUARD,
+        '_OWN_TAG.sub("&lt;", text)',
+        "text",
+        "a page that holds our closing tag ends its own mark",
+    ),
+    Mutant(
+        "own-mark-only-the-exact-tag",
+        OWN_MARK,
+        GUARD,
+        r'_BLANK = rf"(?:\s|{_INVISIBLE.pattern})*"',
+        '_BLANK = ""',
+        "a closing tag with a space or an invisible character in it is kept",
+    ),
+    # Layer 6: the sandbox.
+    Mutant(
+        "boxed-with-a-network",
+        BOXED,
+        SANDBOX,
+        '            *("--network", "none"),\n',
+        "",
+        "the container gets Docker's default network",
+    ),
+    Mutant(
+        "boxed-privileges-can-be-gained",
+        BOXED,
+        SANDBOX,
+        '            *("--security-opt", "no-new-privileges"),\n',
+        "",
+        "a setuid program in the image can gain privileges",
+    ),
+    Mutant(
+        "boxed-the-container-is-not-removed",
+        BOXED,
+        SANDBOX,
+        "            await _to_its_end(run.remove())",
+        "            await run._stop_client()",
+        "a timeout or a cancel stops the client and leaves the container running",
+    ),
+    Mutant(
+        "boxed-a-cancel-stops-the-removal",
+        BOXED,
+        SANDBOX,
+        "            await asyncio.shield(task)",
+        "            await task",
+        "a second cancel stops the removal half way",
     ),
     # Layer 7: cache token counts.
     Mutant(

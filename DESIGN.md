@@ -107,6 +107,9 @@ state by construction: there is no separate replay mode.
      loop.
    - A loop whose output changes on every call (a timestamp in it) is left to `max_turns`.
 9. A call needs approval: ask the `approve` callback, or pause with `needs_approval`.
+   - With `Agent(guard=TaintGate(...))`, a side effect whose argument was copied from outside text
+     needs it too. The gate reads only the turns before the call's own, so a resume decides the
+     same. Without a guard nothing changes, the fingerprint included (ADR 0010, J).
    - Besides tools marked `requires_approval`, a reply that repeats one call (same tool, same
      arguments) to a side effect that is not idempotent needs a decision for each copy after the
      first. One reply asking twice is more likely a glitch than a plan. It asks rather than
@@ -374,8 +377,8 @@ tools' flags (`requires_approval`, `side_effect`, `idempotent`): they are fixed 
 and assigning one raises `AttributeError`.
 
 A run that is continued keeps some settings from its start. The fingerprint covers the model, the
-system prompt, the tool schemas and their safety flags, `tool_choice`, `parallel_tool_calls` and
-`output_type`, so a resume with any of them changed raises `ReplayError`. `run_started` records the
+system prompt, the tool schemas and their safety flags, `tool_choice`, `parallel_tool_calls`,
+`output_type` and the taint gate's settings (when there is one), so a resume with any of them changed raises `ReplayError`. `run_started` records the
 limits (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`), so a resume runs under the
 stricter of those and its own: it can tighten a limit, never loosen one. It also records `reset_tool_choice`, the rule for
 a forced tool choice: `"required"` or a named tool is sent until a reply has called a tool, then
@@ -548,18 +551,36 @@ dropped, since the model does not need them. And an array with no `items` schema
 OpenAI refuses an array without it: a fixed-length tuple's schemas for each position become one
 `items` schema (`anyOf` when they differ), and pydantic still checks each position.
 
-Before a result is stored, the URLs in error text lose their secrets: a user and password before the
-host, and every query value, become `***`, with the names kept. HTTP clients quote the whole URL in
-their errors, and many APIs take their key in the query string. The scheme is matched up to 32
-characters, so a URL whose last 32 characters before `://` are all digits, `+`, `.` or `-` is not
-found. No real URL looks like that, and the bound keeps the scan linear in the text's length.
-`Hooks.on_tool_result` can then rewrite any result before it is stored and sent. Process logs get
-the same redaction: a tool's failure is logged as one line, `Type: text` with the URL secrets
-redacted, and no traceback, since Python prints WARNING to stderr even when nothing set logging up.
-The traceback, redacted the same way, goes to DEBUG only (T-3, SEC-2; default taken 2026-12-26,
-owner to confirm). A secret that is not in a URL still reaches the log in the error's text, as it
-reaches the model, until L-S4 adds registered secrets. Proof: "a secret in a URL in a tool's error
-reaches neither the model nor the log".
+Before a tool's error is stored, sent or logged, the secrets in it become `***`
+(`meshloop._redact`; ADR 0010, H). In a URL those are the user and password, every query value, the
+fragment, and each part of the path that looks generated or follows a word such as `webhook` (a
+Telegram bot's token, a Slack webhook's key); the names, the host and the plain parts stay, so the
+model can still see what went wrong. So do `Authorization` and `Cookie` headers, `Bearer` values,
+`password=` and names like it, private keys, and tokens with a vendor's prefix. These are guesses
+from a secret's shape, so they apply to errors, to what a verifier says and to log lines, and never
+to the output of a tool that succeeded. They have holes: a password in the middle of a sentence has
+no shape. The secrets go before the text is cut (an exception's to 2,000 characters, a
+`ToolFailure`'s to the tool's `max_output_chars`), since a cut could leave the start of one that no
+rule recognises. Only the first 64 KB of an exception's text are searched (a `ToolFailure`'s: a
+million characters, or the tool's `max_output_chars` if that is more), and nothing after that point
+is shown, nor the word it falls in. Each rule takes time in proportion to the text, whatever a server put in it: they
+run on the event loop, and a slow one would stop every run in the process.
+
+Not redacted by shape: a model provider's error (each provider masks its own key and URL in it).
+
+A secret the app registers (`meshloop.secrets.SecretRegistry`; ADR 0010, I) is masked by its value,
+in whatever place and in the usual encodings: in every tool's result and error, a model provider's
+error, verdicts and meshloop's own log lines. The `RedactSecrets` hook is needed only with a
+toolbox of your own. Its limits are in the module's docstring. `Hooks.on_tool_result` can rewrite any result before it is stored and sent.
+
+The failure of a tool or a verifier is logged as one line, `Type: text`, redacted, with no
+traceback, since Python prints WARNING to stderr even when nothing set logging up. The traceback,
+redacted the same way, goes to DEBUG only (T-3, SEC-2; default taken 2026-12-26, owner to confirm).
+Proof: "a secret in a URL in a tool's error reaches neither the model nor the log", "no part of
+a secret at the point where the search of a long error ends is stored, sent or logged", "removing the
+secrets from an error takes time in proportion to its length", "a secret in a
+verifier's error reaches neither its verdict nor the log" and "a registered secret that a tool
+returns or raises never reaches the model, the run's log or meshloop's own log lines".
 
 ### Sync tools and their threads
 
@@ -1276,7 +1297,7 @@ and a model change, which must turn it red.
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
 | 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
-| 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
+| 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
 | 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from, sent again (the same span, with the same ids) by the process that goes on with a run that was cut off or that waited for its provider; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
 
@@ -1339,7 +1360,16 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A cut-off side effect is never run again blindly ([Side effects](#side-effects-and-crashes)) | a side effect cut off by a crash is never run again blindly |
 | A decision belongs to one run, and never changes ([Approvals](#approvals)) | a decision belongs to one run's log and can be repeated but never changed |
 | A tool's failure becomes a result and does not stop the run, apart from the known limit in [Tools](#tools) | a tool's failure becomes an error result the model can read |
-| URL secrets in tool errors are redacted from what is stored and sent | a secret in a URL in a tool's error reaches neither the model nor the log |
+| URL secrets in tool errors are redacted from what is stored, sent and logged ([Tools](#tools)) | a secret in a URL in a tool's error reaches neither the model nor the log |
+| A long error is searched only up to a limit, and a secret at that point is not shown in part ([Tools](#tools)) | no part of a secret at the point where the search of a long error ends is stored, sent or logged |
+| Redaction cannot stall the event loop ([Tools](#tools)) | removing the secrets from an error takes time in proportion to its length |
+| Secrets in a verifier's error are redacted from its verdict and the process log ([Tools](#tools)) | a secret in a verifier's error reaches neither its verdict nor the log |
+| A registered secret is masked in results, errors and meshloop's log lines ([Tools](#tools); ADR 0010, I) | a registered secret that a tool returns or raises never reaches the model, the run's log or meshloop's own log lines |
+| `TaintGate`, value mode: a value copied from outside text needs a person (ADR 0010, J), with `Agent(guard=)` | the taint gate asks for a person when a value copied from outside text (4 characters or more, or any number or enum value) is in a side effect's argument, on a resume too |
+| `TaintGate`: a page cannot clear its own value by having a trusted tool repeat it (ADR 0010, J) | a trusted tool that repeats what the model asked it, or fails, vouches for no copied value |
+| `TaintGate`, run mode: after outside text, every side effect needs a person (ADR 0010, J) | in run mode, the taint gate asks for a person about every side effect asked for after the run read outside text |
+| Marked outside text cannot end its own mark (ADR 0010, K) | outside text cannot end its own mark |
+| `DockerSandbox` runs model-written code locked down, and removes the container (ADR 0010, L, which says when one can be left) | the sandbox asks Docker for a new container with no network, no privileges, a read-only root and limits, and removes it after a normal end, a timeout and a cancel (checked with a stand-in for Docker) |
 | Requests only grow, and every prefix break is counted ([Cache safety](#cache-safety)) | each request starts with the previous one byte for byte, and each break is counted |
 | Cache token counts are kept exactly ([Usage and cost](#usage-and-cost)) | cache read and write tokens survive the server, the log and a replay exactly |
 | A budget through the inferroute preset needs no prices ([Usage and cost](#usage-and-cost)) | a run through the inferroute preset takes a budget without prices and logs each call's routed model and reported cost, streamed or not |

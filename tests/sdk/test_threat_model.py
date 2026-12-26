@@ -335,7 +335,10 @@ def test_each_check_catches_the_fault_it_is_for() -> None:
     broken = re.sub(
         r"`src/meshloop/agent\.py:\d+`", "`src/meshloop/agent.py:99999`", broken, count=1
     )
-    broken = broken.replace("| partial: planned in L-S4", "| partial: planned later", 1)
+    broken, planted = re.subn(
+        r"(?m)^(\| LLM01:2025 \|.*\| partial: )[^|]*\|", r"\1planned later |", broken
+    )
+    assert planted == 1
     table = rows(broken)
     assert id_problems(table) == ["ASI07 has 0 rows"]
     assert node_problems(table) == [
@@ -345,7 +348,7 @@ def test_each_check_catches_the_fault_it_is_for() -> None:
     assert code_problems(table)[0] == (
         "LLM01:2025: src/meshloop/agent.py:99999 is not a line of the file"
     )
-    assert status_problems(table) == ["LLM02:2025: 'partial' names no package that brings the rest"]
+    assert status_problems(table) == ["LLM01:2025: 'partial' names no package that brings the rest"]
 
     skipped = ast.parse("import pytest\n\n@pytest.mark.skip(reason='x')\ndef test_a(): pass\n")
     found = _find(skipped, ["test_a"])

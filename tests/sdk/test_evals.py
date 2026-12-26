@@ -109,6 +109,7 @@ from meshloop.evals.runner import (
     TOOL_NOT_IN_KEY,
     agent_key,
 )
+from meshloop.guard import TaintGate
 from meshloop.providers import OpenAICompatible
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
@@ -2487,6 +2488,7 @@ FINGERPRINT_SAMPLES: dict[str, Any] = {
     "tool_choice": "none",
     "parallel_tool_calls": False,
     "output_type": Status,
+    "guard": TaintGate(),
 }
 KEY_SAMPLES: dict[str, Any] = {
     "max_turns": 2,

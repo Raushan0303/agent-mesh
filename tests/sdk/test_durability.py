@@ -746,7 +746,7 @@ async def test_a_hook_that_fails_on_an_event_stored_during_a_cancel_never_replac
             stored = [r.event.type for r in await disk.load("r")]
     assert stored[-1] == "model_responded"
     (logged,) = [r for r in caplog.records if "while the run was being cancelled" in r.getMessage()]
-    assert logged.exc_info is not None and isinstance(logged.exc_info[1], KeyError)
+    assert "goes on: KeyError: " in logged.getMessage()
 
 
 @pytest.mark.parametrize(
@@ -1773,7 +1773,7 @@ async def test_hook_errors_on_the_outcome_of_a_thread_left_running_raise_the_fir
     (finished,) = [e for e in stored.events if isinstance(e, ToolFinished)]
     assert (finished.call_id, finished.output) == ("c1", "sent")
     later = [r for r in caplog.records if "after an earlier hook had raised" in r.getMessage()]
-    assert [str(r.exc_info[1]) for r in later] == ["the second hook failed"]
+    assert len(later) == 1 and later[0].getMessage().endswith(": the second hook failed")
     assert done.stop_reason is StopReason.ANSWER and llm.calls_made == 2
 
 

@@ -54,6 +54,7 @@ from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerati
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError, to_jsonable_python
 
+from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from .errors import ConfigError
 from .events import ToolErrorKind
 from .types import ToolCall, ToolSchema, clean_text
@@ -65,6 +66,8 @@ DEFAULT_MAX_OUTPUT_CHARS = 20_000
 # The most characters of one result an agent that offloads keeps in the log (ADR 0009).
 OFFLOAD_CEILING = 1_000_000
 _ERROR_DETAIL_CHARS = 2_000
+_REDACTED_CHARS = 64 * 1024  # of an error's text, what is searched for secrets before the cut
+_REDACTED_FAILURE_CHARS = 1_000_000  # the same for a ToolFailure, or more if the tool keeps more
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 # Every error kind the log accepts, mapped to itself, to check the kind of a ToolFailure.
 _ERROR_KINDS: dict[str, ToolErrorKind] = {kind: kind for kind in typing.get_args(ToolErrorKind)}
@@ -593,10 +596,13 @@ def _one_or_many(
 def _outcome(
     t: Tool | None, output: str, error: ToolErrorKind | None, unknown: bool, start: float
 ) -> ToolOutcome:
-    """The outcome the agent stores: the text escaped, then capped (so the cap bounds the
-    text the log really stores), and the wall time since ``start``."""
+    """The outcome the agent stores: the text without its secrets, escaped, then capped (so
+    the cap bounds the text the log really stores, and cuts no secret in half), and the wall
+    time since ``start``. An error is redacted by shape as well where it is made; a result
+    must stay exact, so only the registered values go. ``full_output`` is made from the same
+    text: it is what the model reads later, page by page."""
     limit = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
-    text = clean_text(output)
+    text = clean_text(mask_known(output))
     cut = error is None and len(text) > limit
     return ToolOutcome(
         output=cap(text, limit),
@@ -610,7 +616,8 @@ def _outcome(
 def _failed(name: str, t: Tool | None, exc: Exception) -> tuple[str, ToolErrorKind, bool]:
     """A failed call as the text and kind of its result, and whether its outcome is unknown."""
     if isinstance(exc, ToolFailure):
-        output, kind = _failure_text(name, exc)
+        keep = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
+        output, kind = _failure_text(name, exc, keep)
         # Only a side effect can have an unknown outcome: a read-only call that raised
         # OutcomeUnknown can simply be made again, so the model reads it as a failure.
         return output, kind, isinstance(exc, OutcomeUnknown) and t is not None and t.side_effect
@@ -918,77 +925,60 @@ def _guarded(call: Callable[[], Any]) -> Any:
         raise _Escaped(exc) from exc
 
 
-def _failure_text(tool_name: str, failure: ToolFailure) -> tuple[str, ToolErrorKind]:
-    """A ToolFailure as the text and kind of a result. A kind the log does not accept is
-    reported as ``exception``, and the text keeps the kind the tool meant."""
-    message = _safe_str(failure)
+def _failure_text(tool_name: str, failure: ToolFailure, keep: int) -> tuple[str, ToolErrorKind]:
+    """A ToolFailure as the text and kind of a result, without its secrets. A kind the log does
+    not accept is reported as ``exception``, and the text keeps the kind the tool meant.
+
+    ``keep``: the characters its result is cut to later. The secrets go first, since a cut can
+    leave the start of one that no rule recognises, so at least that much is searched."""
+    searched = max(_REDACTED_FAILURE_CHARS, keep + LONGEST_SECRET)
+    message = redact_start(_safe_str(failure), searched)
     kind = _ERROR_KINDS.get(failure.kind) if isinstance(failure.kind, str) else None
     if kind is not None:
         return f"Error ({kind}): {message}", kind
+    meant = redact_start(_safe_str(failure.kind), searched)  # any text the tool put there
     logger.warning(
         "tool %r raised ToolFailure with kind %r, so it is reported as 'exception'. "
         "Use one of: %s.",
         tool_name,
-        failure.kind,
+        meant,
         ", ".join(_ERROR_KINDS),
     )
-    return f"Error (exception): {_safe_str(failure.kind)}: {message}", "exception"
+    return f"Error (exception): {meant}: {message}", "exception"
 
 
 def _exception_text(exc: BaseException) -> str:
-    """``Type: message`` for the model, the message cut to 2,000 characters."""
+    """``Type: message`` for the model, the log and a verdict: the message without its secrets
+    (``meshloop._redact``), cut to 2,000 characters. The secrets go before the cut, which
+    could otherwise leave the start of one that no rule recognises any more."""
     if isinstance(exc, _Escaped):
         exc = exc.original
-    detail = clean_text(_safe_str(exc))[:_ERROR_DETAIL_CHARS]
+    detail = clean_text(redact_start(_safe_str(exc), _REDACTED_CHARS))[:_ERROR_DETAIL_CHARS]
     return f"{type(exc).__name__}: {detail}"
 
 
-def _log_failure(level: int, message: str, *args: object, exc: BaseException) -> None:
-    """Log a tool's failure at ``level``: ``message`` with ``args``, its last ``%s`` filled
-    with the exception as ``Type: text``, the secrets of the URLs in it redacted, and no
-    traceback. A tool's error often quotes a URL with its key (httpx's ``raise_for_status``
+def _log_failure(
+    level: int,
+    message: str,
+    *args: object,
+    exc: BaseException,
+    log: logging.Logger = logger,
+) -> None:
+    """Log the failure of code meshloop calls (a tool, a verifier) at ``level``: ``message``
+    with ``args``, its last ``%s`` filled with the exception as ``Type: text``, redacted, and
+    no traceback. An error often quotes a URL with its key (httpx's ``raise_for_status``
     does), and Python prints WARNING to stderr even when nothing set logging up, so the raw
     text or a traceback that quotes it would leak the key (T-3, SEC-2). The traceback, as
     redacted, goes out at DEBUG only, for whoever turns that on (owner decision, default
     taken 2026-12-26)."""
-    logger.log(level, message, *args, _redact_urls(_exception_text(exc)))
-    if logger.isEnabledFor(logging.DEBUG):
+    log.log(level, message, *args, _exception_text(exc))
+    if log.isEnabledFor(logging.DEBUG):
         trace = "".join(traceback.format_exception(exc))
-        logger.debug("the traceback of that failure:\n%s", _redact_urls(trace))
+        log.debug("the traceback of that failure:\n%s", redact(trace))
 
 
-# A scheme, "://", then everything up to a space or a quote. The scheme is matched up to 32
-# characters: a longer one is still found, from a letter nearer its "://". Unbounded, every
-# letter of a long run of letters and digits with no "://" (a hex dump in an error) began a
-# scan to the end of the run, so redaction took time in proportion to the square of the
-# text's length, on the event loop.
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s'\"<>`]+")
-
-
-def _redact_urls(text: str) -> str:
-    """``text`` with the secrets URLs tend to carry replaced by ``***``: the user and
-    password before the host, and every query value, so ``?q=Pune&appid=***`` keeps the
-    names the model needs to see what went wrong (TOOLS-11). HTTP clients quote the whole
-    URL in their errors (httpx's ``raise_for_status``), and many APIs take their key in the
-    query string."""
-    return _URL.sub(_redact_url, text)
-
-
-def _redact_url(match: re.Match[str]) -> str:
-    scheme, rest = match.group(0).split("://", 1)
-    end = next((i for i, ch in enumerate(rest) if ch in "/?#"), len(rest))
-    authority, tail = rest[:end], rest[end:]
-    if "@" in authority:
-        authority = "***@" + authority.rsplit("@", 1)[1]
-    path, mark, query = tail.partition("?")
-    if mark:
-        query, hash_mark, fragment = query.partition("#")
-        pairs = (
-            f"{name}=***" if equals else name
-            for name, equals, _ in (pair.partition("=") for pair in query.split("&"))
-        )
-        query = "&".join(pairs) + hash_mark + fragment
-    return f"{scheme}://{authority}{path}{mark}{query}"
+# What agent.py calls to redact an error's text before it is stored and sent.
+_redact_urls = redact
 
 
 def _sentence(text: str) -> str:
@@ -1248,7 +1238,7 @@ def _late_outcome(attempt: _Attempt, future: Future[Any]) -> ToolOutcome:
         if inspect.iscoroutine(result):
             result.close()  # nobody is left to run it
         failure = cut_off(t, "timeout", "the tool returned an awaitable after its deadline.")
-        output, kind = _failure_text(t.name, failure)
+        output, kind = _failure_text(t.name, failure, t.max_output_chars)
         return _outcome(t, output, kind, True, attempt.start)
     if not isinstance(error, Exception):  # a BaseException the thread guard lets through
         output = f"Error (exception): {_exception_text(error)}"

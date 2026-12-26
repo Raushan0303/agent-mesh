@@ -173,6 +173,7 @@ def fingerprint(
     system: str | None,
     tools: Sequence[ToolSchema],
     rules: Mapping[str, Mapping[str, bool]] | None = None,
+    policies: Mapping[str, Any] | None = None,
     request: Mapping[str, Any] | None = None,
 ) -> str:
     """Identity of an agent's configuration. A run must be resumed by the same configuration.
@@ -181,6 +182,9 @@ def fingerprint(
     ``idempotent``). They are part of the identity because they decide what a resumed run
     does: whether a pending call still needs a person, and whether a call that was cut off
     may run again. A deploy that changes them must not change runs already in flight.
+
+    ``policies`` are other settings that decide what may run without a person (the taint
+    gate's, as JSON values). Without any, the fingerprint is the one it was before them.
 
     ``request`` holds the request settings that decide what a reply means: ``tool_choice``,
     ``parallel_tool_calls`` and ``response_format`` (the output schema), as JSON values or
@@ -199,6 +203,8 @@ def fingerprint(
         "tools": [t.model_dump(mode="json") for t in sorted(tools, key=lambda t: t.name)],
         "rules": {name: dict(flags) for name, flags in sorted((rules or {}).items())},
     }
+    if policies:
+        payload["policies"] = dict(policies)
     settings = {
         key: value.model_dump(mode="json") if isinstance(value, BaseModel) else value
         for key, value in (request or {}).items()

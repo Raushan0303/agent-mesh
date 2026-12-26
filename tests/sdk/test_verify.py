@@ -226,8 +226,10 @@ async def test_a_verdict_made_around_its_rules_cannot_tell(made, note, kind, cap
     assert type(answer) is Verdict
     [record] = [r for r in caplog.records if r.name == "meshloop.verify"]
     assert record.getMessage() == (
-        "the verifier for call 'c1' (run 'run-1') returned a Verdict that breaks its rules"
+        "the verifier for call 'c1' (run 'run-1') returned a Verdict that breaks its rules: "
+        f"{error}: {note}"
     )
+    assert record.exc_info is None
 
 
 @pytest.mark.asyncio
@@ -451,7 +453,7 @@ async def test_an_async_verifier_needs_no_tool_thread(pool, release, kind):
 @pytest.mark.parametrize("kind", ["sync", "async"])
 @pytest.mark.asyncio
 async def test_a_verifier_that_raises_cannot_tell(kind, caplog):
-    """An exception from the verifier says nothing about the call, so a person is asked; the note quotes the error, and the log has the traceback."""
+    """An exception from the verifier says nothing about the call, so a person is asked; the note quotes the error, and so does the log, without the traceback (N5: it could quote a secret)."""
     if kind == "sync":
 
         def check(args: dict[str, Any], ctx: ToolContext) -> Verdict:
@@ -466,8 +468,76 @@ async def test_a_verifier_that_raises_cannot_tell(kind, caplog):
         verdict = await ask(check)
     assert verdict == still_unknown("it raised ConnectionError: the bank's API is down")
     [record] = [r for r in caplog.records if r.name == "meshloop.verify"]
-    assert record.getMessage() == "the verifier for call 'c1' (run 'run-1') raised ConnectionError"
-    assert record.exc_info is not None
+    assert record.getMessage() == (
+        "the verifier for call 'c1' (run 'run-1') raised ConnectionError: the bank's API is down"
+    )
+    assert record.exc_info is None and "Traceback" not in caplog.text
+
+
+LEAKY = "403 for https://bank.example/bot9:SEKRET/charges?key=SEKRET with Bearer SEKRET1"
+
+
+def _raises_it(args: dict[str, Any], ctx: ToolContext) -> Verdict:
+    raise RuntimeError(LEAKY)
+
+
+async def _raises_it_late(args: dict[str, Any], ctx: ToolContext) -> Verdict:
+    try:
+        await asyncio.sleep(5)
+    except asyncio.CancelledError:
+        raise RuntimeError(LEAKY) from None
+    return still_unknown()
+
+
+async def _raises_it_as_a_cancel(args: dict[str, Any], ctx: ToolContext) -> Verdict:
+    raise asyncio.CancelledError(LEAKY)
+
+
+class _RaisesItWhenRead(Verdict):
+    def __post_init__(self) -> None: ...
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "text":
+            raise RuntimeError(LEAKY)
+        return super().__getattribute__(name)
+
+
+@pytest.mark.parametrize(
+    ("verifier", "says"),
+    [
+        (_raises_it, "raised RuntimeError"),
+        (_raises_it_late, "once its deadline passed"),
+        (_raises_it_as_a_cancel, "raised CancelledError"),
+        (lambda args, ctx: _RaisesItWhenRead("still_unknown", None), "breaks its rules"),
+        (lambda args, ctx: did_not_happen(LEAKY), None),
+        (lambda args, ctx: still_unknown(LEAKY), None),
+    ],
+    ids=["an error", "a late error", "a cancel", "a verdict that raises", "a reason", "a note"],
+)
+@pytest.mark.parametrize("level", [logging.WARNING, logging.DEBUG], ids=["WARNING", "DEBUG"])
+@pytest.mark.proof("a secret in a verifier's error reaches neither its verdict nor the log")
+@pytest.mark.asyncio
+async def test_a_secret_in_a_verifiers_error_reaches_neither_the_log_nor_the_verdict(
+    verifier, says, level, caplog
+):
+    """N5, SEC-2: verifiers call the same HTTP APIs as tools, but their errors were logged raw with a traceback, and quoted raw in the note a person reads and the log stores. Each line is now one redacted line without its traceback (redacted too, at DEBUG only), and so is the verdict's text, the verifier's own reasons and notes included."""
+    caplog.set_level(level, logger="meshloop.verify")
+    verdict = await ask(verifier, timeout_s=0.05)
+    assert "SEKRET" not in caplog.text and "SEKRET" not in (verdict.text or "")
+    if says is None:
+        assert verdict.text == "403 for https://bank.example/bot***/charges?key=*** with Bearer ***"
+        return
+    [line, *trace] = [r for r in caplog.records if r.name == "meshloop.verify"]
+    assert says in line.getMessage() and line.levelno == logging.WARNING
+    assert line.exc_info is None
+    assert [r.levelno for r in trace] == ([logging.DEBUG] if level == logging.DEBUG else [])
+
+
+@pytest.mark.asyncio
+async def test_a_result_the_verifier_found_is_kept_exactly():
+    """happened()'s text is the call's output, not an error: the model may need the URL in it, so no shape rule touches it."""
+    found = happened("receipt: https://bank.example/r?id=42")
+    assert await ask(lambda args, ctx: found) is found
 
 
 class Unprintable(Exception):

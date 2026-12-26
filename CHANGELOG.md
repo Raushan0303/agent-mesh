@@ -74,6 +74,27 @@ change is listed under "Unreleased".
   same text are always copies, whatever they parse to. `True` is never `1`, and inside a pydantic
   model a field left out is not the same as one sent with its default. A call that already started
   keeps the key in its log (N7).
+- `meshloop.secrets`: a `SecretRegistry` for the app's secrets. Register each once
+  (`secrets.add("stripe", value)`), read it in a tool with `secrets.get("stripe").reveal()`, and
+  meshloop masks it from then on, in its usual encodings too: in every tool's result and
+  error, in a model provider's error, in what a verifier says and in every line meshloop logs; in
+  other libraries' log lines, with `SecretLogFilter` on your handlers. (`RedactSecrets()` in `hooks=`
+  does the same for results that a toolbox of your own returns.) What you or the model write (prompts, arguments, replies) is not masked, and a
+  tool that means to leak still can: the module's docstring lists the limits (L-S4; ADR 0010, I).
+- `meshloop.guard`: `TaintGate` says, from the run's log alone, whether a side effect's argument was
+  copied from outside text (a web page, an email, a recalled memory), and names the text it came
+  from; `mode="run"` asks about every side effect once the run has read such text. `mark` puts
+  outside text between tags it cannot close. A trusted tool that only repeats the address it was asked
+  about does not make that address trusted.
+- `Agent(guard=TaintGate(...))`: a call the gate asks about waits for a person, as one of a tool marked
+  `requires_approval` does, and outside text reaches the model between marks. The gate's settings are part
+  of the fingerprint. Without a guard nothing changes (L-C14, L-C15; ADR 0010, J and K).
+- `meshloop.sandbox`: `sandbox_tool(DockerSandbox("python:3.13-slim@sha256:<digest>"))` is a tool
+  that runs the code the model writes in a new Docker container: no network, a read-only root, no
+  capabilities, no new privileges, not root, and limits on memory, processes, CPU, time and output.
+  The container is removed on a normal end, a timeout and a cancel. When Docker's daemon cannot be
+  reached, the call fails at once, and a WARNING names the container in case Docker had just made it.
+  Opt-in; the image is yours, and is never pulled at run time (L-S3; ADR 0010, L).
 - `meshloop.evals`: `Outcome.OUTAGE`. A trial whose run stopped at its own budget while its
   replies alone were under it (the provider's lost attempts, each charged at its reservation,
   spent the rest) is an outage, not a failure: in no rate, never reused, started over next time,
@@ -105,8 +126,7 @@ change is listed under "Unreleased".
   fails when a planted prompt, tool or model regression does not turn that gate red (E2, L-E2).
 - `meshloop.evals`: a grader that raises is logged without its traceback, and the secrets of URLs
   in its error, or in the text of an assertion that fails its check, are redacted in the log, the
-  trial's record and the report (N5). The line is now logged by `meshloop.tools`, not
-  `meshloop.evals`.
+  trial's record and the report (N5).
 - Two price warnings, once each, when a cost meshloop computes from `prices=` is known to be low:
   a reply from another model that has no price (priced at the sent model's), and a prompt past
   Claude Haiku 5.5's 100K-token price tier priced below the rate above it, at either rate (L-K2a:
@@ -120,6 +140,8 @@ change is listed under "Unreleased".
   `meshloop.evals` and requires them to cover every event type and stop reason (E13); and
   `test_products.py`, one test per product shape across modules: OpenTelemetry over the SQLite
   journal, an eval over MCP tools, memory under OpenTelemetry (X5).
+- Docs: THREAT_MODEL.md says what is true today for memory (LLM08, ASI06), OpenTelemetry (ASI10), the
+  secret registry, the sandbox and the taint gate, and lists the limits of each.
 - Docs: DESIGN no longer says tool outputs are offloaded (the helpers exist; the agent's use is
   planned, L-C11: CTX-17); ADR 0006's measured table holds today's numbers (CTX-19); DESIGN says
   a JSONL lease never expires by design, and which journals' leases do (G16).
@@ -192,6 +214,22 @@ change is listed under "Unreleased".
 
 ### Changed
 
+- Secrets outside a URL's query no longer reach the log, the model or the journal through a tool's
+  error: a key in a URL's path (a Telegram bot's token, a Slack webhook) or fragment, a `Bearer` or
+  other `Authorization` header, a cookie, a database URL's password (also with a `/` in it),
+  `password=` and names like it, private keys, and tokens with a known vendor's prefix. Also when the
+  standard library quotes only a part of the URL: the path (`InvalidURL: URL can't contain control
+  characters`), or a password it took for a port, also one with a quote in it. They are removed
+  before the error is cut, a `ToolFailure`'s long text included. Of a very long error only the start
+  is searched (64 KB; a million characters of a `ToolFailure`, or the tool's `max_output_chars` if
+  that is more), and what follows is dropped, with a note that says so; a secret with spaces in it that
+  stands at that point does not keep its first words. A quoted value whose line ends in a backslash is
+  hidden too. `password=None` and an empty value stay. A long generated-looking part of a URL's path, a UUID included, now reads `***` in an error
+  (N6, SEC-2; ADR 0010, H).
+- A verifier's failure is logged as one redacted line, with its traceback at DEBUG only; it was
+  logged with the raw traceback at WARNING. The reason or note in its verdict is redacted too, so
+  the model and the journal do not get the secret either. The result it reports for a call that
+  happened is kept exactly, apart from registered secrets (N5, SEC-2).
 - `OpenAICompatible`: a `Retry-After` longer than `max_retry_after_s` (60 s) ends the call at
   once, as `AnthropicProvider` already did. It used to wait 60 s and try again, twice, for a quota
   that resets hours later, then fail anyway. The error stays retryable.

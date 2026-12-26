@@ -1734,7 +1734,7 @@ async def test_when_hooks_fail_on_two_calls_of_a_turn_the_first_failure_is_raise
                 await agent.arun("Price a cable and a plug")
 
     (logged,) = [r for r in caplog.records if "after an earlier hook had raised" in r.getMessage()]
-    assert logged.exc_info is not None and "for l2" in str(logged.exc_info[1])
+    assert "for l2" in logged.getMessage()
 
 
 async def test_every_observer_sees_each_event_even_when_one_of_them_raises(caplog):
@@ -1769,8 +1769,7 @@ async def test_every_observer_sees_each_event_even_when_one_of_them_raises(caplo
 
     assert traced == called_back == ["run_started", "model_requested", "model_responded"]
     logged = [r for r in caplog.records if "after another observer had raised" in r.getMessage()]
-    assert len(logged) == 1 and logged[0].exc_info is not None
-    assert "audit queue is full" in str(logged[0].exc_info[1])
+    assert len(logged) == 1 and "audit queue is full" in logged[0].getMessage()
 
 
 class HookKilled(BaseException):
@@ -2543,7 +2542,7 @@ async def test_an_on_delta_that_raises_is_logged_once_and_the_reply_is_kept(capl
             result = await agent.arun("count to four")
     warnings = [r for r in caplog.records if r.name == "meshloop.agent" and "on_delta" in r.message]
     assert result.ok and result.answer == "one two three four"
-    assert len(shown) == 1 and len(warnings) == 1 and warnings[0].exc_info is not None
+    assert len(shown) == 1 and len(warnings) == 1 and "Error: " in warnings[0].message
     assert provider.closed == 1
 
 

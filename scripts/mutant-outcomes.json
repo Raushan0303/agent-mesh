@@ -1,4 +1,20 @@
 {
+  "boxed-a-cancel-stops-the-removal": {
+    "result": "killed",
+    "fingerprint": "a342433a6eee95de"
+  },
+  "boxed-privileges-can-be-gained": {
+    "result": "killed",
+    "fingerprint": "611e9cce5eabe422"
+  },
+  "boxed-the-container-is-not-removed": {
+    "result": "killed",
+    "fingerprint": "ae0df57ef639c6ad"
+  },
+  "boxed-with-a-network": {
+    "result": "killed",
+    "fingerprint": "6883c67ffd49089d"
+  },
   "budget-drops-the-reservation": {
     "result": "killed",
     "fingerprint": "90d35ea84b687d3f"
@@ -79,6 +95,22 @@
     "result": "killed",
     "fingerprint": "075c2144bdbe828d"
   },
+  "copied-invisible-characters-hide-a-value": {
+    "result": "killed",
+    "fingerprint": "b5982541094aa72e"
+  },
+  "copied-its-own-turn-counts": {
+    "result": "killed",
+    "fingerprint": "40601e682b0cacc6"
+  },
+  "copied-numbers-pass": {
+    "result": "killed",
+    "fingerprint": "b271a382e28fdaee"
+  },
+  "copied-short-values-pass": {
+    "result": "killed",
+    "fingerprint": "7a52f08795a55b56"
+  },
   "cut-off-every-call-reruns": {
     "result": "killed",
     "fingerprint": "c5d558f190b8b1f7"
@@ -102,6 +134,18 @@
   "decision-a-repeat-is-written-again": {
     "result": "killed",
     "fingerprint": "5aeff9ed3e812037"
+  },
+  "echo-an-error-vouches": {
+    "result": "killed",
+    "fingerprint": "fe39dfcc871a7f78"
+  },
+  "echo-every-trusted-result-vouches": {
+    "result": "killed",
+    "fingerprint": "9f406420f6ff30d6"
+  },
+  "echo-only-the-same-spelling": {
+    "result": "killed",
+    "fingerprint": "2a3377bab1ee024a"
   },
   "egress-any-port": {
     "result": "killed",
@@ -227,6 +271,14 @@
     "result": "killed",
     "fingerprint": "7d2028f1f007f757"
   },
+  "gated-a-callback-switches-the-gate-off": {
+    "result": "killed",
+    "fingerprint": "8addc92002b0436b"
+  },
+  "gated-the-agent-does-not-ask": {
+    "result": "killed",
+    "fingerprint": "4184756bbb8d5c94"
+  },
   "golden-a-reply-needs-a-request": {
     "result": "killed",
     "fingerprint": "6ff7ba26ee9642a3"
@@ -278,6 +330,18 @@
   "limits-the-looser-one-wins": {
     "result": "killed",
     "fingerprint": "d8cdd96ac4216f1d"
+  },
+  "linear-redaction-a-pattern-for-the-user": {
+    "result": "killed",
+    "fingerprint": "b76ed08b8429d187"
+  },
+  "linear-redaction-a-scheme-of-any-length": {
+    "result": "killed",
+    "fingerprint": "31e7ecc9370705f3"
+  },
+  "linear-redaction-closing-characters-are-searched-for": {
+    "result": "killed",
+    "fingerprint": "992b0cf71c37e846"
   },
   "live-export-close-forgets-open-runs": {
     "result": "killed",
@@ -419,6 +483,14 @@
     "result": "killed",
     "fingerprint": "58a23b05a04490ef"
   },
+  "own-mark-only-the-exact-tag": {
+    "result": "killed",
+    "fingerprint": "83b42bc0f68cd447"
+  },
+  "own-mark-tags-are-kept": {
+    "result": "killed",
+    "fingerprint": "53a9b458209d1d79"
+  },
   "pass-at-k-biased": {
     "result": "killed",
     "fingerprint": "260af41816252974"
@@ -434,6 +506,18 @@
   "pinned-log-without-checksums-refused": {
     "result": "killed",
     "fingerprint": "38f79830ae6528b8"
+  },
+  "registered-only-the-plain-form": {
+    "result": "killed",
+    "fingerprint": "6dbe7e0319438845"
+  },
+  "registered-results-are-not-masked": {
+    "result": "killed",
+    "fingerprint": "fa2a9ddc6dc3556c"
+  },
+  "registered-the-cut-leaves-a-start": {
+    "result": "killed",
+    "fingerprint": "1eada3fbe591f229"
   },
   "resume-forgets-a-started-call": {
     "result": "killed",
@@ -482,6 +566,30 @@
   "root-under-the-callers-span": {
     "result": "killed",
     "fingerprint": "3743ec2de06836c1"
+  },
+  "run-mode-asks-as-value-mode": {
+    "result": "killed",
+    "fingerprint": "ef292f2969ea3c3e"
+  },
+  "run-mode-forgets-memory": {
+    "result": "killed",
+    "fingerprint": "6cca41f68d93e141"
+  },
+  "search-end-a-backslash-hides-the-end": {
+    "result": "killed",
+    "fingerprint": "a900c7b2fa05ced3"
+  },
+  "search-end-a-port-error-ends-at-an-inner-quote": {
+    "result": "killed",
+    "fingerprint": "b12b4a577882976d"
+  },
+  "search-end-keeps-the-rest": {
+    "result": "killed",
+    "fingerprint": "09c6c3f497bd78f6"
+  },
+  "search-end-keeps-the-start-of-one": {
+    "result": "killed",
+    "fingerprint": "f97014a6eb219567"
   },
   "sequential-goes-on-after-an-unknown-outcome": {
     "result": "killed",
@@ -533,7 +641,7 @@
   },
   "tool-error-loses-its-message": {
     "result": "killed",
-    "fingerprint": "9e48a2a7d5b7e7a1"
+    "fingerprint": "ce69c83438047d27"
   },
   "tool-error-text-can-raise": {
     "result": "killed",
@@ -559,13 +667,33 @@
     "result": "killed",
     "fingerprint": "c8c129e8204a12b3"
   },
+  "url-secret-a-failure-is-cut-first": {
+    "result": "killed",
+    "fingerprint": "3f9b88cf4266ee88"
+  },
+  "url-secret-fragments-kept": {
+    "result": "killed",
+    "fingerprint": "1d005412eaa3316b"
+  },
+  "url-secret-paths-kept": {
+    "result": "killed",
+    "fingerprint": "e59374ca11907e5a"
+  },
   "url-secret-query-values-kept": {
     "result": "killed",
-    "fingerprint": "94504f1243f2fea1"
+    "fingerprint": "36312eadcca44c5a"
   },
   "url-secret-the-error-is-not-redacted": {
     "result": "killed",
     "fingerprint": "94293616df33886f"
+  },
+  "verifier-secret-a-traceback-is-logged": {
+    "result": "killed",
+    "fingerprint": "d2487468c11e3572"
+  },
+  "verifier-secret-the-error-is-not-redacted": {
+    "result": "killed",
+    "fingerprint": "2cf452ace24573e6"
   },
   "write-ahead-a-failed-write-reported-stored": {
     "result": "killed",

@@ -32,4 +32,8 @@ never installed by it, and the services a run talks to (model providers, MCP ser
 issues go to their own maintainers.
 
 [THREAT_MODEL.md](THREAT_MODEL.md) lists each threat meshloop defends against, the defence,
-the test that checks it, and the risks it leaves to you.
+the test that checks it, and the risks it leaves to you. The limits it lists (what redaction, the taint
+gate and the sandbox do not catch) are known. A way past a defence that it does not list is a
+vulnerability, and we want to hear about it: a registered secret that meshloop writes in clear in
+one of the forms it promises to mask, a request a guarded client should have refused, code that
+gets out of the sandbox because of how meshloop starts it.

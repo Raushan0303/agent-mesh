@@ -160,6 +160,7 @@ if TYPE_CHECKING:
 
     from .suite import Case, Suite
 
+logger = logging.getLogger("meshloop.evals")
 
 # How many attempts of one trial may end in a way that says nothing about the agent (a
 # failed model call, a budget the provider's lost attempts spent, a pause on a side effect
@@ -244,6 +245,7 @@ IN_FINGERPRINT: tuple[str, ...] = (
     "tool_choice",
     "parallel_tool_calls",
     "output_type",
+    "guard",  # the taint gate's settings
 )
 # In the key by value, read from the Agent attribute of the same name. A setting at the
 # value given here (its default when the key's format was set) is left out of the digest,
@@ -1024,7 +1026,7 @@ class Runner:
             return grade
         # Redacted, and without the traceback: a grader that calls a service raises errors that
         # quote its URL, key and all, and a WARNING reaches stderr by default (N5).
-        _log_failure(logging.WARNING, "grader %r raised %s", grader.name, exc=failure)
+        _log_failure(logging.WARNING, "grader %r raised %s", grader.name, exc=failure, log=logger)
         return grader.undecided(f"the grader raised {describe(failure)}")
 
     # ---- results -------------------------------------------------------------------------
