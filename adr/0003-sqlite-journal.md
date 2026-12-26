@@ -204,12 +204,13 @@ since other agents may share it.
 ```
 schema_version(id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)
 records(run_id TEXT, seq INTEGER CHECK (seq >= 0), v INTEGER, at REAL, event_json TEXT,
+        crc INTEGER,  -- layout 2; NULL for a record written before it
         PRIMARY KEY (run_id, seq))
 leases(...)  WITHOUT ROWID
 ```
 
 (Abridged: `_MIGRATIONS` in the module has the exact statements, with `NOT NULL` on every
-column but `at` and `holder`.)
+column but `at`, `holder` and `crc`.)
 
 - The table layout has its own version, separate from `Record.v`. `_MIGRATIONS[n - 1]`
   turns layout `n - 1` into `n`. A writer runs the missing steps and records the new
@@ -218,7 +219,22 @@ column but `at` and `holder`.)
 - `load` never migrates, because it only reads. A newer meshloop keeps one load query per
   older layout it may still meet.
 - Every write transaction checks the layout first. During a rolling deploy, an old
-  process whose file a newer one has migrated writes nothing and says why.
+  process whose file a newer one has migrated writes nothing and says why. It cannot read
+  the file either, so stop the old workers of a file before a new one writes to it.
+- A change of the layout is a forward migration, tested from the version before it: with
+  the migration comes `tests/sdk/data/golden-sqlite-layout-<n>.sql`, a file that the last
+  version before it wrote, and `test_journal_damage.py` requires one for every layout
+  before the newest, reads it, migrates it with a first write and finishes its open run
+  (default taken 2026-12-26, owner to confirm). There is no migration back.
+- **Layout 2 (2026-12-26, L-J1a): a checksum per record.** `crc` is a CRC-32 of the run id,
+  seq, version and time, and the event's text. Before it, 1 load in 20 after one flipped
+  bit in a small file gave a record with another text or time, with no error; since, none
+  of 19,896 does. The run id and seq are in it because a damaged index can hand a row to
+  another run. Adding a nullable column changes no row, so the migration is quick on any
+  file, and the rows of layout 1 keep NULL: a checksum made now would vouch for damage that
+  is already there. Once a run has a row with a checksum, a later row without one is a
+  `LogError`. CRC-32 finds accidents, not edits: whoever can write the file can write a
+  matching checksum.
 - `PRAGMA application_id` marks the file as a meshloop journal. A SQLite file of another
   program is refused before the journal writes anything to it, not even its journal mode.
   What the file is, is read first on a read-only connection: the writer's connection,
@@ -497,7 +513,7 @@ What the numbers say:
 - **Rows stay.** Lease rows are never deleted, so epochs never repeat: one small row for
   every run ever leased. Deleting old runs is left for later, and must keep the lease row.
 - **Records do not say which epoch wrote them.** The check happens at write time. Storing
-  the epoch per record, for audits, would be a layout 2.
+  the epoch per record, for audits, would be a layout 3.
 - **The dead-holder shortcut is narrow.** It needs the holder in this process's PID space
   on Linux or macOS. On Windows (`os.kill(pid, 0)` would end the process there), on other
   POSIX systems (FreeBSD jails hide pids too), on Linux without a readable `/proc`, and for
@@ -507,8 +523,9 @@ What the numbers say:
   no leases. Forking while a journal is writing is not supported.
 - **The file is trusted.** `load` checks that a run's records are whole and in order, and
   refuses what it cannot read exactly. It cannot tell an edit made by a person with write
-  access to the file from a real record. Rows carry no checksum (`JsonlJournal`'s lines do
-  since the fix round); one is planned as a layout 2 (L-J1a). An event whose text holds
+  access to the file from a real record (a checksum finds accidents only). Damage in the
+  index can hide a run's last records, even all of them: the run then reads as it stood
+  earlier, as after a crash, and resumes from there. An event whose text holds
   the same key twice is read by the JSON parser's rule for that, as in `JsonlJournal`.
 - **The file checks see the path, not the open file.** The regular-file, one-name and owner
   checks run with `os.stat` just before SQLite opens the file, since the journal may not

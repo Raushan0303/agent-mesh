@@ -2585,7 +2585,9 @@ async def test_parallel_memory_adds_to_one_group_are_never_extracted_twice(
     )
     tools = memory_tools(memory, group="acme", add_timeout_s=0.2)
     async with asyncio.timeout(TIMEOUT_S):
-        result = await Agent("fake", provider=llm, tools=tools).arun("Remember these.")
+        # Side by side, as separate runs on one group would be: one at a time, nothing queues.
+        agent = Agent("fake", provider=llm, tools=tools, sequential_side_effects=False)
+        result = await agent.arun("Remember these.")
     starts = collections.Counter(e.call_id for e in result.events if isinstance(e, ToolStarted))
     retried = [call_id for call_id, count in starts.items() if count > 1]
     assert result.stop_reason is StopReason.ANSWER

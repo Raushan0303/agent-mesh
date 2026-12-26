@@ -52,6 +52,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -64,12 +65,22 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import BinaryIO, Protocol, TypeVar, runtime_checkable
 
 from pydantic_core import PydanticSerializationError
 
 from .errors import LogError, RunBusyError, StorageError
-from .events import SCHEMA_VERSION, Record, RunFinished, RunStarted, dump_record, load_record
+from .events import (
+    SCHEMA_VERSION,
+    ApprovalRequested,
+    Event,
+    OutcomeRequested,
+    Record,
+    RunFinished,
+    RunStarted,
+    dump_record,
+    load_record,
+)
 
 try:
     import fcntl
@@ -80,6 +91,8 @@ if sys.platform == "win32":
     import msvcrt
 
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 # Flags for every log, lock and torn file; 0 where a platform lacks one. O_BINARY: no newline
 # translation on Windows. O_NOFOLLOW: a symbolic link planted at a log's path is refused,
@@ -125,6 +138,9 @@ _NO_DIRECTORY_SYNC = {
 # The checksum that ends each line: the JSON object's last key, a CRC-32 of the bytes before it.
 _CRC_KEY = b',"crc":"'
 _CRC_TAIL = len(_CRC_KEY) + 8 + len(b'"}')
+_BLOCK = 1 << 16  # bytes read from the end of a log to find its last line
+# A run whose last record is one of these waits for a person.
+_PAUSES = (ApprovalRequested, OutcomeRequested)
 # Log files whose sync failed while bytes it covered stayed in them, as (path, device,
 # inode). A failed fsync may have dropped those bytes from the cache and marked them clean,
 # so a later fsync can succeed without writing them (PostgreSQL's "fsyncgate"): nothing in
@@ -150,6 +166,16 @@ class Journal(Protocol):
     * a failure of the storage itself (a full disk, a permission, a lost connection) raises
       ``StorageError`` with the original error as its ``__cause__``, and a log that cannot
       be used as it is raises a plain ``LogError``.
+
+    ``check_append`` is the write rule as a function, and ``meshloop.journal_kit`` checks a
+    journal of yours against every rule. Three methods are optional, and found by name: a
+    journal that wraps another must pass them on.
+
+    * ``lease(run_id)``: see ``LeasingJournal``.
+    * ``async load_after(run_id, after_seq) -> list[Record]``: the records with a ``seq`` above
+      ``after_seq`` (-1 or more), in order. ``read_after`` uses it instead of a whole ``load``.
+    * ``async unfinished(limit=None, *, paused=False) -> list[str]``: the open runs, for
+      ``meshloop.recovery`` (see ``MemoryJournal.unfinished``).
     """
 
     async def load(self, run_id: str) -> list[Record]:
@@ -185,8 +211,14 @@ def _check_version(record: Record, run_id: str) -> None:
         )
 
 
-def _check_append(existing: list[Record], record: Record, run_id: str) -> bool:
-    """Apply the write rule. True means the record is new and must be stored."""
+def check_append(existing: list[Record], record: Record, run_id: str) -> bool:
+    """The write rule every journal keeps, for one that has the run's records at hand:
+    ``existing`` are all of them, in order. True: the record is new, so store it. False: it is
+    a retry of the event already stored there, so store nothing. Raises ``LogError`` for a
+    record that must not be stored (see the top of this module).
+
+    Call it and store the record as one step that no other writer can come between (a lock, a
+    transaction): two writers that both got True for one ``seq`` would both store."""
     _check_version(record, run_id)
     if record.seq < 0:
         raise LogError(f"run {run_id!r}: seq {record.seq} is negative; seqs count from 0")
@@ -209,6 +241,55 @@ def _check_append(existing: list[Record], record: Record, run_id: str) -> bool:
             "A run's first event must name the run it is written to."
         )
     return True
+
+
+async def read_after(journal: Journal, run_id: str, after_seq: int | None = None) -> list[Record]:
+    """The records of a run whose ``seq`` is above ``after_seq``, in order: what a reader that
+    has seen the log up to there has missed. None and -1 both mean every record. An unknown
+    run has none.
+
+    This is how a consumer of ``on_event`` catches up, since an event is shown at most once
+    (a crash can fall between storing it and showing it): keep the ``seq`` of the last record
+    you handled, and read on from it.
+
+    Uses the journal's ``load_after`` where it has one, and a whole ``load`` where it has not.
+    Raises ``ValueError`` for a number below -1, ``TypeError`` for anything but a whole number,
+    and ``LogError`` for a log with a hole in it."""
+    seen = -1 if after_seq is None else after_seq
+    if isinstance(seen, bool) or not isinstance(seen, int):
+        raise TypeError(f"after_seq must be a whole number or None, not {seen!r}")
+    if seen < -1:
+        raise ValueError(f"after_seq must be -1 (every record) or more, not {seen}")
+    load_after = getattr(journal, "load_after", None)
+    if load_after is None or after_seq is None:
+        records = [record for record in await journal.load(run_id) if record.seq > seen]
+    else:
+        records = await load_after(run_id, seen)
+    for seq, record in enumerate(records, start=seen + 1):
+        if record.seq != seq:
+            raise LogError(f"run {run_id!r} has seq {record.seq} where seq {seq} belongs")
+    return records
+
+
+def _check_limit(limit: int | None) -> None:
+    if limit is None:
+        return
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(f"limit must be a whole number or None, not {limit!r}")
+    if limit < 0:
+        raise ValueError(f"limit must be 0 or more, not {limit}")
+
+
+def _open_runs(
+    last: Iterable[tuple[str, Event | None]], limit: int | None, paused: bool
+) -> list[str]:
+    """``unfinished``, from each run's id and last event. None is a last event that cannot be
+    read: nothing shows that such a run has ended, so it counts as open."""
+    return sorted(
+        run_id
+        for run_id, event in last
+        if not isinstance(event, RunFinished) and (paused or not isinstance(event, _PAUSES))
+    )[:limit]
 
 
 def _busy(run_id: str, holder: str) -> RunBusyError:
@@ -250,13 +331,26 @@ class MemoryJournal:
     async def append(self, run_id: str, record: Record) -> None:
         with self._lock:
             records = self._runs.get(run_id, [])  # not setdefault: a refused append adds no run
-            if _check_append(records, record, run_id):
+            if check_append(records, record, run_id):
                 records.append(record)
                 self._runs[run_id] = records
 
     def run_ids(self) -> list[str]:
         with self._lock:
             return list(self._runs)
+
+    async def unfinished(self, limit: int | None = None, *, paused: bool = False) -> list[str]:
+        """The ids of the runs that have not ended (their log has no ``run_finished``), in
+        order, at most ``limit`` of them.
+
+        A run whose last record asks a person something (``approval_requested``,
+        ``outcome_requested``) is left out unless ``paused`` is True: nothing but an answer
+        moves it on. A run that some worker is driving right now is in the list, since only
+        taking its lease can tell. ``meshloop.recovery.scan`` does that."""
+        _check_limit(limit)
+        with self._lock:
+            last = [(run_id, records[-1].event) for run_id, records in self._runs.items()]
+        return _open_runs(last, limit, paused)
 
     def _after_fork(self) -> None:
         """In a child of ``fork()``: a thread that held the lock did not survive the fork, so
@@ -440,6 +534,18 @@ class JsonlJournal:
     async def append(self, run_id: str, record: Record) -> None:
         await self._call(self._append, run_id, record)
 
+    async def unfinished(self, limit: int | None = None, *, paused: bool = False) -> list[str]:
+        """The ids of the runs that have not ended, as ``MemoryJournal.unfinished`` says.
+
+        It only reads: the last line of each log in the folder, and the whole of each log that
+        does not end with ``run_finished``. A log that is damaged further on is in the list,
+        since nothing shows that its run ended. A log whose first line does not say which run
+        it is (damaged, or a file that was renamed), or that cannot be opened, cannot be: it is
+        named in a WARNING.
+        """
+        _check_limit(limit)
+        return _open_runs(await self._call(self._last_events), limit, paused)
+
     def close(self) -> None:
         """Stop the journal's threads, without waiting for them.
 
@@ -564,6 +670,51 @@ class JsonlJournal:
         except OSError as exc:
             raise StorageError(f"run {run_id!r}: could not read {path}: {exc}") from exc
 
+    def _last_events(self) -> list[tuple[str, Event | None]]:
+        """The id and the last event of each run that does not end with ``run_finished``."""
+        found = []
+        try:
+            for name in os.listdir(self.directory):
+                run = self._last_event(self.directory / name) if name.endswith(".jsonl") else None
+                if run is not None:
+                    found.append(run)
+        except FileNotFoundError:
+            return []  # nothing was ever written
+        except OSError as exc:
+            raise StorageError(f"could not read the logs in {self.directory}: {exc}") from exc
+        return found
+
+    def _last_event(self, path: Path) -> tuple[str, Event | None] | None:
+        try:
+            file = os.fdopen(_open(path, os.O_RDONLY), "rb")
+        except FileNotFoundError:
+            return None  # deleted since the folder was listed
+        except OSError as exc:  # one file must not hide every other run
+            logger.warning(
+                "%s: unfinished() leaves it out, because it cannot be read: %s", path, exc
+            )
+            return None
+        with file:
+            if _ends_finished(file):
+                return None
+            file.seek(0)
+            head = file.readline()
+        if not head.endswith(b"\n"):
+            return None  # its first record was cut off, so nothing was ever acknowledged
+        run_id = _run_named_by(head[:-1])
+        if run_id is None or self.path(run_id) != path:
+            logger.warning(
+                "%s: unfinished() leaves it out, because its first line does not name the run "
+                "this file belongs to: it is damaged, or the file was renamed or copied",
+                path,
+            )
+            return None
+        try:
+            records = _read_writer(path, run_id).records
+        except LogError:
+            return run_id, None
+        return (run_id, records[-1].event) if records else None
+
     def _append(self, run_id: str, record: Record) -> None:
         _check_version(record, run_id)
         line = _encode(record, run_id)
@@ -577,7 +728,7 @@ class JsonlJournal:
                     writer = _read_writer(path, run_id)
                 else:  # if someone else wrote, the rule below would judge by an old view
                     _check_size(path, _size(path), writer.end)
-                if _check_append(writer.records, record, run_id):
+                if check_append(writer.records, record, run_id):
                     self._write(run_id, path, writer, line)
                     writer.records.append(record)
                 else:
@@ -980,6 +1131,30 @@ def _cut_off(line: bytes) -> bool:
     except (ValueError, RecursionError):
         return False
     return False
+
+
+def _ends_finished(file: BinaryIO) -> bool:
+    """Whether a log's last complete line is a ``run_finished``, read from the end of the file:
+    most logs in a folder are of runs that ended, and none of those need reading whole. False
+    when the end alone cannot tell: the line is longer than what is read, cut off or damaged."""
+    start = max(0, file.seek(0, os.SEEK_END) - _BLOCK)
+    file.seek(start)
+    lines = file.read().split(b"\n")  # the last one is what follows the last newline
+    if len(lines) < (2 if start == 0 else 3):
+        return False
+    try:
+        return isinstance(_decode(lines[-2])[0].event, RunFinished)
+    except (LogError, ValueError, RecursionError):
+        return False
+
+
+def _run_named_by(line: bytes) -> str | None:
+    """The run that a log's first line starts, or None when it does not say."""
+    try:
+        event = _decode(line)[0].event
+    except (LogError, ValueError, RecursionError):
+        return None
+    return event.run_id if isinstance(event, RunStarted) else None
 
 
 def _read_writer(path: Path, run_id: str) -> _Writer:

@@ -3398,7 +3398,7 @@ async def test_a_memory_append_paused_between_its_read_and_its_store_still_wins_
     must not let a second thread store a different record at the same seq meanwhile."""
     journal = MemoryJournal()
     paused, second_done = threading.Event(), threading.Event()
-    trace = pause_once_at(MemoryJournal.append, "_check_append(records", paused, second_done)
+    trace = pause_once_at(MemoryJournal.append, "check_append(records", paused, second_done)
     says = {
         name: Record(seq=0, event=RunFinished(stop_reason=StopReason.ANSWER, answer=name))
         for name in ("first", "second")

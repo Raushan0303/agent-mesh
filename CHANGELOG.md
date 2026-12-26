@@ -95,6 +95,39 @@ change is listed under "Unreleased".
   The container is removed on a normal end, a timeout and a cancel. When Docker's daemon cannot be
   reached, the call fails at once, and a WARNING names the container in case Docker had just made it.
   Opt-in; the image is yours, and is never pulled at run time (L-S3; ADR 0010, L).
+- `meshloop.recovery` (L-J5, G5). `scan(journal, agents)` continues every run that a crash or an
+  outage left in the middle, each once and under its lease, by the agent whose fingerprint its log
+  stores; a run that waits for a person, or that another worker drives, is left alone, and one run
+  that fails is logged and stops no other. While a provider is down, scans leave a run alone for
+  1, 6, 36 and then 216 minutes (`outage_wait=60`, in seconds), so that a scan every minute does
+  not use up the 5 requests of a turn and end every open run (default taken 2026-12-26, owner to
+  confirm). A child run that a tool drives on the same journal with `run_id=ctx.idempotency_key` is
+  left to that tool, a plain `@tool` too, which takes its answer, until the call has a result or a
+  person is asked what it did; for one with another id, do not pass its agent, or use `where=`. The
+  parent waits for a later scan while a dead worker's lease on the child still runs, or while its
+  own log or the child's cannot be read. A parent that would only ask a person what the call did
+  pauses at once. The `meshloop.recovery` logger names each run that is left to its parent, to
+  another worker or to the end of an outage (INFO), and each one that could not be continued
+  (WARNING). `deploy_check(journal, agents)` lists the open runs that a release's agents could not
+  continue. Every journal has `unfinished(limit, paused=...)`, the ids of the runs that have not
+  ended. `examples/recovery.py` kills a worker and shows all three.
+- `meshloop.journal.read_after(journal, run_id, after_seq)`: the records a consumer of `on_event`
+  has missed (L-J2). `SqliteJournal` and `PostgresJournal` read only those, through a new
+  `load_after`. `meshloop.journal.check_append` is the write rule every journal keeps, public now,
+  for a journal of your own, and `meshloop.journal_kit.check_journal` runs every rule against one.
+- Each record of a `SqliteJournal` has a checksum, as each line of a `JsonlJournal` has: a flipped
+  bit in the file gives the log as it was, a clean prefix or a `LogError`, never a changed log
+  (L-J1a). Before, about 1 load in 20 after one flipped bit gave a record with another text or
+  time, and some raised a `UnicodeDecodeError`, now a `LogError` too. Records written before keep
+  no checksum. The file's layout changes: see "Changed".
+- The random-kill suite, `tests/chaos` (L-B2, G1): a process that drives an agent is killed with
+  `SIGKILL` at every crash point of its script and at random moments, and resumed, on
+  `JsonlJournal`, `SqliteJournal` and `PostgresJournal`; the outside world's own books say whether a
+  side effect was repeated. It runs on every pull request, and larger every night, and prints the
+  95% bound on the share of runs that go wrong. DESIGN.md has the numbers of a large run.
+- Docs: a queue, timers and a UI are non-goals, and README and DESIGN say so; a change of a
+  database layout is a forward migration, tested from the version before it, for which a test now
+  requires a golden file (defaults taken 2026-12-26, owner to confirm).
 - `meshloop.evals`: `Outcome.OUTAGE`. A trial whose run stopped at its own budget while its
   replies alone were under it (the provider's lost attempts, each charged at its reservation,
   spent the rest) is an outage, not a failure: in no rate, never reused, started over next time,
@@ -230,6 +263,11 @@ change is listed under "Unreleased".
   logged with the raw traceback at WARNING. The reason or note in its verdict is redacted too, so
   the model and the journal do not get the secret either. The result it reports for a call that
   happened is kept exactly, apart from registered secrets (N5, SEC-2).
+- `SqliteJournal` files get layout 2, for the checksums (L-J1a). Upgrade step: stop every old worker
+  of a file before the first new one writes to it. That first write migrates the file (reading
+  alone does not), there is no way back, and an older version then refuses the file: an old worker
+  that is still running can store nothing more, so a side effect it is in the middle of is left
+  without a result, and its run waits for a person.
 - `OpenAICompatible`: a `Retry-After` longer than `max_retry_after_s` (60 s) ends the call at
   once, as `AnthropicProvider` already did. It used to wait 60 s and try again, twice, for a quota
   that resets hours later, then fail anyway. The error stays retryable.

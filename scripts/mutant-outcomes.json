@@ -215,6 +215,18 @@
     "result": "killed",
     "fingerprint": "a6a5ce9a2b000781"
   },
+  "file-bits-checksum-not-compared": {
+    "result": "killed",
+    "fingerprint": "f43b076fafee88e1"
+  },
+  "file-bits-checksum-without-the-run": {
+    "result": "killed",
+    "fingerprint": "fc9649fd8d527485"
+  },
+  "file-bits-missing-checksum-accepted": {
+    "result": "killed",
+    "fingerprint": "d349ede57be73c65"
+  },
   "files-named-by-the-prefix-alone": {
     "result": "killed",
     "fingerprint": "7a53fd38d3b91b3d"
@@ -322,6 +334,18 @@
   "key-left-in-messages": {
     "result": "killed",
     "fingerprint": "68702ec4fa626fd2"
+  },
+  "killed-copies-have-their-own-keys": {
+    "result": "killed",
+    "fingerprint": "1e2c1ee70c60cb8c"
+  },
+  "killed-email-is-sent-again": {
+    "result": "killed",
+    "fingerprint": "c4a692c727c1e72c"
+  },
+  "killed-key-changes-with-the-attempt": {
+    "result": "killed",
+    "fingerprint": "f1bfa9b28f65c58f"
   },
   "limits-the-logged-limits-ignored": {
     "result": "killed",
@@ -574,6 +598,18 @@
   "run-mode-forgets-memory": {
     "result": "killed",
     "fingerprint": "6cca41f68d93e141"
+  },
+  "scan-continues-a-run-that-waits-for-a-person": {
+    "result": "killed",
+    "fingerprint": "d0a79b422cfa3eb4"
+  },
+  "scan-takes-a-cut-off-log-for-a-finished-one": {
+    "result": "killed",
+    "fingerprint": "b4d436584d83e444"
+  },
+  "scan-takes-only-the-first-run": {
+    "result": "killed",
+    "fingerprint": "532866f703f3c177"
   },
   "search-end-a-backslash-hides-the-end": {
     "result": "killed",

@@ -289,6 +289,113 @@ it off: the log cannot tell those apart, so `aget` reports `stop_reason=None` ("
 lists the call in `unknown_outcomes`. The next `arun` decides, and when only a person can answer it
 writes `outcome_requested`; from then on every reader sees `outcome_unknown`.
 
+## Recovery after a crash
+
+A log makes a run able to go on, and somebody still has to call `arun` again. `meshloop.recovery` is
+that somebody, once per call:
+
+- `scan(journal, agents)` continues every run that was left in the middle, each once, by the agent
+  whose fingerprint its log stores, `at_once` at a time. Each run is driven under its lease, so scans
+  at the same moment, or beside a live worker, never drive one run twice: a run whose lease is taken
+  is left alone. A run that waits for a person is left alone too, whatever its last record is. A run
+  that fails to go on is logged and stays for the next scan, and stops no other.
+- A run left open by an outage is continued, but not by every scan. It ends with `error` after 5
+  requests for one turn without a reply (`MODEL_ATTEMPTS`), so scans that asked every minute would
+  end every open run within minutes of an outage. A scan leaves such a run alone until `outage_wait`
+  (60 s) after its last failure, and six times longer after each further one: 1, 6, 36 and 216
+  minutes. So an outage has to last more than four hours to end a run that only scans continue. The
+  failures and their times are in the log, so the waits hold across restarts and between workers.
+  The price is that a run may wait on after the provider is back; `outage_wait=0` continues it now
+  (default taken 2026-12-26, owner to confirm). A run whose last model call may have been billed
+  goes on the same way, with a new request, and its reservation stays charged.
+- When a tool of one agent runs another on the same journal, a crash leaves both runs open, and the
+  parent's tool is what continues the child and takes its answer. A scan that drove the child as
+  well would hold its lease when the tool asks for it, and the parent would get `RunBusyError` as
+  the tool's result and could finish with a wrong answer, for good. So a scan first reads every open
+  log, and leaves out a run whose id is the idempotency key of a call that is cut off in another
+  open run (`run_id=ctx.idempotency_key`). Cut off means here: the last reply asked for the call and
+  the log has no result. `tool_started` would not do, since a plain `@tool` writes none. A second
+  copy of an idempotent call counts under the first copy's key, which it will start with, so it gets
+  the child that the first copy gave up on. A child run with any other id looks like a run of its
+  own, since its log does not name its parent yet: do not pass its agent (the run is then left
+  alone, with a WARNING), or leave it out with `where=`. A run left to its parent stays open until
+  that call has a result or a person is asked what the call did, also when no scan can continue the
+  parent; an INFO line names both. A call that a person was asked about never runs again, so from
+  then on a scan continues its child as a run of its own, unless a copy of that call still has to
+  run: the copy goes on with that child. A parent whose last record is such a
+  question is not in the scan's list, so meanwhile the children of its other calls are continued
+  too; once a person has answered one of several questions, those are left to the parent again.
+- The lease of a killed worker can outlive it: always in Postgres, and in SQLite when the dead
+  process cannot be seen (Windows, another container). Its two leases were renewed at different
+  moments, so the one on the parent can run out first, and the parent's tool would then find the
+  child busy. So before a scan continues a run whose cut-off calls will run again, it takes the
+  run's lease, and under it, for a moment, the lease on the key of each such call, and so on down.
+  If one is taken, the run waits for the next scan, with an INFO line; if a child's log cannot be
+  read, with a WARNING. A run whose next step is to ask a person what a call did, or to end, calls
+  no tool, so it does not wait: the question is written even when the child's log is damaged. The
+  look leaves a lease row, or an empty lock file, for a call that started no run. It cannot see a
+  child run with an id of its own, and an `arun` by hand does not look: after a kill, wait
+  `lease_ttl` (30 s) before you resume such a parent, and answer a paused one (`outcomes=`) when no
+  scan is driving a child of it.
+- A run whose log could not be read is not continued by that scan, even if a second read would
+  work, because the scan does not know which of the other runs are its children.
+- `deploy_check(journal, agents)` lists the open runs that none of the new release's agents could
+  continue, since a run continues only with the configuration it started with
+  ([Settings](#settings-and-the-fingerprint)). Let them finish first, or give the new release an
+  agent with the old configuration as well. Pass it every agent, the ones that a tool runs included.
+
+Both start from the journal's `unfinished(limit, paused=...)`: the ids of the runs whose log has no
+`run_finished`, in order. Every journal of meshloop has it. The databases read one record per run,
+the last one in the index; `JsonlJournal` reads the last line of every file, and the whole of each
+log that has not ended. A run whose last record is damaged is in the list, since nothing shows that
+it ended. The exception is a damaged record in a database that still starts as a `run_finished`:
+that run did end, so there is nothing to continue, and `load` reports the damage. (`JsonlJournal`
+lists that run too: a line whose checksum does not match says nothing.)
+
+A scan refuses a journal without a lease, because it could then drive a run that another worker is
+driving. Proof: "after a crash, one scan continues every open run once, and two scans never drive
+one twice". `examples/recovery.py` shows all of it.
+
+What meshloop is not: it has no queue, no timer and no UI, and none is planned (default taken
+2026-12-26, owner to confirm). It is a durable log, with resume and this scan. When to call the
+scan, how a new task reaches a worker, what wakes a run up at a given time, and what a person sees
+belong to the application: a web framework, cron, a queue you already run, or a workflow engine.
+
+### The random-kill suite
+
+The other crash tests stop a run at a write they choose. `tests/chaos` kills a real process: a child
+drives an agent that charges cards, sends emails and asks for an approval, the parent kills it with
+`SIGKILL`, starts another that continues the run, and up to four kills later reads the log and the
+outside world's own books. A run is wrong when a side effect happened twice or under a wrong key,
+when a record that `append` had acknowledged is gone, when the log does not load, when the final
+answer is not what the books add up to, or when opening the finished run does any work. It kills at
+each numbered point between two steps in turn, and at random moments. A test plants a bug (an email
+tool that calls itself idempotent and is not) and checks that the suite finds it.
+
+A large set, run on 2026-12-26 on a busy laptop (macOS, Python 3.14, 28 minutes, seed 20261226) with
+`MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q -k killed_agent` and
+`MESHLOOP_PG_DSN` set:
+
+| Journal | Runs killed at a crash point | Runs killed at random moments (kills) | Side effects cut off | Went wrong | 95% upper bound (random kills) |
+|---|:-:|:-:|:-:|:-:|:-:|
+| `JsonlJournal` | 104 | 1,000 (2,344) | 1,190 | 0 | 0.30% |
+| `SqliteJournal` | 104 | 1,000 (1,847) | 830 | 0 | 0.30% |
+| `PostgresJournal` | 104 | 100 (246) | 118 | 0 | 2.95% |
+
+An earlier set reported two runs, and both changed the suite, not meshloop. One was a wrong alarm:
+a person had rightly reported that a cut-off charge did not happen, and then its copy charged, once.
+In the other the connection to Postgres broke during a write, which is a `StorageError` and an open
+run ([Stop reasons](#stop-reasons-and-exceptions)); the suite now continues such a run, as a worker
+would, at most three times, and prints how often it did (in the set above: never). A test pins each.
+
+A bound is not a proof that the rate is zero, and what a kill cannot show is a power cut: the
+operating system keeps what a killed process had written (see [Writes and syncs](#writes-and-syncs)).
+Every pull request runs the crash points and 40 random runs per journal from a fixed seed, about a
+minute in all; the nightly `chaos` job runs 2,000 from a new seed. Postgres gets a tenth of the
+random runs, and its crash points at night only, since each kill there waits for a lease to run out.
+Proof: "an agent killed with SIGKILL at any crash point, or at a random moment, and resumed repeats
+no side effect, uses no wrong key, and gives the right answer from a valid log".
+
 ## Stop reasons and exceptions
 
 Every run ends in exactly one `StopReason`, never in an exception, apart from one known limit (see
@@ -873,6 +980,15 @@ checksum, every line must. A last line that is whole JSON but cannot be read (a 
 is refused too, never left out. A bad line anywhere else is real corruption and raises `LogError`.
 Proof: "a flipped bit in a JSONL log is a LogError, never a different event".
 
+`SqliteJournal` makes the same promise in its own way: a checksum per row, over everything the row
+says and its place (its run and its seq), so a row that a damaged index hands to another run does
+not match either. Rows written before layout 2 have none and read as before; once a run has a row
+with a checksum, every later row of it must. What no checksum can catch is a record that is not
+there at all: damage in SQLite's index can hide a run's last records, even all of them, and what is
+left reads as an earlier state of the run. Proof: "a flipped bit in a JSONL or SQLite log gives the
+log as it was, a clean prefix or a LogError, never a changed log". `PostgresJournal` has no
+checksum of its own: the server's data checksums do that job (ADR 0008).
+
 Anything that reads JSONL log files directly (OpenTelemetry, evals, a SQLite import, a script) must
 read them through `JsonlJournal.load`: `meshloop.events.load_record` alone refuses the `"crc"` key
 as an extra field.
@@ -956,11 +1072,29 @@ the storage is `StorageError` with the `sqlite3` or OS error as its cause, and i
 regular files with one name that belong to its user, made 0600. The file must be on a local disk,
 and only SQLite may open it: on POSIX, a process that opens and closes the database file itself
 (`Path.read_bytes`, `shutil.copy`) drops its SQLite locks on it, so copy it with SQLite's backup
-API. Its rows carry no checksum yet, so a flipped bit in a row can read as a different event.
+API. Since layout 2 each row carries a CRC-32 of its run id, seq, version, time and event text
+([Reading](#reading-torn-lines-and-checksums)).
 Whoever makes the journal closes it (`close()`, `await aclose()` or `async with`); the agent does
 not. Proof: "a worker paused past its lease is fenced out: none of its writes land, so it never
 repeats a side effect that the run's new driver already ran". Options, measurements and limits:
 [ADR 0003](adr/0003-sqlite-journal.md).
+
+### Catching up, and a journal of your own
+
+`on_event` shows an event at most once, so a consumer that was down has gaps.
+`meshloop.journal.read_after(journal, run_id, after_seq)` returns the records past the last seq it
+handled, in order, and refuses a log with a hole rather than hand out one. It uses the journal's
+optional `load_after(run_id, after_seq)`, which `SqliteJournal` and `PostgresJournal` have, and a
+whole `load` otherwise.
+
+A product may keep its logs in its own store, with a class that has `load` and `append` (and best a
+`lease`). `meshloop.journal.check_append(existing, record, run_id)` is the write rule as a function,
+and `meshloop.journal_kit` has every rule of this chapter as a check that needs no test framework:
+`await check_journal(lambda: MyJournal(...))` runs them all and names each one that the journal
+breaks. Every journal of meshloop runs the same checks in its tests, and each check is tried on a
+journal that breaks its rule. The kit cannot see whether a record survives a crash: kill a process
+for that, as `tests/chaos` does. The optional methods (`lease`, `load_after`, `unfinished`) are found
+by name, so a journal that wraps another must pass them on.
 
 ### Schema policy
 
@@ -1002,8 +1136,16 @@ every event type, so a new one cannot be silently misread (E13). Next to them,
 so any change to what a record can hold is seen and decided on (`MESHLOOP_WRITE_SCHEMA_SNAPSHOT=1`
 writes a new one to review). A journal stores only what it can read back: a record of another
 version, or one whose line its own reader would refuse, is a `LogError`, and nothing is written.
-Checksums belong to the JSONL file format, not to the record, so each journal keeps its own
-integrity checks: `SqliteJournal` has none on its rows yet (ADR 0003).
+Checksums belong to how a journal stores a record, not to the record, so each journal keeps its own
+integrity checks.
+
+The tables of `SqliteJournal` and `PostgresJournal` have a layout version of their own, apart from
+the record's `v`. A change of a layout is a forward migration, in one transaction, and it comes with
+a test that starts from a file (or schema) the version before it wrote: for SQLite,
+`tests/sdk/data/golden-sqlite-layout-<n>.sql`, which a test requires for every layout before the
+newest. There is no way back: an older meshloop refuses a file of a newer layout and says so, so
+stop the old workers of a file before the first new one writes to it (default taken 2026-12-26,
+owner to confirm; ADR 0003).
 
 Version 1 has not been released, so fields and events were added to it in place: `nonce`, `system`,
 `reported` and `outcome_requested`, and then ADR 0007's `model_requested`, `model_failed` and
@@ -1377,6 +1519,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A worker paused past its lease is fenced out (`SqliteJournal`, [The lease](#the-lease)) | a worker paused past its lease is fenced out: none of its writes land, so it never repeats a side effect that the run's new driver already ran |
 | `kill -9` during appends leaves a clean SQLite log | kill -9 in the middle of appends leaves the SQLite log a clean prefix that holds every acknowledged record |
 | A flipped bit in a JSONL log is never a different event | a flipped bit in a JSONL log is a LogError, never a different event |
+| A flipped bit never changes what a JSONL or SQLite log says ([Reading](#reading-torn-lines-and-checksums)) | a flipped bit in a JSONL or SQLite log gives the log as it was, a clean prefix or a LogError, never a changed log |
+| `kill -9` at any moment, and a resume, repeat no side effect ([The random-kill suite](#the-random-kill-suite)) | an agent killed with SIGKILL at any crash point, or at a random moment, and resumed repeats no side effect, uses no wrong key, and gives the right answer from a valid log |
+| A scan continues every open run once ([Recovery](#recovery-after-a-crash)) | after a crash, one scan continues every open run once, and two scans never drive one twice |
 | A storage failure is a `StorageError`, and the run resumes | a storage failure raises StorageError, and the run resumes once it is fixed |
 | Every golden log still loads and folds ([Schema policy](#schema-policy)) | every version 1 golden log still loads and folds |
 | `on_event` is called at most once per event | on_event is called at most once per event, even across a crash |

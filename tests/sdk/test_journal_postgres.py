@@ -118,11 +118,14 @@ from meshloop import (
     tool,
 )
 from meshloop import journal_postgres as module
-from meshloop.events import Record, ToolFinished, dump_record, load_record
+from meshloop.events import Record, RunFinished, ToolFinished, dump_record, load_record
+from meshloop.journal import read_after
 from meshloop.journal_postgres import LAYOUT, FencedError, PostgresJournal, install, new_tenant_key
 from meshloop.testing import FakeLLM, call, calls, reply
 from tests.sdk import test_agent, test_durability
 from tests.sdk import test_journal_events as shared
+from tests.sdk import test_journal_kit as kit
+from tests.sdk import test_journal_reading as reading
 from tests.sdk.test_journal_events import RECORDS, T0, TRICKY_TEXT, log_of, refused_at_once
 from tests.throwaway_postgres import DSN, Database, fresh_database
 
@@ -222,6 +225,59 @@ test_reopening_a_finished_run_returns_the_same_result_and_calls_nothing = (
 test_a_crash_at_any_write_resumes_without_repeating_logged_work = (
     test_agent.test_a_crash_at_any_write_resumes_without_repeating_logged_work
 )
+
+
+@pytest.fixture
+def open_journal(new_journal: Callable[..., PostgresJournal]) -> Callable[..., PostgresJournal]:
+    """For test_journal_reading's tests: each call is another worker on the same tenant."""
+    return new_journal
+
+
+test_read_after_gives_the_records_a_consumer_has_not_seen = (
+    reading.test_read_after_gives_the_records_a_consumer_has_not_seen
+)
+test_unfinished_agrees_with_every_golden_log = reading.test_unfinished_agrees_with_every_golden_log
+test_unfinished_is_in_order_and_takes_a_limit = (
+    reading.test_unfinished_is_in_order_and_takes_a_limit
+)
+test_unfinished_is_not_fooled_by_what_a_tool_returned = (
+    reading.test_unfinished_is_not_fooled_by_what_a_tool_returned
+)
+test_unfinished_finds_nothing_where_nothing_was_written = (
+    reading.test_unfinished_finds_nothing_where_nothing_was_written
+)
+
+
+@pytest.mark.parametrize("check", kit.CHECKS, ids=lambda check: check.name)
+async def test_it_keeps_every_rule_of_the_journal_kit(check, new_journal):
+    """The checks a product runs on a journal of its own (meshloop.journal_kit)."""
+    assert check.offered(new_journal)
+    await check.run(new_journal)
+
+
+async def test_unfinished_and_read_after_look_at_one_tenant_and_read_strictly(db, new_journal):
+    """Another client's open run is not in the list. A run whose last record is damaged is:
+    nothing shows that it ended, unless the record still starts as a run_finished. And
+    read_after reads only the records it was asked for."""
+    records = numbered("run-1", 4)
+    for tenant in ("acme", "globex"):
+        for record in records:
+            await new_journal(tenant=tenant).append("run-1", record)
+    await store_rows(db, [(0, dump_record(numbered("other", 1)[0]))], "other", "globex")
+    await store_rows(db, [(0, "not a record")], "hurt")
+    ended = dump_record(Record(seq=0, event=RunFinished(stop_reason=StopReason.ANSWER)))
+    await store_rows(db, [(0, ended.replace('"answer"', '"anzwer"'))], "hurt-but-ended")
+    assert await new_journal().unfinished() == ["hurt", "run-1"]
+    assert await new_journal(tenant="globex").unfinished() == ["other", "run-1"]
+    async with await db.admin() as admin:
+        await admin.execute(
+            sql.SQL("UPDATE {} SET record = 'x' WHERE run_id = 'run-1' AND seq = 0").format(
+                db.table("records")
+            )
+        )
+    assert await read_after(new_journal(), "run-1", 1) == records[2:]
+    with pytest.raises(LogError):
+        await read_after(new_journal(), "run-1")
 
 
 # ---- Helpers ----------------------------------------------------------------------------------

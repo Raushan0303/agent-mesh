@@ -14,6 +14,10 @@
 * ``load`` only reads, on a read-only connection: it writes no record and no lease, and it
   parses each stored record with ``events.load_record``, the strict reader every journal
   uses, so a value of the wrong JSON type or another ``v`` is a ``LogError``;
+* each record is stored with a CRC-32 of its run id, its seq, its version, its time and its
+  event's text, so a record that a flipped bit changed, or that a damaged index hands to
+  another run, is a ``LogError`` too. Records written before layout 2 have none, and read as
+  before; once a run has one with a checksum, every later one must;
 * a failure of the storage itself (a full disk, a permission, a file that SQLite cannot
   open, another process's lock held too long) raises ``StorageError``, with the
   ``sqlite3.Error`` or ``OSError`` as its ``__cause__``: a write is rolled back first, so
@@ -68,6 +72,7 @@ import stat
 import sys
 import threading
 import time
+import zlib
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -77,7 +82,8 @@ from typing import Any, Self, TypeVar
 from pydantic_core import PydanticSerializationError
 
 from .errors import ConfigError, FencedError, LogError, RunBusyError, StorageError
-from .events import SCHEMA_VERSION, Record, RunStarted, load_record
+from .events import SCHEMA_VERSION, Event, Record, RunStarted, load_record
+from .journal import _check_limit, _open_runs
 
 try:
     import fcntl
@@ -119,10 +125,36 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
             expires_at REAL NOT NULL
         ) WITHOUT ROWID""",
     ),
+    (
+        # The checksum of a record (_checksum). NULL for the records of layout 1, whose bytes
+        # nobody checked: a checksum made now would vouch for damage already done. Adding a
+        # column changes no row, so the step takes no longer on a large file.
+        "ALTER TABLE records ADD COLUMN crc INTEGER",
+    ),
 )
 # How load reads each layout. load never migrates (it only reads), so a newer meshloop must
 # keep a query for every older layout it can still meet in a file.
-_LOAD_QUERIES = {1: "SELECT v, seq, at, event_json FROM records WHERE run_id = ? ORDER BY seq"}
+_LOAD_QUERIES = {
+    1: "SELECT v, seq, at, event_json, NULL FROM records WHERE run_id = ? AND seq > ? ORDER BY seq",
+    2: "SELECT v, seq, at, event_json, crc FROM records WHERE run_id = ? AND seq > ? ORDER BY seq",
+}
+# The last record of each run, but for the runs that end with run_finished (the text every
+# writer starts that event with). ``ids`` steps from one run id to the next in the primary
+# key's index, so the time this takes grows with the number of runs, not of records.
+_LAST_RECORDS = """
+    WITH RECURSIVE ids(run_id) AS (
+        SELECT min(run_id) FROM records
+        UNION ALL
+        SELECT (SELECT min(run_id) FROM records WHERE run_id > ids.run_id)
+        FROM ids WHERE ids.run_id IS NOT NULL
+    )
+    SELECT ids.run_id, r.v, r.seq, r.at, r.event_json, {crc}
+    FROM ids JOIN records r ON r.run_id = ids.run_id
+        AND r.seq = (SELECT max(seq) FROM records WHERE run_id = ids.run_id)
+    WHERE substr(r.event_json, 1, 22) <> '{{"type":"run_finished"'
+"""
+_LAST_QUERIES = {1: _LAST_RECORDS.format(crc="NULL"), 2: _LAST_RECORDS.format(crc="r.crc")}
+_MAX_SEQ = 2**63 - 1  # SQLite's largest integer
 # In the file header (PRAGMA application_id): this file is a meshloop journal. "mljl".
 _APPLICATION_ID = 0x6D6C6A6C
 _READERS = 4  # loads that run at once, each on its own read-only connection
@@ -151,6 +183,9 @@ _STORAGE_FAILURES = frozenset(
         sqlite3.SQLITE_AUTH,
     }
 )
+# What reading or writing the file can raise. UnicodeDecodeError: the sqlite3 module could not
+# decode SQLite's own message, because it quotes text of the file that damage made invalid.
+_SQLITE_ERRORS = (sqlite3.Error, OSError, UnicodeDecodeError)
 _FULL_FSYNC: int | None = getattr(fcntl, "F_FULLFSYNC", None)  # macOS only
 # What F_FULLFSYNC answers on a file system that cannot do it: a plain fsync is the most
 # there is (as JsonlJournal does, and as SQLite does for its own files).
@@ -391,6 +426,19 @@ class SqliteJournal:
         """
         return await self._call(_READ, self._load, run_id)
 
+    async def load_after(self, run_id: str, after_seq: int) -> list[Record]:
+        """The records of the run with a ``seq`` above ``after_seq``, read as ``load`` reads
+        them, without reading the ones before (see ``journal.read_after``)."""
+        return await self._call(_READ, self._load, run_id, after_seq)
+
+    async def unfinished(self, limit: int | None = None, *, paused: bool = False) -> list[str]:
+        """The ids of the runs that have not ended, as ``MemoryJournal.unfinished`` says. It
+        reads the last record of each run. A run whose last record is damaged is in the list,
+        since nothing shows that it ended, unless that record still starts as a
+        ``run_finished``: then the run did end, and only ``load`` reports the damage."""
+        _check_limit(limit)
+        return _open_runs(await self._call(_READ, self._last_events), limit, paused)
+
     async def append(self, run_id: str, record: Record) -> None:
         """Store one record in one transaction that is durable when this returns.
 
@@ -546,16 +594,20 @@ class SqliteJournal:
         starts from a fresh one. ``then`` tells a caller what a retry does."""
         try:
             yield self._writer()
-        except (sqlite3.Error, OSError) as exc:
+        except _SQLITE_ERRORS as exc:
             self._drop_writer()
             raise self._failed(f"{failure} in {self.path}", exc, then) from exc
 
-    def _failed(self, what: str, exc: sqlite3.Error | OSError, then: str = "") -> LogError:
+    def _failed(
+        self, what: str, exc: sqlite3.Error | OSError | UnicodeDecodeError, then: str = ""
+    ) -> LogError:
         """The error to raise for ``exc``: ``StorageError`` when the storage failed (any
         ``OSError``, and SQLite's codes in ``_STORAGE_FAILURES``), so a retry once the cause
         is fixed is safe; a plain ``LogError`` when SQLite cannot use the file as it is."""
         said = f"{what}: {exc}.{self._hint(exc)}"
-        if isinstance(exc, OSError) or (_code(exc) & 0xFF) in _STORAGE_FAILURES:
+        if isinstance(exc, OSError) or (
+            isinstance(exc, sqlite3.Error) and (_code(exc) & 0xFF) in _STORAGE_FAILURES
+        ):
             return StorageError(said + then)
         return LogError(
             f"{said} SQLite cannot use the file as it is (damaged, or not a meshloop "
@@ -812,9 +864,11 @@ class SqliteJournal:
                     f"run {run_id!r}: its run_started names run {event.run_id!r}. "
                     "A run's first event must name the run it is written to."
                 )
+            crc = _checksum(run_id, record.v, record.seq, at, event_json)
             conn.execute(
-                "INSERT INTO records (run_id, seq, v, at, event_json) VALUES (?, ?, ?, ?, ?)",
-                (run_id, record.seq, record.v, at, event_json),
+                "INSERT INTO records (run_id, seq, v, at, event_json, crc) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, record.seq, record.v, at, event_json, crc),
             )
 
     def _fence(self, conn: sqlite3.Connection, run_id: str, mine: _Lease | None) -> None:
@@ -851,7 +905,7 @@ class SqliteJournal:
     def _confirm(self, conn: sqlite3.Connection, run_id: str, record: Record) -> None:
         """A record at a taken seq: a retry if it is the stored event, else a conflict."""
         row = conn.execute(
-            "SELECT v, seq, at, event_json FROM records WHERE run_id = ? AND seq = ?",
+            "SELECT v, seq, at, event_json, crc FROM records WHERE run_id = ? AND seq = ?",
             (run_id, record.seq),
         ).fetchone()
         if row is None:
@@ -870,16 +924,43 @@ class SqliteJournal:
         # commit and syncing it can leave one that the next opener's recovery reads back
         # from the operating system's cache, though no fsync ever covered it.
         conn.execute(
-            "INSERT OR REPLACE INTO records (run_id, seq, v, at, event_json) "
-            "SELECT run_id, seq, v, at, event_json FROM records WHERE run_id = ? AND seq = ?",
+            "INSERT OR REPLACE INTO records (run_id, seq, v, at, event_json, crc) "
+            "SELECT run_id, seq, v, at, event_json, crc FROM records WHERE run_id = ? AND seq = ?",
             (run_id, record.seq),
         )
 
     # ---- the work, on a reader thread ------------------------------------------------------
 
-    def _load(self, run_id: str) -> list[Record]:
+    def _load(self, run_id: str, after: int = -1) -> list[Record]:
         if not _storable(run_id):
             return []  # no record can be stored under this id
+        rows = self._read(
+            f"run {run_id!r}: could not read",
+            lambda conn, layout: conn.execute(
+                _LOAD_QUERIES[layout], (run_id, min(after, _MAX_SEQ))
+            ).fetchall(),
+        )
+        return _records(self.path, run_id, rows, after + 1)
+
+    def _last_events(self) -> list[tuple[str, Event | None]]:
+        """The id and the last event of each run that does not end with ``run_finished``."""
+        rows = self._read(
+            "could not look for open runs in",
+            lambda conn, layout: conn.execute(_LAST_QUERIES[layout]).fetchall(),
+        )
+        found: list[tuple[str, Event | None]] = []
+        for run_id, *row in rows:
+            try:
+                found.append((run_id, _record(self.path, run_id, *row).event))
+            except LogError:
+                found.append((run_id, None))
+        return found
+
+    def _read(
+        self, failure: str, query: Callable[[sqlite3.Connection, int], list[Any]]
+    ) -> list[Any]:
+        """The rows of ``query(connection, layout)`` on a read-only connection of its own, or
+        none where nothing was ever written."""
         try:
             try:
                 _check_files(self.path, write=False)
@@ -894,14 +975,11 @@ class SqliteJournal:
                             f"{self.path} has journal layout {version}; this meshloop reads "
                             f"layouts {sorted(_LOAD_QUERIES)}. A newer meshloop wrote it."
                         )
-                    rows: list[Any] = []
-                    if version is not None:
-                        rows = conn.execute(_LOAD_QUERIES[version], (run_id,)).fetchall()
+                    return [] if version is None else query(conn, version)
             finally:
                 conn.close()
-        except (sqlite3.Error, OSError) as exc:
-            raise self._failed(f"run {run_id!r}: could not read {self.path}", exc) from exc
-        return _records(self.path, run_id, rows)
+        except _SQLITE_ERRORS as exc:
+            raise self._failed(f"{failure} {self.path}", exc) from exc
 
 
 # ---- records --------------------------------------------------------------------------------
@@ -979,26 +1057,46 @@ def _parse_row(v: Any, seq: Any, at: Any, event_json: Any) -> Record:
         raise _BadRow(str(exc)) from None
 
 
-def _record(path: Path, run_id: str, v: Any, seq: Any, at: Any, event_json: Any) -> Record:
-    """One stored row as a Record (see ``_parse_row``), or ``LogError``."""
+def _checksum(run_id: str, v: int, seq: int, at: float | None, event_json: str) -> int:
+    """The CRC-32 stored with a record: of everything the row says, the run it belongs to and
+    its place in it included, so that a row found in the wrong place does not match either."""
+    head = json.dumps([run_id, v, seq, None if at is None else float(at)])
+    return zlib.crc32(event_json.encode(), zlib.crc32(head.encode()))
+
+
+def _record(
+    path: Path, run_id: str, v: Any, seq: Any, at: Any, event_json: Any, crc: Any
+) -> Record:
+    """One stored row as a Record (see ``_parse_row``), or ``LogError``. A row without a
+    checksum was written before layout 2."""
     try:
-        return _parse_row(v, seq, at, event_json)
+        record = _parse_row(v, seq, at, event_json)
+        if crc is not None and crc != _checksum(run_id, v, seq, at, event_json):
+            raise _BadRow("its checksum does not match: the record has been damaged or edited")
     except _BadRow as exc:
         raise LogError(f"{path}: run {run_id!r}, seq {seq!r}: {exc}") from None
+    return record
 
 
-def _records(path: Path, run_id: str, rows: list[Any]) -> list[Record]:
-    """The run's rows, in seq order, as records that belong together."""
+def _records(path: Path, run_id: str, rows: list[Any], start: int = 0) -> list[Record]:
+    """The run's rows from seq ``start`` on, in seq order, as records that belong together."""
     records: list[Record] = []
+    checksummed = False
     for row in rows:
         record = _record(path, run_id, *row)
-        if record.seq != len(records):
+        if record.seq != start + len(records):
             raise LogError(
-                f"{path}: run {run_id!r} has seq {record.seq} where seq {len(records)} "
+                f"{path}: run {run_id!r} has seq {record.seq} where seq {start + len(records)} "
                 "belongs: its records were deleted or edited"
             )
+        if checksummed and row[-1] is None:
+            raise LogError(
+                f"{path}: run {run_id!r}, seq {record.seq} has no checksum, though the record "
+                "before it has one: it was damaged, or written by something else"
+            )
+        checksummed = row[-1] is not None
         records.append(record)
-    first = records[0].event if records else None
+    first = records[0].event if records and start == 0 else None
     if isinstance(first, RunStarted) and first.run_id != run_id:
         raise LogError(
             f"{path}: run {run_id!r} starts with the run_started of run {first.run_id!r}: "
