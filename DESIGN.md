@@ -106,7 +106,10 @@ state by construction: there is no separate replay mode.
      arguments) to a side effect that is not idempotent needs a decision for each copy after the
      first. One reply asking twice is more likely a glitch than a plan. It asks rather than
      refuses, so a batch meant twice can still go ahead.
-   - Copies of an idempotent side effect all run without asking (an open question for the owner).
+   - Copies of an idempotent side effect all run without asking, and every copy carries the first
+     copy's idempotency key, so the receiver drops the repeats and the effect happens once. The
+     copies run one after another, each once the one before has a result (HN1, T-2; default taken
+     2026-12-26, owner to confirm).
    - The last call of a reply that the output-token limit cut off is never asked about (step 10),
      unless the log already holds a request or a decision for it.
 10. Calls wait for results: run them. In a reply cut off by the output-token limit (finish_reason
@@ -442,9 +445,12 @@ host, and every query value, become `***`, with the names kept. HTTP clients quo
 their errors, and many APIs take their key in the query string. The scheme is matched up to 32
 characters, so a URL whose last 32 characters before `://` are all digits, `+`, `.` or `-` is not
 found. No real URL looks like that, and the bound keeps the scan linear in the text's length.
-`Hooks.on_tool_result` can then rewrite any result before it is stored and sent. Process logs are
-not redacted: a tool's exception is logged at WARNING with its traceback, so a secret in its text
-can reach them (an open question for the owner). Proof: "a secret in a URL in a tool's error
+`Hooks.on_tool_result` can then rewrite any result before it is stored and sent. Process logs get
+the same redaction: a tool's failure is logged as one line, `Type: text` with the URL secrets
+redacted, and no traceback, since Python prints WARNING to stderr even when nothing set logging up.
+The traceback, redacted the same way, goes to DEBUG only (T-3, SEC-2; default taken 2026-12-26,
+owner to confirm). A secret that is not in a URL still reaches the log in the error's text, as it
+reaches the model, until L-S4 adds registered secrets. Proof: "a secret in a URL in a tool's error
 reaches neither the model nor the log".
 
 ### Sync tools and their threads
@@ -521,7 +527,11 @@ stored in `run_started`, so the key stays the same on resume, while a new run th
 run id (after its log was deleted) gets new keys. Pass the key to the outside system (an email API's
 `Idempotency-Key` header, for example) and a retried send happens once. The key covers re-runs of
 the same call. A new call the model makes gets a new key, which is why a side effect that may have
-happened is never handed back to the model as an ordinary error.
+happened is never handed back to the model as an ordinary error. One exception: a copy (same tool,
+same arguments) in the same reply of a call to an `idempotent` tool uses the first copy's key, since
+the tool declared that a repeat under one key is safe. It starts only after the first copy has a
+result, so two attempts never run under one key at once; the fold refuses a log in which one does
+(HN1, default taken 2026-12-26, owner to confirm).
 
 A side-effecting call with `tool_started` but no `tool_finished` was **cut off**, and nobody knows
 whether it took effect. A crash, a hard cancel or a timeout stopped it, or it failed in a way that
@@ -584,10 +594,12 @@ rules). Its schema is the server's `inputSchema` as written, with only a missing
 too deep or too long, leaves that one tool out: the server's other tools still work, and the model
 sees each schema only as the server wrote it.
 
-The server's annotations set the flags from the safe side. A tool has side effects unless
-`readOnlyHint` is true, needs approval unless `destructiveHint` is false, and is idempotent only for
-a server created with `trusted=True`. A `ToolPolicy` overrides any flag, per tool or for the whole
-server. As for every tool, the flags are passed to `Tool.__init__` and fixed from then on.
+The server's annotations set the flags from the safe side, and only for a server created with
+`trusted=True`: from any other, every tool reads as if it had no annotations (T-1; default taken
+2026-12-26, owner to confirm). A tool has side effects unless `readOnlyHint` is true, needs approval
+unless `destructiveHint` is false, and is idempotent when `idempotentHint` is true. A `ToolPolicy`
+overrides any flag, per tool or for the whole server. As for every tool, the flags are passed to
+`Tool.__init__` and fixed from then on.
 
 Every failure says whether the request may have reached the server (`MCPConnectionError.sent`); an
 HTTP 5xx counts as reached whatever its body says, unless the body answers that very request. The
@@ -837,6 +849,13 @@ Version 1 has not been released, so fields and events were added to it in place:
 to be null. `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
+The set of logs the fold accepts can also grow with no change to a record's shape, and an older
+meshloop then refuses a log a newer one wrote. HN1 did that: a copy of an idempotent call may now
+start under the first copy's key, which meshloop before HN1 refuses with a `LogError`, even in
+`aget`. Before the first release a note is enough: do not roll back to an older meshloop over runs
+that are still open (default taken 2026-12-26, owner to confirm). After it, such a change bumps `v`
+like any other.
+
 ## Providers
 
 ### OpenAI-compatible
@@ -849,8 +868,16 @@ read timeouts, and a deadline per attempt, `request_timeout_s`. The read timeout
 wait for the next bytes of a reply: 600 s, as the official SDKs give reasoning models. The
 deadline (600 s too) bounds a whole attempt of `complete()`, so a server that trickles bytes cannot
 hold that call. A stream is bound by the deadline only until its first piece reaches the caller.
-After that, a long reply is still being written, and two things bound it: the read timeout, for
-each wait between pieces, and `max_response_bytes`, for its size.
+After that, a long reply is still being written, so a stall cuts it and its length does not:
+the read timeout also bounds each wait for the stream's next event, and keep-alive comments do not
+count as one, so a server that shows a piece and then sends only comments cannot hold the run
+(HN10). Only the waits on the server use up that limit: the time the caller spends with a piece
+(a slow async `on_delta`) is not the server stalling, so it never counts (default taken
+2026-12-26, owner to confirm). `max_response_bytes` bounds its size. `stream_timeout_s`, for the
+whole stream from its request to its last byte, caller's time included, is off by default, as in the
+official SDKs, so a long healthy reply (tens of thousands of tokens from a reasoning model) is never
+cut; a caller that wants a hard limit sets it (default taken 2026-12-26, owner to confirm). A stream
+cut by either is charged and not retried, since its start was already shown.
 
 It retries only what can succeed on a retry (ADR 0007 A): timeouts, dropped connections, 408,
 409, 429, every 5xx except 501 and 505 (500, 502, 503, 504, Cloudflare's 520-524 and 529 among
@@ -860,6 +887,17 @@ jitter. `retry-after-ms` or `Retry-After` overrides the computed wait, up to `ma
 (60 s), and `max_retry_time_s` can bound the retries in time. A retry has no side effects, but an
 attempt that reached the server and got no usable reply may have been billed: such attempts are
 reported as `lost_attempts`, and the agent charges them against the budget.
+
+The billing contract with InferRoute (its package 6 builds the other side): on every error reply
+InferRoute sends `X-InferRoute-Billed` with `no` (no provider was charged), `maybe` (a timeout or a
+cut after the request was sent) or `yes` (charged, and the reply was lost); the status stays as it
+is, so an older client keeps working, and the body's code says the same (for example
+`upstream_timeout_maybe_billed`). With `maybe` or `yes`, `OpenAICompatible` never retries, whatever
+the status or `x-should-retry` say: the `ProviderError` says the call may have been billed, is not
+retryable, and counts the attempt as lost, so the run ends with `error` and the attempt charged. A
+value outside the three counts as `maybe`. With `no`, the status's retry rule holds, and the
+attempt is not counted as lost. A reply without the header (any other gateway) keeps the rule
+above.
 
 Every failed call is a `ProviderError`. That includes a reply that cannot be read (not JSON, no
 choices, a message that is not an object, a body that does not unpack or that is compressed twice
@@ -968,8 +1006,11 @@ again, such as a lone surrogate the agent cleaned in the text, or a NaN. It send
 sending. Tools carry `eager_input_streaming: true` (`eager_input_streaming=False` for a proxy that
 refuses it). Arguments are the streamed text exactly, and the toolbox checks them.
 
-Claude Opus 5.5, Sonnet 5.5 and Fable 5.1/5.2 answer a forced `tool_choice` ("required" or a named
-tool) with HTTP 400: use "auto" and steer from the prompt, or `response_format`. Claude Opus 5.5's
+Claude Opus 5.5, Sonnet 5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 answer a forced `tool_choice`
+("required" or a named tool) with HTTP 400. For these models AnthropicProvider sends `auto` instead
+(keeping `disable_parallel_tool_use`), with one warning per model, so the run goes on rather than
+failing at its first call; the model may then answer without a tool, so steer it from the prompt,
+or use `response_format` (X2; default taken 2026-12-26, owner to confirm). Claude Opus 5.5's
 default effort is medium: set `reasoning_effort` when depth matters.
 
 `fallbacks` is off by default. For Claude Opus 5.5, Claude Fable 5.2 and Claude Sonnet 5.5, pass

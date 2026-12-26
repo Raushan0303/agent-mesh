@@ -22,9 +22,9 @@ What holds:
 * A call runs through the agent's usual path: approval, timeout, output cap, and the crash
   rules. A side-effecting call whose connection dies mid-call reports an unknown outcome,
   and the run pauses (``outcome_unknown``) instead of repeating it.
-* Annotations from the server are hints from a party that may be untrusted. A tool has
-  side effects unless ``readOnlyHint`` is true; a destructive one (the default) needs
-  approval; ``idempotentHint`` counts only with ``trusted=True``. ``ToolPolicy`` overrides.
+* Annotations from the server are hints from a party that may be untrusted, so they count
+  only with ``trusted=True``. A tool has side effects unless ``readOnlyHint`` is true; a
+  destructive one (the default) needs approval. ``ToolPolicy`` overrides.
 * Both eras of MCP: 2026-07-28 (stateless, ``server/discover``) and 2024-11-05 to
   2025-11-25 (``initialize``), over stdio and Streamable HTTP. The legacy HTTP+SSE
   transport (2024-11-05) is not supported.

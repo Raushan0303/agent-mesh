@@ -14,11 +14,14 @@ Networking choices, and why:
 * Separate connect and read timeouts, and a deadline per attempt. A dead host fails in
   seconds; a slow model that is still generating gets the full read timeout (600 s, as the
   official SDKs give reasoning models); a server that trickles bytes cannot hold an attempt
-  past ``request_timeout_s``.
+  past ``request_timeout_s``, nor hold a stream that has started open with keep-alive
+  comments past ``read_timeout_s`` (or past ``stream_timeout_s``, when one is set).
 * Retries only for failures where trying again can help, by the table in ADR 0007:
   timeouts, dropped connections, HTTP 408, 409, 429 and the 5xx a retry can fix, and a 200
   whose error object names one of those. A 400 or 401 will not get better, so it fails at
-  once. A server's ``x-should-retry: true|false`` header overrides the table.
+  once. A server's ``x-should-retry: true|false`` header overrides the table. An error reply
+  that InferRoute marks ``X-InferRoute-Billed: maybe`` or ``yes`` is never retried: a
+  provider may already have charged for it.
 * Exponential backoff with full jitter (a random wait between 0 and the cap), so many
   clients that failed together do not retry together. A ``Retry-After`` header from the
   server overrides the computed wait.
@@ -68,7 +71,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -181,6 +184,7 @@ class OpenAICompatible:
         connect_timeout_s: float = 10.0,
         read_timeout_s: float = 600.0,
         request_timeout_s: float = 600.0,
+        stream_timeout_s: float | None = None,
         max_retries: int = 2,
         max_retry_time_s: float | None = None,
         backoff_base_s: float = 0.5,
@@ -210,9 +214,18 @@ class OpenAICompatible:
                 are the provider's own, and a value given here for one is dropped: the body
                 is JSON, and the reply may come only as gzip or deflate, which the provider
                 unpacks with a bound.
-            read_timeout_s: the longest wait for the next byte of a reply.
+            read_timeout_s: the longest wait for the next byte of a reply. Once a stream
+                has shown its first piece, also the longest wait for its next event:
+                keep-alive comments are bytes but not progress, so a server that shows a
+                piece and then sends only comments is cut off here (HN10). Only the time
+                spent waiting on the server counts: the caller's own time with a piece
+                does not.
             request_timeout_s: the longest one attempt may take, however its bytes trickle
                 in. A stream is bound by it until its first piece arrives.
+            stream_timeout_s: the longest one attempt of ``stream`` may take, from the
+                request to the reply's last byte, however its pieces trickle in. None (the
+                default): no limit, as in the official SDKs, so a long healthy reply is
+                never cut; ``read_timeout_s`` still cuts one that stalls.
             max_retries: retries after the first attempt, for failures a retry can fix.
             max_retry_time_s: no retry whose wait would end more than this many seconds
                 after the call started. None: only ``max_retries`` limits retries.
@@ -258,11 +271,14 @@ class OpenAICompatible:
         self._redact = _Redactor(
             _secrets(self._api_key, username, password, user_headers, clean.params.multi_items())
         )
+        self._read_timeout_s = _positive("read_timeout_s", read_timeout_s)
         self._timeout = httpx.Timeout(
-            _positive("read_timeout_s", read_timeout_s),
-            connect=_positive("connect_timeout_s", connect_timeout_s),
+            self._read_timeout_s, connect=_positive("connect_timeout_s", connect_timeout_s)
         )
         self.request_timeout_s = _positive("request_timeout_s", request_timeout_s)
+        self.stream_timeout_s = (
+            None if stream_timeout_s is None else _positive("stream_timeout_s", stream_timeout_s)
+        )
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ConfigError(
                 "max_retries must be a whole number, 0 or more (0 means a single attempt), "
@@ -426,15 +442,31 @@ class OpenAICompatible:
             )
 
     async def _http_error(self, response: httpx.Response, deadline: float) -> _Failure:
-        """A reply that is not a 200: its status decides, and its start says why."""
+        """A reply that is not a 200: its status decides, and its start says why, unless the
+        gateway says whether the call was billed (``X-InferRoute-Billed``, see ``_billed``)."""
         raw, _ = await self._read(response, _ERROR_BODY_BYTES, deadline)
         status = response.status_code
+        text = f"HTTP {status} from {self._shown}: {_decoded(raw, response.charset_encoding)}"
+        billed = _billed(response.headers)
+        if billed in ("maybe", "yes"):
+            # Final, whatever the status or x-should-retry say: a retry of a call a provider
+            # may already have charged for could be paid twice. The run then ends by its
+            # usual rules for a lost call, with this attempt charged (lost).
+            # Every message carries "may have been billed", the contract's words, so one
+            # check finds both answers; "yes" says what the gateway knows on top.
+            how = " (a provider charged for it and the reply was lost)" if billed == "yes" else ""
+            return self._fail(
+                f"{text} (X-InferRoute-Billed: {billed}: the call may have been billed{how}, "
+                "so it is not retried)",
+                status=status,
+                lost=True,
+            )
         retryable, lost = retry_rule(status)
         return self._fail(
-            f"HTTP {status} from {self._shown}: {_decoded(raw, response.charset_encoding)}",
+            text,
             status=status,
             retryable=retryable,
-            lost=lost,
+            lost=lost and billed is None,  # "no": no provider was charged for this attempt
             headers=response.headers,
         )
 
@@ -513,6 +545,22 @@ class OpenAICompatible:
         return self._fail(
             f"model call timed out: no reply within request_timeout_s "
             f"({self.request_timeout_s:g} s)",
+            retryable=True,
+            lost=True,
+        )
+
+    def _stream_timed_out(self) -> _Failure:
+        return self._fail(
+            f"model call timed out: the reply stream did not end within stream_timeout_s "
+            f"({self.stream_timeout_s:g} s)",
+            retryable=True,
+            lost=True,
+        )
+
+    def _stream_stalled(self) -> _Failure:
+        return self._fail(
+            f"model call timed out: the reply stream sent no event within read_timeout_s "
+            f"({self._read_timeout_s:g} s)",
             retryable=True,
             lost=True,
         )
@@ -631,7 +679,15 @@ class _Streamed:
         self._reply = _Assembly()
         self._ready: deque[StreamDelta | ModelResponse] = deque()
         self._failure: _Failure | None = None
+        # Until the first piece is shown: the earlier of request_timeout_s and
+        # stream_timeout_s, and the failure that names the one that set it.
         self._deadline = 0.0
+        self._late: Callable[[], _Failure] = provider._timed_out
+        self._stream_deadline = math.inf  # for the whole stream; inf when there is no limit
+        # Once a piece was shown: what is left of read_timeout_s for the next event. Only
+        # the waits in _read use it up, so the time the caller spends with a piece (a slow
+        # on_delta, a UI pushing back) never counts as the server stalling.
+        self._idle_left = math.inf
         self._size = 0
         self._ended = False  # the body is read to its end
         self._done = False
@@ -642,7 +698,12 @@ class _Streamed:
 
     async def open(self) -> _Failure | None:
         provider = self._provider
-        self._deadline = provider._clock() + provider.request_timeout_s
+        start = provider._clock()
+        whole = math.inf if provider.stream_timeout_s is None else provider.stream_timeout_s
+        self._stream_deadline = start + whole
+        self._deadline = start + min(provider.request_timeout_s, whole)
+        if whole < provider.request_timeout_s:
+            self._late = provider._stream_timed_out
         sent = await provider._send(self._body, self._deadline)
         if isinstance(sent, _Failure):
             return sent
@@ -711,37 +772,50 @@ class _Streamed:
         )
 
     async def _read(self) -> bytes | _Failure | None:
-        """The next chunk, unpacked, or None at the end of the body. The deadline counts
-        only until the first piece is shown: after that, a long reply is still being
-        written. The whole stream counts against ``max_response_bytes``, and a compressed
-        one is never unpacked past it."""
+        """The next chunk, unpacked, or None at the end of the body. ``request_timeout_s``
+        counts only until the first piece is shown: after that, a long reply is still being
+        written, so only a stall (no event for ``read_timeout_s`` of waiting on the server)
+        or ``stream_timeout_s`` cuts it (HN10). The whole stream counts against
+        ``max_response_bytes``, and a compressed one is never unpacked past it."""
         provider = self._provider
         if self._done or self._pieces is None:
             return provider._fail("the reply stream was read past its end")
         if self._ended:
             return None
         room = provider.max_response_bytes - self._size
+        started = provider._clock()
+        deadline, late = self._limit(started)
         try:
-            if self.shown:
+            if deadline - started <= 0:
+                return late()
+            async with _timeout(deadline - started):
                 raw = await anext(self._pieces, None)
-            else:
-                if self._deadline - provider._clock() <= 0:
-                    return provider._timed_out()
-                async with _timeout(self._deadline - provider._clock()):
-                    raw = await anext(self._pieces, None)
+            self._idle_left -= provider._clock() - started
             if raw is None:
                 self._ended = True
                 chunk = self._unpacker.finish(room)
             else:
                 chunk = self._unpacker.unpack(raw, room)
         except TimeoutError:
-            return provider._timed_out()
+            return late()
         except httpx.RequestError as exc:  # a dropped connection, a body that does not unpack
             return provider._request_failed(exc)
         self._size += len(chunk)
         if self._size > provider.max_response_bytes:
             return provider._too_big()
         return None if raw is None and not chunk else chunk
+
+    def _limit(self, now: float) -> tuple[float, Callable[[], _Failure]]:
+        """The deadline for a read that starts at ``now``, and the failure that names the
+        timeout that set it. Both come from one comparison, so the message can never name
+        the wrong one. stream_timeout_s is a wall-clock limit and counts the caller's time
+        too; the stall limit counts only the time spent waiting on the server."""
+        if not self.shown:
+            return self._deadline, self._late
+        idle_deadline = now + self._idle_left
+        if self._stream_deadline <= idle_deadline:
+            return self._stream_deadline, self._provider._stream_timed_out
+        return idle_deadline, self._provider._stream_stalled
 
     def _line(self, line: bytes) -> _Failure | None:
         if not line:  # a blank line ends an event
@@ -763,6 +837,9 @@ class _Streamed:
         if not data:
             return None
         self._kept = None  # an event: the reply is an event stream, whatever its label said
+        # An event is progress; a keep-alive comment is not (see _line), so a server that
+        # only sends comments runs out the stall limit however often it sends them.
+        self._idle_left = self._provider._read_timeout_s
         if data.strip() == b"[DONE]":
             return self._finish()
         try:
@@ -1156,6 +1233,19 @@ def retry_rule(status: int) -> tuple[bool, bool]:
     if 500 <= status <= 599:
         return (False, False) if status in _NEVER_RETRY else (True, True)
     return False, 200 <= status <= 299
+
+
+def _billed(headers: httpx.Headers) -> Literal["no", "maybe", "yes"] | None:
+    """What InferRoute's ``X-InferRoute-Billed`` header says of an error reply: ``no`` (no
+    provider was charged), ``maybe`` (a timeout or a cut after the request was sent) or
+    ``yes`` (charged, and the reply was lost). None without the header: any other gateway,
+    whose replies keep the status's retry rule. A value outside the three counts as
+    ``maybe``, the safe side: a call is retried only when it surely cost nothing."""
+    value = headers.get("x-inferroute-billed")
+    if value is None:
+        return None
+    answer = value.strip().lower()
+    return "no" if answer == "no" else "yes" if answer == "yes" else "maybe"
 
 
 def _should_retry(value: str | None, default: bool) -> bool:

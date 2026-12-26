@@ -54,6 +54,17 @@ def call_signature(call: ToolCall) -> str:
     return f"{call.name}\x00{args}"
 
 
+def _keys_for(started: RunStarted, turn: Turn, call: ToolCall) -> set[str]:
+    """The keys a start of ``call`` may carry: its own, or, for a copy of an earlier call of
+    the same reply, that first copy's once it has a result (HN1: copies of an idempotent call
+    share the first copy's key, and start only after it has ended). The fold cannot see the
+    tool's flags; the agent picks which of the two applies."""
+    signature = call_signature(call)
+    first = next(c for c in turn.calls if call_signature(c) == signature)
+    owners = [call] if first.id not in turn.results else [call, first]
+    return {idempotency_key(started.run_id, c.id, started.nonce) for c in owners}
+
+
 @dataclass
 class Turn:
     """One model reply and the results of the tool calls it asked for."""
@@ -304,13 +315,14 @@ class RunState:
             raise LogError(f"tool_started for {event.call_id!r}, which is waiting for a person")
         turn, started = self.last_turn, self.started
         call = turn.call(event.call_id) if turn is not None else None
-        assert call is not None and started is not None  # checked by _check and _check_call
+        # checked by _check and _check_call
+        assert turn is not None and call is not None and started is not None
         if event.name != call.name:
             raise LogError(
                 f"tool_started for {event.call_id!r} names tool {event.name!r}, but the call "
                 f"is to {call.name!r}"
             )
-        if event.idempotency_key != idempotency_key(started.run_id, event.call_id, started.nonce):
+        if event.idempotency_key not in _keys_for(started, turn, call):
             raise LogError(
                 f"tool_started for {event.call_id!r} has an idempotency key this run does not "
                 "give that call"

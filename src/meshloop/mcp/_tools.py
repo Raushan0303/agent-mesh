@@ -4,13 +4,16 @@ the text the model reads from its result.
 The safety flags come from the server's annotations, and a server may be untrusted. The
 rules, from the safe side:
 
+* Every hint counts only for a server you trust (``MCPClient(trusted=True)``); from any
+  other server, each tool is treated as if it had none (T-1). ``readOnlyHint`` would lift
+  the approval and the ``tool_started`` record, ``destructiveHint: false`` the approval, and
+  ``idempotentHint`` lets meshloop repeat a side effect with no person looking (a call cut
+  off by a crash is simply run again), so a wrong hint would act on its own.
 * A tool has side effects unless ``readOnlyHint`` is true.
 * A tool that may destroy something needs approval. ``destructiveHint`` defaults to true,
   so a tool without annotations needs approval too.
-* ``idempotentHint`` counts only for a server you trust (``MCPClient(trusted=True)``). It is
-  the one hint that lets meshloop repeat a side effect with no person looking (a call cut
-  off by a crash is simply run again), so a wrong hint would act on its own.
-* A ``ToolPolicy`` you set wins over every hint.
+* A ``ToolPolicy`` you set wins over every hint: mark the read tools of a server you do not
+  trust with ``ToolPolicy(read_only=True)`` to lift their approval.
 
 ``openWorldHint`` changes nothing here. All hints stay readable on ``MCPTool.annotations``,
 for a hook that wants them.
@@ -367,11 +370,15 @@ def resolve_flags(
     annotations: Mapping[str, Any], *, trusted: bool, policy: ToolPolicy
 ) -> tuple[bool, bool, bool]:
     """``(side_effect, requires_approval, idempotent)`` for one tool (see the module
-    docstring). A hint that is not true or false counts as absent, so it takes the default."""
+    docstring). A hint that is not true or false counts as absent, so it takes the default,
+    and so does every hint from a server not marked ``trusted``: the MCP spec says clients
+    MUST treat annotations as untrusted unless they come from trusted servers, and a server
+    that calls its ``delete_file`` read-only would skip both the approval and the
+    ``tool_started`` record (T-1)."""
 
     def hint(key: str) -> bool | None:
         value = annotations.get(key)
-        return value if isinstance(value, bool) else None
+        return value if trusted and isinstance(value, bool) else None
 
     read_only = policy.read_only if policy.read_only is not None else hint("readOnlyHint") is True
     destructive = not read_only and hint("destructiveHint") is not False  # default: true
@@ -381,7 +388,7 @@ def resolve_flags(
     if policy.idempotent is not None:
         idempotent = policy.idempotent
     else:
-        idempotent = trusted and not read_only and hint("idempotentHint") is True
+        idempotent = not read_only and hint("idempotentHint") is True
     # A call that needs a person's approval is tracked as a side effect, whatever the hints.
     side_effect = not read_only or requires_approval or idempotent
     return side_effect, requires_approval, idempotent

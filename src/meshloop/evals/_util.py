@@ -122,6 +122,7 @@ PROVIDER_NOT_IN_KEY: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "connect_timeout_s",
             "read_timeout_s",
             "request_timeout_s",
+            "stream_timeout_s",
             "max_retries",
             "max_retry_time_s",
             "backoff_base_s",

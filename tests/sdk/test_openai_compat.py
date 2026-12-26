@@ -2275,6 +2275,97 @@ async def test_x_should_retry_overrides_the_status():
     assert (response.message.content, len(server.requests)) == ("recovered", 2)
 
 
+# ---- The billing contract with InferRoute -------------------------------------------------
+#
+# On every error reply InferRoute sends X-InferRoute-Billed: no (no provider was charged),
+# maybe (a timeout or a cut after the request was sent) or yes (charged, and the reply was
+# lost). The status stays as it is, so an older client keeps working; the body's code says
+# the same thing.
+
+
+def gateway_error(status: int, billed: str | None, code: str = "upstream_error") -> httpx.Response:
+    headers = {} if billed is None else {"X-InferRoute-Billed": billed}
+    return httpx.Response(
+        status, headers=headers, json={"error": {"message": "upstream failed", "code": code}}
+    )
+
+
+async def call_once(provider: OpenAICompatible, streaming: bool) -> Any:
+    return await bounded(collect(provider) if streaming else provider.complete(HELLO))
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize("status", [502, 503, 504])
+@pytest.mark.parametrize(
+    ("billed", "says"),
+    [
+        pytest.param("maybe", "may have been billed", id="maybe"),
+        pytest.param("yes", "may have been billed .a provider charged for it", id="yes"),
+        pytest.param(" MAYBE ", "may have been billed", id="any-case-and-spacing"),
+        pytest.param("perhaps", "may have been billed", id="an-unknown-value-counts-as-maybe"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_reply_the_gateway_says_may_be_billed_is_never_retried(
+    billed: str, says: str, status: int, streaming: bool
+):
+    """The billing contract: a 502, 503 or 504 used to be retried up to twice, and each retry of a call the provider had already charged for was paid again. With X-InferRoute-Billed maybe or yes the call is never retried, even when x-should-retry invites it: the ProviderError says the call may have been billed, is not retryable, and counts the attempt as lost, so the agent charges it and the run ends by its usual rules."""
+    reply = gateway_error(status, billed, code="upstream_timeout_maybe_billed")
+    reply.headers["x-should-retry"] = "true"
+    server = FakeServer(reply, ok("again"), ok("again"))
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError, match=says) as info:
+        await call_once(provider, streaming)
+
+    assert (len(server.requests), delays) == (1, [])
+    assert (info.value.status, info.value.retryable, info.value.lost_attempts) == (status, False, 1)
+    assert "X-InferRoute-Billed" in str(info.value)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+@pytest.mark.asyncio
+async def test_a_reply_the_gateway_says_was_not_billed_is_retried_and_not_charged(
+    streaming: bool,
+):
+    """The billing contract: X-InferRoute-Billed: no keeps the retry rule of the status, and the attempt is not counted as lost, since no provider was charged for it (a 504 alone counts as lost)."""
+    server = FakeServer(gateway_error(504, "no"), ok("recovered"))
+    provider, _ = make_provider(server)
+
+    reply = await call_once(provider, streaming)
+    final = reply[-1] if streaming else reply
+
+    assert final.message.content == "recovered" and len(server.requests) == 2
+    assert final.lost_attempts == 0
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["complete", "stream"])
+@pytest.mark.asyncio
+async def test_a_reply_without_the_billed_header_keeps_todays_retry_rule(streaming: bool):
+    """The billing contract: any other gateway sends no X-InferRoute-Billed, and its 504 is retried and counted as lost, as before."""
+    server = FakeServer(gateway_error(504, None), ok("recovered"))
+    provider, _ = make_provider(server)
+
+    reply = await call_once(provider, streaming)
+    final = reply[-1] if streaming else reply
+
+    assert final.message.content == "recovered" and len(server.requests) == 2
+    assert final.lost_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_model_call_may_have_been_billed_ends_without_a_retry():
+    """The billing contract through the agent: the provider's error is final, so the run ends with error after one request, its message says the call may have been billed, and the lost attempt is in the log."""
+    server = FakeServer(gateway_error(504, "maybe"), ok("never sent"))
+    provider, _ = make_provider(server)
+    agent = Agent("inferroute/auto", provider=provider)
+
+    result = await bounded(agent.arun("Say hello."))
+
+    assert result.stop_reason is StopReason.ERROR and len(server.requests) == 1
+    assert result.error is not None and "may have been billed" in result.error
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("max_retries", [0, 1, 3])
 async def test_when_retries_run_out_the_error_is_marked_retryable(max_retries: int):
@@ -2703,6 +2794,7 @@ def test_a_negative_max_retries_is_refused_up_front():
         pytest.param("backoff_cap_s", math.nan, id="NaN-backoff-cap"),
         pytest.param("max_retry_after_s", -1.0, id="negative-retry-after-cap"),
         pytest.param("request_timeout_s", 0.0, id="zero-request-timeout"),
+        pytest.param("stream_timeout_s", -1.0, id="negative-stream-timeout"),
         pytest.param("max_retry_time_s", -1.0, id="negative-retry-time"),
         pytest.param("max_response_bytes", 0, id="no-room-for-a-reply"),
         pytest.param("max_retries", True, id="a-boolean-retry-count"),
@@ -3922,6 +4014,195 @@ async def test_a_long_stream_is_not_cut_off_once_it_has_started():
     response = (await bounded(collect(provider)))[-1]
 
     assert response.message.content == "A long answer indeed."
+
+
+class ShownThenKeepAlive(httpx.AsyncByteStream):
+    """A stream that shows one piece, then sends only keep-alive comments, one every 0.2 s on
+    ``clock``: a server that started a reply and never finishes it."""
+
+    def __init__(self, clock: FakeClock, pieces: int = 10_000) -> None:
+        self.clock = clock
+        self.pieces = pieces
+        self.pulled = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield f"data: {json.dumps(piece(content='Starting'))}\n\n".encode()
+        for _ in range(self.pieces):
+            self.clock.now += 0.2
+            self.pulled += 1
+            yield b": keep-alive\n\n"
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_never_finishes_is_cut_off_at_stream_timeout_s():
+    """HN10: once a piece was shown, nothing bounded the rest of a stream: a server that sends a keep-alive comment every 0.2 s held the run for ever, since read_timeout_s bounds each read and request_timeout_s only the wait for the first piece. stream_timeout_s, when set, bounds the whole stream (the stall rule, read_timeout_s, is 600 s here, so this one fires first). The cut is charged and not retried, as the start of the reply was already shown."""
+    clock = FakeClock()
+    body = ShownThenKeepAlive(clock)
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server, request_timeout_s=2, stream_timeout_s=30, clock=clock)
+
+    with pytest.raises(ProviderError, match="stream_timeout_s") as info:
+        await bounded(collect(provider))
+
+    assert len(server.requests) == 1
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+    assert 149 <= body.pulled <= 151  # 30 s at 0.2 s a comment
+
+
+@pytest.mark.asyncio
+async def test_a_slow_stream_is_cut_off_at_stream_timeout_s_between_its_pieces():
+    """HN10: the deadline counts from the request, across every piece: a reply that shows a piece every 10 s is cut at the read that would start past stream_timeout_s."""
+    clock = FakeClock()
+    server = FakeServer(streamed(SlowWriter(clock, seconds=10.0)))
+    provider, _ = make_provider(server, request_timeout_s=2, stream_timeout_s=15, clock=clock)
+
+    with pytest.raises(ProviderError, match=r"stream_timeout_s \(15 s\)"):
+        await bounded(collect(provider))
+
+
+@pytest.mark.asyncio
+async def test_a_stream_timeout_shorter_than_the_request_timeout_bounds_the_first_piece_too():
+    """HN10: stream_timeout_s is the whole stream's limit, so it also bounds the wait for the first piece when it is the shorter one; that wait is retried as before. The time each attempt took is measured on the fake clock, so the test fails if only the message names stream_timeout_s while the attempt runs on to request_timeout_s."""
+    clock = FakeClock()
+    server = FakeServer(*[streamed(KeepAlive(clock)) for _ in range(3)])
+    provider, _ = make_provider(server, request_timeout_s=100, stream_timeout_s=2, clock=clock)
+    start = clock.now
+
+    with pytest.raises(ProviderError, match="stream_timeout_s") as info:
+        await bounded(collect(provider))
+
+    assert len(server.requests) == 3
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 3)
+    assert clock.now - start <= 3 * (2 + 0.2)  # each attempt cut at 2 s, one comment late at most
+
+
+class Steady(httpx.AsyncByteStream):
+    """A healthy long reply: one piece every ``every`` seconds on ``clock``, ``count`` of
+    them, then the end."""
+
+    def __init__(self, clock: FakeClock, count: int, every: float = 1.0) -> None:
+        self.clock = clock
+        self.count = count
+        self.every = every
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(self.count):
+            self.clock.now += self.every
+            yield f"data: {json.dumps(piece(content='x'))}\n\n".encode()
+        yield sse(finish())
+
+
+@pytest.mark.asyncio
+async def test_a_long_healthy_stream_is_never_cut_off_by_default():
+    """HN10, as the follow-up review found it: a fixed 600 s stream deadline cut a healthy reply that was still writing (a long answer from a reasoning model) after 10 minutes, charged it and did not retry it. By default no deadline bounds the whole stream, as in the official SDKs: a reply that shows a piece every second for 700 s ends normally, in one request."""
+    clock = FakeClock()
+    server = FakeServer(streamed(Steady(clock, count=700)))
+    provider, _ = make_provider(server, clock=clock)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert response.message.content == "x" * 700
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_stalls_after_its_first_piece_is_cut_off_at_read_timeout_s():
+    """HN10 with default settings: a server that shows a piece and then sends only keep-alive comments is cut once no event came for read_timeout_s. Comments are bytes, so httpx's read timeout never trips on them; they are not progress, so they do not move this deadline. The cut is charged and not retried."""
+    clock = FakeClock()
+    body = ShownThenKeepAlive(clock)
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server, read_timeout_s=5, clock=clock)
+
+    with pytest.raises(ProviderError, match=r"no event within read_timeout_s \(5 s\)") as info:
+        await bounded(collect(provider))
+
+    assert len(server.requests) == 1
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+    assert 24 <= body.pulled <= 26  # 5 s at 0.2 s a comment
+
+
+@pytest.mark.asyncio
+async def test_each_event_restarts_the_wait_for_the_next():
+    """HN10: read_timeout_s bounds the gap between two events, not the stream: pieces 3 s apart over 9 s pass a 5 s limit."""
+    clock = FakeClock()
+    server = FakeServer(streamed(SlowWriter(clock, seconds=3.0)))
+    provider, _ = make_provider(server, read_timeout_s=5, request_timeout_s=2, clock=clock)
+
+    response = (await bounded(collect(provider)))[-1]
+
+    assert response.message.content == "A long answer indeed."
+
+
+async def slow_reader(provider: OpenAICompatible, clock: FakeClock, seconds: float) -> list[Any]:
+    """Everything ``stream`` yields, read by a caller that takes ``seconds`` on ``clock`` with
+    each piece (a slow async on_delta, a UI pushing back), while the server waits."""
+    items: list[Any] = []
+    async for item in provider.stream(HELLO):
+        items.append(item)
+        clock.now += seconds
+    return items
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            lambda: Pieces(sse(*[piece(content="x") for _ in range(3)], done=False), sse(finish())),
+            id="in-one-chunk-then-the-end",
+        ),
+        pytest.param(
+            lambda: Pieces(*[sse(piece(content="x"), done=False) for _ in range(3)], sse(finish())),
+            id="a-chunk-each",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_callers_time_with_a_piece_never_counts_as_the_server_stalling(
+    body: Callable[[], bytes | httpx.AsyncByteStream],
+):
+    """HN10, as the second follow-up review found it: the stall limit was set when an event was parsed, so the time the caller spent with a piece ran against the server. A caller that took longer than read_timeout_s with one piece found the stream cut off on its next read, though the server's next bytes were already waiting, and the cut was charged and not retried. Only the time spent waiting on the server counts now."""
+    clock = FakeClock()
+    server = FakeServer(streamed(body()))
+    provider, _ = make_provider(server, read_timeout_s=5, clock=clock)
+
+    response = (await bounded(slow_reader(provider, clock, seconds=10.0)))[-1]
+
+    assert response.message.content == "xxx"
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stall_after_a_slow_caller_is_still_cut_at_read_timeout_s_of_waiting():
+    """HN10: the caller's time does not count, and the server's still does: after a caller held the first piece for 10 s, a server that then sends only keep-alive comments is cut after 5 s of them, not at once and not never."""
+    clock = FakeClock()
+    body = ShownThenKeepAlive(clock)
+    server = FakeServer(streamed(body))
+    provider, _ = make_provider(server, read_timeout_s=5, clock=clock)
+
+    with pytest.raises(ProviderError, match=r"no event within read_timeout_s \(5 s\)") as info:
+        await bounded(slow_reader(provider, clock, seconds=10.0))
+
+    assert (info.value.retryable, info.value.lost_attempts) == (True, 1)
+    assert 24 <= body.pulled <= 26  # 5 s at 0.2 s a comment
+
+
+@pytest.mark.asyncio
+async def test_stream_timeout_s_counts_the_callers_time_too():
+    """HN10 (default taken 2026-12-26, owner to confirm): stream_timeout_s is an opt-in wall-clock limit on one attempt, so the caller's time with each piece counts against it, unlike the stall limit."""
+    clock = FakeClock()
+    server = FakeServer(
+        streamed(Pieces(*[sse(piece(content="x"), done=False) for _ in range(3)], sse(finish())))
+    )
+    provider, _ = make_provider(server, stream_timeout_s=15, clock=clock)
+
+    with pytest.raises(ProviderError, match=r"stream_timeout_s \(15 s\)"):
+        await bounded(slow_reader(provider, clock, seconds=10.0))
+
+
+def test_no_deadline_bounds_a_whole_stream_by_default():
+    """HN10 (owner decision, default taken 2026-12-26, owner to confirm): stream_timeout_s is off (None) by default, so only a stall cuts a stream; it stays a setting of each provider for a caller that wants a hard limit."""
+    assert OpenAICompatible(base_url=URL).stream_timeout_s is None
+    assert OpenAICompatible(base_url=URL, stream_timeout_s=1800).stream_timeout_s == 1800
 
 
 @pytest.mark.asyncio

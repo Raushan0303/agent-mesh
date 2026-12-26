@@ -184,7 +184,10 @@ class AnthropicProvider:
 
     It implements ``StreamingProvider``. Claude takes no ``temperature`` and no
     ``reasoning_effort`` of ``"none"`` or ``"minimal"``: a request with one is a
-    ``ProviderError`` that is not retryable, never a value quietly dropped.
+    ``ProviderError`` that is not retryable, never a value quietly dropped. A forced
+    ``tool_choice`` (``"required"`` or a named tool) goes as ``auto``, with a warning, to the
+    models that answer it with a 400 (Claude Opus 5.5, Sonnet 5.5, Fable and Mythos 5.1 and
+    5.2).
     """
 
     dialect = DIALECT
@@ -277,6 +280,7 @@ class AnthropicProvider:
         self._rng = rng or random.Random()
         self._cache_warned: set[str] = set()  # models already warned about a cache miss
         self._cache_warned_lock = threading.Lock()
+        self._unforced: set[str] = set()  # models already warned about a forced tool_choice
 
         _sdk()  # a missing package is a ConfigError, before anything else is made
         import httpx2  # the SDK's HTTP library, there whenever the SDK is
@@ -649,6 +653,8 @@ class AnthropicProvider:
         if request.tools:
             params["tools"] = [self._tool(t) for t in request.tools]
         choice = _tool_choice(request)
+        if choice is not None and choice["type"] in _FORCED and _refuses_forced(request.model):
+            choice = self._unforce(request.model, choice)
         if choice is not None:
             params["tool_choice"] = choice
         if self.thinking is not None:
@@ -672,6 +678,26 @@ class AnthropicProvider:
         if problem is not None:
             raise ProviderError(self._safe(f"the request cannot be sent as JSON: {problem}"))
         return params
+
+    def _unforce(self, model: str, choice: dict[str, Any]) -> dict[str, Any]:
+        """``choice`` as ``auto``, for a model that answers a forced choice with a 400 (X2):
+        sent as it is, the run would fail at its first call. The API reference advises
+        auto, with the prompt steering the model to the tool. Warned once per model, so at
+        most once in a run (default taken 2026-12-26, owner to confirm)."""
+        with self._cache_warned_lock:
+            first = model not in self._unforced
+            self._unforced.add(model)
+        if first:
+            logger.warning(
+                "model %r refuses a forced tool_choice (%r) with a 400, so it is sent as "
+                "'auto': the model may answer without calling a tool. Say in the prompt which "
+                "tool to call. Shown once per model.",
+                model,
+                choice.get("name", "required"),
+            )
+        return {"type": "auto"} | (
+            {"disable_parallel_tool_use": True} if choice.get("disable_parallel_tool_use") else {}
+        )
 
     def _tool(self, tool: ToolSchema) -> dict[str, Any]:
         spec: dict[str, Any] = {"name": tool.name}
@@ -802,6 +828,20 @@ def _finite(text: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{text} is too large for a number")
     return value
+
+
+# The models the API reference says answer a forced tool_choice ({type: "any"} or {type:
+# "tool"}) with a 400 (X2), matched as a whole name inside a model id, so a dated id, a
+# Bedrock id ("us.anthropic.claude-sonnet-5-5-v1:0") and "[1m]" match too, and
+# "claude-opus-5-50" does not.
+_FORCE_REFUSERS = re.compile(
+    r"(?<![a-z0-9-])claude-(?:opus-5-5|sonnet-5-5|fable-5-[12]|mythos-5-[12])(?![0-9])"
+)
+_FORCED = ("any", "tool")
+
+
+def _refuses_forced(model: str) -> bool:
+    return _FORCE_REFUSERS.search(model) is not None
 
 
 def _tool_choice(request: ModelRequest) -> dict[str, Any] | None:

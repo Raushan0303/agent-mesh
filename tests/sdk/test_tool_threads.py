@@ -28,6 +28,7 @@ import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import httpx
 import pytest
 
 from meshloop import Agent, JsonlJournal, OutcomeRequested, StopReason, ToolFinished, tool
@@ -667,3 +668,32 @@ def test_a_forked_child_runs_an_agent_with_a_journal_and_a_sync_tool(pool, tmp_p
     )
     with held_by_another_thread(*locks):
         assert in_forked_child(in_child, timeout_s=1.5) == "answer: It is in stock."
+
+
+@pytest.mark.asyncio
+async def test_a_copy_never_takes_another_copys_attempt_as_its_own(registry):
+    """HN1: copies of an idempotent call share the first copy's key, and the record of an attempt left running is filed by key. A copy that was cut off must not read the first copy's record as its own outcome, or it would report what another call did and never run. Here a settled record of copy p0 sits under the shared key when copy p1 is retried: p1 runs again itself."""
+    attempts: list[str] = []
+
+    @tool(idempotent=True)
+    def charge_card(cents: int, ctx: ToolContext) -> str:
+        """Charge the customer's card."""
+        attempts.append(f"{ctx.call_id}#{ctx.attempt}")
+        if attempts[-1] == "p1#1":
+            first = tools_module._track(ctx.idempotency_key, "p0", "charge_card")
+            first._settle(ToolOutcome(output="p0's late outcome", error=None, duration_ms=1.0))
+            raise httpx.ReadTimeout("the payment API did not answer")
+        return f"charged {cents} cents"
+
+    llm = FakeLLM(
+        calls(*[call("charge_card", {"cents": 500}, id=f"p{i}") for i in range(2)]),
+        reply("Charged."),
+    )
+    agent = Agent("fake", provider=llm, tools=[charge_card])
+    async with asyncio.timeout(5):
+        result = await agent.arun("Charge $5.")
+
+    outputs = {e.call_id: e.output for e in result.events if isinstance(e, ToolFinished)}
+    assert result.stop_reason is StopReason.ANSWER
+    assert attempts == ["p0#1", "p1#1", "p1#2"]
+    assert outputs == {"p0": "charged 500 cents", "p1": "charged 500 cents"}
