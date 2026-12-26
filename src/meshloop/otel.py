@@ -17,7 +17,7 @@ The spans follow the OpenTelemetry GenAI semantic conventions, as of semantic co
 1.41.0 (``SCHEMA_URL``). All the spans of a run are in one trace, and its id is derived from
 the run id and the run's nonce (``run_trace_id``)::
 
-    run                     the root: zero-length, at the run's start, sent once
+    run                     the root: zero-length, at the run's start
       invoke_agent          segment 1: the run, until it pauses, its provider fails, or it ends
         chat <model>            one per model request: answered, failed, or cut off
         execute_tool <tool>     one per tool result, and one per attempt that was cut off
@@ -27,7 +27,10 @@ the run id and the run's nonce (``run_trace_id``)::
 The run span has the ids of the run's context, which every process derives from the log, so
 segments sent by any process, hours later, hang from it. Backends need such a root: Langfuse
 builds the trace from it, and LangSmith drops a span whose parent never arrives (it is marked
-``langsmith.is_root``). Only the process that sees the run begin sends it.
+``langsmith.is_root``). The process that sees the run begin sends it. Only when the log shows
+that a process was cut off in the middle of a segment, or stopped at a provider outage, does
+the one that goes on with the run send it again, with the same ids, time and attributes: the
+first may have died unsent.
 
 A pause (``needs_approval``, ``outcome_unknown``) ends a segment, and the resume starts the
 next one in the same trace, however many hours and processes later. So does a model call that
@@ -36,9 +39,10 @@ failed in a way that may pass (``provider_unavailable``): the run stays open unt
 are events on the segment spans. Money is read from the SDK's own fold (``RunState``), never
 summed here: a segment's ``meshloop.usage.cost_usd`` is what the run spent during it, the
 reservations of model calls with no reply included, so a run's segments add up to its
-``RunResult.cost_usd``. Segments carry it again as ``gen_ai.usage.cost`` and
-``operation.cost``, the keys backends read money from, so a backend's sum over a trace is the
-run's cost. ``adr/0004-opentelemetry.md`` explains why.
+``RunResult.cost_usd``. The keys backends read money from, ``gen_ai.usage.cost`` and
+``operation.cost``, are on the ``chat`` spans only, each with what its call cost, reservations
+included. So a backend's sum over a trace is the run's cost too, and counts nothing twice.
+``adr/0004-opentelemetry.md`` explains why.
 
 Message content is recorded only with ``capture_content=True``: prompts, replies, tool
 arguments and results, and error texts. Each content attribute is then cut to
@@ -121,6 +125,9 @@ SEMCONV_VERSION = "1.41.0"
 SCHEMA_URL = f"https://opentelemetry.io/schemas/{SEMCONV_VERSION}"
 DEFAULT_MAX_CONTENT_CHARS = 8192
 DEFAULT_MAX_RUNS = 1000
+# Apart from the notes, which max_runs bounds: a max_runs set too low makes a hook let go of
+# runs in flight and pick them up again, and that must not look like a process that was killed.
+TRACED_RUNS_REMEMBERED = 10_000  # a trace id each: about a megabyte
 MIN_CONTENT_CHARS = 128  # below this a cut text is mostly the note that says it was cut
 MIN_API_VERSION = (1, 30)  # the first opentelemetry-api with histogram bucket advice
 
@@ -206,11 +213,12 @@ _APPROVED = "meshloop.approval.approved"
 _TRUNCATED = "meshloop.content.truncated"
 # LangSmith keeps a span whose parent never arrives only once some span says it is the root.
 _IS_ROOT = "langsmith.is_root"
-# A segment's cost again, under the names backends read money from: gen_ai.usage.cost
-# (Langfuse) and operation.cost (Logfire). Only segments carry them, never chat spans, so a
-# backend that sums them over a trace gets RunResult.cost_usd, reservations included, and
-# counts no reply twice (default taken 2026-12-26, owner to confirm; see ADR 0004).
-_COST_ALIASES = ("gen_ai.usage.cost", "operation.cost")
+# What a model call cost, under the names backends read money from: gen_ai.usage.cost
+# (Langfuse, which documents a cost on generations only) and operation.cost (Logfire). Neither
+# is in the GenAI conventions. Only chat spans carry them, never segments, so a backend that
+# sums them over a trace gets RunResult.cost_usd, reservations included, and counts no call
+# twice (default taken 2026-12-26, owner to confirm; see ADR 0004).
+_BACKEND_COSTS = ("gen_ai.usage.cost", "operation.cost")
 _RUN_SPAN = "run"  # the name of the run span, followed by the agent's name when it has one
 
 # Span events on a segment's invoke_agent span.
@@ -668,6 +676,12 @@ def _cost(event: ModelResponded) -> float | None:
     return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
 
 
+def _backend_costs(cost: float | None) -> Attributes:
+    """A model call's cost under each key a backend reads. None when the log cannot tell it:
+    then no key is sent, since absent means unknown and 0 would mean free."""
+    return dict.fromkeys(_BACKEND_COSTS, cost) if cost is not None else {}
+
+
 def _time_ns(record: Record) -> int | None:
     """When the record was written, in nanoseconds, or None when it says nothing: ``at`` is
     optional in the log (the agent always writes it; a log from before it, or from another
@@ -734,6 +748,8 @@ class _Trace:
         self.state = RunState()  # the SDK's own fold: it refuses a log no run could write
         self.trace_id = 0
         self.span_id = 0  # of the run's context, the parent of every segment
+        self.run_ns = 0  # when the run began: the time of its run span
+        self.run_span_sent = False  # by the process that holds this fold
         self.provider = settings.provider_name or "_OTHER"
         self.model = ""
         self.segment = 0
@@ -745,6 +761,7 @@ class _Trace:
         self.totals = _Totals()  # tokens of the replies emitted under the current segment
         self.base = _Money()  # what the run had spent when the current segment began
         self.lost = 0  # model attempts lost under the current segment
+        self.call_base = 0.0  # what the run had spent before the model call in flight
         self.request_ns = 0  # when the model call in flight was requested
         self.request_timed = False  # that request's record had a time of its own
         self.starts: dict[str, list[int]] = {}  # this turn: call id -> its tool_started times
@@ -778,21 +795,28 @@ class _Trace:
         if emit and self.settings.capture_content and model_call:
             sent = _json_newest(_sent_newest_first(self.state), self.settings.max_content_chars)
         before = _Money.of(self.state)
+        cut_off = emit and self._was_cut_off(event)  # another process may have died with it
         self.state.apply(event)
+        cost = self._call_cost(event, pending, before)
+        if isinstance(event, ModelRequested):
+            self.call_base = before.cost
         self.clock_ns = max(self.clock_ns, at)
         ops: list[_Op] = []
         if self.phase == "pausing" and not self._continues_pause(event):
             ops += self._close(self.pause, money=before)  # it ended at the record before
         if isinstance(event, RunStarted):
             self._begin(event)
-            if emit:  # only the process that sees the run begin sends its run span
-                ops.append(self._run_span(at))
+            self.run_ns = at
+            if emit:  # the process that sees the run begin sends its run span
+                ops.append(self._run_span())
+        if cut_off and not self.run_span_sent:
+            ops.append(self._run_span())
         if self.phase == "none":
             ops += self._open(start, before, emit=emit, continued=False)
         elif emit and not self.emitting:  # a segment this process did not see begin
             ops += self._open(start, before, emit=True, continued=True)
         self.end_ns = max(self.end_ns, at)
-        ops += self._record(event, at, start, pending, emit=emit, sent=sent, timed=timed)
+        ops += self._record(event, at, start, pending, emit=emit, sent=sent, timed=timed, cost=cost)
         ops += self._maybe_end(event)
         return ops if emit else []
 
@@ -825,6 +849,29 @@ class _Trace:
                 return max(0, at - duration) if timed else at
         return at
 
+    def _call_cost(
+        self, event: Event, pending: ModelRequested | None, before: _Money
+    ) -> float | None:
+        """What the model call that ``event`` ends cost the run: its reply's cost, and the
+        reservation of each attempt that got none. It is how far the fold's ``cost_usd`` moved
+        over the call, so the calls of a run add up to it, whichever process sent each span.
+        Called once the fold holds ``event``; ``before`` is what the run had spent until then.
+
+        None when ``event`` ends no model call, or when the log cannot tell the call's cost: a
+        reply with no price, or an attempt lost with no reservation."""
+        match event:
+            case ModelResponded() | ModelFailed():
+                base = self.call_base if pending is not None else before.cost
+                spent, lost = self.state.cost_usd - base, event.lost_attempts
+                if isinstance(event, ModelResponded) and _cost(event) is None:
+                    return None
+            case ModelRequested() | RunFinished() if pending is not None:  # it was cut off
+                spent, lost = before.cost - self.call_base, 1
+            case _:
+                return None
+        reserved = pending.reserved_usd if pending is not None else None
+        return spent if math.isfinite(spent) and not (lost and reserved is None) else None
+
     # ---- segments -----------------------------------------------------------------------
 
     def _begin(self, event: RunStarted) -> None:
@@ -847,17 +894,65 @@ class _Trace:
             self._system = _json_newest([_text_part(system)], limit) if system else (None, False)
         return self._system
 
-    def _run_span(self, at: int) -> _RunSpan:
+    def _was_cut_off(self, event: Event) -> bool:
+        """Whether the log, up to ``event``, shows that a process before this one may have died
+        with the run span unsent: it stopped in the middle of work or of writing a pause, or
+        its provider was down. What it had not sent yet died with it, so the process that goes
+        on with the run sends the run span again: the log gives it the same ids, time and
+        attributes. Without it the whole trace has no root, for ever.
+
+        So a backend may get one more equal copy for each process that takes the run over
+        after a kill or an outage. An outage may well have been sent whole. But a worker often
+        stops after one, outages are rare, and equal copies do less harm than no root. A pause
+        is common, so after a whole one the span is not sent again. Nor is it while a run still
+        waits for a person in an open segment (a resume that decided only some calls pauses
+        without a record)."""
+        if self.phase == "none":
+            return bool(self.state.events) and isinstance(self.state.events[-1], ModelFailed)
+        if self.phase == "pausing":  # one more request: that process never finished the pause
+            return not self.emitting and self._continues_pause(event)
+        if self._asks_what_a_pause_left_out(event):
+            return True
+        return not self.emitting and not self._waits_for_a_person()
+
+    def _asks_what_a_pause_left_out(self, event: Event) -> bool:
+        """Whether ``event``, in an open segment, asks a person about a call that an earlier
+        pause of the turn should have asked about: the agent writes all the requests of a pause
+        in a row, so that pause was cut off, though its first answers came before this showed.
+        A call that started after that pause had nothing to be asked about then."""
+        if not isinstance(event, ApprovalRequested | OutcomeRequested):
+            return False
+        for earlier in reversed(self.state.events):
+            if isinstance(earlier, type(event)):
+                return True
+            if isinstance(earlier, ModelResponded):  # the turn began here
+                return False
+            if isinstance(earlier, ToolStarted) and earlier.call_id == event.call.id:
+                return False
+        return False
+
+    def _waits_for_a_person(self) -> bool:
+        """A call of the current turn was put to a person, who has not answered yet."""
+        turn, state = self.state.last_turn, self.state
+        return turn is not None and any(
+            (c.id in state.requested and c.id not in state.decisions)
+            or c.id in state.outcome_requests
+            for c in turn.pending
+        )
+
+    def _run_span(self) -> _RunSpan:
         """The trace's root, at the run's start. Zero-length, since a run may last for days
         over many processes and a span cannot stay open that long: sent at once, it reaches
-        the backend before any segment. It carries what names the run, never content."""
+        the backend before any segment. It carries what names the run, never content. It is a
+        function of the log and the settings, so every copy sent is the same span."""
+        self.run_span_sent = True
         attributes = self._common("invoke_agent")
         attributes.update({_REQUEST_MODEL: self.model, _IS_ROOT: True})
         name = _RUN_SPAN
         if self.settings.agent_name is not None:
             attributes[_AGENT_NAME] = self.settings.agent_name
             name = f"{_RUN_SPAN} {self.settings.agent_name}"
-        return _RunSpan(name, at, attributes)
+        return _RunSpan(name, self.run_ns, attributes)
 
     def _open(self, start: int, before: _Money, *, emit: bool, continued: bool) -> list[_Op]:
         """Begin a segment at ``start``; ``before`` is what the run had spent until then."""
@@ -909,7 +1004,6 @@ class _Trace:
         if spent.known:
             cost = spent.cost - self.base.cost
             attributes[_COST] = cost
-            attributes.update(dict.fromkeys(_COST_ALIASES, cost))
             attributes[_RESERVED] = spent.reserved - self.base.reserved
         if self.lost:
             attributes[_LOST] = self.lost
@@ -1005,9 +1099,11 @@ class _Trace:
         emit: bool,
         sent: tuple[str | None, bool] | None,
         timed: bool,
+        cost: float | None,
     ) -> list[_Op]:
         """The spans and events one record causes, after updating what later records need.
-        ``pending``: the model request that was in the air before this record."""
+        ``pending``: the model request that was in the air before this record. ``cost``: what
+        the model call this record ends cost (``_call_cost``)."""
         cut: list[str] = []  # calls whose last attempt this record shows was cut off
         lost: ModelRequested | None = None  # a model request this record shows was cut off
         match event:
@@ -1033,7 +1129,7 @@ class _Trace:
         ops: list[_Op] = []
         if lost is not None and emit:
             self.lost += 1
-            ops.append(self._lost_request(lost))
+            ops.append(self._lost_request(lost, cost))
         for call_id in cut:
             attempt = len(self.starts.get(call_id, ()))
             if attempt and (call_id, attempt) not in self.cut_off:
@@ -1054,13 +1150,13 @@ class _Trace:
             case ModelResponded():
                 self.totals.add(event.usage)
                 self.lost += event.lost_attempts
-                ops.append(self._chat(event, start, at, sent, timed=timed))
+                ops.append(self._chat(event, start, at, sent, timed=timed, cost=cost))
             case ModelFailed():
                 self.lost += event.lost_attempts
                 # Its length runs from the request, so without the request's time it is
                 # unknown: a span, but no duration point (a 0 s point would be made up).
                 measured = timed and self.request_timed
-                ops.append(self._failed(event, start, at, sent, timed=measured))
+                ops.append(self._failed(event, start, at, sent, timed=measured, cost=cost))
             case ToolFinished(reported=False):
                 ops.append(self._tool(event, start, at, timed=timed))
             case ToolFinished():
@@ -1103,6 +1199,7 @@ class _Trace:
         sent: tuple[str | None, bool] | None,
         *,
         timed: bool,
+        cost: float | None,
     ) -> _Leaf:
         attributes = self._common("chat")
         attributes.update(
@@ -1124,9 +1221,10 @@ class _Trace:
             attributes[_RESPONSE_MODEL] = _label(event.model)
         if event.finish_reason:
             attributes[_FINISH_REASONS] = (_label(event.finish_reason),)
-        cost = _cost(event)
-        if cost is not None:
-            attributes[_COST] = cost
+        own_cost = _cost(event)
+        if own_cost is not None:
+            attributes[_COST] = own_cost
+        attributes.update(_backend_costs(cost))
         if event.lost_attempts:
             attributes[_LOST] = event.lost_attempts
         if sent is not None:  # content was asked for
@@ -1158,6 +1256,7 @@ class _Trace:
         sent: tuple[str | None, bool] | None,
         *,
         timed: bool,
+        cost: float | None,
     ) -> _Leaf:
         """A model call that failed after the provider's own retries: status ERROR, the HTTP
         status as error.type (``provider_error`` without one), whether trying again may help,
@@ -1172,6 +1271,7 @@ class _Trace:
                 _RETRYABLE: event.retryable,
                 _LOST: event.lost_attempts,
                 _ERROR_TYPE: error,
+                **_backend_costs(cost),
             }
         )
         description = None
@@ -1192,7 +1292,7 @@ class _Trace:
             measured=timed,
         )
 
-    def _lost_request(self, request: ModelRequested) -> _Leaf:
+    def _lost_request(self, request: ModelRequested, cost: float | None) -> _Leaf:
         """A zero-length chat span at the time a model request was written, for a request
         that got neither a reply nor a failure: a crash cut it off (the call was asked for
         again), or the run ended while it was in the air. The log says when it was sent, not
@@ -1201,6 +1301,7 @@ class _Trace:
         attributes.update(
             {_REQUEST_MODEL: self.model, _TURN: request.turn, _LOST: 1, _ERROR_TYPE: _CUT_OFF}
         )
+        attributes.update(_backend_costs(cost))
         at = self.request_ns
         return _Leaf(f"chat {self.model}", "client", at, at, attributes, error=_CUT_OFF)
 
@@ -1565,9 +1666,12 @@ class OpenTelemetryHooks(Hooks):
       hook ends the segment it had open at the time of the last record it saw, with the
       pause it was in, and reads the rest of the run from ``journal=``. It never sends spans
       for a record that did not reach it, since another process may have sent them: such a
-      record has no spans. (An earlier hook that raises an exception does not keep a record
-      from this one, and neither does a cancel while a record is written: the agent shows
-      the record to every observer either way.)
+      record has no spans. The run span is the exception: when the log shows that the process
+      before was cut off in the middle of a segment, or stopped at a provider outage, this one
+      sends it again with the same ids, time, name and attributes (the resource names the
+      process that sent it), since a trace without its root may never be shown. (An earlier hook that raises an exception does not keep a record from
+      this one, and neither does a cancel while a record is written: the agent shows the
+      record to every observer either way.)
     * ``on_event`` never raises for a telemetry failure: it logs it to the ``meshloop.otel``
       logger and the run goes on, because telemetry must not stop the work it watches.
       Cancellation still propagates.
@@ -1639,6 +1743,9 @@ class OpenTelemetryHooks(Hooks):
         self._runs: OrderedDict[str, _Spans] = OrderedDict()  # traced now
         self._done: OrderedDict[str, _Note] = OrderedDict()  # let go: finished, paused...
         self._skipped: OrderedDict[str, _Note] = OrderedDict()  # not traced in this process
+        # The trace ids of the runs this hook traced, oldest first. It is alive, so nothing it
+        # sent died with a process: it never sends the run span of one of these again.
+        self._traced: OrderedDict[int, None] = OrderedDict()
         # One record at a time, across threads: runs may be driven from many threads
         # (agent.run), and making room for one run ends another's spans. Never held across
         # an await, so it cannot block an event loop for longer than sending a few spans.
@@ -1720,6 +1827,9 @@ class OpenTelemetryHooks(Hooks):
                 return
             self._keep(run_id, found)  # before any span opens, so a failure can end it
             self._trace(run_id, found, record)
+            self._traced[found.trace.trace_id] = None
+            if len(self._traced) > TRACED_RUNS_REMEMBERED:
+                self._traced.popitem(last=False)
 
     def _route(self, run_id: str, record: Record) -> tuple[bool, str | None]:
         """Handle ``record`` if that needs no journal read. ``(True, nonce)`` when it needs
@@ -1832,6 +1942,8 @@ class OpenTelemetryHooks(Hooks):
             return None
         for earlier in history[: record.seq]:
             spans.trace.apply(earlier, emit=False)
+        with self._locked():
+            spans.trace.run_span_sent = spans.trace.trace_id in self._traced
         return spans
 
     def _trace(self, run_id: str, spans: _Spans, record: Record) -> None:

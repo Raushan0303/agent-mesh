@@ -383,13 +383,33 @@
     "result": "killed",
     "fingerprint": "115251de3c96ef77"
   },
-  "root-cost-keys-on-chat-spans": {
+  "root-cost-keys-on-segments-too": {
     "result": "killed",
-    "fingerprint": "d2c4f696207163a5"
+    "fingerprint": "deb15e41d9054d88"
+  },
+  "root-killed-not-sent-after-an-outage": {
+    "result": "killed",
+    "fingerprint": "02360361c0df17e7"
+  },
+  "root-killed-not-sent-again": {
+    "result": "killed",
+    "fingerprint": "9687b832932bceac"
+  },
+  "root-killed-own-runs-forgotten": {
+    "result": "killed",
+    "fingerprint": "6beac00b248a4e85"
+  },
+  "root-killed-placed-at-the-resume": {
+    "result": "killed",
+    "fingerprint": "b3d6811533e5f015"
+  },
+  "root-killed-sent-while-a-person-decides": {
+    "result": "killed",
+    "fingerprint": "85e20677b2e50b47"
   },
   "root-no-run-span": {
     "result": "killed",
-    "fingerprint": "096ec261a8f43b16"
+    "fingerprint": "ed8bb92d7428c869"
   },
   "root-random-ids": {
     "result": "killed",
@@ -442,6 +462,22 @@
   "tool-unknown-lists-no-tools": {
     "result": "killed",
     "fingerprint": "4340f368e7d7154d"
+  },
+  "trace-complete-cost-without-reservations": {
+    "result": "killed",
+    "fingerprint": "a9ee62f2196960da"
+  },
+  "trace-complete-cut-off-attempt-left-out": {
+    "result": "killed",
+    "fingerprint": "388b237de1d82810"
+  },
+  "trace-complete-cut-off-request-left-out": {
+    "result": "killed",
+    "fingerprint": "0cb4b124f16c00b9"
+  },
+  "trace-complete-outage-ends-no-segment": {
+    "result": "killed",
+    "fingerprint": "c8c129e8204a12b3"
   },
   "url-secret-query-values-kept": {
     "result": "killed",

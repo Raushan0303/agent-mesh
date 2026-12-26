@@ -127,6 +127,14 @@ ROOT_SPAN = (
     "every exported trace has exactly one root, the run span, and every other span hangs "
     "from it; the backend cost keys add up to the run's cost"
 )
+ROOT_KILLED = (
+    "a trace keeps its root when the process that began the run is killed before it sent a span: "
+    "the process that goes on with the run sends the same root, and none after a clean pause"
+)
+TRACE_COMPLETE = (
+    "the trace of every conformance run is complete, live and exported: each model call, tool "
+    "call, pause and stop in its log has exactly one span, under one root, and nothing else has"
+)
 
 EGRESS = "a guarded client reaches only allowed hosts, redirects and streams included"
 MCP_CUT_OFF = (
@@ -396,8 +404,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "root-no-run-span",
         ROOT_SPAN,
         OTEL,
-        "                ops.append(self._run_span(at))",
-        "                pass",
+        "            if emit:  # the process that sees the run begin sends its run span",
+        "            if False:",
         "no run span: the trace has no root, and LangSmith drops it",
     ),
     Mutant(
@@ -409,15 +417,13 @@ MUTANTS: tuple[Mutant, ...] = (
         "the run span hangs from whatever span is current, so it is no root",
     ),
     Mutant(
-        "root-cost-keys-on-chat-spans",
+        "root-cost-keys-on-segments-too",
         ROOT_SPAN,
         OTEL,
-        """            attributes[_COST] = cost
-        if event.lost_attempts:""",
-        """            attributes[_COST] = cost
-            attributes.update(dict.fromkeys(_COST_ALIASES, cost))
-        if event.lost_attempts:""",
-        "chat spans carry the backend cost keys too, so a backend counts each reply twice",
+        "            attributes[_RESERVED] = spent.reserved - self.base.reserved",
+        "            attributes[_RESERVED] = spent.reserved - self.base.reserved\n"
+        "            attributes.update(_backend_costs(cost))",
+        "segments carry the backend cost keys too, so a backend counts each call twice",
     ),
     Mutant(
         "root-random-ids",
@@ -435,6 +441,78 @@ MUTANTS: tuple[Mutant, ...] = (
         "            pass",
         "the run span says its trace id is random (the wrapped generator's answer), so it "
         "carries a flag its segments lack",
+    ),
+    Mutant(
+        "root-killed-not-sent-again",
+        ROOT_KILLED,
+        OTEL,
+        "        if cut_off and not self.run_span_sent:",
+        "        if False:",
+        "a run span that died with its process is never sent, so the trace has no root",
+    ),
+    Mutant(
+        "root-killed-sent-while-a-person-decides",
+        ROOT_KILLED,
+        OTEL,
+        "        return not self.emitting and not self._waits_for_a_person()",
+        "        return not self.emitting",
+        "a resume that decided only some calls looks like a kill, so the next one adds a root",
+    ),
+    Mutant(
+        "root-killed-not-sent-after-an-outage",
+        ROOT_KILLED,
+        OTEL,
+        "            return bool(self.state.events) and isinstance(self.state.events[-1], ModelFailed)",
+        "            return False",
+        "a process killed just after a provider outage takes the trace's root with it",
+    ),
+    Mutant(
+        "root-killed-placed-at-the-resume",
+        ROOT_KILLED,
+        OTEL,
+        "        return _RunSpan(name, self.run_ns, attributes)",
+        "        return _RunSpan(name, self.clock_ns, attributes)",
+        "the root sent again starts at the resume, so it is another span under the same id",
+    ),
+    Mutant(
+        "root-killed-own-runs-forgotten",
+        ROOT_KILLED,
+        OTEL,
+        "            self._traced[found.trace.trace_id] = None",
+        "            pass",
+        "a hook that let go of a working run sends its root again when it picks the run up",
+    ),
+    Mutant(
+        "trace-complete-cut-off-request-left-out",
+        TRACE_COMPLETE,
+        OTEL,
+        "            ops.append(self._lost_request(lost, cost))",
+        "            pass",
+        "a model request that never got a reply has no span",
+    ),
+    Mutant(
+        "trace-complete-outage-ends-no-segment",
+        TRACE_COMPLETE,
+        OTEL,
+        "            case ModelFailed() if self._outage(event):",
+        "            case ModelFailed() if False:",
+        "a run that waits for its provider leaves no stop on the trace",
+    ),
+    Mutant(
+        "trace-complete-cut-off-attempt-left-out",
+        TRACE_COMPLETE,
+        OTEL,
+        "            case ToolFinished(reported=True) | OutcomeRequested():",
+        "            case ToolFinished(reported=True):",
+        "a side effect whose outcome a person is asked about has no span for its attempt",
+    ),
+    Mutant(
+        "trace-complete-cost-without-reservations",
+        TRACE_COMPLETE,
+        OTEL,
+        "                spent, lost = self.state.cost_usd - base, event.lost_attempts",
+        '                spent, lost = getattr(event, "cost_usd", None) or 0.0, event.lost_attempts',
+        "a model call's backend cost leaves out the attempts that were lost",
     ),
     Mutant(
         "live-export-history-emitted",
