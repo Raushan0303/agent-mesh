@@ -7,6 +7,11 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `meshloop.verify`: `Verdict`, `happened`, `did_not_happen`, `still_unknown`, the `Verifier`
+  type and `run_verifier`, which runs a verifier under a time limit and turns anything but a
+  verdict into `still_unknown`: the verdicts a side-effecting tool's verifier will give when
+  the agent asks the outside system whether a cut-off call took effect (ADR 0009, part L).
+  The agent does not call verifiers yet: `tool(verify=)` comes with the CORE train (L-C4).
 - Two cache warnings for `AnthropicProvider`: the Agent warns, when it is made, if a model's
   `cache_write` price fits the other cache lifetime's rate, and the provider warns once per
   model when a later call reads nothing from the cache although its prefix is long enough.

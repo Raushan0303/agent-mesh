@@ -1,4 +1,4 @@
-"""Checks that look at the outside world instead of taking a tool's or a model's word for it.
+"""Checks that look at the outside world instead of taking a tool's word for it.
 
 **Verifiers.** A side-effecting call can be cut off with its outcome unknown: a crash, a
 timeout or a dropped connection stopped it after its request may have left. Before a person
@@ -15,11 +15,7 @@ an exception, a timeout or a value that is not a ``Verdict`` is ``still_unknown`
 note that says which. "Cannot tell" is the safe answer, because a wrong "did not happen"
 can make the model do the thing twice. Only a cancel goes through.
 
-**done_when checks.** A final answer is the model's claim that the work is done; a check
-looks at the world to see whether it is (``passed()`` or ``failed(reason)``).
-``run_check`` calls one, and refuses a value that is not a ``CheckResult``.
-
-A sync verifier or check runs on the tools' own threads, as a sync tool does (see
+A sync verifier runs on the tools' own threads, as a sync tool does (see
 ``meshloop.tools``): never on the event loop, which it would block, and never on asyncio's
 default pool, which ``asyncio.run()`` waits for when it closes the loop. Python cannot stop a
 thread, so when the caller stops waiting (a deadline, a cancel), a thread that never started
@@ -37,14 +33,13 @@ import contextvars
 import functools
 import inspect
 import logging
-import math
 import numbers
 from collections.abc import Awaitable, Callable
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ForwardRef, Literal, TypeAlias
 
 # The module object only: tools.py may import this module at its top, so nothing in it is
-# read until a verifier or a check runs, when both modules are fully loaded.
+# read until a verifier runs, when both modules are fully loaded.
 from . import tools as _tools
 from .types import clean_text
 
@@ -295,148 +290,11 @@ def _verifier_label(ctx: object) -> str:
     return f"the verifier for call {call_id!r} (run {run_id!r})"
 
 
-# ---- done_when checks ---------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class CheckResult:
-    """What a ``done_when`` check found: whether the answer's claim holds in the world, and
-    if not, why. Make one with ``passed`` or ``failed``.
-
-    A failed check always has a reason (the model reads it when its answer is sent back)
-    and a passed one never has. ``cost_usd`` is what the check spent, a judge model's calls
-    for example: 0.0 for a check that spends nothing, None when it spent an unknown amount.
-    It is never negative, infinite or NaN.
-    """
-
-    passed: bool
-    reason: str | None
-    _: KW_ONLY
-    cost_usd: float | None = 0.0
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.passed, bool):  # a truthy string must not pass a check
-            raise TypeError(f"passed is True or False, not {self.passed!r}")
-        if self.reason is not None and not isinstance(self.reason, str):
-            raise TypeError(f"a check's reason is a str or None, not {type(self.reason).__name__}")
-        if self.passed and self.reason is not None:
-            raise ValueError("a passed check has no reason: use passed(), or failed(reason)")
-        if not self.passed and not (self.reason or "").strip():
-            raise ValueError(
-                "failed() needs a reason: the model reads it when its answer is sent back, so "
-                "say what the check found (for example 'the file is still missing')"
-            )
-        object.__setattr__(self, "cost_usd", _cost(self.cost_usd))
-
-
-def passed(*, cost_usd: float | None = 0.0) -> CheckResult:
-    """The world agrees with the answer. ``cost_usd``: what the check spent (None: unknown)."""
-    return CheckResult(True, None, cost_usd=cost_usd)
-
-
-def failed(reason: str, *, cost_usd: float | None = 0.0) -> CheckResult:
-    """The world does not agree with the answer. ``reason`` says what the check found, and
-    must not be empty (ValueError). ``cost_usd``: what the check spent (None: unknown)."""
-    return CheckResult(False, reason, cost_usd=cost_usd)
-
-
-@dataclass(frozen=True)
-class CheckContext:
-    """Facts about the answer being checked.
-
-    ``turn`` is the model call that gave the answer. ``attempt`` is 1 for the run's first
-    check and counts up by one for each time an answer was sent back. ``output`` is the
-    answer parsed into ``Agent(output_type=...)``, or None without one.
-    """
-
-    run_id: str
-    turn: int
-    attempt: int
-    output: Any
-
-
-# A done_when check: it gets the answer's text and a CheckContext, and gives a CheckResult,
-# or an awaitable of one.
-DoneWhen: TypeAlias = Callable[[str, CheckContext], CheckResult | Awaitable[CheckResult]]
-
-
-async def run_check(done_when: DoneWhen, answer: str, ctx: CheckContext) -> CheckResult:
-    """Run the check ``done_when`` on ``answer`` and return what it found.
-
-    A sync check runs on a tool thread (it may read files or call a judge model, and the
-    event loop must stay free, so that an interrupt can still stop the run); an async one
-    runs on the event loop, and a sync one may return an awaitable, which is awaited there.
-    There is no time limit: a check that hangs holds the run until it is cancelled.
-
-    A check that raises sends its exception out unchanged, with three exceptions, each a
-    ``RuntimeError``:
-
-    * a ``SystemExit`` or ``KeyboardInterrupt`` from the check's own code, with the original
-      as its ``__cause__``: raised on the event loop, it would stop the loop and every run
-      on it, not only this one (a tool's is caught the same way);
-    * a ``StopIteration``, which Python itself lets out of no coroutine;
-    * a ``CancelledError`` from inside the check while nobody cancels the run: it is the
-      check's failure, not someone stopping the run.
-
-    A value that is not a ``CheckResult`` raises ``TypeError``. A cancel of the task that
-    awaits it raises ``asyncio.CancelledError``, even when the check turns it into another
-    exception.
-    """
-    cancels = _Cancels()
-    thread = _ToolThread()
-    try:
-        value = await _result_of(done_when, (answer, ctx), thread)
-    except asyncio.CancelledError:
-        if cancels.arrived():
-            thread.stop_waiting("the run was cancelled", _check_label(ctx))
-            raise  # someone is stopping the run: nothing is stored
-        thread.stop_waiting("a CancelledError came out of it", _check_label(ctx))
-        raise RuntimeError(
-            "the done_when check raised CancelledError, but the run was not cancelled: "
-            "something the check awaited was cancelled"
-        ) from None
-    except BaseException as exc:
-        if cancels.closing(exc):  # this coroutine is being closed: not the check's error
-            thread.stop_waiting("it was closed", _check_label(ctx))
-            raise
-        if cancels.arrived():  # the check turned the cancel into another error: it still holds
-            thread.stop_waiting("the run was cancelled", _check_label(ctx))
-            raise asyncio.CancelledError() from exc
-        original = exc.original if isinstance(exc, _tools._Escaped) else exc
-        if isinstance(original, (SystemExit, KeyboardInterrupt)):
-            # The check's own code raised it (argparse exits on a bad flag). Raised on the
-            # event loop, it would stop the loop and every run on it, not only this one, so it
-            # goes out as an ordinary error, as a tool's does (meshloop.tools).
-            raise RuntimeError(f"the done_when check raised {_error_text(original)}") from original
-        if original is not exc:  # a GeneratorExit or StopIteration on its thread: the check's own
-            raise original from None
-        raise
-    if cancels.arrived():  # it caught the cancel and answered anyway: the run still stops
-        if inspect.iscoroutine(value):
-            value.close()
-        raise asyncio.CancelledError()
-    if not isinstance(value, CheckResult):
-        if inspect.iscoroutine(value):
-            value.close()
-        raise TypeError(
-            f"the done_when check returned {_described(value)}, not a CheckResult: return "
-            "passed() or failed(reason) from meshloop.verify"
-        )
-    return value
-
-
-def _check_label(ctx: object) -> str:
-    """Who is talking, for a log line: never raises, whatever ``ctx`` is."""
-    turn = getattr(ctx, "turn", "?")
-    run_id = getattr(ctx, "run_id", "?")
-    return f"the done_when check for turn {turn} (run {run_id!r})"
-
-
 # ---- Shared parts ---------------------------------------------------------------------------
 
 
 class _Cancels:
-    """Whether someone cancelled the task that awaits a verifier or a check while it ran.
+    """Whether someone cancelled the task that awaits a verifier while it ran.
 
     It counts the task's cancel requests (``Task.cancelling``) when the call starts, so a
     request that some outer code caught long before, and never took back, is not taken for
@@ -464,7 +322,7 @@ class _Cancels:
 
 
 class _ToolThread:
-    """One run of a sync verifier or check on the tools' threads, with the caller's context
+    """One run of a sync verifier on the tools' threads, with the caller's context
     variables, as ``meshloop.tools`` runs a sync tool. ``job`` stays None for an async
     callable, which needs no thread."""
 
@@ -541,22 +399,6 @@ def _seconds(timeout_s: object) -> float | None:
     return seconds if seconds > 0 else None
 
 
-def _cost(cost_usd: object) -> float | None:
-    """A check's cost as a float, or None (unknown). A value that is no number of dollars,
-    or a negative, infinite or NaN one, is refused: the log could not store it."""
-    if cost_usd is None:
-        return None
-    if isinstance(cost_usd, bool) or not isinstance(cost_usd, numbers.Real):
-        raise TypeError(f"cost_usd is a number of US dollars or None, not {cost_usd!r}")
-    try:
-        cost = float(cost_usd)
-    except (OverflowError, ValueError):
-        cost = math.nan
-    if not (math.isfinite(cost) and cost >= 0):
-        raise ValueError(f"cost_usd must be 0 or more, and finite, not {cost_usd!r}")
-    return cost
-
-
 def _described(value: object) -> str:
     """What a callable returned, for a message: its type, never its repr (which can be long,
     or hold a secret)."""
@@ -573,16 +415,10 @@ def _error_text(exc: BaseException) -> str:
 
 
 __all__ = [
-    "CheckContext",
-    "CheckResult",
-    "DoneWhen",
     "Verdict",
     "Verifier",
     "did_not_happen",
-    "failed",
     "happened",
-    "passed",
-    "run_check",
     "run_verifier",
     "still_unknown",
 ]
