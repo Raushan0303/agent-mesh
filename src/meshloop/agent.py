@@ -32,6 +32,7 @@ import logging
 import math
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -140,6 +141,13 @@ _EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 # A cache write's price as a multiple of input, by the lifetime a provider's ``cache_ttl``
 # names (Anthropic's pricing).
 _CACHE_WRITE_RATES = {"5m": 1.25, "1h": 2.0}
+# Models whose list price rises once a prompt passes a number of tokens: the model, the
+# last prompt size at the lower rate, and the rate above it (the Claude API reference,
+# models.md, read 2026-12-26). A Price is flat (ADR 0001), so such a prompt is priced at the
+# Price given; the agent warns when that is below the rate above the tier (cost.md C-5).
+_PRICE_TIERS: tuple[tuple[str, int, Price], ...] = (
+    ("claude-haiku-5-5", 100_000, Price(input=0.50, output=2.50)),
+)
 # Before an idempotent call that this process already started is started again, the agent
 # waits: 0.5 s, then twice as long each time, at most 30 s, with jitter. The receiver may
 # still be working on the last attempt and would answer "key in use" (TOOLS-18).
@@ -1010,28 +1018,67 @@ class Agent:
         reported cost that is not a finite, non-negative number counts as unknown, and so
         does a reply without usable token counts (``usage`` None): pricing it would make it
         look free. A call that several models served is priced part by part, each at its
-        own model's price."""
+        own model's price. A price known to be low for the call gets a warning (L-K2a)."""
         reported = response.cost_usd
         if reported is not None:
             return reported if math.isfinite(reported) and reported >= 0 else None
         if usage is None:
             return None
-        total: float | None = None
+        parts = self._priced_parts(response, usage)
+        if parts is None:
+            return None
+        total = 0.0
+        for model, part_usage, price in parts:
+            cost = price.cost(part_usage)
+            if cost is None:
+                return None
+            _check_price_tier(model, part_usage, price)
+            total += cost
+        return total if math.isfinite(total) else None
+
+    def _priced_parts(
+        self, response: ModelResponse, usage: Usage
+    ) -> list[tuple[str, Usage, Price]] | None:
+        """Each part of a call with the model that served it and the price it is charged
+        at, or None when a part has no price. A call that several models served (a
+        server-side fallback) has one part per model. Otherwise the whole call is one part,
+        priced under the first name prices= knows: the model that answered, the wire model,
+        the agent's own model string."""
         if response.usage_by_model:  # the parts add up to usage, so each one is plausible
-            total = 0.0
+            parts = []
             for part in response.usage_by_model:
                 price = self._price(part.model)
-                cost = price.cost(part.usage) if price is not None else None
-                if cost is None:
+                if price is None:
                     return None
-                total += cost
-        else:
-            name = next(
-                (n for n in (response.model, self._wire_model, self.model) if n in self.prices),
-                None,
-            )
-            total = self.prices[name].cost(usage) if name else None
-        return total if total is not None and math.isfinite(total) else None
+                parts.append((part.model, part.usage, price))
+            return parts
+        names = (response.model, self._wire_model, self.model)
+        name = next((n for n in names if n is not None and n in self.prices), None)
+        if name is None:
+            return None
+        self._check_answering_price(response.model, name)
+        return [(response.model or name, usage, self.prices[name])]
+
+    def _check_answering_price(self, answered: str | None, priced_as: str) -> None:
+        """Another model answered (a router, a gateway's fallback) and prices= has no price
+        for it, so the call is priced at ``priced_as``'s price, which can be far off: Opus
+        answering for Haiku is 40 times Haiku's input price (cost.md C-6). The price stays
+        the lookup's, since a renamed model must keep working; this says so, once per pair
+        of models. A dated name of the model that was sent is the same model."""
+        if answered is None or answered == priced_as:
+            return
+        if any(_same_model(answered, sent) for sent in (self._wire_model, self.model)):
+            return
+        _warn_once(
+            ("unpriced answering model", self._wire_model, answered),
+            "model %r answered a call sent to %r, and prices= has no price for it, so the "
+            "call is priced at %r's price, which may be far from what it cost. Add a price for "
+            "%r, or use a provider that reports each reply's cost.",
+            answered,
+            self._wire_model,
+            priced_as,
+            answered,
+        )
 
     def _price(self, model: str) -> Price | None:
         """The price for a model a provider named; the agent's own model may be priced
@@ -1897,6 +1944,57 @@ def _unique_call_ids(message: AssistantMessage, state: RunState, turn: int) -> A
 
 _warned: set[tuple[str, ...]] = set()
 _warned_lock = threading.Lock()
+
+
+# What a provider may add to a model's name without making it another model: a snapshot
+# date (``-20261101``, ``-2025-08-07``, Vertex's ``@20261101``), then Bedrock's version
+# (``-v1:0``). A version number is not one of them: ``claude-opus-4-5`` is not
+# ``claude-opus-4``, and costs a third of it.
+_SNAPSHOT_SUFFIX = r"(?:[-@](?:\d{8}|\d{4}-\d{2}-\d{2}))?(?:-v\d+(?::\d+)?)?"
+
+# What a provider may put before a model's name: a router's path (``openai/gpt-5``), then
+# Bedrock's ``anthropic.`` after an optional region (``us.anthropic.claude-sonnet-5-...``,
+# LiteLLM's ``bedrock/us.anthropic....``, an inference profile's ARN).
+_PROVIDER_PREFIX = re.compile(r"^(?:.*/)?(?:(?:[a-z0-9-]+\.)?anthropic\.)?")
+
+
+def _same_model(answered: str, sent: str) -> bool:
+    """Whether a reply's model name is the model that was sent, perhaps under a provider's
+    prefix (``openai/gpt-5``, Bedrock's ``us.anthropic.``) or as a dated snapshot
+    (``claude-haiku-5-5-20261101``, ``gpt-5-2025-08-07``). ``gpt-5-mini`` and
+    ``claude-sonnet-5-5`` are other models than ``gpt-5`` and ``claude-sonnet-5``."""
+    names = (_PROVIDER_PREFIX.sub("", answered), _PROVIDER_PREFIX.sub("", sent))
+    short, long = sorted(names, key=len)
+    return re.fullmatch(re.escape(short) + _SNAPSHOT_SUFFIX, long) is not None
+
+
+def _check_price_tier(model: str, usage: Usage, price: Price) -> None:
+    """Warn, once per model, when a call's prompt passed a known price tier (Claude Haiku
+    5.5 above 100K prompt tokens) and the call was priced below the rate above it: the
+    cost in the log is low by up to the ratio of the two rates (cost.md C-5)."""
+    for name, last_low, above in _PRICE_TIERS:
+        if re.search(rf"(?:^|[/.]){re.escape(name)}(?:$|[-@:])", model) is None:
+            continue
+        if usage.input_tokens <= last_low:
+            continue
+        if price.input >= above.input and price.output >= above.output:
+            continue
+        _warn_once(
+            ("price tier", model),
+            "a reply from model %r had %s prompt tokens, past its price tier at %s: above it "
+            "the provider charges $%g input and $%g output per million tokens, but prices= "
+            "gives it $%g and $%g, so every call past the tier is priced low. Price it at the "
+            "higher rate (which overcounts shorter prompts), or keep prompts at or under %s "
+            "tokens.",
+            model,
+            f"{usage.input_tokens:,}",
+            f"{last_low:,}",
+            above.input,
+            above.output,
+            price.input,
+            price.output,
+            f"{last_low:,}",
+        )
 
 
 def _warn_once(key: tuple[str, ...], message: str, *args: object) -> None:

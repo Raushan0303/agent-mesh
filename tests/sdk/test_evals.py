@@ -20,6 +20,7 @@ import math
 import operator
 import os
 import random
+import shutil
 import sys
 import textwrap
 import time
@@ -1279,6 +1280,62 @@ async def test_a_provider_that_stays_down_on_a_trial_is_not_paid_forever(tmp_pat
     again = (await run(suite, store=tmp_path)).cases[0].results[0]
     assert again.outcome is Outcome.ERROR and again.attempt == 2 and script.calls == paid
     assert again.cost_usd == pytest.approx(3 * COST)  # each run bought the lookup reply once
+
+
+@pytest.mark.proof(P1)
+async def test_an_outage_that_spends_the_runs_own_budget_is_an_outage_never_a_failure(tmp_path):
+    """The agent has a budget of its own, sized near its real cost. The provider times out after sending, twice: both attempts may have been billed, so the SDK charges each at its call's reservation, and the run stays open. When the provider is back, the resume stops at the budget before calling the model: the lost attempts spent it, not the agent. That is an outage, in no pass rate, never a failure that would be stored and reused; the next run of the eval starts the trial over (restart-1) and judges it."""
+    provider = {"up": False}
+
+    def answer(request: ModelRequest) -> str:
+        if not provider["up"]:
+            raise ProviderError("timed out", status=504, retryable=True, lost_attempts=2)
+        return "Order 1 shipped."
+
+    script = Script(lookup_order_in_task, answer)
+    agent = agent_from(script, tools=[lookup], budget_usd=0.0012, **PRICED)
+    suite = Suite("s", [a_case()], agent=agent)
+    first = (await run(suite, store=tmp_path)).cases[0].results[0]
+    assert first.outcome is Outcome.ERROR and first.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    provider["up"] = True
+    second = await run(suite, store=tmp_path)
+    spent = second.cases[0].results[0]
+    assert spent.stop_reason is StopReason.BUDGET and script.calls == 2  # no call: budget spent
+    assert spent.outcome is Outcome.OUTAGE and spent.grades == ()
+    assert "attempts that got no reply (the provider lost them" in (spent.error or "")
+    assert "spent the run's budget (spent $" in (spent.error or "")
+    assert "(it starts over next time)" in (spent.error or "")
+    case = second.cases[0]
+    assert (case.outages, case.failed, case.judged, case.pass_rate) == (1, 0, 0, None)
+    assert (second.outages, second.errors) == (1, 0)
+    assert "1 outage, in no rate" in second.table()
+    third = (await run(suite, store=tmp_path)).cases[0].results[0]
+    assert third.outcome is Outcome.PASSED and third.run_id == "eval/s/c/0/restart-1"
+    assert third.attempt == 1
+
+
+@pytest.mark.parametrize(
+    "cost, budget",
+    [
+        pytest.param(COST, 0.0019, id="replies past the budget"),
+        pytest.param(COST, 2 * COST, id="replies at exactly the budget"),
+        # A reply cost at which the fold's total less its reservations lands an ulp under
+        # the replies' own sum: read that way, exactly the budget looked like an outage.
+        pytest.param(0.0007548, 2 * 0.0007548, id="exactly the budget, an ulp from it"),
+    ],
+)
+async def test_a_run_that_spent_its_own_budget_on_replies_is_still_a_failure(
+    tmp_path, cost, budget
+):
+    """The control for the test above: lost attempts in the log, but the replies alone spent the budget. That is the agent's own spending, so the run is graded like any other: its answer graders fail. Replies that cost exactly the budget spent it too, as the agent's own check has it (C-14: the spend reaching the budget stops the run), so that edge is a failure, never an outage."""
+    script = Script(
+        lookup_order_in_task, lookup_order_in_task, "Order 1 shipped.", lost=1, cost=cost
+    )
+    agent = agent_from(script, tools=[lookup], budget_usd=budget, **PRICED)
+    suite = Suite("s", [a_case()], agent=agent)
+    result = (await run(suite, store=tmp_path)).cases[0].results[0]
+    assert result.stop_reason is StopReason.BUDGET
+    assert result.outcome is Outcome.FAILED
 
 
 def slow_sender(inbox: list[str], slow: dict[str, bool]) -> Any:
@@ -2912,13 +2969,14 @@ def report_of(
     *,
     suite: str = "s",
     keys: dict[str, str] | None = None,
+    grading: dict[str, str] | None = None,
     unfinished: tuple[Unfinished, ...] = (),
 ) -> Report:
     cases = [
         CaseReport.build(
             case=case,
             case_key=(keys or {}).get(case, "k"),
-            grading_key="g",
+            grading_key=(grading or {}).get(case, "g"),
             results=[trial(case, n, ok) for n, ok in enumerate(results)],
             k=len(results),
         )
@@ -3115,20 +3173,143 @@ async def test_a_comparison_fails_when_the_pass_rate_drops_by_more_than_allowed(
     assert ("OK" in comparison.table()) is ok
 
 
-async def test_only_unchanged_cases_are_compared():
-    """A case whose input changed measures something else, so it is listed, not compared. The pass rate compared is over the cases both reports have in the same version."""
+async def test_only_unchanged_cases_are_compared_and_a_change_must_be_accepted():
+    """A case whose input changed measures something else, so it is listed, not compared. The pass rate compared is over the cases both reports have in the same version. But a changed or removed case could hide a regression (a weakened grader, a deleted failing case), so the gate fails on each one until it is accepted by name (ADR 0005, amendment E5); a new case needs no acceptance."""
     baseline = report_of({"same": [True, True], "edited": [True, True], "gone": [True, True]})
     now = report_of(
         {"same": [True, False], "edited": [False, False], "new": [False, False]},
         keys={"edited": "k2"},
     )
-    comparison = now.compare(baseline, max_drop=0.6)
+    strict = now.compare(baseline, max_drop=0.6)
+    assert not strict.ok and strict.accepted == ()
+    assert strict.problems == (
+        "1 case changed since the baseline (its input, settings or graders): edited. Accept "
+        "it by name if the change is meant",
+        "1 case of the baseline is gone: gone. Accept it by name if the removal is meant",
+    )
+    comparison = now.compare(baseline, max_drop=0.6, accept=["edited", "gone"])
     assert comparison.compared == ("same",) and comparison.changed == ("edited",)
     assert comparison.added == ("new",) and comparison.removed == ("gone",)
+    assert comparison.accepted == ("edited", "gone")
     assert comparison.delta == pytest.approx(-0.5) and comparison.ok
     table = comparison.table()
     assert "not compared, the case or its graders changed: edited" in table
     assert "new cases: new" in table and "removed cases: gone" in table
+    assert "accepted: edited, gone" in table
+
+
+GATE_HOLES = [
+    pytest.param(
+        {"a": [True] * 4, "b": [False] * 4},
+        {"a": [False] * 4, "b": [True] * 4},
+        {},
+        "case 'a' dropped by 100.0 points",
+        id="one case falls while another rises",
+    ),
+    pytest.param(
+        {"a": [True], "b": [False]},
+        {"a": [False], "b": [True]},
+        {},
+        "case 'a' dropped by 100.0 points, beyond the 0.0 points allowed (too few passes or trials",
+        id="the same at one trial per case, the eval's default",
+    ),
+    pytest.param(
+        {"a": [True] * 4, "b": [True] * 4},
+        {"a": [False] * 4, "b": [True] * 4},
+        {"grading": {"a": "g-weaker"}},
+        "1 case changed since the baseline (its input, settings or graders): a",
+        id="a case falls and its graders are edited",
+    ),
+    pytest.param(
+        {"a": [True] * 4, "b": [True] * 4},
+        {"b": [True] * 4},
+        {},
+        "1 case of the baseline is gone: a",
+        id="the failing case is deleted",
+    ),
+]
+
+
+@pytest.mark.proof(
+    "the eval gate fails on a per-case drop beyond its noise band, and on a changed or removed case unless it is accepted"
+)
+@pytest.mark.parametrize("baseline, now, made, says", GATE_HOLES)
+async def test_the_gate_catches_a_regression_hidden_by_the_mean_a_changed_grader_or_a_deletion(
+    baseline, now, made, says
+):
+    """The three ways a regression used to pass the gate at max_drop=0 (probe 4.2 of the evals layer file, gap E5): masked by another case's rise, hidden by editing the case's graders in the same change, or by deleting the case. Each fails now, and says why."""
+    comparison = report_of(now, **made).compare(report_of(baseline), max_drop=0.0)
+    assert not comparison.ok, comparison.table()
+    assert says in " ".join(comparison.problems)
+
+
+@pytest.mark.parametrize(
+    "baseline, now, ok",
+    [
+        pytest.param([True] * 3, [True, True, False], True, id="3 of 3 to 2 of 3: noise"),
+        pytest.param([True] * 3, [True, False, False], False, id="3 of 3 to 1 of 3"),
+        pytest.param([True] * 10, [True] * 8 + [False] * 2, True, id="10 of 10 to 8 of 10"),
+        pytest.param([True] * 10, [True] * 6 + [False] * 4, False, id="10 of 10 to 6 of 10"),
+        pytest.param(
+            [True] * 3 + [False] * 7, [True] * 2 + [False] * 8, True, id="3 of 10 to 2 of 10"
+        ),
+    ],
+)
+async def test_a_per_case_drop_fails_only_beyond_the_cases_noise_band(baseline, now, ok):
+    """A case's pass rate is a handful of coin flips, so a fall of one trial in three is noise, not a regression: the band is the one-sided 95% bound of a two-proportion test on the case's own trial counts (pooled), and never less than max_drop. Another case rises so the mean does not move: only the per-case rule can fail."""
+    rises = {"a": [False] * len(baseline)}, {"a": [True] * len(now)}
+    comparison = report_of({**rises[1], "b": now}).compare(report_of({**rises[0], "b": baseline}))
+    dropped = "case 'b' dropped by" in " ".join(comparison.problems)
+    assert dropped is not ok and comparison.delta is not None and comparison.delta >= 0
+    assert comparison.bands["b"] == pytest.approx(_one_sided_band(baseline, now))
+    assert comparison.strict == () and "for a noise band" not in comparison.table()
+
+
+@pytest.mark.parametrize(
+    "baseline, now, max_drop, ok",
+    [
+        pytest.param([True], [False], 0.0, False, id="one trial: 1 of 1 to 0 of 1"),
+        pytest.param([True], [False], 1.0, True, id="one trial, any drop allowed"),
+        pytest.param([True, False], [False, False], 0.0, False, id="1 of 2 to 0 of 2"),
+        pytest.param([True, False], [False, False], 0.5, True, id="1 of 2 to 0 of 2, 50 allowed"),
+        pytest.param([True], [True], 0.0, True, id="one trial, no drop"),
+        pytest.param(
+            [True] * 2 + [False] * 8, [True] + [False] * 9, 0.0, False, id="2 of 10 to 1 of 10"
+        ),
+        pytest.param(
+            [True] * 2 + [False] * 38,
+            [True] + [False] * 39,
+            0.0,
+            False,
+            id="2 of 40 to 1 of 40: more trials give no band",
+        ),
+        pytest.param(
+            [True] * 2 + [False] * 38,
+            [True] + [False] * 39,
+            0.05,
+            True,
+            id="2 of 40 to 1 of 40, 5 allowed",
+        ),
+    ],
+)
+async def test_a_case_too_thin_for_a_noise_band_is_held_to_max_drop(baseline, now, max_drop, ok):
+    """With one trial per case (the eval's default) a band would be wider than any fall the case can show (1.645 pooled standard errors of 1 and 0 is 116 points), so no regression could ever fail the gate: probe 4.2's masked drop passed at max_drop=0. A case so thin that even a fall to no pass at all stays inside its band is held to max_drop alone instead, and the table says which cases those are. That is not only a matter of trials: a baseline of one or two passes (two from four trials up) is too thin at any trial count, so 2 of 40 to 1 of 40 fails at max_drop=0 and passes once max_drop covers one trial (ADR 0005, amendment E5; the follow-up review, F1). Another case rises so the mean does not move: only the per-case rule can fail."""
+    rises = {"a": [False] * len(baseline)}, {"a": [True] * len(now)}
+    comparison = report_of({**rises[1], "b": now}).compare(
+        report_of({**rises[0], "b": baseline}), max_drop=max_drop
+    )
+    assert comparison.ok is ok, comparison.table()
+    assert comparison.strict == ("b",) and comparison.bands["b"] == max_drop
+    assert "too few passes or trials for a noise band, so any drop beyond max_drop fails: b" in (
+        comparison.table()
+    )
+
+
+def _one_sided_band(baseline: list[bool], now: list[bool]) -> float:
+    """The same band, computed by hand: 1.645 pooled standard errors."""
+    n0, n1 = len(baseline), len(now)
+    pooled = (sum(baseline) + sum(now)) / (n0 + n1)
+    return 1.645 * math.sqrt(pooled * (1 - pooled) * (1 / n0 + 1 / n1))
 
 
 async def test_a_comparison_reports_the_paired_standard_error():
@@ -3197,6 +3378,21 @@ async def test_the_command_line_gate_for_ci(tmp_path, capsys):
     assert "there is no report" in capsys.readouterr().err
 
 
+async def test_the_command_line_gate_reads_an_accept_file(tmp_path, capsys):
+    """CI accepts a changed or removed case by naming it in a file, one case id per line, with # comments: the change is then reviewed in the same pull request as the file."""
+    baseline, now = tmp_path / "baseline.json", tmp_path / "now.json"
+    report_of({"a": [True, True], "gone": [True, True]}).save(baseline)
+    report_of({"a": [True, True]}).save(now)
+    assert cli(["compare", str(now), str(baseline)]) == 1
+    assert "1 case of the baseline is gone: gone" in capsys.readouterr().out
+    accept = tmp_path / "accept.txt"
+    accept.write_text("# retired on 2026-12-26: the refund flow moved to another suite\ngone\n\n")
+    assert cli(["compare", str(now), str(baseline), "--accept", str(accept)]) == 0
+    assert "accepted: gone" in capsys.readouterr().out
+    assert cli(["compare", str(now), str(baseline), "--accept", str(tmp_path / "none")]) == 2
+    assert "cannot read the accept file" in capsys.readouterr().err
+
+
 def outcomes_of(*outcomes: Outcome) -> Report:
     """A one-case report with these outcomes, in trial order."""
     results = [
@@ -3217,6 +3413,7 @@ def outcomes_of(*outcomes: Outcome) -> Report:
 
 
 P, F, E = Outcome.PASSED, Outcome.FAILED, Outcome.ERROR
+OUT = Outcome.OUTAGE
 
 
 async def test_errors_are_counted_apart_and_in_no_rate():
@@ -3230,6 +3427,32 @@ async def test_errors_are_counted_apart_and_in_no_rate():
     assert "2/2" in table and "2 errors, in no rate" in table
     nothing_judged = outcomes_of(E, E).cases[0]
     assert nothing_judged.pass_rate is None and nothing_judged.pass_at_k is None
+
+
+async def test_outages_are_counted_apart_from_errors_and_in_no_rate():
+    """An outage (X1: the provider's lost attempts spent the run's own budget) is in no rate either, but it is counted on its own line, so a report says "the provider", not "your code". A report written before outages existed still reads: the count defaults to 0."""
+    report = outcomes_of(P, F, OUT)
+    case = report.cases[0]
+    assert (case.trials, case.judged, case.errors, case.outages, case.pass_rate) == (
+        3,
+        2,
+        0,
+        1,
+        0.5,
+    )
+    assert (report.outages, report.errors) == (1, 0)
+    assert "1 outage, in no rate" in report.table() and "1 error" not in report.table()
+    assert Report.from_json(report.to_json()) == report
+    saved = json.loads(report.to_json())
+    assert saved["outages"] == 1 and saved["cases"][0]["outages"] == 1
+
+
+async def test_a_report_without_outages_is_saved_as_before_outages_existed():
+    """A version-1 report refuses fields it does not know, so a meshloop from before outages (552eb0b) could not read a baseline that held even "outages": 0, and a CI job pinned to it would fail with exit 2 (the follow-up review, S2). A report with no outage leaves the counts out: the same file as before, which reads back here with the count 0. One with an outage keeps them (see the test above)."""
+    report = outcomes_of(P, F, E)
+    saved = json.loads(report.to_json())
+    assert "outages" not in saved and all("outages" not in case for case in saved["cases"])
+    assert Report.from_json(report.to_json()) == report and report.outages == 0
 
 
 @pytest.mark.parametrize(
@@ -3246,6 +3469,20 @@ async def test_errors_are_counted_apart_and_in_no_rate():
             (P, P, E, E), (P, P, P, P), "2 trials could not be judged", False, id="an outage now"
         ),
         pytest.param((E, E), (P, P), "no case can be compared", False, id="nothing judged now"),
+        pytest.param(
+            (P, P, OUT, OUT),
+            (P, P, P, P),
+            "2 trials ended in a provider outage",
+            False,
+            id="a provider outage now (X1)",
+        ),
+        pytest.param(
+            (P, P, F, F),
+            (P, P, OUT, OUT),
+            "2 trials of the baseline ended in a provider outage",
+            True,
+            id="a provider outage in the baseline (X1)",
+        ),
     ],
 )
 async def test_a_comparison_fails_while_either_report_holds_errors(now, baseline, says, dropped):
@@ -3332,3 +3569,158 @@ async def test_the_example_tools_are_typed_as_tools():
     """Users copy the example, and meshloop ships its types (py.typed), so the example passes mypy --strict. Its tools are typed as Tool, not object, which Agent(tools=...) would refuse."""
     example = load_module(REPO / "examples" / "evals_example.py", "evals_example_typed")
     assert typing.get_type_hints(example.tools_for)["return"] == list[Tool]
+
+
+# ---------------------------------------------------------------------------------------------
+# 13. The evals read every event type and every stop reason (E13)
+# ---------------------------------------------------------------------------------------------
+
+GOLDEN_LOGS = sorted((REPO / "tests" / "sdk" / "data").glob("golden-*.jsonl"))
+
+# What an eval does with a run, by how the run stopped: graded (its graders decide), an error
+# (a note, never reused, the run continued next time), inconclusive (the trial starts over),
+# or an outage (X1). Every StopReason is placed here on purpose: a new one fails the walk
+# below until the runner's readers are taught it and this table says what they do.
+EVAL_READS = {
+    StopReason.ANSWER: {"graded"},
+    StopReason.MAX_TURNS: {"graded"},
+    StopReason.MAX_TOKENS: {"graded"},
+    StopReason.BUDGET: {"graded", "outage"},  # an outage when lost attempts spent it (X1)
+    StopReason.NEEDS_APPROVAL: {"graded"},  # stopped_with("needs_approval") can expect it
+    StopReason.LOOP_DETECTED: {"graded"},
+    StopReason.CANCELLED: {"graded"},
+    StopReason.ERROR: {"graded", "inconclusive"},  # inconclusive when a call failed for good
+    StopReason.OUTCOME_UNKNOWN: {"error"},
+    StopReason.REFUSED: {"graded"},
+    StopReason.PROVIDER_UNAVAILABLE: {"error"},
+}
+
+
+def eval_reads(events: list[Any]) -> str:
+    """How the runner reads a run that ended this way, in the order ``_drive`` asks."""
+    from meshloop.evals import runner
+
+    if runner._open_failure(events) is not None:
+        return "error"
+    if runner._spent_by_lost_attempts(events):
+        return "outage"
+    if runner._outcome_unknown(events):
+        return "error"
+    return "inconclusive" if runner._call_failed(events) else "graded"
+
+
+async def golden_log(path: Path, tmp_path: Path) -> list[Record]:
+    journal = JsonlJournal(tmp_path)
+    shutil.copyfile(path, journal.path(path.stem))
+    try:
+        return await journal.load(path.stem)
+    finally:
+        journal.close()
+
+
+def event_types() -> set[str]:
+    """The type of every event the log can hold: the members of the Event union."""
+    from meshloop.events import Event
+
+    members = typing.get_args(typing.get_args(Event)[0])
+    return {member.model_fields["type"].default for member in members}
+
+
+async def test_every_stop_reason_is_placed_and_every_event_type_reaches_the_readers(tmp_path):
+    """The walk: EVAL_READS places every StopReason, and the golden logs (each a real run, frozen) between them end in every stop reason and hold every event type, so the test below feeds each one to the readers. A new event type or stop reason without a golden log that holds it fails here."""
+    assert set(EVAL_READS) == set(StopReason)
+    endings: set[StopReason] = set()
+    seen: set[str] = set()
+    for path in GOLDEN_LOGS:
+        records = await golden_log(path, tmp_path)
+        agent = Agent("fake", provider=FakeLLM(), journal=MemoryJournal())
+        for record in records:
+            await agent.journal.append(path.stem, record)
+        result = await agent.aget(path.stem)
+        assert result is not None
+        endings.add(result.stop_reason)
+        seen |= {record.event.type for record in records}
+    assert endings == set(StopReason), set(StopReason) - endings
+    assert seen == event_types(), event_types() - seen
+
+
+@pytest.mark.parametrize("path", GOLDEN_LOGS, ids=lambda path: path.stem)
+async def test_every_golden_log_is_read_by_every_eval_reader(path, tmp_path):
+    """E13: each golden log goes through everything in meshloop.evals that reads a log: the runner's reading of how it ended (which must be the one EVAL_READS gives its stop reason), every built-in grader and a judge, the latency, the cost and token tally, the suite budget's live fold, and a report. None may raise, and the tally and the live spend must equal the SDK's own fold."""
+    from meshloop.evals import runner
+
+    judge_module = importlib.import_module("meshloop.evals.judge")  # the name is a function too
+
+    records = await golden_log(path, tmp_path)
+    events = [record.event for record in records]
+    journal = MemoryJournal()
+    for record in records:
+        await journal.append(path.stem, record)
+    result = await Agent("fake", provider=FakeLLM(), journal=journal).aget(path.stem)
+    assert result is not None
+    assert eval_reads(events) in EVAL_READS[result.stop_reason]
+
+    started = events[0]
+    ctx = GradeContext(
+        case=Case("c", started.input or "x", expect=exact("x")),
+        trial=0,
+        run_id=path.stem,
+        result=result,
+        records=tuple(records),
+        world=None,
+        journal=MemoryJournal(),
+    )
+    tools = {c.name for e in events if isinstance(e, ModelResponded) for c in e.message.tool_calls}
+    any_ending = stopped_with(*StopReason)
+    graders = [
+        exact("x"),
+        contains("x"),
+        regex("x"),
+        json_schema(Status),
+        output(shipped),
+        max_calls(3),
+        max_cost(1.0),
+        any_ending,
+    ]
+    for name in sorted(tools) or ["none"]:
+        graders += [approved_before(name), called(name), not_called(name), max_calls(1, tool=name)]
+    verdict = reply(json.dumps({"reason": "fine", "score": 9}), cost_usd=0.0)
+    graders.append(judge("Is it fine?", model="j", provider=FakeLLM(verdict), transcript=True))
+    async with asyncio.timeout(TIMEOUT_S):
+        grades = [await g.grade(ctx) for g in graders]
+    assert all(isinstance(grade, Grade) for grade in grades)
+    assert grades[graders.index(any_ending)].passed  # the log's own ending is one of them
+
+    assert runner.latency_ms(events) >= 0
+    judge_module._call_failed(records)
+    judge_module._failure(tuple(events))
+    state = RunState.from_events(events)
+    tally = runner._Tally()
+    tally.add(records, judge=False)
+    assert tally.usage_known is state.usage_known
+    assert tally.cost == (state.cost_usd if state.cost_known else None)
+    spend = runner._Spend(None)
+    live = runner._TrialJournal(MemoryJournal(), spend, set(), world=False)
+    for record in records:
+        await live.append(path.stem, record)
+    assert spend.spent == pytest.approx(state.cost_usd if state.cost_known else spend.spent)
+
+    outcome = {"graded": Outcome.PASSED, "outage": Outcome.OUTAGE}.get(
+        eval_reads(events), Outcome.ERROR
+    )
+    trial_result = TrialResult(
+        case="c",
+        trial=0,
+        run_id=path.stem,
+        outcome=outcome,
+        stop_reason=result.stop_reason,
+        cost_usd=tally.cost,
+        usage=tally.usage,
+        usage_known=tally.usage_known,
+        latency_ms=runner.latency_ms(events),
+        case_key="k",
+        grading_key="g",
+    )
+    case = CaseReport.build(case="c", case_key="k", grading_key="g", results=[trial_result], k=1)
+    report = Report.build(suite="s", trials=1, k=1, cases=[case])
+    assert Report.from_json(report.to_json()) == report and report.table()

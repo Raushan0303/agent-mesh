@@ -1122,6 +1122,16 @@ CASES: list[Case] = [
         checks=(cost_is(0.02),),
     ),
     Case(
+        "budget-spent-exactly",
+        "a reply that spends exactly the budget stops the run: the budget is reached (C-14)",
+        script=(calls(call("add", {"a": 1, "b": 2}), cost_usd=0.01),),
+        agent={"budget_usd": 0.01},
+        expect=StopReason.BUDGET,
+        turns=1,
+        ran=(),
+        checks=(cost_is(0.01),),
+    ),
+    Case(
         "budget-spent-across-turns",
         "cost adds up over turns; the run stops at the turn that reaches the budget",
         script=(

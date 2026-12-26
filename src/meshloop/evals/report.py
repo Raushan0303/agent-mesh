@@ -2,7 +2,8 @@
 
 A trial is one run of one case, graded. A case's judged trials (passed, failed or timed out)
 give its pass rate, pass@k and pass^k. A trial that ended in ``error`` could not be judged,
-so it is counted apart and never in a rate: an outage is not the agent failing. The suite's
+so it is counted apart and never in a rate; so is an ``outage``, a run whose own budget the
+provider's lost attempts spent: an outage is not the agent failing. The suite's
 rates are means over its cases, so every case counts the same however many of its trials
 were judged. A saved report is the baseline for the next one: ``Report.compare`` tells CI
 whether the pass rate dropped by more than it allows, and fails when either report could
@@ -24,11 +25,11 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from enum import StrEnum
 from pathlib import Path
 from statistics import fmean, stdev
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import AfterValidator, Field, ValidationError, model_validator
 
@@ -39,6 +40,9 @@ from ._util import read_file, write_atomically
 REPORT_VERSION = 1
 # Float noise must not decide a CI gate: a drop of exactly max_drop is allowed.
 _EPSILON = 1e-9
+# A case's own noise band, in pooled standard errors of its two pass rates: the one-sided
+# 95% point of the normal curve, since only a fall can fail the gate (ADR 0005, E5).
+CASE_DROP_Z = 1.645
 
 Text = Annotated[str, AfterValidator(clean_text)]
 Cost = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
@@ -88,6 +92,12 @@ class Outcome(StrEnum):
     # reused: the next run of the eval tries again.
     ERROR = "error"
     TIMEOUT = "timeout"  # the run did not finish within timeout_s: a failure
+    # The run stopped at its own budget, which attempts that got no reply spent (the
+    # provider lost them after sending, or a crash cut them off): its replies alone were
+    # under it. Like an error it is in no rate and never reused (the next run of the eval
+    # starts the trial over), but it is counted apart, so a report says "the provider"
+    # rather than "your code". X1.
+    OUTAGE = "outage"
 
 
 class Grade(Frozen):
@@ -168,14 +178,14 @@ class Unfinished(Frozen):
 
 class CaseReport(Frozen):
     """One case over its trials. ``judged`` counts the trials that passed, failed or timed
-    out; a timeout is a failure. Errors could not be judged: they are counted, but they are
-    in no rate. Rates are None until a trial was judged; pass@k and pass^k are None until
-    ``k`` were."""
+    out; a timeout is a failure. Errors and outages could not be judged: they are counted,
+    but they are in no rate. Rates are None until a trial was judged; pass@k and pass^k are
+    None until ``k`` were."""
 
     case: str
     case_key: str
     grading_key: str
-    trials: Count  # trials with an outcome, errors included
+    trials: Count  # trials with an outcome, errors and outages included
     judged: Count  # trials that passed, failed or timed out: the rates' denominator
     passed: Count
     failed: Count
@@ -195,12 +205,15 @@ class CaseReport(Frozen):
     graders: dict[str, Count]  # grader name -> trials it passed
     stop_reasons: dict[str, Count]
     results: tuple[TrialResult, ...]
+    # Trials the provider's lost attempts ended (Outcome.OUTAGE). Last and defaulted, so a
+    # version-1 report written before outages existed still reads.
+    outages: Count = 0
 
     @model_validator(mode="after")
     def _counts_add_up(self) -> CaseReport:
         if (
             self.judged != self.passed + self.failed + self.timeouts
-            or self.trials != self.judged + self.errors
+            or self.trials != self.judged + self.errors + self.outages
             or self.trials != len(self.results)
         ):
             raise ValueError(f"case {self.case!r}: its trial counts do not add up")
@@ -219,7 +232,7 @@ class CaseReport(Frozen):
         ordered = tuple(sorted(results, key=lambda r: r.trial))
         passed = sum(r.passed for r in ordered)
         outcomes = Counter(r.outcome for r in ordered)
-        n = len(ordered) - outcomes[Outcome.ERROR]  # judged: an error could not be
+        n = len(ordered) - outcomes[Outcome.ERROR] - outcomes[Outcome.OUTAGE]  # judged
         graders: dict[str, int] = {}
         for result in ordered:
             for grade in result.grades:
@@ -235,6 +248,7 @@ class CaseReport(Frozen):
             failed=outcomes[Outcome.FAILED],
             errors=outcomes[Outcome.ERROR],
             timeouts=outcomes[Outcome.TIMEOUT],
+            outages=outcomes[Outcome.OUTAGE],
             pass_rate=passed / n if n else None,
             pass_at_k=pass_at_k(n, passed, k) if n >= k else None,
             pass_hat_k=pass_hat_k(n, passed, k) if n >= k else None,
@@ -272,9 +286,13 @@ class Comparison(Frozen):
     ``delta`` is the mean change of those cases' pass rates. ``standard_error`` is the
     standard error of that mean (paired: each case against itself), as recommended in
     Miller (2024), "Adding Error Bars to Evals". With few cases or trials it is large: a
-    drop smaller than about two standard errors may be noise. ``ok`` is False when the drop
-    is larger than ``max_drop``, when either report has unfinished trials or trials it could
-    not judge, or when nothing could be compared; ``problems`` says which.
+    drop smaller than about two standard errors may be noise. ``bands`` holds each compared
+    case's noise band: how far its pass rate may fall before the gate calls it a regression
+    (see ``Report.compare``). ``strict`` names the compared cases with too few passes or
+    judged trials for a noise band: each is held to ``max_drop`` alone. ``ok`` is False when the mean drop
+    is larger than ``max_drop``, when one case falls beyond its band, when a case changed or
+    was removed and is not in ``accepted``, when either report has unfinished trials or
+    trials it could not judge, or when nothing could be compared; ``problems`` says which.
     """
 
     ok: bool
@@ -290,6 +308,9 @@ class Comparison(Frozen):
     added: tuple[str, ...]
     removed: tuple[str, ...]
     problems: tuple[str, ...]
+    bands: dict[str, float] = Field(default_factory=dict)  # compared case -> its noise band
+    accepted: tuple[str, ...] = ()  # changed or removed cases the caller accepted by name
+    strict: tuple[str, ...] = ()  # compared cases too thin for a noise band: max_drop alone
 
     def table(self) -> str:
         """The comparison for a CI log."""
@@ -323,6 +344,13 @@ class Comparison(Frozen):
             lines.append("new cases: " + ", ".join(self.added))
         if self.removed:
             lines.append("removed cases: " + ", ".join(self.removed))
+        if self.accepted:
+            lines.append("accepted: " + ", ".join(self.accepted))
+        if self.strict:
+            lines.append(
+                "too few passes or trials for a noise band, so any drop beyond max_drop fails: "
+                + ", ".join(self.strict)
+            )
         return "\n".join(lines)
 
 
@@ -358,6 +386,7 @@ class Report(Frozen):
     budget_usd: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] | None = None
     usage_known: bool = True  # False: some trial's tokens are partial
     judge_usage_known: bool = True
+    outages: Count = 0  # see CaseReport.outages
 
     @model_validator(mode="after")
     def _counts_add_up(self) -> Report:
@@ -368,6 +397,7 @@ class Report(Frozen):
             or self.passed != sum(c.passed for c in cases)
             or self.errors != sum(c.errors for c in cases)
             or self.timeouts != sum(c.timeouts for c in cases)
+            or self.outages != sum(c.outages for c in cases)
         ):
             raise ValueError("the suite's trial counts do not add up to its cases' counts")
         return self
@@ -398,6 +428,7 @@ class Report(Frozen):
             passed=sum(r.passed for r in results),
             errors=sum(c.errors for c in cases),
             timeouts=sum(c.timeouts for c in cases),
+            outages=sum(c.outages for c in cases),
             pass_rate=_mean(c.pass_rate for c in cases),
             pass_at_k=_mean(c.pass_at_k for c in cases),
             pass_hat_k=_mean(c.pass_hat_k for c in cases),
@@ -422,17 +453,34 @@ class Report(Frozen):
 
     # ---- comparison -------------------------------------------------------------------
 
-    def compare(self, baseline: Report, *, max_drop: float = 0.0) -> Comparison:
+    def compare(
+        self, baseline: Report, *, max_drop: float = 0.0, accept: Collection[str] = ()
+    ) -> Comparison:
         """Compare with a baseline, for a CI gate.
 
         Only cases that both reports have, with the same input, settings and graders
         (``case_key`` and ``grading_key``), are compared: a changed case measures something
         else. ``max_drop`` is the largest fall of the pass rate allowed, from 0 to 1 (0.05
-        is five percentage points). A comparison that cannot measure fails too, with the
-        reason in ``problems``: a baseline of another suite, unfinished trials in either
-        report, trials either report could not judge (errors: a baseline saved during an
-        outage would hide a regression, and an outage now is no regression), or no case to
-        compare.
+        is five percentage points), for the mean over the compared cases.
+
+        The mean alone can hide a regression (ADR 0005, amendment E5), so three more rules
+        fail the gate. One case's pass rate falls by more than its noise band: the larger
+        of ``max_drop`` and ``CASE_DROP_Z`` pooled standard errors of its two pass rates,
+        from its own trial counts (a one-sided two-proportion test), so a fall of one trial
+        in three is noise and a fall from all to none is not. A case so thin that even a
+        fall to no pass at all would stay inside its band has no band: it is held to
+        ``max_drop`` alone and listed in ``strict``, since a band no fall can leave would
+        pass every regression. That is one trial each (the eval's default), but also a
+        baseline of one pass, or two from four trials up, at any trial count, the same in
+        both: more trials do not give it a band, a ``max_drop`` that covers one trial does. A case changed
+        since the baseline (its graders could have been weakened), or a case of the baseline is gone
+        (it could have been the failing one), unless ``accept`` names it: the person who
+        changes a case says so in the same change. A new case needs no acceptance.
+
+        A comparison that cannot measure fails too, with the reason in ``problems``: a
+        baseline of another suite, unfinished trials in either report, trials either report
+        could not judge (errors and outages: a baseline saved during an outage would hide a
+        regression, and an outage now is no regression), or no case to compare.
         """
         if (
             isinstance(max_drop, bool)
@@ -440,9 +488,13 @@ class Report(Frozen):
             or not (math.isfinite(max_drop) and 0 <= max_drop <= 1)
         ):
             raise ConfigError(f"max_drop must be a number from 0 to 1, not {max_drop!r}")
+        if isinstance(accept, str) or not all(isinstance(case, str) for case in accept):
+            raise ConfigError(f"accept must be a collection of case ids, not {accept!r}")
         before = {c.case: c for c in baseline.cases}
         now = {c.case: c for c in self.cases}
         pairs: list[CaseChange] = []
+        bands: dict[str, float] = {}
+        strict: list[str] = []
         changed: list[str] = []
         unjudged: list[str] = []
         for case_id, current in now.items():
@@ -458,6 +510,11 @@ class Report(Frozen):
             pairs.append(
                 CaseChange(case=case_id, pass_rate=current.pass_rate, baseline=old.pass_rate)
             )
+            band = _noise_band(old, current)
+            if band is None:
+                strict.append(case_id)
+            bands[case_id] = max_drop if band is None else max(max_drop, band)
+        removed = [c for c in before if c not in now]
         deltas = [p.delta for p in pairs]
         delta = fmean(deltas) if deltas else None
         problems: list[str] = []
@@ -483,6 +540,13 @@ class Report(Frozen):
                 f"{_many(baseline.errors, 'trial')} of the baseline could not be judged "
                 "(errors), so its pass rate covers only part of the suite"
             )
+        for which, report in (("", self), (" of the baseline", baseline)):
+            if report.outages:  # not the agent, but not measured either: run it again
+                problems.append(
+                    f"{_many(report.outages, 'trial')}{which} ended in a provider outage, so "
+                    "the pass rate covers only part of the suite: run the eval again once "
+                    "the provider is back"
+                )
         if delta is None:
             problems.append(
                 "no case can be compared: each one is new, removed, changed or has no judged trial"
@@ -492,6 +556,8 @@ class Report(Frozen):
                 f"the pass rate dropped by {_points(-delta)}, more than the "
                 f"{_points(max_drop)} allowed"
             )
+        problems += _case_drops(pairs, bands, strict)
+        problems += _unaccepted(changed, removed, accept)
         return Comparison(
             ok=not problems,
             max_drop=max_drop,
@@ -504,14 +570,22 @@ class Report(Frozen):
             changed=tuple(changed),
             unjudged=tuple(unjudged),
             added=tuple(c for c in now if c not in before),
-            removed=tuple(c for c in before if c not in now),
+            removed=tuple(removed),
             problems=tuple(problems),
+            bands=bands,
+            accepted=tuple(c for c in [*changed, *removed] if c in accept),
+            strict=tuple(strict),
         )
 
     # ---- JSON -----------------------------------------------------------------------------
 
     def to_json(self, *, indent: int | None = 2) -> str:
-        return self.model_dump_json(indent=indent)
+        """The report as JSON. A report without outages leaves the ``outages`` counts out, so
+        it is the same version-1 file as before outages existed, and an older meshloop (whose
+        reports refuse unknown fields) still reads it as a baseline. One with an outage keeps
+        them: an older meshloop refuses it, which is right, as its gate would fail anyway."""
+        exclude = None if self.outages else _NO_OUTAGES
+        return self.model_dump_json(indent=indent, exclude=exclude)
 
     @classmethod
     def from_json(cls, text: str | bytes) -> Report:
@@ -617,6 +691,8 @@ class Report(Frozen):
             notes.append(f"budget {_usd(self.cost_usd)} of {_usd(self.budget_usd)}")
         if self.errors:
             notes.append(f"{_many(self.errors, 'error')}, in no rate: could not be judged")
+        if self.outages:
+            notes.append(f"{_many(self.outages, 'outage')}, in no rate: the provider lost calls")
         lines = [title, _render(header, rows), "; ".join(notes)]
         if self.unfinished:
             lines.append(
@@ -627,6 +703,76 @@ class Report(Frozen):
 
 
 # ---- helpers ------------------------------------------------------------------------------
+
+# The fields a report without outages leaves out of its JSON (see Report.to_json).
+_NO_OUTAGES: dict[str, Any] = {"outages": True, "cases": {"__all__": {"outages"}}}
+
+
+def _noise_band(baseline: CaseReport, now: CaseReport) -> float | None:
+    """How far a case's pass rate can fall by chance alone, or None when its passes or
+    trials are too few to tell any fall from chance: when even a fall to no pass at all
+    would stay inside the band. That is one judged trial in each report, a baseline of one
+    pass, or of two from four trials up (whatever the trial count, the same in both: the band shrinks with
+    the trials as fast as the pass rate does), or a report now with far fewer trials than
+    the baseline (3 of 6 against 3 trials). Such a band could never
+    fail the gate, and a gate that cannot measure must not pass by default (E5), so the
+    caller holds the case to ``max_drop`` alone. At least one judged trial in each report
+    is assumed (the caller checks)."""
+    worst = _two_proportion_band(baseline.judged, baseline.passed, now.judged, 0)
+    if baseline.passed and baseline.passed / baseline.judged <= worst + _EPSILON:
+        return None  # the worst fall is inside the band, and so is every smaller one
+    return _two_proportion_band(baseline.judged, baseline.passed, now.judged, now.passed)
+
+
+def _two_proportion_band(n0: int, passed0: int, n1: int, passed1: int) -> float:
+    """``CASE_DROP_Z`` standard errors of the difference of two pass rates, pooled over
+    both reports' judged trials (the two-proportion test). Pooled, so a case that passed
+    every trial before still has a band."""
+    pooled = (passed0 + passed1) / (n0 + n1)
+    return CASE_DROP_Z * math.sqrt(pooled * (1 - pooled) * (1 / n0 + 1 / n1))
+
+
+def _case_drops(
+    pairs: Sequence[CaseChange], bands: dict[str, float], strict: Collection[str]
+) -> list[str]:
+    """One problem per compared case whose pass rate fell beyond its band: its noise band,
+    or ``max_drop`` for a case in ``strict``."""
+    return [
+        f"case {p.case!r} dropped by {_points(-p.delta)}, beyond "
+        + (
+            f"the {_points(bands[p.case])} allowed (too few passes or trials for a noise band)"
+            if p.case in strict
+            else f"its noise band of {_points(bands[p.case])}"
+        )
+        for p in sorted(pairs, key=lambda p: (p.delta, p.case))
+        if -p.delta > bands[p.case] + _EPSILON
+    ]
+
+
+def _unaccepted(
+    changed: Sequence[str], removed: Sequence[str], accept: Collection[str]
+) -> list[str]:
+    """The changed and removed cases nobody accepted, as problems: each one could hide a
+    regression (a weakened grader, a deleted failing case)."""
+    problems = []
+    edited = [c for c in changed if c not in accept]
+    if edited:
+        problems.append(
+            f"{_many(len(edited), 'case')} changed since the baseline (its input, settings or "
+            f"graders): {', '.join(edited)}. Accept {_them(edited)} by name if the change is "
+            "meant"
+        )
+    gone = [c for c in removed if c not in accept]
+    if gone:
+        problems.append(
+            f"{_many(len(gone), 'case')} of the baseline {'is' if len(gone) == 1 else 'are'} "
+            f"gone: {', '.join(gone)}. Accept {_them(gone)} by name if the removal is meant"
+        )
+    return problems
+
+
+def _them(cases: Sequence[str]) -> str:
+    return "it" if len(cases) == 1 else "them"
 
 
 def _no_constant(name: str) -> object:

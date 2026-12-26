@@ -300,7 +300,9 @@ Other choices:
 - A comparison with a baseline uses only cases that both reports have with the same
   `case_key` and `grading_key`, because a changed case measures something else. It reports
   the mean change and its paired standard error (Miller, 2024, "Adding Error Bars to
-  Evals"). It fails when the pass rate drops by more than `max_drop`.
+  Evals"). It fails when the pass rate drops by more than `max_drop` (and, since amendment
+  E5, on a per-case drop beyond its noise band and on a changed or removed case nobody
+  accepted).
 - The gate is a fixed threshold, not a significance test. With a few dozen cases a test
   rarely fires, and a threshold is predictable. The standard error is printed so a person
   can judge the noise.
@@ -315,6 +317,83 @@ Other choices:
   symbolic link and saved with the usual permissions, as CI hands it around.
   `python -m meshloop.evals compare REPORT BASELINE --max-drop 0.05` exits 0 when the gate
   passes, 1 on a regression, and 2 when a report cannot be read.
+
+## Amendments
+
+### E5 (2026-12-26): the CI gate fails on a per-case drop and on an unaccepted change
+
+Section 7 compared only the mean pass rate of the cases both reports have in the same version.
+Three regressions passed it at `max_drop=0` (the evals layer file, probe 4.2): one case falling
+from 100% to 0% while another rose from 0% to 100% (the mean did not move); a case that fell while
+its graders were edited in the same change (listed as "changed", not compared); and a deleted
+failing case (listed as "removed"). A regression gate must not let a weakened grader or a deleted
+case through silently. Braintrust's CI action fails on any reported regression, and promptfoo on
+any failing test. So `Report.compare` keeps the mean rule and adds three:
+
+- **A per-case drop beyond its noise band fails.** A case's band is the larger of `max_drop` and
+  `CASE_DROP_Z` (1.645) pooled standard errors of the difference of its two pass rates, from its
+  own judged trials: a one-sided two-proportion test at 95%, since only a fall can fail. Pooled,
+  so a case that passed every trial before still has a band. A fall of one trial in three (100%
+  to 67%) is noise; a fall from all to none in three trials is not. A plain per-case
+  `max_drop` was the other option: at the example's size (4 cases, 3 trials) it would fail about
+  two runs in five on noise alone (probe 4.3).
+- **A case too thin for a noise band is held to `max_drop` alone.** With one trial per report
+  (`Suite.arun`'s default) the band of a fall from 1 of 1 to 0 of 1 is 116 points, wider than
+  any fall a pass rate can show, so the band alone let probe 4.2's masked drop pass at
+  `max_drop=0` (the follow-up review, S1). The rule: when even a fall to no pass at all would stay
+  inside a case's band, the case has no band. Its band is `max_drop`, it is named in
+  `Comparison.strict`, and the table lists it. That is one judged trial in each report, but also a
+  baseline of one pass, or of two passes from four trials up, whatever the trial count, the same in both reports (the band
+  of a fall to none shrinks with the trials exactly as fast as the pass rate, so `k` passes are
+  strict when `k <= 2.706 (1 - k / 2n)` at `n` trials each), and a report now with far fewer
+  trials than the baseline (3 of 6 against 3 trials). Such a case gates as strictly as the evals
+  layer file asked (any per-case drop beyond `max_drop` fails), and so flakes more: at
+  `max_drop=0` a case whose true pass rate is 30% and never changed fails about 30% of runs at 4
+  trials and 9% at 10, against about 2% and 5% for the band alone (the follow-up review, F1,
+  probe strict_reach). More trials do not give a rarely passing case a band; the remedy is a
+  `max_drop` that covers one trial (1/n), which more trials make smaller. Every smaller fall is inside the
+  band whenever the fall to none is (checked for up to 30 trials in each report), so no case is
+  blind both ways.
+- **A changed case fails unless accepted.** Its input, settings or graders differ from the
+  baseline's, so it is still not compared (it measures something else), but it fails the gate
+  until `accept=` names it.
+- **A removed case fails unless accepted.** A new case needs no acceptance.
+
+`accept` is a collection of case ids; on the command line, `--accept FILE` reads one case id per
+line, with blank lines and `#` comments skipped, so the acceptance and its reason are reviewed in
+the same change as the case. An accepted id that is neither changed nor removed does nothing.
+
+> E5: the gate fails on a per-case drop beyond the case's noise band (or beyond `max_drop` for a
+> case too thin for a band), and on changed or removed cases unless listed in an accept file:
+> default taken 2026-12-26, owner to confirm.
+
+### X1 (2026-12-26): an outage that spends a run's own budget is an outage
+
+Section 4 says an eval never counts a provider outage as an agent failure. One path broke that
+(the layer challenge, X1): an agent with its own `budget_usd` near its real cost; the provider
+times out after sending, so each lost attempt is charged at its call's reservation (5 to 28 times
+a real call); the run stays open (`provider_unavailable`, an error, as designed); and when the
+provider is back, the resume stops at the budget before calling the model. That `budget` stop was
+graded, stored as a failure and reused on every later run of the eval.
+
+A run that stopped with `budget` while its replies alone cost less than its budget was stopped by
+attempts that got no reply, not by the agent's spending. Replies that cost exactly the budget spent
+it, as the agent's own check (`>=`, C-14) has it, so that run is graded. The replies' cost is their
+own sum from the log, not the run's total less its reservations, which can land a rounding step
+under it. Its trial is now `outage`, a fifth
+outcome: like an error it is in no rate, never reused, and inconclusive (the trial starts over as
+`restart-<n>`, counted against `RUN_ATTEMPTS`); unlike an error it is counted apart in the case and
+the report (`outages`, defaulted to 0 so a version 1 report written before it still reads), so a
+report says "the provider", not "your code". A report without outages leaves the counts out of its
+JSON, so it is the same version 1 file as before and an older meshloop, whose reports refuse
+unknown fields, still reads it as a baseline (the follow-up review, S2). A report with an outage
+keeps them, and an older meshloop refuses it as not matching version 1; its gate would fail on
+the outage anyway. The gate fails on outages as on errors: it measured
+nothing. Open outages (`provider_unavailable`) stay errors as section 4 describes, since their run
+is continued, not ended.
+
+> X1: a provider outage that ends a case is its own outcome (outage), excluded from pass rates and
+> reported separately: default taken 2026-12-26, owner to confirm.
 
 ## Decision (owner)
 

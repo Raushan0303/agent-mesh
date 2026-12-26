@@ -52,8 +52,13 @@ What it promises (``runner.py`` has the details):
   ended with the eval that made it). A trial whose run was cut short by a model call that
   failed for good or paused on a side effect whose outcome nobody knows, or that erred
   after its world was lost, starts over, up to three such runs (a paused one only when the
-  suite has a world).
-  ``Report.compare`` fails while either report holds errors.
+  suite has a world). A run that stopped at its own budget because attempts the provider
+  lost spent it (its replies alone were under it) is an ``outage``: in no rate, counted
+  apart from errors, and started over next time.
+* ``Report.compare`` is the CI gate. It fails when the mean pass rate drops by more than
+  ``max_drop``, when one case's pass rate falls beyond its noise band, when a case changed
+  or was removed and ``accept=`` (``--accept FILE``) does not name it, and while either
+  report holds errors, outages or unfinished trials.
 * Token counts a provider did not report are never read as zero: ``usage_known`` says
   so, and the table marks such counts as partial.
 """
