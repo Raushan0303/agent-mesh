@@ -8,6 +8,7 @@ on thousands of random schemas, where that package is installed (the evals extra
 
 from __future__ import annotations
 
+import contextlib
 import math
 import random
 import re
@@ -256,6 +257,25 @@ def _doubling(levels: int) -> dict[str, Any]:
     return {"$defs": {**defs, f"d{levels}": {"type": "string"}}, "$ref": "#/$defs/d0"}
 
 
+def _cost(schema: dict[str, Any], value: Any) -> float:
+    """Processor time of one check, since other work on the machine does not count."""
+    ready = Schema(schema)  # a new one each time: a schema keeps what it has worked out
+    started = time.process_time()
+    with contextlib.suppress(Unchecked):
+        ready.problems(value, "result")
+    return time.process_time() - started
+
+
+def _is_dear(schema: dict[str, Any], value: Any) -> bool:
+    """Whether a check takes six times as long as a plain one that uses up all its steps; the dearest known takes 2.5 times, and a cost that is not counted 10 times and up. A limit in seconds would measure the machine: one of GitHub's was seven times slower than a laptop. Three tries, since a moment's slowness is no finding and an uncounted cost is there each time."""
+    plain = {"items": {"type": "integer"}}, list(range(1000, 201_000))
+    for _ in range(3):
+        cost = _cost(schema, value)
+        if cost < 0.5 or cost < 6 * _cost(*plain):  # seconds: fast enough on any machine
+            return False
+    return True
+
+
 def test_the_work_of_a_check_is_bounded():
     """The check runs on the event loop, over a schema and a result that a server chose: no exponential pattern, no doubling of references, no deep or endless value may hold it."""
     started = time.process_time()  # other work on the machine does not count
@@ -438,14 +458,13 @@ _RANGES = "".join(chr(0x4E00 + 2 * i) for i in range(900))  # no two of them are
 def test_no_part_of_a_hostile_schema_is_free(schema, value, expected):
     """A step costs about the same whatever the schema holds. Each of these held the event loop for 2.5 seconds to minutes while its loop, its message or its numbers were not counted, and lease renewal stood still with it."""
     ready = Schema(schema)
-    started = time.process_time()
     if expected == _TOO_MUCH:
         with pytest.raises(Unchecked, match="too much work"):
             ready.problems(value, "result")
     else:
         found = ready.problems(value, "result")
         assert found is None if expected is None else expected in str(found)
-    assert time.process_time() - started < 2  # seconds; each takes a few tenths at most
+    assert not _is_dear(schema, value)
 
 
 def test_the_key_of_a_long_list_is_short_and_shared_by_equal_ones():
@@ -710,12 +729,10 @@ def worst_check(part: str, shape: str, n: int) -> tuple[dict[str, Any], dict[str
     ],
 )
 def test_the_most_that_the_grammar_allows_is_bounded_work(part, shape):
-    """The bounds must hold for what the parser lets through, and not only for the attacks someone thought of: each part of the grammar, repeated in each way, up to all three bounds at once. Processor time, since other work on the machine does not count."""
+    """The bounds must hold for what the parser lets through, and not only for the attacks someone thought of: each part of the grammar, repeated in each way, up to all three bounds at once."""
     schema, value = worst_check(part, shape, 20)
-    ready = Schema(schema)
-    started = time.process_time()
-    ready.problems(value, "result")
-    assert time.process_time() - started < 4  # seconds; under one on a machine that is not busy
+    Schema(schema).problems(value, "result")
+    assert not _is_dear(schema, value)
 
 
 # ---- Against the jsonschema package -----------------------------------------------------------
