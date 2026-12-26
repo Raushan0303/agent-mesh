@@ -349,7 +349,7 @@ async def test_every_run_lives_in_one_wal_file_marked_as_a_meshloop_journal(new_
     assert sorted(p.name for p in db.parent.iterdir()) == ["runs.db", "runs.db-shm", "runs.db-wal"]
     assert query(db, "PRAGMA journal_mode") == [("wal",)]
     assert query(db, "PRAGMA application_id") == [(0x6D6C6A6C,)]
-    assert query(db, "SELECT id, version FROM schema_version") == [(1, 1)]
+    assert query(db, "SELECT id, version FROM schema_version") == [(1, 2)]
     rows = query(db, "SELECT run_id, seq, v, event_json FROM records ORDER BY run_id, seq")
     assert [(run, seq, v, json.loads(event)["type"]) for run, seq, v, event in rows] == [
         ("alpha", 0, 1, "run_started"),
@@ -1065,7 +1065,7 @@ async def test_a_writer_that_connects_while_a_load_reads_keeps_the_lock(
             return
 
         def trace(statement: str) -> None:
-            if statement.startswith("SELECT v, seq, at, event_json FROM records WHERE run_id"):
+            if statement.startswith("SELECT v, seq, at, event_json, crc FROM records"):
                 reading.set()
                 release.wait(TIMEOUT_S)
 
@@ -1414,8 +1414,8 @@ DAMAGE = [
         id="a record moved to another run",
     ),
     pytest.param(
-        """UPDATE records SET event_json = replace(event_json, '"run-1"', '"run-9"')
-        WHERE seq = 0""",
+        """UPDATE records SET event_json = replace(event_json, '"run-1"', '"run-9"'),
+        crc = NULL WHERE seq = 0""",
         "run_started of run 'run-9'",
         id="a run_started of another run",
     ),
@@ -1534,13 +1534,15 @@ async def test_a_stored_value_of_the_wrong_json_type_is_refused_by_load_and_by_a
 
 
 def set_event_json(path: Path, run_id: str, seq: int, event_json: str) -> None:
-    """Replace one stored event's JSON, as an editor of the file would."""
+    """Replace one stored event's JSON in a run without checksums, as a writer of layout 1
+    left them (beside a checksum, the edit alone would be refused)."""
     conn = _connect(path, isolation_level=None)
     try:
         conn.execute(
             "UPDATE records SET event_json = ? WHERE run_id = ? AND seq = ?",
             (event_json, run_id, seq),
         )
+        conn.execute("UPDATE records SET crc = NULL WHERE run_id = ?", (run_id,))
     finally:
         conn.close()
 
@@ -1678,15 +1680,15 @@ async def test_a_file_with_a_newer_layout_is_refused_and_left_alone(new_journal,
     async with asyncio.timeout(TIMEOUT_S):
         old = new_journal()
         await old.append("run-1", RECORDS[0])
-        edit(db, "UPDATE schema_version SET version = 2")
+        edit(db, "UPDATE schema_version SET version = 3")
         stored = query(db, "SELECT * FROM records")
-        with pytest.raises(LogError, match="layout 2"):
+        with pytest.raises(LogError, match="layout 3"):
             await new_journal().load("run-1")
         with pytest.raises(LogError, match="newer meshloop"):
             await new_journal().append("run-1", RECORDS[1])
-        with pytest.raises(LogError, match="layout 2"):
+        with pytest.raises(LogError, match="layout 3"):
             await old.append("run-1", RECORDS[1])
-    assert query(db, "SELECT version FROM schema_version") == [(2,)]
+    assert query(db, "SELECT version FROM schema_version") == [(3,)]
     assert query(db, "SELECT * FROM records") == stored
 
 
@@ -1817,33 +1819,33 @@ async def test_a_rollback_journal_beside_a_file_in_use_waits_for_a_journal_alone
 
 
 async def test_a_migration_is_all_or_nothing(new_journal, db, monkeypatch):
-    """The story for the next layout, run on a made-up layout 2 that adds a column. A
+    """The story for the next layout, run on a made-up layout 3 that adds a column. A
     migration runs in the transaction that records the new version, so one that fails half
-    way leaves the file at layout 1, unchanged and still usable. One that works brings the
-    file to layout 2, and its records read back. A meshloop that knows only layout 1 then
+    way leaves the file at layout 2, unchanged and still usable. One that works brings the
+    file to layout 3, and its records read back. A meshloop that knows only layout 2 then
     refuses the file instead of misreading it."""
     async with asyncio.timeout(TIMEOUT_S):
         await new_journal().append("run-1", RECORDS[0])
-        layout_1 = journal_sqlite._MIGRATIONS
+        layout_2 = journal_sqlite._MIGRATIONS
         add_column = "ALTER TABLE records ADD COLUMN epoch INTEGER"
 
         monkeypatch.setattr(
-            journal_sqlite, "_MIGRATIONS", (*layout_1, (add_column, "SELECT no_such_function()"))
+            journal_sqlite, "_MIGRATIONS", (*layout_2, (add_column, "SELECT no_such_function()"))
         )
         with pytest.raises(LogError, match="no_such_function"):
             await new_journal().append("run-1", RECORDS[1])
-        assert query(db, "SELECT version FROM schema_version") == [(1,)]
+        assert query(db, "SELECT version FROM schema_version") == [(2,)]
         assert "epoch" not in {row[1] for row in query(db, "PRAGMA table_info(records)")}
 
-        monkeypatch.setattr(journal_sqlite, "_MIGRATIONS", (*layout_1, (add_column,)))
-        monkeypatch.setitem(journal_sqlite._LOAD_QUERIES, 2, journal_sqlite._LOAD_QUERIES[1])
+        monkeypatch.setattr(journal_sqlite, "_MIGRATIONS", (*layout_2, (add_column,)))
+        monkeypatch.setitem(journal_sqlite._LOAD_QUERIES, 3, journal_sqlite._LOAD_QUERIES[2])
         await new_journal().append("run-1", RECORDS[1])
-        assert query(db, "SELECT version FROM schema_version") == [(2,)]
+        assert query(db, "SELECT version FROM schema_version") == [(3,)]
         assert "epoch" in {row[1] for row in query(db, "PRAGMA table_info(records)")}
         assert await new_journal().load("run-1") == RECORDS[:2]
 
-        monkeypatch.delitem(journal_sqlite._LOAD_QUERIES, 2)  # a meshloop that knows layout 1
-        with pytest.raises(LogError, match="layout 2"):
+        monkeypatch.delitem(journal_sqlite._LOAD_QUERIES, 3)  # a meshloop that knows layout 2
+        with pytest.raises(LogError, match="layout 3"):
             await new_journal().load("run-1")
 
 

@@ -45,8 +45,8 @@ jobs:
       # the SDK's types, meshloop.otel against the OpenTelemetry API's, and
       # meshloop.journal_postgres against psycopg's (it also passes without psycopg).
       - run: python -m pip install ".[anthropic,otel,postgres]" --group dev
-      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
-      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
+      - run: ruff check src tests/sdk tests/conformance tests/chaos tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/chaos tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
       - run: mypy  # strict, settings in pyproject.toml
       - run: MYPYPATH=src mypy examples/evals_example.py  # the example users copy, as strict as the package
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
@@ -192,6 +192,38 @@ jobs:
       - run: python -m pytest tests/sdk tests/conformance -q -rs
       # Fails when a proof test of the postgres environment fails or skips. It writes nothing.
       - run: python scripts/proofs.py --check --env postgres
+
+  # The random-kill suite (tests/chaos): a real process that drives an agent is killed with
+  # SIGKILL at every crash point of its script and at random moments, and its run is resumed.
+  # The seed is fixed, so a pull request is judged by the same kills each time; the mutants
+  # workflow's chaos job runs many more every night. The report line of each journal, with the
+  # 95% bound on the share of runs that go wrong, is in the log. The Postgres server is a
+  # throwaway, as in the postgres job.
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: meshloop
+          POSTGRES_PASSWORD: ci-throwaway
+          POSTGRES_DB: meshloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshloop -d meshloop"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      MESHLOOP_PG_DSN: "host=127.0.0.1 port=5432 dbname=meshloop user=meshloop password=ci-throwaway"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[postgres]" --group dev
+      - run: python -m pytest tests/chaos -q -rs
 
   package:
     runs-on: ubuntu-latest

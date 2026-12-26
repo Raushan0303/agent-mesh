@@ -929,12 +929,16 @@ suite's other rows do. A hang still runs past 5 s.
 
 ## What it does not do
 
-- No pool, no LISTEN/NOTIFY, no streaming of new records to readers.
+- No pool, no LISTEN/NOTIFY, no streaming of new records to readers. A reader polls with
+  `meshloop.journal.read_after`, which uses `load_after` here: only the newer records are read.
 - No retention: runs are never deleted. A cleanup job would need its own role with
   `DELETE`, outside the journal.
 - No checksums of its own. JOURNAL-6's checksums are a detail of the JSON lines format;
   here the database guards its pages (enable data checksums at `initdb` for that).
-- No instant takeover of a dead worker's runs: they wait out `lease_ttl`.
+- No instant takeover of a dead worker's runs: they wait out `lease_ttl`. `unfinished()`
+  (for `meshloop.recovery`) lists them before that, and a scan leaves them alone until the
+  lease has run out. It lists one tenant's runs, since a journal sees one tenant, and steps
+  through the primary key's index from run to run: no new index, no change of the layout.
 - No look for triggers or rules on the journal's tables. A rule needs the table's owner,
   and a trigger the owner or `TRIGGER` on the table; a superuser may add either. A journal,
   and install(), refuse an application's role that holds `TRIGGER`, owns a table, or is
@@ -943,7 +947,9 @@ suite's other rows do. A hang still runs past 5 s.
 - No fence in the database itself: the policies check the tenant, not the lease, so SQL
   typed by hand with a client's key can skip the journal's lease checks (decision 5).
 - One key per tenant: no rolling change of keys (decision 5).
-- No automatic install, and no downgrade of a layout.
+- No automatic install, and no downgrade of a layout. A change of the layout is a forward
+  migration in install(), tested from the layout before it (default taken 2026-12-26, owner
+  to confirm); layout 1 is still the only one.
 - No cache of a run's records between appends (JOURNAL-13 asks the JSON lines journal to
   keep its parse): each append reads only `max(seq)` and, for a retry, the one record at
   its seq. A cache would need invalidation across workers.

@@ -113,6 +113,42 @@ A run that a crash cut off goes on in the same way: call `run(run_id=...)` again
 in the log are read back, never done again. A model call that was in flight is sent again.
 A tool call that changes the outside world is never run again blindly (see Side effects).
 
+After a crash, `scan` finds the runs that were left in the middle and continues each one once.
+Call it when a worker starts, and then every minute, say. Two workers may scan at the same moment:
+each run is driven under a lease. When a tool of one agent runs another agent, give the child
+`run_id=ctx.idempotency_key`: `scan` then leaves it to that tool, a plain `@tool` too, which takes
+its answer, and continues the parent only once no lease of a dead worker is left on the child. With
+another id, do not pass the child's agent to `scan`, or the parent may end with a wrong answer.
+
+A run that an outage left open (`provider_unavailable`) ends with `error` after 5 requests for one
+turn without a reply. So `scan` spreads them out: it leaves such a run alone for a minute after its
+first failure, then for 6, 36 and 216 minutes. `scan(..., outage_wait=0)` asks again at once, for
+when you know that the provider is back.
+
+```python
+import asyncio
+
+from meshloop import Agent, JsonlJournal
+from meshloop.recovery import scan
+
+journal = JsonlJournal("runs")
+agent = Agent("groq/llama-3.3-70b-versatile", journal=journal)
+for result in asyncio.run(scan(journal, [agent])):
+    print(result.run_id, result.stop_reason)
+```
+
+A run goes on only with the settings it started with, so before a release that changes a prompt
+or a tool, `await meshloop.recovery.deploy_check(journal, new_agents)` lists the open runs that it
+would strand; give it every agent, the ones that a tool runs included.
+[examples/recovery.py](examples/recovery.py) kills a worker and shows both.
+
+`SqliteJournal` (one file for all the runs of a machine) and `PostgresJournal` (many machines) do
+the same. To keep the logs in a store of your own, write a class with `load` and `append`, and run
+`meshloop.journal_kit.check_journal` on it: it checks every rule meshloop relies on.
+
+meshloop has no queue, no timer and no UI, and none is planned: how a task reaches a worker, when
+to scan, and what a person sees are up to your application.
+
 ## Ask a person first
 
 A tool marked `requires_approval=True` runs only after a decision. Without an `approve`
@@ -296,9 +332,9 @@ with a different setup, and `StorageError` for a full disk. [DESIGN.md](DESIGN.m
 ```bash
 python -m pip install --upgrade pip           # --group needs pip 25.1 or later
 python -m pip install -e ".[anthropic,otel]" --group dev --group interop --group otel-test
-python -m pytest -q tests/sdk tests/conformance
-ruff check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
-ruff format --check src tests/sdk tests/conformance tests/nonet.py examples scripts/proofs.py
+python -m pytest -q tests/sdk tests/conformance tests/chaos
+ruff check src tests/sdk tests/conformance tests/chaos tests/nonet.py examples scripts/proofs.py
+ruff format --check src tests/sdk tests/conformance tests/chaos tests/nonet.py examples scripts/proofs.py
 mypy
 python scripts/proofs.py --check              # fails when PROOFS.md is out of date
 ```
@@ -314,6 +350,10 @@ against its server, and the `otel-test` group the OpenTelemetry SDK, for the tes
 `meshloop.otel`. Without them those tests skip, and `python scripts/proofs.py --check` fails,
 because the MCP interop and OpenTelemetry claims then have no passing test.
 
-The tests in `tests/sdk` and `tests/conformance` never use the network: `tests/nonet.py`
+`tests/chaos` kills a real process with `SIGKILL` at random moments and resumes its run, in
+about a minute. `MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q` kills more often;
+DESIGN.md has the numbers.
+
+The tests in `tests/sdk`, `tests/conformance` and `tests/chaos` never use the network: `tests/nonet.py`
 fails a test at once when it tries to reach another machine through Python's sockets. A test
 that needs a model uses `FakeLLM` or an `httpx.MockTransport`.

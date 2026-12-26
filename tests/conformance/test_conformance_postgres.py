@@ -32,13 +32,15 @@ except ImportError:  # the postgres extra is not installed
 from meshloop import Journal
 from meshloop.journal_postgres import PostgresJournal
 from tests.conformance import test_conformance as suite
+from tests.conformance import test_recovery as recovery
 from tests.throwaway_postgres import fresh_database
 
 # integration("postgres"): the only tests the network guard lets reach MESHLOOP_PG_DSN.
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration("postgres")]
 
-# The suite's autouse fixture: every test starts with a clean probe (which tool bodies ran).
+# The suites' autouse fixtures: every test starts with a clean probe (which tool bodies ran).
 _fresh_probe = suite._fresh_probe
+_nothing_sent_yet = recovery._nothing_sent_yet
 
 
 @pytest_asyncio.fixture(params=["postgres"])
@@ -86,4 +88,48 @@ async def test_failure_case_ends_in_a_defined_stop_reason(
 
 test_a_late_approval_cannot_change_a_finished_run = (
     suite.test_a_late_approval_cannot_change_a_finished_run
+)
+
+
+# ---- meshloop.recovery ------------------------------------------------------------------------
+# The tests of test_recovery.py, on this journal: each worker is a new PostgresJournal.
+
+
+@pytest.fixture
+def open_journal(journals: Callable[[], Journal]) -> Callable[[], Journal]:
+    return journals
+
+
+test_a_scan_continues_each_open_run_once_wherever_it_was_cut_off = (
+    recovery.test_a_scan_continues_each_open_run_once_wherever_it_was_cut_off
+)
+test_scans_at_the_same_moment_never_drive_one_run_twice = (
+    recovery.test_scans_at_the_same_moment_never_drive_one_run_twice
+)
+test_a_run_that_another_worker_drives_is_left_alone = (
+    recovery.test_a_run_that_another_worker_drives_is_left_alone
+)
+test_a_run_that_waits_for_a_person_is_left_alone_whatever_its_last_record_is = (
+    recovery.test_a_run_that_waits_for_a_person_is_left_alone_whatever_its_last_record_is
+)
+test_one_run_that_fails_never_stops_the_others = (
+    recovery.test_one_run_that_fails_never_stops_the_others
+)
+test_a_run_left_open_by_an_outage_is_continued = (
+    recovery.test_a_run_left_open_by_an_outage_is_continued
+)
+test_a_child_run_is_continued_by_its_parents_tool = (
+    recovery.test_a_child_run_is_continued_by_its_parents_tool
+)
+test_a_parent_waits_while_a_dead_workers_lease_on_its_child_still_runs = (
+    recovery.test_a_parent_waits_while_a_dead_workers_lease_on_its_child_still_runs
+)
+test_a_parent_waits_for_a_child_whose_worker_died_before_its_first_record = (
+    recovery.test_a_parent_waits_for_a_child_whose_worker_died_before_its_first_record
+)
+test_the_look_at_a_childs_lease_cannot_disturb_another_scan = (
+    recovery.test_the_look_at_a_childs_lease_cannot_disturb_another_scan
+)
+test_deploy_check_lists_the_open_runs_a_release_would_strand = (
+    recovery.test_deploy_check_lists_the_open_runs_a_release_would_strand
 )

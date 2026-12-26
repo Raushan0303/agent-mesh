@@ -46,7 +46,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-SUITES = [ROOT / "tests" / "sdk", ROOT / "tests" / "conformance"]
+SUITES = [ROOT / "tests" / name for name in ("sdk", "conformance", "chaos")]
 PROOFS = ROOT / "PROOFS.md"
 DEFAULT_ENV = "default"  # the proof environment, whose claims PROOFS.md lists
 

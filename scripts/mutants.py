@@ -59,7 +59,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORD = ROOT / "scripts" / "mutant-outcomes.json"  # mutant id -> its outcome and fingerprint
-SUITES = ("tests/sdk", "tests/conformance")
+SUITES = ("tests/sdk", "tests/conformance", "tests/chaos")
 TIMEOUT_S = 600  # one mutant's run of its claim's tests; a hang past this counts as killed
 # What the temporary copy leaves out: version control, caches and built files. Bytecode is
 # never written either (PYTHONDONTWRITEBYTECODE): a planted mutant can have exactly the size of
@@ -107,6 +107,15 @@ FENCE = (
     "repeats a side effect that the run's new driver already ran"
 )
 BITS = "a flipped bit in a JSONL log is a LogError, never a different event"
+FILE_BITS = (
+    "a flipped bit in a JSONL or SQLite log gives the log as it was, a clean prefix or a "
+    "LogError, never a changed log"
+)
+KILLED = (
+    "an agent killed with SIGKILL at any crash point, or at a random moment, and resumed "
+    "repeats no side effect, uses no wrong key, and gives the right answer from a valid log"
+)
+SCAN = "after a crash, one scan continues every open run once, and two scans never drive one twice"
 TOOL_ERROR = "a tool's failure becomes an error result the model can read"
 KEY = "no error message of OpenAICompatible holds its API key"
 CACHE = "each request starts with the previous one byte for byte, and each break is counted"
@@ -201,6 +210,8 @@ OTEL = "src/meshloop/otel.py"
 TYPES = "src/meshloop/types.py"
 EVENTS = "src/meshloop/events.py"
 JOURNAL = "src/meshloop/journal.py"
+JOURNAL_SQLITE = "src/meshloop/journal_sqlite.py"
+RECOVERY = "src/meshloop/recovery.py"
 PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
 MCP_CLIENT = "src/meshloop/mcp/_client.py"
@@ -1270,6 +1281,79 @@ MUTANTS: tuple[Mutant, ...] = (
         '        self._era, self._version = "legacy", version\n',
         '        self._era, self._version = "modern", version\n',
         "after the legacy handshake the client talks to the server as if it were modern",
+    ),
+    # Layer 3, the runtime: the random-kill suite, the scan after a crash, and damaged files.
+    Mutant(
+        "killed-email-is-sent-again",
+        KILLED,
+        AGENT,
+        "            or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "            or not (state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "an email that a kill cut off is sent again, as if a repeat were harmless",
+    ),
+    Mutant(
+        "killed-key-changes-with-the-attempt",
+        KILLED,
+        AGENT,
+        '                self.run_id, owner.id, started.nonce if started is not None else ""',
+        '                self.run_id, f"{owner.id}/{self.state.attempts[call.id]}", started.nonce',
+        "a charge that is started again after a kill goes out under another key",
+    ),
+    Mutant(
+        "killed-copies-have-their-own-keys",
+        KILLED,
+        AGENT,
+        "        owner = self.agent._key_owner(turns[turn - 1], call) if 0 < turn <= len(turns) else call",
+        "        owner = call",
+        "a charge the model asked for twice goes out under two keys",
+    ),
+    Mutant(
+        "scan-takes-only-the-first-run",
+        SCAN,
+        RECOVERY,
+        "    run_ids = await _unfinished(journal)()\n",
+        "    run_ids = await _unfinished(journal)(1)\n",
+        "the open runs after the first are never continued",
+    ),
+    Mutant(
+        "scan-continues-a-run-that-waits-for-a-person",
+        SCAN,
+        JOURNAL,
+        "        if not isinstance(event, RunFinished) and (paused or not isinstance(event, _PAUSES))",
+        "        if isinstance(event, _PAUSES)",
+        "the runs that wait for a person are listed in place of the ones that were cut off",
+    ),
+    Mutant(
+        "scan-takes-a-cut-off-log-for-a-finished-one",
+        SCAN,
+        JOURNAL,
+        "        return isinstance(_decode(lines[-2])[0].event, RunFinished)",
+        "        return _decode(lines[-2])[0] is not None",
+        "a JSONL log that ends with any whole record counts as finished, so nobody continues it",
+    ),
+    Mutant(
+        "file-bits-checksum-not-compared",
+        FILE_BITS,
+        JOURNAL_SQLITE,
+        "        if crc is not None and crc != _checksum(run_id, v, seq, at, event_json):",
+        "        if False:",
+        "a SQLite record that a flipped bit changed is read as whatever it now says",
+    ),
+    Mutant(
+        "file-bits-checksum-without-the-run",
+        FILE_BITS,
+        JOURNAL_SQLITE,
+        "    head = json.dumps([run_id, v, seq, None if at is None else float(at)])",
+        "    head = json.dumps([v, seq, None if at is None else float(at)])",
+        "a record that a damaged index hands to another run still matches its checksum",
+    ),
+    Mutant(
+        "file-bits-missing-checksum-accepted",
+        FILE_BITS,
+        JOURNAL_SQLITE,
+        "        if checksummed and row[-1] is None:",
+        "        if False:",
+        "a record whose checksum was lost passes for one written before checksums existed",
     ),
 )
 

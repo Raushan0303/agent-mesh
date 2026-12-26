@@ -79,8 +79,8 @@ from .errors import (
     RunBusyError,
     StorageError,
 )
-from .events import SCHEMA_VERSION, Record, RunStarted, dump_record, load_record
-from .journal import _busy
+from .events import SCHEMA_VERSION, Event, Record, RunStarted, dump_record, load_record
+from .journal import _busy, _check_limit, _open_runs
 
 logger = logging.getLogger(__name__)
 
@@ -524,6 +524,26 @@ _TENANT: LiteralString = "SELECT {tenant}()"
 _LOAD: LiteralString = (
     "SELECT seq, record FROM {records} WHERE tenant = %s AND run_id = %s ORDER BY seq"
 )
+_LOAD_AFTER: LiteralString = (
+    "SELECT seq, record FROM {records} WHERE tenant = %s AND run_id = %s AND seq > %s ORDER BY seq"
+)
+# The last record of each run, but for the runs whose last record is a run_finished (the
+# pattern below, a parameter). "ids" steps from one run id to the next in the primary key's
+# index, so the time this takes grows with the number of runs, not of records. A CTE that
+# refers to itself may not order or limit its recursive part, so that part asks in a subquery.
+_LAST_RECORDS: LiteralString = (
+    "WITH RECURSIVE ids(run_id) AS ((SELECT run_id FROM {records} WHERE tenant = %(tenant)s"
+    " ORDER BY run_id LIMIT 1) UNION ALL SELECT (SELECT r.run_id FROM {records} r"
+    " WHERE r.tenant = %(tenant)s AND r.run_id > ids.run_id ORDER BY r.run_id LIMIT 1)"
+    " FROM ids WHERE ids.run_id IS NOT NULL)"
+    " SELECT ids.run_id, last.seq, last.record FROM ids CROSS JOIN LATERAL"
+    " (SELECT r.seq, r.record FROM {records} r WHERE r.tenant = %(tenant)s"
+    " AND r.run_id = ids.run_id ORDER BY r.seq DESC LIMIT 1) last"
+    " WHERE last.record !~ %(finished)s"
+)
+# How dump_record starts a run_finished. Anchored, so that no text inside a record passes.
+_FINISHED = r'^\{"v":[0-9]+,"seq":[0-9]+,"at":[^,]+,"event":\{"type":"run_finished"'
+_MAX_SEQ = 2**63 - 1  # the largest bigint
 _NEXT_SEQ: LiteralString = (
     "SELECT coalesce(max(seq) + 1, 0) FROM {records} WHERE tenant = %s AND run_id = %s"
 )
@@ -1470,15 +1490,46 @@ class PostgresJournal:
         """
         if not isinstance(run_id, str):
             raise TypeError(f"run_id must be a str, not {type(run_id).__name__}")
+        return await self._load(run_id, _LOAD, 0)
+
+    async def load_after(self, run_id: str, after_seq: int) -> list[Record]:
+        """The records of the run with a ``seq`` above ``after_seq``, read as ``load`` reads
+        them, without reading the ones before (see ``journal.read_after``)."""
+        return await self._load(run_id, _LOAD_AFTER, after_seq + 1, min(after_seq, _MAX_SEQ))
+
+    async def _load(self, run_id: str, query: LiteralString, start: int, *seq: int) -> list[Record]:
         if not _storable(run_id):
             return []  # no record can ever be stored under this id
         try:
             async with self._transaction(read_only=True) as conn:
-                cur = await conn.execute(self._sql(_LOAD), (self._tenant, run_id))
+                cur = await conn.execute(self._sql(query), (self._tenant, run_id, *seq))
                 rows = await cur.fetchall()
         except psycopg.Error as exc:
             raise StorageError(f"run {run_id!r}: could not read its log: {exc}") from exc
-        return _records(run_id, rows)
+        return _records(run_id, rows, start)
+
+    async def unfinished(self, limit: int | None = None, *, paused: bool = False) -> list[str]:
+        """The ids of the tenant's runs that have not ended, as ``MemoryJournal.unfinished``
+        says. It reads the last record of each run, in one read-only transaction. A run whose
+        last record is damaged is in the list, unless that record still starts as a
+        ``run_finished``: then the run did end, and only ``load`` reports the damage. A journal
+        sees one tenant, so a sweep over every client opens a journal for each."""
+        _check_limit(limit)
+        try:
+            async with self._transaction(read_only=True) as conn:
+                cur = await conn.execute(
+                    self._sql(_LAST_RECORDS), {"tenant": self._tenant, "finished": _FINISHED}
+                )
+                rows = await cur.fetchall()
+        except psycopg.Error as exc:
+            raise StorageError(f"could not look for open runs: {exc}") from exc
+        found: list[tuple[str, Event | None]] = []
+        for run_id, seq, text in rows:
+            try:
+                found.append((run_id, _parse(run_id, seq, text).event))
+            except LogError:
+                found.append((run_id, None))  # damaged: nothing shows that the run ended
+        return _open_runs(found, limit, paused)
 
     async def append(self, run_id: str, record: Record) -> None:
         """Store one record, in one transaction that is durable when this returns.
@@ -1965,14 +2016,14 @@ def _parse(run_id: str, seq: int, text: object) -> Record:
         raise LogError(f"run {run_id!r}, seq {seq}: {exc}") from None
 
 
-def _records(run_id: str, rows: list[TupleRow]) -> list[Record]:
-    """The run's rows, in seq order, as records that belong together."""
+def _records(run_id: str, rows: list[TupleRow], start: int = 0) -> list[Record]:
+    """The run's rows from seq ``start`` on, in seq order, as records that belong together."""
     records: list[Record] = []
     for seq, text in rows:
-        if seq != len(records):
+        if seq != start + len(records):
             raise LogError(
-                f"run {run_id!r} has seq {seq} where seq {len(records)} belongs: its records "
-                "were deleted or edited"
+                f"run {run_id!r} has seq {seq} where seq {start + len(records)} belongs: its "
+                "records were deleted or edited"
             )
         record = _parse(run_id, seq, text)
         if record.seq != seq:
@@ -1981,7 +2032,7 @@ def _records(run_id: str, rows: list[TupleRow]) -> list[Record]:
                 "its records were edited"
             )
         records.append(record)
-    first = records[0].event if records else None
+    first = records[0].event if records and start == 0 else None
     if isinstance(first, RunStarted) and first.run_id != run_id:
         raise LogError(
             f"run {run_id!r} starts with the run_started of run {first.run_id!r}: its "
