@@ -120,7 +120,7 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
-      - run: python -m pip install . --group dev
+      - run: python -m pip install ".[anthropic]" --group dev  # mypy follows evals into the provider
       - run: ruff check evals
       - run: ruff format --check evals
       - run: MYPYPATH=src mypy evals  # as strict as the package
