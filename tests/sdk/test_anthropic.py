@@ -757,10 +757,12 @@ async def test_a_plain_request_streams_with_caching_and_adaptive_thinking():
 )
 @pytest.mark.asyncio
 async def test_each_request_setting_maps_to_its_messages_api_field(settings, expected):
-    """Every ModelRequest setting lands in the Messages API's own field, and nothing else changes."""
+    """Every ModelRequest setting lands in the Messages API's own field, and nothing else changes. The model is one that takes a forced tool_choice (X2: the newest ones refuse it; see below)."""
     server = FakeServer(HI)
     provider, _ = make_provider(server, cache="off")
-    request = ModelRequest(model=MODEL, messages=HELLO.messages, tools=(PRICE_TOOL,), **settings)
+    request = ModelRequest(
+        model=FORCE_TAKER, messages=HELLO.messages, tools=(PRICE_TOOL,), **settings
+    )
 
     await bounded(provider.complete(request))
 
@@ -770,6 +772,75 @@ async def test_each_request_setting_maps_to_its_messages_api_field(settings, exp
     assert {k: v for k, v in body.items() if k not in always} == {
         k: v for k, v in expected.items() if k != "max_tokens"
     }
+
+
+# X2: the API reference says a forced tool_choice ({type: "any"} or {type: "tool"}) is a 400
+# on these models; Claude Opus 5, Claude Sonnet 5 and older ones take it.
+FORCE_REFUSERS = [
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+]
+FORCE_TAKER = "claude-opus-5"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        *FORCE_REFUSERS,
+        pytest.param("claude-opus-5-5-20261201", id="dated"),
+        pytest.param("us.anthropic.claude-sonnet-5-5-v1:0", id="bedrock-id"),
+        pytest.param("claude-opus-5-5[1m]", id="long-context"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("settings", "sent"),
+    [
+        pytest.param({"tool_choice": "required"}, {"type": "auto"}, id="required"),
+        pytest.param(
+            {"tool_choice": NamedToolChoice(name="get_price")}, {"type": "auto"}, id="named"
+        ),
+        pytest.param(
+            {"tool_choice": "required", "parallel_tool_calls": False},
+            {"type": "auto", "disable_parallel_tool_use": True},
+            id="required-one-call",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_forced_tool_choice_goes_as_auto_to_a_model_that_refuses_it(
+    model, settings, sent, caplog
+):
+    """X2 (default taken 2026-12-26, owner to confirm): the request used to go out as {type: "any"} or {type: "tool"}, and the model answered with a 400 at the first call, so a run with tool_choice="required" on Claude Opus 5.5 failed at once. It now goes as auto, which the API reference advises (steer with the prompt instead), with one warning that says so."""
+    server = FakeServer(HI, HI)
+    provider, _ = make_provider(server, cache="off")
+    request = ModelRequest(model=model, messages=HELLO.messages, tools=(PRICE_TOOL,), **settings)
+    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
+        await bounded(provider.complete(request))
+        await bounded(provider.complete(request))
+    assert [body["tool_choice"] for body in server.bodies] == [sent, sent]
+    warned = [r for r in caplog.records if "tool_choice" in r.getMessage()]
+    assert len(warned) == 1 and model in warned[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "model", [FORCE_TAKER, "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-5-50"]
+)
+@pytest.mark.asyncio
+async def test_a_forced_tool_choice_goes_as_it_is_to_a_model_that_takes_it(model, caplog):
+    """X2: only the models the API reference names lose the forced choice; every other model gets {type: "any"} as asked, with no warning."""
+    server = FakeServer(HI)
+    provider, _ = make_provider(server, cache="off")
+    request = ModelRequest(
+        model=model, messages=HELLO.messages, tools=(PRICE_TOOL,), tool_choice="required"
+    )
+    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
+        await bounded(provider.complete(request))
+    assert server.bodies[0]["tool_choice"] == {"type": "any"}
+    assert not [r for r in caplog.records if "tool_choice" in r.getMessage()]
 
 
 @pytest.mark.asyncio
@@ -2553,7 +2624,8 @@ async def test_through_the_agent_each_request_setting_reaches_the_messages_api_b
 
     assert result.output == Point(x=1, y=2)
     (body,) = server.bodies
-    assert body["tool_choice"] == {"type": "any", "disable_parallel_tool_use": True}
+    # MODEL (Claude Opus 5.5) refuses a forced choice, so "required" goes as auto (X2).
+    assert body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
     assert body["output_config"]["effort"] == "high"
     assert body["output_config"]["format"]["type"] == "json_schema"
     assert body["output_config"]["format"]["schema"]["properties"].keys() == {"x", "y"}

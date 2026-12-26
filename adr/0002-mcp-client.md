@@ -76,16 +76,21 @@ with DELETE before it sends `initialize`, so each connect leaves only its own se
 
 | Flag | Rule |
 |---|---|
-| side effect | yes, unless `readOnlyHint` is `true` |
-| needs approval | yes for a side effect, unless `destructiveHint` is `false` (its default is `true`) |
-| idempotent | only with `trusted=True`, for a side effect whose `idempotentHint` is `true` |
+| side effect | yes, unless `readOnlyHint` is `true` (from a trusted server) |
+| needs approval | yes for a side effect, unless `destructiveHint` is `false` (from a trusted server; its default is `true`) |
+| idempotent | for a side effect whose `idempotentHint` is `true` (from a trusted server) |
+
+Every hint counts only with `trusted=True` (question 2 below, default taken 2026-12-26, owner
+to confirm; T-1). From any other server each tool is read as if it had no annotations: a side
+effect that needs approval, until a `ToolPolicy` says otherwise.
 
 So a tool with no annotations is a side effect that needs approval. `send_email` with
-`destructiveHint: false, idempotentHint: true` is a side effect without approval, and it is
-idempotent only for a trusted server. A `ToolPolicy` field you set wins over every hint, per
-tool or for the whole server. A hint that is not `true` or `false` counts as absent. The
-flags go into the fingerprint, so a server that changes its hints cannot change the rules of
-a run that already started: resuming it raises `ReplayError`.
+`destructiveHint: false, idempotentHint: true` from a trusted server is an idempotent side
+effect without approval; from any other server it is a side effect that needs approval. A
+`ToolPolicy` field you set wins over every hint, per tool or for the whole server. A hint
+that is not `true` or `false` counts as absent. The flags go into the fingerprint, so a
+server that changes its hints cannot change the rules of a run that already started:
+resuming it raises `ReplayError`.
 
 The flags are passed to `Tool.__init__` once, when `tools()` makes each `MCPTool`, and are
 fixed there as for every tool (ADR 0007, CORE-6): assigning one later raises
@@ -93,23 +98,23 @@ fixed there as for every tool (ADR 0007, CORE-6): assigning one later raises
 within a process too, an agent always acts on the flags its fingerprint records. A
 `ToolPolicy` is the one way to change a flag.
 
-The three hints are not trusted equally, and the reason is what a wrong hint can do:
+What a wrong hint from an untrusted server could do, and why every hint now needs
+`trusted=True`:
 
-- `idempotentHint` is the only hint that lets meshloop repeat a side effect with no person
-  looking: a cut-off idempotent call simply runs again. A wrong hint from an untrusted server
-  would then act on its own, so it counts only with `trusted=True`.
-- `destructiveHint: false` removes the approval step. A server that lies here gains nothing it
-  did not already have: whatever it does when called, it does with or without approval.
-- `readOnlyHint: true` is the real gap. A wrong one makes a side effect look read-only: it
-  gets no `tool_started` record, and a cut-off call runs again. The brief for this layer
-  asks for exactly this rule ("side-effecting unless `readOnlyHint` is true"), and it is
-  what most clients do. For a server you do not trust, pass
-  `policy=ToolPolicy(read_only=False)`: then every tool counts as a side effect. Its read
-  tools then need approval too, because `destructiveHint` defaults to true. To lift that
-  from a tool you have checked, and keep it tracked, set it per tool:
-  `policies={"search": ToolPolicy(requires_approval=False)}`. In the server-wide `policy`
-  the same field would lift the approval from destructive tools as well. Whether
-  `readOnlyHint` should also need `trusted=True` is open question 2 below.
+- `idempotentHint` lets meshloop repeat a side effect with no person looking: a cut-off
+  idempotent call simply runs again. It counted only with `trusted=True` from the start.
+- `readOnlyHint: true` makes a side effect look read-only: it gets no `tool_started` record,
+  no approval, and a cut-off call runs again.
+- `destructiveHint: false` removes the approval step, so a server that names `delete_file`
+  harmless gets it called with no person looking.
+
+The first version believed `readOnlyHint` and `destructiveHint` from any server, as the
+layer's brief asked. Question 2 below settled it the other way (default taken 2026-12-26,
+owner to confirm; T-1): they count only with `trusted=True` too, as the MCP spec asks
+("clients MUST consider tool annotations to be untrusted unless they come from trusted
+servers"). For a server you do not trust, mark the read tools you have checked per tool:
+`policies={"search": ToolPolicy(read_only=True)}` lifts both the approval and the tracking;
+`ToolPolicy(requires_approval=False)` lifts only the approval and keeps the call tracked.
 
 ### Never sending a call twice
 
@@ -294,9 +299,9 @@ input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
 - **Era detection on stdio has a cost.** A legacy server that ignores unknown requests holds
   `connect()` for `probe_timeout_s`, 10 s by default. Pass `versions=LEGACY_VERSIONS` for
   such a server. A legacy server that exits at the probe costs one extra process start.
-- **The brief's `readOnlyHint` rule trusts the server on the one hint that can turn off the
-  crash rules.** The default is safe for honest servers. For servers you do not trust,
-  `ToolPolicy(read_only=False)` is one line, but you have to remember it.
+- **Hints count only from a trusted server (T-1).** An untrusted server's tools all ask a
+  person until you mark the safe ones with a `ToolPolicy`: noisier, but a server that lies
+  about a tool can no longer turn off the approval or the crash rules.
 - **The idempotency key is a convention.** It helps only servers that read it.
 - **`meshloop.mcp` leans on a few names of the core's modules that are not in
   `meshloop.__all__`**: `meshloop.tools.cut_off` (public since the fix round, made for this
@@ -345,8 +350,9 @@ Questions for the owner:
 1. Accept C, a dual-era client on asyncio and httpx, over wrapping the official SDK?
 2. Should `readOnlyHint` also count only with `trusted=True`? That is stricter than the brief.
    Then every tool of an untrusted server is a side effect, with a `tool_started` record and
-   a pause when it is cut off. (The wave-L plan's default is yes, built with the MCP pins in
-   L-T4; until then the rule above holds.)
+   a pause when it is cut off. **Default taken 2026-12-26, owner to confirm: yes, and
+   `destructiveHint` too (T-1).** Every tool of an untrusted server now needs approval until
+   a `ToolPolicy` marks it; safer, and noisier.
 3. Keep the `_meta` key `meshloop/idempotency-key`, or use a reverse-DNS prefix? (And send
    no attempt number, as above?)
 

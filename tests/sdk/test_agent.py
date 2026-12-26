@@ -1034,27 +1034,97 @@ async def test_copies_of_one_side_effect_in_one_reply_wait_for_a_person():
     assert done.stop_reason is StopReason.ANSWER and sent == ["a@example.com"]
 
 
-async def test_copies_of_one_idempotent_side_effect_in_one_reply_all_run_without_asking():
-    """CORE-8, the default until the owner decides: the rule above is for side effects that are not idempotent, as the spec says. Identical copies of an idempotent call in one reply all run, and no approval is asked, although each copy has its own idempotency key (a key belongs to a call, not to its arguments), so the receiver does not drop the repeats either. Pinned, so that changing this default is a decision and not an accident."""
-    charged: list[str] = []
+async def test_copies_of_one_idempotent_side_effect_in_one_reply_share_the_first_copys_key():
+    """HN1, T-2 (owner decision, default taken 2026-12-26): identical copies of a call to an idempotent side effect in one reply all run without asking, and every copy carries the first copy's idempotency key, so a receiver that drops a repeated key (as a payment API does) acts once. Before, each copy had its own key, and three copies charged the card three times."""
+    keys: list[str] = []
+    charges: dict[str, int] = {}  # the payment API: one charge per key
 
     @tool(idempotent=True)
     def charge_card(cents: int, ctx: ToolContext) -> str:
         """Charge the customer's card. The payment API drops a repeat of a key."""
-        charged.append(ctx.idempotency_key)
+        keys.append(ctx.idempotency_key)
+        charges.setdefault(ctx.idempotency_key, cents)
         return f"charged {cents} cents"
 
     llm = FakeLLM(
         calls(*[call("charge_card", {"cents": 500}, id=f"p{i}") for i in range(3)]),
         reply("Charged."),
     )
+    agent = Agent("fake", provider=llm, tools=[charge_card], journal=MemoryJournal())
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Charge $5.", run_id="r")
+        reread = await agent.aget("r")
+
+    nonce = next(e for e in result.events if isinstance(e, RunStarted)).nonce
+    first = idempotency_key("r", "p0", nonce)
+    started = [e for e in result.events if isinstance(e, ToolStarted)]
+    assert result.stop_reason is StopReason.ANSWER
+    assert not any(isinstance(e, ApprovalRequested) for e in result.events)
+    assert keys == [first] * 3 and charges == {first: 500}  # three calls, one charge
+    assert [(e.call_id, e.idempotency_key) for e in started] == [(f"p{i}", first) for i in range(3)]
+    assert sum(isinstance(e, ToolFinished) for e in result.events) == 3
+    assert reread is not None and reread.events == result.events  # the log reads back
+
+
+async def test_copies_that_share_a_key_run_one_after_another():
+    """HN1: two attempts under one key at the same moment get "key in use" from a receiver like Stripe, and a copy started while the first is still unsettled could act twice. So the copies of one idempotent call run in the order asked, each after the one before has its result, while calls with other arguments (their own keys) still run at the same time as them."""
+    active: list[str] = []
+    overlaps: list[tuple[str, ...]] = []
+    keys: dict[str, str] = {}
+
+    @tool(idempotent=True)
+    async def charge_card(cents: int, ctx: ToolContext) -> str:
+        """Charge the customer's card."""
+        active.append(ctx.call_id)
+        overlaps.append(tuple(active))
+        keys[ctx.call_id] = ctx.idempotency_key
+        await asyncio.sleep(0.01)
+        active.remove(ctx.call_id)
+        return f"charged {cents} cents"
+
+    llm = FakeLLM(
+        calls(
+            call("charge_card", {"cents": 500}, id="a0"),
+            call("charge_card", {"cents": 700}, id="b0"),
+            call("charge_card", {"cents": 500}, id="a1"),
+            call("charge_card", {"cents": 700}, id="b1"),
+        ),
+        reply("Charged."),
+    )
+    agent = Agent("fake", provider=llm, tools=[charge_card])
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("Charge both.")
+
+    assert result.stop_reason is StopReason.ANSWER
+    assert keys["a0"] == keys["a1"] != keys["b0"] == keys["b1"]
+    assert not any({"a0", "a1"} <= set(seen) or {"b0", "b1"} <= set(seen) for seen in overlaps)
+    assert any({"a0", "b0"} <= set(seen) for seen in overlaps)  # other keys still overlap
+
+
+async def test_a_copy_waits_while_the_first_copy_is_cut_off():
+    """HN1: a copy may share the first copy's key only once that copy has a result. When the first copy is cut off (its outcome unknown), the copies after it do not start in that step: the first copy runs again with its key, and only then do they run, with the same key."""
+    attempts: list[str] = []
+
+    @tool(idempotent=True)
+    def charge_card(cents: int, ctx: ToolContext) -> str:
+        """Charge the customer's card."""
+        attempts.append(f"{ctx.call_id}#{ctx.attempt}")
+        if attempts == ["p0#1"]:
+            raise httpx.ReadTimeout("the payment API did not answer")
+        return f"charged {cents} cents"
+
+    llm = FakeLLM(
+        calls(*[call("charge_card", {"cents": 500}, id=f"p{i}") for i in range(2)]),
+        reply("Charged."),
+    )
     agent = Agent("fake", provider=llm, tools=[charge_card])
     async with asyncio.timeout(TIMEOUT_S):
         result = await agent.arun("Charge $5.")
 
+    started = [(e.call_id, e.idempotency_key) for e in result.events if isinstance(e, ToolStarted)]
     assert result.stop_reason is StopReason.ANSWER
-    assert not any(isinstance(e, ApprovalRequested) for e in result.events)
-    assert len(charged) == 3 and len(set(charged)) == 3  # three keys, so three charges
+    assert attempts == ["p0#1", "p0#2", "p1#1"]
+    assert [c for c, _ in started] == ["p0", "p0", "p1"] and len({k for _, k in started}) == 1
 
 
 class Repo:
@@ -1478,8 +1548,11 @@ FAKE_KEY = "wx-test-5f4dcc3b5aa765d61d8327deb882cf99"  # made up: no service kno
 
 
 @pytest.mark.proof("a secret in a URL in a tool's error reaches neither the model nor the log")
-async def test_an_api_key_in_a_failed_requests_url_reaches_neither_the_model_nor_the_log(tmp_path):
-    """TOOLS-11: HTTP clients quote the whole URL in their errors (httpx's raise_for_status does), and many APIs take their key in the query string. A 401 from such an API used to send the key to the model provider and write it into the log. Error text now has every query value, and any user and password before the host, replaced by ***, keeping the names, so the model still sees what went wrong."""
+async def test_an_api_key_in_a_failed_requests_url_reaches_neither_the_model_nor_the_log(
+    tmp_path, caplog
+):
+    """TOOLS-11, T-3: HTTP clients quote the whole URL in their errors (httpx's raise_for_status does), and many APIs take their key in the query string. A 401 from such an API used to send the key to the model provider and write it into the run's log and, with its traceback, the process log. Error text now has every query value, and any user and password before the host, replaced by ***, keeping the names, so the model still sees what went wrong; the process log gets the same text, even at DEBUG."""
+    caplog.set_level(logging.DEBUG, logger="meshloop")
     sent_keys: list[str] = []
 
     def deny(request: httpx.Request) -> httpx.Response:
@@ -1509,6 +1582,7 @@ async def test_an_api_key_in_a_failed_requests_url_reaches_neither_the_model_nor
     assert FAKE_KEY.encode() not in render(llm.requests[-1])
     stored = [path.read_text() for path in tmp_path.rglob("*") if path.is_file()]
     assert stored and not any(FAKE_KEY in text for text in stored)
+    assert "appid=***" in caplog.text and FAKE_KEY not in caplog.text
 
 
 async def test_on_tool_result_hooks_rewrite_a_result_before_it_is_stored_and_sent():

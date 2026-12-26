@@ -116,7 +116,9 @@ class MCPClient:
 
     ``name`` prefixes every tool name the model sees (``github__create_issue``). Settings:
 
-    * ``trusted``: believe the server's ``idempotentHint`` (see ``ToolPolicy``). Off by default.
+    * ``trusted``: believe the server's annotations (``readOnlyHint``, ``destructiveHint``,
+      ``idempotentHint``; see ``ToolPolicy``). Off by default: then every tool is a side
+      effect that needs approval, unless a ``ToolPolicy`` you set says otherwise.
     * ``policy``: a ``ToolPolicy`` for every tool; ``policies``: one per tool, by MCP name,
       over ``policy``. Each field you set wins over the server's annotations.
     * ``include``: only these tools (by MCP name); ``exclude``: never these. Every name you

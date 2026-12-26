@@ -33,6 +33,7 @@ import math
 import re
 import sys
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -2620,8 +2621,8 @@ async def test_a_tool_failure_of_a_kind_the_log_does_not_know_becomes_an_excepti
 
 
 @pytest.mark.asyncio
-async def test_an_exception_is_logged_with_its_traceback(caplog):
-    """The model gets one short line; the operator gets a warning with the full traceback in the logs."""
+async def test_an_exception_is_logged_as_one_line_without_its_traceback(caplog):
+    """T-3 (owner decision, default taken 2026-12-26): the model gets one short line; the operator gets a warning naming the tool and the error, without the traceback. The traceback goes to DEBUG only."""
 
     def fragile() -> str:
         """Fail every time."""
@@ -2631,8 +2632,75 @@ async def test_an_exception_is_logged_with_its_traceback(caplog):
     await run_tool(tool(fragile))
     [record] = [r for r in caplog.records if r.name == "meshloop.tools"]
     assert record.levelno == logging.WARNING
-    assert record.getMessage() == "tool 'fragile' raised RuntimeError"
-    assert record.exc_info is not None and record.exc_info[0] is RuntimeError
+    assert record.getMessage() == "tool 'fragile' raised RuntimeError: disk full"
+    assert record.exc_info is None and "Traceback" not in caplog.text
+
+
+SECRET_URL = "https://bot:hunter2@api.example/charge?key=s3cr3t"
+REDACTED_URL = "https://***@api.example/charge?key=***"
+
+
+def leaks_a_key() -> str:
+    """Call an API whose key rides in the URL; it refuses."""
+    raise RuntimeError(f"403 Forbidden for url {SECRET_URL}")
+
+
+async def times_out_with_a_key() -> str:
+    """Send a payment; the read times out, and the error quotes the URL with its key."""
+    raise httpx.ReadTimeout(f"timed out reading {SECRET_URL}")
+
+
+def leaks_a_key_late() -> str:
+    """Fail on a thread left running past the deadline, quoting the URL with its key."""
+    time.sleep(0.1)
+    raise RuntimeError(f"too late for {SECRET_URL}")
+
+
+async def leaks_a_key_when_cancelled() -> str:
+    """Turn the deadline's cancel into an error that quotes the URL with its key."""
+    try:
+        await asyncio.sleep(5)
+    except asyncio.CancelledError:
+        raise RuntimeError(f"gave up on {SECRET_URL}") from None
+    return "never"
+
+
+@pytest.mark.parametrize(
+    ("make", "says"),
+    [
+        pytest.param(lambda: tool(leaks_a_key), "raised RuntimeError", id="an error"),
+        pytest.param(
+            lambda: FunctionTool(times_out_with_a_key, side_effect=True),
+            "outcome of its side effect is unknown",
+            id="a side effect's ambiguous error",
+        ),
+        pytest.param(
+            lambda: FunctionTool(leaks_a_key_when_cancelled, timeout_s=0.05),
+            "once its deadline passed",
+            id="an error after the deadline",
+        ),
+        pytest.param(
+            lambda: FunctionTool(leaks_a_key_late, side_effect=True, timeout_s=0.05),
+            "raised RuntimeError",
+            id="an error on a thread left running",
+        ),
+    ],
+)
+@pytest.mark.parametrize("level", [logging.WARNING, logging.DEBUG], ids=["WARNING", "DEBUG"])
+@pytest.mark.asyncio
+async def test_a_secret_in_a_tools_error_never_reaches_the_log(make, says, level, caplog):
+    """T-3, SEC-2: an API key in a URL that a tool's error quotes (httpx's raise_for_status does) was redacted for the model but logged as is, with the traceback, at WARNING, which Python prints to stderr with no logging set up. Every log line about a tool's failure now carries the redacted text, and no traceback; at DEBUG a redacted traceback follows, for whoever turns it on."""
+    caplog.set_level(level, logger="meshloop.tools")
+    t = make()
+    async with asyncio.timeout(5):
+        await run_tool(t)
+        await asyncio.sleep(0.3)  # the late thread logs once it ends
+    ours = [r for r in caplog.records if r.name == "meshloop.tools"]
+    assert any(says in r.getMessage() and REDACTED_URL in r.getMessage() for r in ours)
+    assert all(r.exc_info is None for r in ours)
+    assert "hunter2" not in caplog.text and "s3cr3t" not in caplog.text
+    traced = [r for r in ours if r.levelno == logging.DEBUG and "Traceback" in r.getMessage()]
+    assert bool(traced) == (level == logging.DEBUG)
 
 
 @pytest.mark.asyncio
@@ -2723,7 +2791,8 @@ async def test_what_a_tool_raises_that_is_not_an_exception_is_still_a_result(fn,
         outcome = await run_tool(FunctionTool(fn, side_effect=True, timeout_s=5))
     assert (outcome.output, outcome.error, outcome.unknown) == (output, "exception", False)
     [record] = [r for r in caplog.records if r.name == "meshloop.tools"]
-    assert record.getMessage() == f"tool {fn.__name__!r} raised {output.split()[2][:-1]}"
+    shown = output.removeprefix("Error (exception): ")
+    assert record.getMessage() == f"tool {fn.__name__!r} raised {shown}"
 
 
 # --- what run() returns: text the log can store, capped ---

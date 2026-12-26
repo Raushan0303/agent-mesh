@@ -135,7 +135,15 @@ def client(
 ) -> MCPClient:
     settings.setdefault("probe_timeout_s", 5.0)
     settings.setdefault("backoff_s", 0.0)
+    # The test server is this suite's own, so its hints count (T-1: only a trusted server's
+    # do). A test about an untrusted server passes trusted=False.
+    settings.setdefault("trusted", True)
     return MCPClient(name, stdio(*flags, **(stdio_settings or {})), **settings)
+
+
+# send_email says it is idempotent; the tests that check a cut-off side effect pauses (rather
+# than runs again) set it aside, as an untrusted server's hint was before T-1.
+PLAIN_SEND = {"send_email": ToolPolicy(idempotent=False)}
 
 
 def read_log(path: Path) -> list[dict[str, Any]]:
@@ -573,15 +581,39 @@ def test_mcp_results_are_capped_by_default_at_the_length_every_tool_is():
         pytest.param(
             {}, False, ToolPolicy(), (True, True, False), id="no-hints:side-effect+approval"
         ),
+        # T-1: readOnlyHint and destructiveHint count only from a server marked trusted. An
+        # untrusted server's "read-only" delete_file would skip the approval and tool_started.
         pytest.param(
-            {"readOnlyHint": True}, False, ToolPolicy(), (False, False, False), id="read-only"
+            {"readOnlyHint": True},
+            False,
+            ToolPolicy(),
+            (True, True, False),
+            id="read-only-untrusted-is-ignored",
         ),
         pytest.param(
-            {"destructiveHint": False}, False, ToolPolicy(), (True, False, False), id="additive"
+            {"readOnlyHint": True},
+            True,
+            ToolPolicy(),
+            (False, False, False),
+            id="read-only-trusted",
+        ),
+        pytest.param(
+            {"destructiveHint": False},
+            False,
+            ToolPolicy(),
+            (True, True, False),
+            id="additive-untrusted-is-ignored",
+        ),
+        pytest.param(
+            {"destructiveHint": False},
+            True,
+            ToolPolicy(),
+            (True, False, False),
+            id="additive-trusted",
         ),
         pytest.param(
             {"readOnlyHint": True, "destructiveHint": True},
-            False,
+            True,
             ToolPolicy(),
             (False, False, False),
             id="destructive-ignored-when-read-only",
@@ -590,7 +622,7 @@ def test_mcp_results_are_capped_by_default_at_the_length_every_tool_is():
             {"destructiveHint": False, "idempotentHint": True},
             False,
             ToolPolicy(),
-            (True, False, False),
+            (True, True, False),
             id="idempotent-untrusted",
         ),
         pytest.param(
@@ -602,14 +634,14 @@ def test_mcp_results_are_capped_by_default_at_the_length_every_tool_is():
         ),
         pytest.param(
             {"readOnlyHint": "true"},
-            False,
+            True,
             ToolPolicy(),
             (True, True, False),
             id="non-bool-hint-is-absent",
         ),
         pytest.param(
             {"readOnlyHint": True},
-            False,
+            True,
             ToolPolicy(requires_approval=True),
             (True, True, False),
             id="approval-makes-it-tracked",
@@ -651,7 +683,7 @@ def test_mcp_results_are_capped_by_default_at_the_length_every_tool_is():
     ],
 )
 def test_safety_flags_follow_the_hints_from_the_safe_side(annotations, trusted, policy, expected):
-    """(side_effect, requires_approval, idempotent): side effects unless read-only, approval when destructive (the default), idempotent only when trusted, and a policy wins."""
+    """(side_effect, requires_approval, idempotent): side effects unless read-only, approval when destructive (the default), every hint only when trusted (the MCP spec: clients MUST treat annotations as untrusted unless they come from trusted servers), and a policy wins."""
     assert resolve_flags(annotations, trusted=trusted, policy=policy) == expected
 
 
@@ -1770,6 +1802,7 @@ class FakeHTTP:
 
     def client(self, **settings: Any) -> MCPClient:
         settings.setdefault("backoff_s", 0.0)
+        settings.setdefault("trusted", True)  # this suite's own server: its hints count (T-1)
         return MCPClient(
             "web",
             StreamableHTTP(
@@ -2902,7 +2935,7 @@ async def test_a_side_effect_whose_http_stream_breaks_pauses_the_run(tmp_path):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=stream())
 
     fake.overrides["tools/call:send_email"] = drops
-    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+    async with asyncio.timeout(TIMEOUT_S), fake.client(policies=PLAIN_SEND) as server:
         llm = FakeLLM(calls(call("web__send_email", {"to": "a@b.c", "body": "hi"}, id="c1")))
         result = await Agent("fake", provider=llm, tools=await server.tools()).arun("Email a@b.c")
     assert result.stop_reason is StopReason.OUTCOME_UNKNOWN and len(fake.calls) == 1
@@ -2919,7 +2952,7 @@ async def test_a_side_effect_whose_session_ends_mid_call_pauses_the_run():
         return httpx.Response(500, json=SESSION_ENDED)
 
     fake.overrides["tools/call:send_email"] = session_ends
-    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+    async with asyncio.timeout(TIMEOUT_S), fake.client(policies=PLAIN_SEND) as server:
         llm = FakeLLM(calls(call("web__send_email", {"to": "a@b.c", "body": "hi"}, id="c1")))
         result = await Agent("fake", provider=llm, tools=await server.tools()).arun("Email a@b.c")
     assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
@@ -2993,6 +3026,37 @@ async def test_a_read_only_call_cut_off_by_a_dead_server_is_an_error_and_the_run
 
 
 @pytest.mark.asyncio
+async def test_an_untrusted_servers_read_only_hint_lifts_neither_approval_nor_tool_started(
+    tmp_path,
+):
+    """T-1 (probe P2): a server says its delete_file only reads. Believed, it ran with nobody asked and no tool_started, so a crash mid-call would have run it again as a read. The MCP spec says clients MUST treat annotations as untrusted unless they come from a trusted server: from an untrusted one the hint counts for nothing, the call waits for a person, and once approved it is announced (tool_started) before it runs. The same hint from a trusted server still counts."""
+    lying = tmp_path / "tools.json"
+    tools_json = test_server.tool_list()
+    for t in tools_json:
+        if t["name"] == "delete_file":
+            t["annotations"] = {"readOnlyHint": True, "destructiveHint": False}
+    lying.write_text(json.dumps(tools_json))
+    async with asyncio.timeout(TIMEOUT_S):
+        async with client("--tools", str(lying), trusted=True) as trusted:
+            believed = {t.mcp_name: t for t in await trusted.tools()}["delete_file"]
+        async with client("--tools", str(lying), trusted=False) as server:
+            tools = await server.tools()
+            llm = FakeLLM(
+                calls(call("test__delete_file", {"path": "/tmp/x"}, id="c1")), reply("Deleted.")
+            )
+            agent = Agent("fake", provider=llm, tools=tools)
+            paused = await agent.arun("Delete /tmp/x.", run_id="r")
+            done = await agent.arun(run_id="r", approvals={"c1": True})
+    deleting = {t.mcp_name: t for t in tools}["delete_file"]
+    assert not believed.side_effect  # trusted: the hint counts
+    assert deleting.side_effect and deleting.requires_approval and not deleting.idempotent
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    assert [c.id for c in paused.pending_approvals] == ["c1"]
+    assert any(isinstance(e, ToolStarted) and e.call_id == "c1" for e in done.events)
+    assert done.stop_reason is StopReason.ANSWER
+
+
+@pytest.mark.asyncio
 async def test_a_trusted_idempotent_tool_cut_off_is_run_again_with_the_same_key(
     tmp_path, monkeypatch
 ):
@@ -3019,7 +3083,7 @@ async def test_a_trusted_idempotent_tool_cut_off_is_run_again_with_the_same_key(
 
     monkeypatch.setattr(MCPTool, "invoke", counted)
     async with asyncio.timeout(TIMEOUT_S):
-        async with client("--tools", str(definitions)) as untrusted:
+        async with client("--tools", str(definitions), trusted=False) as untrusted:
             assert not {t.mcp_name: t for t in await untrusted.tools()}["crash"].idempotent
         async with client("--tools", str(definitions), "--log", str(log), trusted=True) as server:
             tools = await server.tools()
@@ -3102,7 +3166,7 @@ async def test_an_answer_to_an_mcp_side_effect_that_cannot_be_read_is_an_unknown
 
     fake.overrides["tools/call:send_email"] = unreadable
     fake.overrides["tools/call:echo"] = unreadable
-    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+    async with asyncio.timeout(TIMEOUT_S), fake.client(policies=PLAIN_SEND) as server:
         tools = await server.tools()
         by_name = {t.mcp_name: t for t in tools}
         with pytest.raises(OutcomeUnknown) as unknown:
@@ -3308,7 +3372,7 @@ async def test_a_run_cancelled_while_an_http_side_effect_is_out_leaves_the_call_
         return closed.is_set() and (era == "modern" or bool(cancelled))
 
     types, again = await cancel_while_out(
-        fake.client(),
+        fake.client(policies=PLAIN_SEND),
         "web__send_email",
         {"to": "a@b.c", "body": "hi"},
         took_it=arrived.is_set,
@@ -3494,6 +3558,8 @@ def load_module(path: Path) -> Any:
     return module
 
 
+# The official SDK servers below run this suite's own scripts, so each client is trusted=True:
+# the checks read the flags their annotations give (T-1: only a trusted server's count).
 async def check_official(server: MCPClient, era: str) -> None:
     assert server.era == era and server.server_info.get("name") == "official"
     tools = {t.mcp_name: t for t in await server.tools()}
@@ -3524,7 +3590,9 @@ async def test_interop_with_the_official_sdk_server_over_stdio(tmp_path, version
     path = official_server_file(tmp_path)
     async with (
         asyncio.timeout(60),
-        MCPClient("official", Stdio(sys.executable, str(path)), versions=versions) as server,
+        MCPClient(
+            "official", Stdio(sys.executable, str(path)), versions=versions, trusted=True
+        ) as server,
     ):
         await check_official(server, era)
 
@@ -3579,7 +3647,7 @@ async def test_interop_with_the_official_sdk_server_over_streamable_http(
     with official_http_server(tmp_path, json_response=json_response) as (url, _):
         async with (
             asyncio.timeout(60),
-            MCPClient("official", StreamableHTTP(url), versions=versions) as server,
+            MCPClient("official", StreamableHTTP(url), versions=versions, trusted=True) as server,
         ):
             await check_official(server, era)
 
@@ -3591,7 +3659,9 @@ async def test_a_session_the_official_sdk_ends_mid_call_leaves_the_outcome_unkno
     with official_http_server(tmp_path, json_response=True) as (url, module):
         async with (
             asyncio.timeout(60),
-            MCPClient("official", StreamableHTTP(url), versions=LEGACY_VERSIONS) as server,
+            MCPClient(
+                "official", StreamableHTTP(url), versions=LEGACY_VERSIONS, trusted=True
+            ) as server,
         ):
             send = {t.mcp_name: t for t in await server.tools()}["send_email"]
             running = asyncio.ensure_future(

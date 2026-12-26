@@ -56,7 +56,7 @@ def main() -> None:
     parser.add_argument("--url", help="a Streamable HTTP endpoint, instead of a command")
     parser.add_argument("--header", action="append", default=[], metavar="NAME=VAR")
     parser.add_argument("--env", action="append", default=[], metavar="NAME")
-    parser.add_argument("--trusted", action="store_true", help="believe idempotentHint")
+    parser.add_argument("--trusted", action="store_true", help="believe the server's annotations")
     parser.add_argument("command", nargs="*", help="the stdio server to start, after --")
     args = parser.parse_args()
 

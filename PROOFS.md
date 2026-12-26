@@ -5,7 +5,7 @@ Each claim below is backed by tests that ran and passed, not by a description.
 `@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs
 `python scripts/proofs.py --check`, which fails when this file is out of date.
 
-56 claims, backed by 1120 test cases. A test function
+56 claims, backed by 1122 test cases. A test function
 with several cases (a parametrized test, or a test run once per journal) counts
 each case.
 
@@ -26,7 +26,7 @@ each case.
 | a guarded client reaches only allowed hosts, redirects and streams included | `tests/sdk/test_net.py::test_a_bypass_is_refused_before_any_byte_is_sent` (132 cases)<br>`tests/sdk/test_net.py::test_a_streamed_request_is_refused_before_its_body_is_read` (2 cases)<br>`tests/sdk/test_net.py::test_a_trace_callback_added_after_the_check_never_reaches_the_wire` (2 cases)<br>`tests/sdk/test_net.py::test_every_redirect_hop_is_checked_before_it_is_sent` (70 cases) | holds: 206 of 206 passed |
 | a keyed memory write is stored once even when Graphiti keeps no raw episode text (store_raw_episode_content=False) | `tests/sdk/test_memory.py::test_a_keyed_repeat_holds_when_graphiti_keeps_no_raw_text` | holds: 1 of 1 passed |
 | a keyed memory write is stored once, however many times it is retried | `tests/sdk/test_memory.py::test_a_repeated_key_stores_nothing_new` (2 cases) | holds: 2 of 2 passed |
-| a log no run could have written is refused, and the agent never writes one | `tests/sdk/test_durability.py::test_a_log_that_breaks_the_shape_of_a_run_is_refused` (18 cases)<br>`tests/sdk/test_durability.py::test_a_run_goes_on_writing_after_one_of_its_events_is_refused`<br>`tests/sdk/test_durability.py::test_an_event_the_log_cannot_take_is_refused_before_it_is_stored` (18 cases) | holds: 37 of 37 passed |
+| a log no run could have written is refused, and the agent never writes one | `tests/sdk/test_durability.py::test_a_log_that_breaks_the_shape_of_a_run_is_refused` (19 cases)<br>`tests/sdk/test_durability.py::test_a_run_goes_on_writing_after_one_of_its_events_is_refused`<br>`tests/sdk/test_durability.py::test_an_event_the_log_cannot_take_is_refused_before_it_is_stored` (19 cases) | holds: 39 of 39 passed |
 | a memory write cut off by a timeout runs again with the same key and is stored once | `tests/sdk/test_memory.py::test_a_write_cut_off_by_its_timeout_is_retried_with_the_same_key` | holds: 1 of 1 passed |
 | a provider outage leaves the run open; 5 requests for one turn with no reply end it | `tests/sdk/test_agent.py::test_a_failure_that_may_pass_leaves_the_run_open_and_a_later_arun_finishes_it`<br>`tests/sdk/test_agent.py::test_five_requests_for_one_turn_without_a_reply_end_the_run`<br>`tests/sdk/test_durability.py::test_a_model_call_that_crashes_on_every_resume_ends_after_five_requests` | holds: 3 of 3 passed |
 | a resume runs under the stricter of the logged limits and its own | `tests/sdk/test_durability.py::test_a_crashed_run_resumed_by_a_worker_without_a_budget_still_stops_at_it`<br>`tests/sdk/test_durability.py::test_a_resume_runs_under_the_stricter_of_the_logged_limits_and_its_own` (8 cases) | holds: 9 of 9 passed |

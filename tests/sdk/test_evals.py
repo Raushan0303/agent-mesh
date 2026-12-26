@@ -2469,6 +2469,7 @@ OPENAI_LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], Any]] = {
     "connect_timeout_s": lambda: 1.0,
     "read_timeout_s": lambda: 5.0,
     "request_timeout_s": lambda: 5.0,
+    "stream_timeout_s": lambda: 5.0,
     "max_retries": lambda: 4,
     "max_retry_time_s": lambda: 30.0,
     "backoff_base_s": lambda: 1.0,

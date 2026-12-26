@@ -40,6 +40,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import types
 import typing
 import weakref
@@ -88,7 +89,9 @@ class ToolContext:
     ``idempotency_key`` stays the same when a crashed run is resumed, because the call is
     read back from the log. Pass it to the outside system (for example as an email API's
     ``Idempotency-Key`` header) so that a retried side effect happens only once. It covers
-    re-runs of the same call; a new call the model makes gets a new key.
+    re-runs of the same call; a new call the model makes gets a new key, except a copy (same
+    tool, same arguments) in the same reply of a call to an ``idempotent`` tool: it gets the
+    first copy's key, so the outside system acts once, and runs after the first copy ends.
 
     ``attempt`` is 1 for a call's first start and counts up each time a call that was cut
     off is started again (``tool_started`` events in the log). A hook can tell a re-run of a
@@ -547,7 +550,9 @@ class Toolbox:
                 output, error, unknown = _failed(call.name, t, exc)
             return _outcome(t, output, error, unknown, start)
         except Exception as exc:  # the result could not even be described: still a result
-            logger.error("tool %r: its result could not be recorded", call.name, exc_info=True)
+            _log_failure(
+                logging.ERROR, "tool %r: its result could not be recorded: %s", call.name, exc=exc
+            )
             return ToolOutcome(
                 output=f"Error (exception): {_UNRECORDABLE}: {_exception_text(exc)}",
                 error="exception",
@@ -599,7 +604,7 @@ def _failed(name: str, t: Tool | None, exc: Exception) -> tuple[str, ToolErrorKi
         # OutcomeUnknown can simply be made again, so the model reads it as a failure.
         return output, kind, isinstance(exc, OutcomeUnknown) and t is not None and t.side_effect
     shown = exc.original if isinstance(exc, _Escaped) else exc
-    logger.warning("tool %r raised %s", name, type(shown).__name__, exc_info=exc)
+    _log_failure(logging.WARNING, "tool %r raised %s", name, exc=shown)
     return f"Error (exception): {_exception_text(shown)}", "exception", False
 
 
@@ -644,13 +649,13 @@ async def _invoke(t: Tool, args: dict[str, Any], ctx: ToolContext) -> str:
                 # The tool's own code raised it (sys.exit in a CLI library): left alone, it
                 # would stop the event loop, and every resume would run the call again.
                 raise _Escaped(exc) from exc
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancelled:
         _stop_waiting(attempt, "the run was cancelled")
         if _being_cancelled():
             raise  # someone is cancelling the run: not a tool failure
         # The tool awaited something that other code cancelled. Left to propagate, it would
         # end the call with no result, so the agent would run it again and again.
-        logger.warning("tool %r raised CancelledError", t.name, exc_info=True)
+        _log_failure(logging.WARNING, "tool %r raised %s", t.name, exc=cancelled)
         message = (
             "CancelledError: the tool was cancelled from inside. Something it awaited was "
             "cancelled; the run was not."
@@ -746,9 +751,7 @@ def _after_deadline(attempt: _Attempt, exc: Exception) -> str:
             raise failure from (error if failure is not error else error.__cause__)
     _stop_waiting(attempt, f"its timeout of {t.timeout_s:g} s passed")
     if not (isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError)):
-        logger.warning(
-            "tool %r raised %s once its deadline passed", t.name, type(exc).__name__, exc_info=exc
-        )
+        _log_failure(logging.WARNING, "tool %r raised %s once its deadline passed", t.name, exc=exc)
     message = f"the tool did not finish within {t.timeout_s:g} seconds."
     raise cut_off(t, "timeout", message) from None
 
@@ -779,11 +782,11 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     Then it is OutcomeUnknown: the request may have reached the other side."""
     if isinstance(exc, ToolFailure) or not t.side_effect or not _ambiguous(exc):
         return exc
-    logger.warning(
+    _log_failure(
+        logging.WARNING,
         "tool %r raised %s, so the outcome of its side effect is unknown",
         t.name,
-        type(exc).__name__,
-        exc_info=exc,
+        exc=exc,
     )
     return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {_MAY_HAVE_HAPPENED}")
 
@@ -927,6 +930,54 @@ def _exception_text(exc: BaseException) -> str:
         exc = exc.original
     detail = clean_text(_safe_str(exc))[:_ERROR_DETAIL_CHARS]
     return f"{type(exc).__name__}: {detail}"
+
+
+def _log_failure(level: int, message: str, *args: object, exc: BaseException) -> None:
+    """Log a tool's failure at ``level``: ``message`` with ``args``, its last ``%s`` filled
+    with the exception as ``Type: text``, the secrets of the URLs in it redacted, and no
+    traceback. A tool's error often quotes a URL with its key (httpx's ``raise_for_status``
+    does), and Python prints WARNING to stderr even when nothing set logging up, so the raw
+    text or a traceback that quotes it would leak the key (T-3, SEC-2). The traceback, as
+    redacted, goes out at DEBUG only, for whoever turns that on (owner decision, default
+    taken 2026-12-26)."""
+    logger.log(level, message, *args, _redact_urls(_exception_text(exc)))
+    if logger.isEnabledFor(logging.DEBUG):
+        trace = "".join(traceback.format_exception(exc))
+        logger.debug("the traceback of that failure:\n%s", _redact_urls(trace))
+
+
+# A scheme, "://", then everything up to a space or a quote. The scheme is matched up to 32
+# characters: a longer one is still found, from a letter nearer its "://". Unbounded, every
+# letter of a long run of letters and digits with no "://" (a hex dump in an error) began a
+# scan to the end of the run, so redaction took time in proportion to the square of the
+# text's length, on the event loop.
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s'\"<>`]+")
+
+
+def _redact_urls(text: str) -> str:
+    """``text`` with the secrets URLs tend to carry replaced by ``***``: the user and
+    password before the host, and every query value, so ``?q=Pune&appid=***`` keeps the
+    names the model needs to see what went wrong (TOOLS-11). HTTP clients quote the whole
+    URL in their errors (httpx's ``raise_for_status``), and many APIs take their key in the
+    query string."""
+    return _URL.sub(_redact_url, text)
+
+
+def _redact_url(match: re.Match[str]) -> str:
+    scheme, rest = match.group(0).split("://", 1)
+    end = next((i for i, ch in enumerate(rest) if ch in "/?#"), len(rest))
+    authority, tail = rest[:end], rest[end:]
+    if "@" in authority:
+        authority = "***@" + authority.rsplit("@", 1)[1]
+    path, mark, query = tail.partition("?")
+    if mark:
+        query, hash_mark, fragment = query.partition("#")
+        pairs = (
+            f"{name}=***" if equals else name
+            for name, equals, _ in (pair.partition("=") for pair in query.split("&"))
+        )
+        query = "&".join(pairs) + hash_mark + fragment
+    return f"{scheme}://{authority}{path}{mark}{query}"
 
 
 def _sentence(text: str) -> str:
@@ -1200,7 +1251,8 @@ def _late_outcome(attempt: _Attempt, future: Future[Any]) -> ToolOutcome:
 # Python cannot stop a thread, so a side-effecting sync tool that passes its timeout keeps
 # running. While it runs, the agent must not start the same call again, nor accept a
 # person's report of what it did. The tools record each such attempt here, by the call's
-# idempotency key (unique per run and call), and the agent asks ``in_flight`` before it
+# idempotency key (unique per run and call, but shared by the copies of an idempotent call in
+# one reply: the agent checks ``InFlight.call_id``), and the agent asks ``in_flight`` before it
 # retries a call that was cut off or accepts an outcome report. The record is per process:
 # no other process can see these threads, and none drives the run while this one holds it.
 

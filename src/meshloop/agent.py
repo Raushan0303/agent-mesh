@@ -32,7 +32,6 @@ import logging
 import math
 import os
 import random
-import re
 import threading
 import time
 import uuid
@@ -81,6 +80,7 @@ from .tools import (
     Toolbox,
     ToolContext,
     ToolOutcome,
+    _redact_urls,
     cap,
     idempotency_key,
     in_flight,
@@ -872,6 +872,25 @@ class Agent:
         tool = self.toolbox.get(call.name)
         return tool is not None and tool.idempotent
 
+    def _key_owner(self, turn: Turn, call: ToolCall) -> ToolCall:
+        """The call whose idempotency key ``call`` uses. A copy of a call to an idempotent
+        side effect (same tool, same arguments, same reply) uses the first copy's key, so
+        the receiver drops the repeats and the effect happens once (HN1, T-2: the tool said
+        a repeat under one key is safe). Every other call owns its key."""
+        if not self._idempotent(call):
+            return call
+        signature = call_signature(call)
+        return next((c for c in turn.calls if call_signature(c) == signature), call)
+
+    def _key_groups(self, turn: Turn, calls: Iterable[ToolCall]) -> list[list[ToolCall]]:
+        """``calls`` grouped by the key they run under, each group in the order asked. A
+        group of copies runs one call after another: two attempts under one key at once
+        get "key in use" from the receiver, or worse, act twice."""
+        groups: dict[str, list[ToolCall]] = {}
+        for call in calls:
+            groups.setdefault(self._key_owner(turn, call).id, []).append(call)
+        return list(groups.values())
+
     # ---- the steps that touch the outside world ---------------------------------------
 
     def _request(self, messages: list[Message]) -> ModelRequest:
@@ -1168,10 +1187,18 @@ class Agent:
                 return  # no result: the call stays open, and the next step pauses or retries
             await self._record(run, call, turn, outcome, ctx, errors)
 
+        results = run.state.turns[turn - 1].results
+
+        async def run_in_order(group: list[ToolCall]) -> None:
+            for call in group:
+                await run_one(call)
+                if call.id not in results:
+                    return  # cut off: no later copy starts under its key until it has a result
+
         try:
             async with asyncio.TaskGroup() as group:
-                for call in ready:
-                    group.create_task(run_one(call))
+                for calls in self._key_groups(run.state.turns[turn - 1], ready):
+                    group.create_task(run_in_order(calls))
         except BaseExceptionGroup as group_error:
             # A write refused because an earlier one failed only follows that failure.
             failures = [e for e in group_error.exceptions if not isinstance(e, _RunUnusable)]
@@ -1186,7 +1213,6 @@ class Agent:
         #    CancelledError it caught) is cancelled, not failed, so it can end without a
         #    result. A read-only call would then run again at every step, forever: record
         #    it. A side effect stays open, and the next step treats it as cut off.
-        results = run.state.turns[-1].results
         for call in ready:
             tool = self.toolbox.get(call.name)
             if call.id not in results and (tool is None or not tool.side_effect):
@@ -1198,7 +1224,7 @@ class Agent:
         """The attempt of ``call`` that outlived its deadline in this process, if there is
         one, and its outcome: waited for up to the tool's timeout (``wait``), or only looked
         at. The outcome is None while the attempt still runs (ADR 0007 I)."""
-        entry = in_flight(ctx.idempotency_key)
+        entry = _in_flight_of(call, ctx)
         if entry is None:
             return None, None
         tool = self.toolbox.get(call.name)
@@ -1438,7 +1464,7 @@ class _Run:
                 )
             # A thread left running here is the only witness of what the call did (ADR 0007
             # I): while it runs no one can know; once it ends, its outcome wins over a report.
-            entry = in_flight(self.context(call, turn.number).idempotency_key)
+            entry = _in_flight_of(call, self.context(call, turn.number))
             if entry is not None and not entry.done():
                 raise ValueError(
                     f"call {call_id!r} is still running in this process: wait for it to "
@@ -1548,14 +1574,18 @@ class _Run:
 
     def context(self, call: ToolCall, turn: int) -> ToolContext:
         """The call's context. ``attempt`` counts the starts the log holds, plus the one
-        about to happen: 1 for a call that never started, 2 for its first re-run."""
+        about to happen: 1 for a call that never started, 2 for its first re-run. The key is
+        the key owner's (``Agent._key_owner``): the first copy's, for a copy of a call to an
+        idempotent side effect."""
         started = self.state.started
+        turns = self.state.turns
+        owner = self.agent._key_owner(turns[turn - 1], call) if 0 < turn <= len(turns) else call
         return ToolContext(
             run_id=self.run_id,
             call_id=call.id,
             turn=turn,
             idempotency_key=idempotency_key(
-                self.run_id, call.id, started.nonce if started is not None else ""
+                self.run_id, owner.id, started.nonce if started is not None else ""
             ),
             attempt=self.state.attempts[call.id] + 1,
         )
@@ -1654,6 +1684,13 @@ def _of_last_start(run: _Run, ctx: ToolContext) -> ToolContext:
     left running in this process): its ``attempt`` is that start's number, as a hook that
     sees an outcome is always shown, not the number the next start would have."""
     return dataclasses.replace(ctx, attempt=max(run.state.attempts[ctx.call_id], 1))
+
+
+def _in_flight_of(call: ToolCall, ctx: ToolContext) -> InFlight | None:
+    """The attempt of ``call`` itself left running in this process, if any. Copies of one
+    idempotent call share a key (HN1), so an attempt under the key may be another copy's."""
+    entry = in_flight(ctx.idempotency_key)
+    return entry if entry is not None and entry.call_id == call.id else None
 
 
 def _cut_by_limit(state: RunState) -> str | None:
@@ -1817,40 +1854,6 @@ def _waiting_note(state: RunState, asked: tuple[ToolCall, ...]) -> str | None:
             0, "cancel requested: the run ends with cancelled once these calls have a result"
         )
     return "; ".join(parts) or None
-
-
-# A scheme, "://", then everything up to a space or a quote. The scheme is matched up to 32
-# characters: a longer one is still found, from a letter nearer its "://". Unbounded, every
-# letter of a long run of letters and digits with no "://" (a hex dump in an error) began a
-# scan to the end of the run, so redaction took time in proportion to the square of the
-# text's length, on the event loop.
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s'\"<>`]+")
-
-
-def _redact_urls(text: str) -> str:
-    """``text`` with the secrets URLs tend to carry replaced by ``***``: the user and
-    password before the host, and every query value, so ``?q=Pune&appid=***`` keeps the
-    names the model needs to see what went wrong (TOOLS-11). HTTP clients quote the whole
-    URL in their errors (httpx's ``raise_for_status``), and many APIs take their key in the
-    query string."""
-    return _URL.sub(_redact_url, text)
-
-
-def _redact_url(match: re.Match[str]) -> str:
-    scheme, rest = match.group(0).split("://", 1)
-    end = next((i for i, ch in enumerate(rest) if ch in "/?#"), len(rest))
-    authority, tail = rest[:end], rest[end:]
-    if "@" in authority:
-        authority = "***@" + authority.rsplit("@", 1)[1]
-    path, mark, query = tail.partition("?")
-    if mark:
-        query, hash_mark, fragment = query.partition("#")
-        pairs = (
-            f"{name}=***" if equals else name
-            for name, equals, _ in (pair.partition("=") for pair in query.split("&"))
-        )
-        query = "&".join(pairs) + hash_mark + fragment
-    return f"{scheme}://{authority}{path}{mark}{query}"
 
 
 def _tool_result(turn: int, call: ToolCall, output: str, error: ToolErrorKind) -> ToolFinished:

@@ -2301,6 +2301,22 @@ BROKEN_LOGS = [
         "idempotency key",
         id="a tool_started with another call's key",
     ),
+    # HN1: a copy of an idempotent call shares the first copy's key, but only once that copy
+    # has a result: two attempts under one key at once could act twice.
+    pytest.param(
+        [
+            "start",
+            responded(1, C2, C3),
+            ToolStarted(
+                turn=1, call_id="c2", name="noop", idempotency_key=idempotency_key("r", "c2")
+            ),
+            ToolStarted(
+                turn=1, call_id="c3", name="noop", idempotency_key=idempotency_key("r", "c2")
+            ),
+        ],
+        "idempotency key",
+        id="a copy started under the first copy's key before that copy has a result",
+    ),
     pytest.param(
         ["start", responded(1, C1), STARTED_C1.model_copy(update={"name": "send_email"})],
         "names tool 'send_email'",
@@ -2336,6 +2352,25 @@ async def test_a_log_that_breaks_the_shape_of_a_run_is_refused(events, says):
             await agent.arun(run_id="r")
         with pytest.raises(LogError, match=says):
             await agent.aget("r")
+
+
+async def test_a_copy_started_under_the_first_copys_key_after_its_result_loads():
+    """HN1: the other side of the row above. Once the first copy has its result, a copy of it in the same reply may start under its key, as the agent writes for an idempotent tool; the log loads and reads back."""
+    first_key = idempotency_key("r", "c2")
+    events = [
+        responded(1, C2, C3),
+        ToolStarted(turn=1, call_id="c2", name="noop", idempotency_key=first_key),
+        ToolFinished(turn=1, call_id="c2", name="noop", output="ok"),
+        ToolStarted(turn=1, call_id="c3", name="noop", idempotency_key=first_key),
+        ToolFinished(turn=1, call_id="c3", name="noop", output="ok"),
+    ]
+    agent = Agent("fake", provider=FakeLLM(), tools=[noop])
+    stored = [start(agent.fingerprint), *events]
+    journal = StoredLog([Record(seq=i, event=e) for i, e in enumerate(stored)])
+    agent = Agent("fake", provider=FakeLLM(), tools=[noop], journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.aget("r")
+    assert result is not None and list(result.events) == stored
 
 
 @pytest.mark.parametrize(("events", "says"), BROKEN_LOGS)
