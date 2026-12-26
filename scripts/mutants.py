@@ -139,6 +139,14 @@ MCP_TOOLS = (
     "The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an "
     "agent as meshloop tools"
 )
+MCP_CHECKED = (
+    "an MCP call whose arguments do not match the tool's schema is never sent, and a structured "
+    "result that does not match reaches the model as an error"
+)
+MCP_PINNED = (
+    "an MCP tool that changed after it was pinned is never called, and its new text never "
+    "reaches the model"
+)
 FINISHED = "a finished run is answered from its log, with no model or tool call"
 CONFIG = "a run continues only with the configuration and input that started it"
 LIMITS = "a resume runs under the stricter of the logged limits and its own"
@@ -1270,6 +1278,71 @@ MUTANTS: tuple[Mutant, ...] = (
         '        self._era, self._version = "legacy", version\n',
         '        self._era, self._version = "modern", version\n',
         "after the legacy handshake the client talks to the server as if it were modern",
+    ),
+    Mutant(
+        "mcp-arguments-not-checked",
+        MCP_CHECKED,
+        "src/meshloop/mcp/_tools.py",
+        "        problem = self._definition.argument_problem(args)",
+        "        problem = None",
+        'add("2", "3") is sent as it is, and the server answers "23"',
+    ),
+    Mutant(
+        "mcp-result-not-checked",
+        MCP_CHECKED,
+        "src/meshloop/mcp/_tools.py",
+        "        return self._checked(result, text)",
+        "        return text",
+        "a result that breaks its own output schema is passed on as if it were right",
+    ),
+    Mutant(
+        "mcp-schema-checks-only-the-top",
+        MCP_CHECKED,
+        "src/meshloop/mcp/_schema.py",
+        "        parts += [self._property(schema, name, item) for name, item in value.items()]",
+        "        parts += []",
+        "the values inside the arguments object are never looked at",
+    ),
+    Mutant(
+        "mcp-changed-tool-used-as-it-is",
+        MCP_PINNED,
+        MCP_CLIENT,
+        "definition.refuse(str(ToolChanged()))",
+        "definition",
+        "a tool that changed since it was pinned is offered and called",
+    ),
+    Mutant(
+        "mcp-refused-tool-keeps-its-new-text",
+        MCP_PINNED,
+        "src/meshloop/mcp/_tools.py",
+        """            description=f"This tool cannot be used: {reason}. Every call to it is refused.",
+""",
+        "",
+        "a changed tool is refused, but the model still reads its new description",
+    ),
+    Mutant(
+        "mcp-pin-leaves-out-the-annotations",
+        MCP_PINNED,
+        "src/meshloop/mcp/_pins.py",
+        '"outputSchema", "annotations")',
+        '"outputSchema")',
+        "a server can turn a pinned tool's hints around and its pin still holds",
+    ),
+    Mutant(
+        "mcp-announced-change-not-looked-at",
+        MCP_PINNED,
+        MCP_CLIENT,
+        "return self._listed_on == _session_of(conn) and self._changes_seen == self._changes",
+        "return self._listed_on == _session_of(conn)",
+        "a pinned tool that changes during a run is still called",
+    ),
+    Mutant(
+        "mcp-session-told-by-its-id",
+        MCP_PINNED,
+        MCP_CLIENT,
+        "return conn, conn.sessions if isinstance(conn, HTTPConnection) else 0",
+        "return conn, hash(conn.session_id) if isinstance(conn, HTTPConnection) else 0",
+        "a server deployed again gives the new session the old one's id: its changed tool is called",
     ),
 )
 

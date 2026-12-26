@@ -609,6 +609,36 @@ rules). Its schema is the server's `inputSchema` as written, with only a missing
 too deep or too long, leaves that one tool out: the server's other tools still work, and the model
 sees each schema only as the server wrote it.
 
+Arguments are checked against the `inputSchema` before a call is sent, and a structured result
+against the `outputSchema` before the model reads it (T-4; on by default, `check_schemas=False`
+leaves both to the server). Wrong arguments are `bad_arguments`, and nothing is sent. A wrong result
+is an `exception` that keeps what the tool returned: the server answered, so the outcome of a side
+effect is known, the run does not pause, and the text tells the model not to repeat it. The checker
+(`mcp/_schema.py`) reports only what is surely wrong, so what it does not check (`format`,
+`unevaluatedProperties`, a `$ref` to another document, a pattern outside a short grammar, or
+one of the few texts that engines read apart, such as one with a last newline) never refuses a call the server would take. Its work is bounded, since the
+server writes the schema, and a pattern is judged only when each of its characters is known and
+counted: arguments that would need more are not sent, and a result that would need more, or whose
+schema is past the size bounds, is passed on with a first line that says it was not checked. A tool
+whose own schema is not valid JSON Schema is listed, and every call to it is refused as `blocked`;
+the model reads that the schema is invalid, and only a person reads where (default taken 2026-12-26, owner to confirm). Proof: "an MCP call whose arguments do
+not match the tool's schema is never sent, and a structured result that does not match reaches the
+model as an error".
+
+`MCPTool.fingerprint` is a SHA-256 of the tool's name, title, description, schemas and annotations,
+as the server sent them. With `pins={name: fingerprint}`, a tool that changed since a person read it
+is listed under its name with none of the server's new text, and every call to it is refused until
+the new fingerprint is pinned; a tool with no pin is left out. The comparison is part of sending the
+call, on the connection and in the session it goes out on: when the server says its tools changed,
+was started again, or forgot its HTTP session (it was deployed again), they are listed again first
+(and once more if it says so during that),
+and a call that is sent again in a new session, or whose `auth` took long enough for either to happen,
+is compared again. The client counts the sessions it
+opened, because the server chooses a session's id and may give the same one again. Pins are opt-in:
+without them a changed tool is used as it is, and nothing is logged (default taken 2026-12-26, owner
+to confirm; L-T4). Proof: "an MCP tool that changed after it was pinned is never called, and its new
+text never reaches the model".
+
 The server's annotations set the flags from the safe side, and only for a server created with
 `trusted=True`: from any other, every tool reads as if it had no annotations (T-1; default taken
 2026-12-26, owner to confirm). A tool has side effects unless `readOnlyHint` is true, needs approval
@@ -629,7 +659,11 @@ request.
 
 A stdio server gets only the variables you pass plus a short allowlist, runs in its own process
 group, and is stopped with end of input, then SIGTERM, then SIGKILL; when it exits for any reason,
-what is left of its group is stopped too, so helpers it started do not outlive it. The client's
+what is left of its group is stopped too, so helpers it started do not outlive it. Over HTTP,
+`StreamableHTTP(auth=...)` takes an `httpx.Auth` for a token that is refreshed. It may have a request
+sent again only after a 401, 403 or 407, which mean that the server did not process it, and a copy
+of the request, such as one with a signed URL, counts as the request. An OAuth
+client and tool search are non-goals (ADR 0002, "Non-goals"). The client's
 errors (`MCPError` and its subclasses) are `MeshloopError`s, defined in `meshloop.errors` and
 imported from `meshloop.mcp`. [ADR 0002](adr/0002-mcp-client.md) has the options, the trade-offs and
 the limits.
@@ -1228,6 +1262,8 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The examples in the package's page (`README-meshloop.md`) and in the docstring of `meshloop` run as written | the examples in the documents run as written |
 | MCP tools run in an agent as meshloop tools, over stdio and Streamable HTTP, in both protocol eras ([MCP](#mcp)) | The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools |
 | A side-effecting MCP call cut off by a dead connection or a timeout is never repeated ([MCP](#mcp)) | A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown |
+| An MCP call that breaks the tool's schema is not sent, and a result that does is an error ([MCP](#mcp)) | an MCP call whose arguments do not match the tool's schema is never sent, and a structured result that does not match reaches the model as an error |
+| A pinned MCP tool that changed is refused ([MCP](#mcp)) | an MCP tool that changed after it was pinned is never called, and its new text never reaches the model |
 | The MCP client works with the official MCP Python SDK server ([MCP](#mcp)) | meshloop's MCP client works with the official MCP Python SDK server |
 | An eval that crashed resumes without buying a reply twice ([Evals](#evals)) | a crashed eval resumes without buying any model reply twice |
 | A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |

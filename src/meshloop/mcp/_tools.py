@@ -38,6 +38,8 @@ from . import _jsonrpc as jsonrpc
 from ._checks import is_seconds, shown
 from ._errors import MCPConnectionError, MCPError, MCPRemoteError
 from ._http import _TCHAR, header_value
+from ._pins import ToolChanged, fingerprint, pinned_part
+from ._schema import InvalidSchema, Schema, Unchecked
 
 if TYPE_CHECKING:
     from ._client import MCPClient
@@ -51,6 +53,8 @@ _NOT_IN_NAME = re.compile(r"[^a-zA-Z0-9_-]")
 _HASH_CHARS = 8
 _MAX_MCP_NAME_CHARS = 1024
 _MAX_SCHEMA_DEPTH = 64
+_MAX_DEFINITION_DEPTH = 100  # of the whole entry: a schema's 64 levels and more
+_REASON_CHARS = 500  # of a server's schema mistake, in what the model reads
 _FIELD_CHARS = 500  # a mime type, URI or name shown in a placeholder
 _ERROR_CHARS = 2_000
 _SAFE_INTEGER = 2**53 - 1  # x-mcp-header integers must fit a JavaScript number exactly
@@ -139,18 +143,75 @@ class HeaderParam:
 
 @dataclass(frozen=True, slots=True)
 class Definition:
-    """A tool definition from ``tools/list`` that passed every check, ready to adapt."""
+    """A tool definition from ``tools/list`` that can be offered to a model, ready to adapt.
+
+    ``refused``: why no call to it is made, for a tool that is listed all the same (its own
+    schema is invalid, or it changed since it was pinned); None for a usable one. It may quote
+    the server, so the model gets ``refusal``, a sentence of meshloop's own."""
 
     name: str
     description: str
     schema: dict[str, Any]
     annotations: dict[str, Any]
     headers: tuple[HeaderParam, ...]
+    fingerprint: str
+    as_sent: dict[str, Any]  # what the fingerprint covers
+    arguments: Schema | None = None  # None: not checked (check_schemas=False)
+    results: Schema | None = None  # None: not checked, or the tool has no outputSchema
+    results_unchecked: str | None = None  # why not, for an outputSchema past the bounds
+    refused: str | None = None
+    refusal: str | None = None
+
+    def refuse(self, reason: str, detail: str = "") -> Definition:
+        """This tool, listed but never called. Nothing the server wrote about it but its name
+        reaches the model: a changed description may be the attack, and an invalid schema
+        makes a model's API refuse the whole request. ``detail`` is for the person, and may
+        quote the server. No person is asked to approve a call that is not going to be made,
+        so the tool has no hints either."""
+        return dataclasses.replace(
+            self,
+            description=f"This tool cannot be used: {reason}. Every call to it is refused.",
+            schema={"type": "object"},
+            annotations={},
+            headers=(),
+            arguments=None,
+            results=None,
+            results_unchecked=None,
+            refused=reason + detail,
+            refusal=reason,
+        )
+
+    def argument_problem(self, args: Mapping[str, Any]) -> str | None:
+        """What is wrong with a call's arguments, by the tool's inputSchema (T-4)."""
+        if self.arguments is None:
+            return None
+        try:
+            found = self.arguments.problems(args, "arguments")
+        except Unchecked as exc:
+            return f"the arguments could not be checked against the tool's schema: {exc}"
+        return found and f"the arguments do not match the tool's schema: {found}"
+
+    def result_problem(self, result: CallResult) -> str | None:
+        """What is wrong with a successful result, by the tool's outputSchema (T-4). MCP
+        servers that declare one MUST send a structured result that matches it. Raises
+        ``Unchecked`` for one, or for a schema, too large to check."""
+        checked = self.results is not None or self.results_unchecked is not None
+        if not checked or result.is_error:
+            return None
+        if not result.has_structured_content:
+            return "it has no structured content"
+        if self.results is None:
+            raise Unchecked(self.results_unchecked)
+        return self.results.problems(result.structured_content, "result")
 
 
 class Rejected(Exception):
     """A tool definition that cannot be used; the message says why. The tool is left out
     and the others stay usable."""
+
+
+class _TooLarge(Rejected):
+    """A schema past the bounds: nothing is known to be wrong with it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +262,13 @@ def check_prefix(prefix: str) -> str:
 
 
 def read_definition(
-    raw: Any, *, server: str, http: bool, max_description_chars: int, max_schema_chars: int
+    raw: Any,
+    *,
+    server: str,
+    http: bool,
+    max_description_chars: int,
+    max_schema_chars: int,
+    check_schemas: bool = True,
 ) -> Definition:
     """Check one entry of ``tools/list``. Raises ``Rejected`` with the reason."""
     if not isinstance(raw, dict):
@@ -214,13 +281,41 @@ def read_definition(
     schema = _checked_schema(raw.get("inputSchema"), max_schema_chars)
     annotations = raw.get("annotations")
     annotations = dict(annotations) if isinstance(annotations, dict) else {}
-    return Definition(
+    if not _within_depth(raw, _MAX_DEFINITION_DEPTH):  # it could not be hashed
+        raise Rejected(f"its definition is nested deeper than {_MAX_DEFINITION_DEPTH} levels")
+    definition = Definition(
         name=name,
         description=_description(raw, annotations, name, server, max_description_chars),
         schema=schema,
         annotations=annotations,
         headers=header_params(schema) if http else (),  # stdio may ignore x-mcp-header
+        fingerprint=fingerprint(raw),
+        as_sent=pinned_part(raw),
     )
+    return _with_checks(definition, raw, max_schema_chars) if check_schemas else definition
+
+
+def _with_checks(definition: Definition, raw: dict[str, Any], max_chars: int) -> Definition:
+    """The definition with its schemas ready to check calls, or refused when one of them is
+    not valid JSON Schema: then no call can be checked, and the server is broken anyway. An
+    ``outputSchema`` past the bounds is another matter: it is never sent to a model, so its
+    size does no harm, and the tool stays usable with its results not checked."""
+    label, checked = "inputSchema", definition
+    try:
+        checked = dataclasses.replace(definition, arguments=Schema(definition.schema))
+        if raw.get("outputSchema") is None:
+            return checked
+        label = "outputSchema"
+        results = Schema(_strict_copy(raw["outputSchema"], label, max_chars))
+        return dataclasses.replace(checked, results=results)
+    except _TooLarge as exc:
+        return dataclasses.replace(checked, results_unchecked=str(exc))
+    except Rejected as exc:
+        return definition.refuse(str(exc))
+    except InvalidSchema as exc:
+        return definition.refuse(
+            f"its {label} is not valid JSON Schema", f": {str(exc)[:_REASON_CHARS]}"
+        )
 
 
 def _checked_schema(schema: Any, max_chars: int) -> dict[str, Any]:
@@ -239,20 +334,25 @@ def _checked_schema(schema: Any, max_chars: int) -> dict[str, Any]:
         schema = {"type": "object", **schema}
     elif schema["type"] != "object":
         raise Rejected("its inputSchema does not describe a JSON object of arguments")
+    copy: dict[str, Any] = _strict_copy(schema, "inputSchema", max_chars)
+    return copy
+
+
+def _strict_copy(schema: Any, label: str, max_chars: int) -> Any:
+    """A copy of a schema that is known to be strict JSON within the bounds, or ``Rejected``."""
     if not _within_depth(schema, _MAX_SCHEMA_DEPTH):
-        raise Rejected(f"its inputSchema is nested deeper than {_MAX_SCHEMA_DEPTH} levels")
+        raise _TooLarge(f"its {label} is nested deeper than {_MAX_SCHEMA_DEPTH} levels")
     try:
         text = json.dumps(schema, ensure_ascii=False, allow_nan=False)
         text.encode("utf-8")
     except ValueError:  # NaN or an infinity; UnicodeEncodeError (a lone surrogate) is one too
         raise Rejected(
-            "its inputSchema holds a value JSON cannot carry (NaN, an infinity, or a broken "
-            "\\u escape), so it cannot reach the model as the server wrote it"
+            f"its {label} holds a value JSON cannot carry (NaN, an infinity, or a broken "
+            "\\u escape), so it cannot be used as the server wrote it"
         ) from None
     if len(text) > max_chars:
-        raise Rejected(f"its inputSchema is {len(text)} characters, more than {max_chars}")
-    copy: dict[str, Any] = json.loads(text)
-    return copy
+        raise _TooLarge(f"its {label} is {len(text)} characters, more than {max_chars}")
+    return json.loads(text)
 
 
 def _within_depth(value: Any, limit: int) -> bool:
@@ -466,6 +566,13 @@ class MCPTool(Tool):
     ``ToolPolicy``. The description and schema pass ``Tool.__init__``'s own checks too
     (strict JSON, text UTF-8 can encode); the client has already left out a tool whose
     schema would fail them.
+
+    ``fingerprint``: the hash of the tool's definition as the server sent it, to pin it with
+    (``MCPClient(pins=...)``). ``refused``: why every call to the tool is refused, or None:
+    its schema is not valid JSON Schema, or it changed since it was pinned. ``as_sent``: what
+    the fingerprint covers, whole and as the server wrote it, for the person who pins the tool:
+    ``description`` may be cut, and says nothing of the ``outputSchema``. For a refused tool it
+    holds the text the model is kept from, so never put it in a prompt.
     """
 
     def __init__(
@@ -493,7 +600,10 @@ class MCPTool(Tool):
         self.client = client
         self.mcp_name = definition.name
         self.annotations: Mapping[str, Any] = MappingProxyType(definition.annotations)
-        self._header_params = definition.headers
+        self.fingerprint = definition.fingerprint
+        self.as_sent: Mapping[str, Any] = MappingProxyType(definition.as_sent)
+        self.refused = definition.refused
+        self._definition = definition
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
         """Call the tool on the server. A failure the server reports, and one that surely
@@ -506,14 +616,28 @@ class MCPTool(Tool):
         is an error the model reads. The same holds when the tool's ``timeout_s`` runs out
         after the request left: the Toolbox cuts the call off by that rule (ADR 0007 J). A
         cancel of the run is never caught here: it reaches the agent as a cancel, so the
-        call stays open in the log, as after a crash."""
+        call stays open in the log, as after a crash.
+
+        Nothing is sent for a call to a refused tool (``blocked``), or for arguments that do
+        not match the tool's inputSchema (``bad_arguments``: the model reads what to fix). A
+        structured result that does not match the outputSchema is an ``exception`` that keeps
+        what the tool returned: the tool ran, so its outcome is known, and the run goes on."""
+        if self._definition.refusal is not None:
+            raise _blocked(self._definition.refusal)
         try:
             jsonrpc.encode({"arguments": args})
         except ValueError:
             raise ToolFailure(
                 "bad_arguments", "the arguments hold NaN or Infinity, which JSON cannot carry"
             ) from None
-        headers = param_headers(self._header_params, args)
+        problem = self._definition.argument_problem(args)
+        if problem is not None:
+            raise ToolFailure(
+                "bad_arguments",
+                f"{self.client._redact(problem)}. Nothing was sent. Fix the arguments and "
+                "call the tool again.",
+            )
+        headers = param_headers(self._definition.headers, args)
         server = self.client.name
         try:
             result = await self.client._call(
@@ -524,7 +648,10 @@ class MCPTool(Tool):
                 meta={IDEMPOTENCY_META_KEY: ctx.idempotency_key},
                 headers=headers,
                 timeout_s=None,  # the Toolbox enforces this tool's timeout_s
+                fingerprint=self.fingerprint,
             )
+        except ToolChanged as exc:
+            raise _blocked(str(exc)) from None
         except MCPRemoteError as exc:
             kind: ToolErrorKind = (
                 "bad_arguments" if exc.code == jsonrpc.INVALID_PARAMS else "exception"
@@ -555,7 +682,33 @@ class MCPTool(Tool):
             raise ToolFailure(
                 "exception", detail or "the tool reported an error and gave no details"
             )
-        return text
+        return self._checked(result, text)
+
+    def _checked(self, result: CallResult, text: str) -> str:
+        """The text of a successful result, once its structured part is known to match the
+        tool's outputSchema (T-4)."""
+        try:
+            problem = self._definition.result_problem(result)
+        except Unchecked as exc:
+            return f"[not checked against the tool's output schema: {exc}]\n{text}"
+        if problem is None:
+            return text
+        ran = " Its action was done, so do not repeat it." if self.side_effect else ""
+        raise ToolFailure(
+            "exception",
+            self.client._redact(
+                f"the tool ran, but its result does not match its own output schema, so it may "
+                f"be wrong: {problem}.{ran} It returned:\n{text}"
+            ),
+        )
+
+
+def _blocked(reason: str) -> ToolFailure:
+    return ToolFailure(
+        "blocked",
+        f"the tool cannot be used: {reason}. Nothing was sent. Do not call it again; a person "
+        "has to look at it.",
+    )
 
 
 def _lost_text(server: str, exc: MCPError) -> str:

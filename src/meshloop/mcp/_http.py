@@ -34,8 +34,9 @@ import base64
 import contextlib
 import logging
 import re
-from collections.abc import Callable, Coroutine, Mapping
-from typing import Any, Literal
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
+from typing import Any, Literal, NamedTuple
+from urllib.parse import quote
 
 import httpx
 
@@ -52,6 +53,7 @@ logger = logging.getLogger("meshloop.mcp")
 
 Era = Literal["modern", "legacy"]
 OnMessage = Callable[[jsonrpc.Message], "jsonrpc.Message | None"]
+StillRight = Callable[[], bool]
 
 _ERROR_BODY_BYTES = 64 * 1024  # read this much of an error body, to find a JSON-RPC error in it
 _EXCERPT_CHARS = 300
@@ -62,6 +64,7 @@ _MAX_RETRY_WAIT_S = 10.0
 _DEFAULT_RESUME_WAIT_S = 0.5
 _UNSENDABLE = (httpx.LocalProtocolError, httpx.UnsupportedProtocol)
 _NEVER_CONNECTED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_REFUSED_CREDENTIALS = (401, 403, 407)
 _NOT_PROCESSED = (408, 429)  # "try again later": never the request's answer, whatever the body
 # Methods whose Mcp-Name header carries params.name, or params.uri.
 _NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
@@ -70,6 +73,7 @@ _VERSION_HEADER_SINCE = "2025-06-18"
 _TOKEN_CHARS = 16  # a path segment this long may be a key (some servers put one in the URL)
 _SECRET_CHARS = 4  # a shorter header value is no secret, and hiding it would garble the text
 _SECRET_WORD_CHARS = 8  # a word of a header value this long may be a key on its own
+_NO_CREDENTIAL = frozenset({"host", "content-length"})  # they differ in a copy to another URL
 _WORD_BREAKS = re.compile(r"[\s,;=]+")
 _TCHAR = frozenset("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
@@ -81,6 +85,17 @@ class StreamableHTTP:
     appear in errors or ``repr``. ``transport`` is an ``httpx`` transport, for tests
     (``httpx.MockTransport``) or custom networking. ``resume_attempts`` bounds the GETs that
     try to resume a legacy stream cut off before its response.
+
+    ``auth`` is an ``httpx.Auth``, for credentials that change: a token that is refreshed
+    when the server answers 401, or a signature per request. It may send requests of its own
+    (to a token endpoint) and may send the MCP request again after a 401, 403 or 407, which
+    means that it was not processed; after any other answer it may not, because the tool may
+    have run. A request it yields counts as the MCP request, and not as one of its own, when it
+    is that object, or has its method and goes to the same address (whatever the query) or
+    carries the same body: so a copy with a signed URL is held to the same rules. What it adds
+    to a request's headers or query is kept out of errors like ``headers``. One client's calls
+    run at the same time, so an ``auth`` that refreshes a token needs a lock.
+    There is no OAuth client here (ADR 0002): ``auth`` is where one plugs in.
     """
 
     def __init__(
@@ -88,6 +103,7 @@ class StreamableHTTP:
         url: str,
         *,
         headers: Mapping[str, str] | None = None,
+        auth: httpx.Auth | None = None,
         connect_timeout_s: float = 10.0,
         max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
         resume_attempts: int = 3,
@@ -95,6 +111,9 @@ class StreamableHTTP:
     ) -> None:
         self.url = _checked_url(url)
         self.headers = _checked_headers(headers or {})
+        if auth is not None and not isinstance(auth, httpx.Auth):
+            raise ConfigError("auth must be an httpx.Auth, such as a subclass that adds a token")
+        self.auth = auth
         if not is_seconds(connect_timeout_s):
             raise ConfigError("connect_timeout_s must be a positive number of seconds")
         if not (is_whole(max_message_bytes, 1024) and is_whole(resume_attempts, 0)):
@@ -118,8 +137,11 @@ class StreamableHTTP:
 
     def __repr__(self) -> str:
         names = ", ".join(sorted(self.headers))
-        return f"StreamableHTTP({self.origin + '/...'!r}" + (
-            f", headers=<{names}>)" if names else ")"
+        auth = f", auth=<{type(self.auth).__name__}>" if self.auth is not None else ""
+        return (
+            f"StreamableHTTP({self.origin + '/...'!r}"
+            + (f", headers=<{names}>" if names else "")
+            + f"{auth})"
         )
 
     def secrets(self) -> list[str]:
@@ -192,6 +214,48 @@ def _header_secrets(value: str) -> list[str]:
     return [part for part in found if len(part) >= _SECRET_CHARS]
 
 
+class _Plain(NamedTuple):
+    """The MCP request before an auth had it: an auth may change the request object itself."""
+
+    method: str
+    url: httpx.URL
+    headers: dict[str, str]
+    body: bytes
+
+    @classmethod
+    def of(cls, request: httpx.Request) -> _Plain:
+        return cls(request.method, request.url, dict(request.headers), request.content)
+
+    async def is_sent_as(self, outgoing: httpx.Request) -> bool:
+        """Whether a request that an auth made is this one: to the same address, or with the
+        same body. When in doubt it is, because the mistake the other way would tell the model
+        that a side effect did not happen, and could send it twice."""
+        if outgoing.method != self.method:
+            return False
+        if _address(outgoing.url) == _address(self.url):
+            return True
+        return bool(self.body) and await outgoing.aread() == self.body
+
+    def secrets_added(self, outgoing: httpx.Request) -> list[str]:
+        """The credentials that an auth put in the headers and the query, or changed there."""
+        found = [
+            secret
+            for name, value in outgoing.headers.items()
+            if name not in _NO_CREDENTIAL and self.headers.get(name) != value
+            for secret in _header_secrets(value)
+        ]
+        before = set(self.url.params.multi_items())
+        for item in outgoing.url.params.multi_items():
+            if item not in before and len(item[1]) >= _SECRET_WORD_CHARS:
+                # As text and as the URL writes it: a server may quote either.
+                found += [item[1], quote(item[1], safe="")]
+        return found
+
+
+def _address(url: httpx.URL) -> tuple[str, str, int | None, str]:
+    return url.scheme, url.host, url.port, url.path
+
+
 def header_value(text: str) -> str:
     """A value for ``Mcp-Name`` or ``Mcp-Param-*``: as is when it is plain visible ASCII,
     else the spec's sentinel form ``=?base64?<base64 of the UTF-8>?=``. A plain value that
@@ -222,11 +286,13 @@ class HTTPConnection:
         on_message: OnMessage,
         name: str,
         redact: Callable[[str], str] = lambda text: text,
+        learn_secrets: Callable[[Iterable[str]], None] = lambda secrets: None,
     ) -> None:
         self._config = config
         self._on_message = on_message
         self._name = name
         self._redact = redact  # for server text that ends up in an error
+        self._learn_secrets = learn_secrets  # credentials that config.auth added to a request
         self._client = httpx.AsyncClient(
             transport=config.transport,
             timeout=httpx.Timeout(None, connect=config.connect_timeout_s),
@@ -235,6 +301,9 @@ class HTTPConnection:
         self.era: Era | None = None
         self.version: str | None = None
         self.session_id: str | None = None
+        # How many sessions were opened. This tells a new one from the last, and the id does not:
+        # the server chooses it, and may hand out the same one again.
+        self.sessions = 0
         self.probe_session: str | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._replies: set[asyncio.Task[None]] = set()
@@ -248,22 +317,26 @@ class HTTPConnection:
     # ---- requests ----------------------------------------------------------------------
 
     async def request(
-        self, message: jsonrpc.Message, extra_headers: Mapping[str, str] | None = None
+        self,
+        message: jsonrpc.Message,
+        extra_headers: Mapping[str, str] | None = None,
+        still_right: StillRight | None = None,
     ) -> jsonrpc.Message:
         """POST one request and return its response message (a result or an error).
 
         Raises ``MCPConnectionError`` (``sent`` says whether the server may have acted),
         ``MCPProtocolError``, or ``SessionExpired`` (legacy: initialize again, then retry).
+        ``still_right`` is asked once an auth is done, just before the request leaves, since a
+        new token can take a while: ``NoLongerRight`` when it says no, and nothing was sent.
         """
         if self._closed:
             raise MCPConnectionError("the client closed the connection", sent=False)
         body = jsonrpc.encode(message)
         headers = self._headers(message, extra_headers)
+        session = self.sessions if "Mcp-Session-Id" in headers else None
         try:
-            async with self._client.stream(
-                "POST", self._config.url, content=body, headers=headers
-            ) as response:
-                return await self._answer(message, response, headers.get("Mcp-Session-Id"))
+            async with self._exchange("POST", headers, body, still_right) as response:
+                return await self._answer(message, response, session)
         except asyncio.CancelledError:
             if self.era == "legacy" and message.get("method") != "initialize":
                 # Before 2026-07-28 a dropped connection is not a cancellation: say it.
@@ -280,11 +353,8 @@ class HTTPConnection:
         if self._closed:
             raise MCPConnectionError("the client closed the connection", sent=False)
         try:
-            async with self._client.stream(
-                "POST",
-                self._config.url,
-                content=jsonrpc.encode(message),
-                headers=self._headers(message),
+            async with self._exchange(
+                "POST", self._headers(message), jsonrpc.encode(message)
             ) as response:
                 if response.status_code not in (200, 202, 204):
                     raise MCPConnectionError(
@@ -372,12 +442,93 @@ class HTTPConnection:
                 headers["Mcp-Session-Id"] = self.session_id
         return headers
 
+    @contextlib.asynccontextmanager
+    async def _exchange(
+        self,
+        method: str,
+        headers: Mapping[str, str],
+        body: bytes | None = None,
+        still_right: StillRight | None = None,
+    ) -> AsyncIterator[httpx.Response]:
+        """One request to the server and its answer, the body not read yet."""
+        request = self._client.build_request(
+            method, self._config.url, content=body, headers=dict(headers)
+        )
+        if self._config.auth is None:
+            response = await self._client.send(request, stream=True)
+        else:
+            response = await self._authorized(request, self._config.auth, still_right)
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+    async def _authorized(
+        self, request: httpx.Request, auth: httpx.Auth, still_right: StillRight | None
+    ) -> httpx.Response:
+        """The answer to ``request``, sent through the auth's flow.
+
+        httpx could drive the flow itself, but its errors would not say which request
+        failed. Here a token endpoint that is down reads as "the MCP request was not sent",
+        so a side effect is a failure the model reads and not an outcome a person must check.
+        """
+        plain = _Plain.of(request)
+        flow = auth.async_auth_flow(request)
+        may_have_run = False  # the MCP request left, and was not refused
+        response: httpx.Response | None = None
+        try:
+            outgoing = await anext(flow)
+            while True:
+                is_ours = outgoing is request or await plain.is_sent_as(outgoing)
+                if is_ours:
+                    if may_have_run:
+                        raise MCPConnectionError(
+                            f"the auth for the MCP server {self._name!r} asked to send a request "
+                            "again that may have been processed; it was not sent again",
+                            sent=True,
+                            retryable=False,
+                        )
+                    if still_right is not None and not still_right():
+                        raise NoLongerRight
+                    self._learn_secrets(plain.secrets_added(outgoing))
+                    may_have_run = True
+                if response is not None:
+                    await response.aclose()
+                response = None
+                try:
+                    response = await self._client.send(outgoing, stream=True)
+                except httpx.HTTPError as exc:
+                    if is_ours:
+                        raise self._failed(exc) from None
+                    raise
+                if is_ours and response.status_code in _REFUSED_CREDENTIALS:
+                    may_have_run = False
+                try:
+                    outgoing = await flow.asend(response)
+                except StopAsyncIteration:
+                    answer, response = response, None
+                    return answer
+        except (MCPConnectionError, NoLongerRight):
+            raise
+        except Exception as exc:  # one of the auth's own requests, or its code
+            # The type only: the text of an error from the auth may quote a credential.
+            raise MCPConnectionError(
+                f"the auth for the MCP server {self._name!r} failed ({type(exc).__name__})",
+                sent=may_have_run,
+                retryable=not may_have_run and isinstance(exc, _NEVER_CONNECTED),
+            ) from None
+        finally:
+            if response is not None:
+                await response.aclose()
+            await flow.aclose()
+
     # ---- answers -----------------------------------------------------------------------
 
     async def _answer(
-        self, message: jsonrpc.Message, response: httpx.Response, session: str | None
+        self, message: jsonrpc.Message, response: httpx.Response, session: int | None
     ) -> jsonrpc.Message:
-        """The response to ``message``. ``session`` is the session id the request carried."""
+        """The response to ``message``. ``session`` is the number of the session that the
+        request went to (see ``sessions``), None when it named none."""
         status = response.status_code
         request_id = message["id"]
         if message.get("method") == "server/discover":
@@ -418,14 +569,12 @@ class HTTPConnection:
         """The session the initialize response opens: its Mcp-Session-Id, or none at all
         (a renewed session may come without one)."""
         session = response.headers.get("mcp-session-id")
-        if session is None:
-            self.session_id = None
-            return
-        if not session or not all("!" <= c <= "~" for c in session):
+        if session is not None and not (session and all("!" <= c <= "~" for c in session)):
             raise MCPProtocolError(
                 f"the MCP server {self._name!r} sent an Mcp-Session-Id that is not visible ASCII"
             )
         self.session_id = session
+        self.sessions += 1  # with the id, so no request reads one of them without the other
 
     def _from_json(self, body: bytes, request_id: Any) -> jsonrpc.Message:
         for message in jsonrpc.decode(body) or ():
@@ -499,17 +648,15 @@ class HTTPConnection:
                 headers["MCP-Protocol-Version"] = self.version
             parser.reset()
             try:
-                async with self._client.stream(
-                    "GET", self._config.url, headers=headers
-                ) as response:
+                async with self._exchange("GET", headers) as response:
                     content_type = (
                         response.headers.get("content-type", "").split(";")[0].strip().lower()
                     )
                     if response.status_code != 200 or content_type != "text/event-stream":
                         return None  # the server does not resume streams
                     found = await self._read_events(response, parser, request_id)
-            except httpx.TransportError:
-                continue
+            except (httpx.TransportError, MCPConnectionError):
+                continue  # MCPConnectionError: from the auth, about this GET, not the request
             if found is not None:
                 return found
         return None
@@ -520,7 +667,7 @@ class HTTPConnection:
         response: httpx.Response,
         body: bytes,
         request_id: Any,
-        session: str | None,
+        session: int | None,
     ) -> jsonrpc.Message:
         """An HTTP error status: the server's answer, or a ``MCPConnectionError`` that says
         whether the server may have acted.
@@ -536,7 +683,7 @@ class HTTPConnection:
         what = f"the MCP server {self._name!r} answered HTTP {status}"
         if status == 404 and self.era == "legacy" and session is not None:
             raise SessionExpired(session)
-        if status in (401, 403, 407):
+        if status in _REFUSED_CREDENTIALS:
             raise MCPConnectionError(
                 f"{what}: it refused the credentials. Check the headers (an Authorization token?).",
                 sent=False,
@@ -627,7 +774,8 @@ class HTTPConnection:
             headers["MCP-Protocol-Version"] = self.version
         with contextlib.suppress(Exception):
             async with asyncio.timeout(_CLOSE_TIMEOUT_S):
-                await self._client.delete(self._config.url, headers=headers)
+                async with self._exchange("DELETE", headers):
+                    pass
 
     async def close(self) -> None:
         """End a legacy session (DELETE, best effort), stop background sends, close the
@@ -652,11 +800,16 @@ class HTTPConnection:
 
 class SessionExpired(Exception):
     """A legacy server forgot the session (HTTP 404). The request was not processed: start
-    a new session with ``initialize`` and send it again. ``session`` is the id that expired."""
+    a new session with ``initialize`` and send it again. ``session`` is the number of the one
+    that ended (``HTTPConnection.sessions``)."""
 
-    def __init__(self, session: str) -> None:
+    def __init__(self, session: int) -> None:
         super().__init__("the session has ended")
         self.session = session
+
+
+class NoLongerRight(Exception):
+    """What a request was decided on changed while its auth ran. The request was not sent."""
 
 
 def _answers(message: jsonrpc.Message, request_id: Any) -> bool:

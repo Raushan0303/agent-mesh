@@ -1,0 +1,10 @@
+$ python examples/mcp_overhead_bench.py --rounds 15
+Python 3.14.6, Darwin arm64, 12 CPUs, load average 19.2
+15 rounds of 1000 calls each, after 50 to warm up; microseconds per call
+
+tool                      median  lowest  highest     p95
+async @tool                   14      13       24      26
+sync @tool                   207     170      285     480
+MCP, stdio                   411     303      488     955
+MCP, stdio, no checks        307     267      415     831
+the two checks alone          21      19       37      40

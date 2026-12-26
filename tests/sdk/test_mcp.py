@@ -353,6 +353,15 @@ def test_a_schema_nested_too_deeply_is_rejected_before_it_reaches_the_fingerprin
         definition({"name": "deep", "inputSchema": node})
 
 
+def test_a_definition_nested_too_deeply_anywhere_is_rejected_before_it_is_hashed():
+    """The fingerprint covers the annotations and the output schema too. A tool that could not be hashed is one bad tool, not a crash of tools()."""
+    node: dict[str, Any] = {}
+    for _ in range(5_000):
+        node = {"a": node}
+    with pytest.raises(Rejected, match="its definition is nested deeper than 100 levels"):
+        definition({"name": "deep", "inputSchema": {"type": "object"}, "annotations": node})
+
+
 @pytest.mark.parametrize(
     "raw_schema",
     [
@@ -1809,6 +1818,7 @@ class FakeHTTP:
                 "http://mcp.test/mcp",
                 transport=self.transport(),
                 headers=settings.pop("headers", None),
+                auth=settings.pop("auth", None),
             ),
             **settings,
         )
@@ -2081,20 +2091,21 @@ async def test_an_expired_legacy_session_is_renewed_and_the_request_sent_again()
 
 
 @pytest.mark.asyncio
-async def test_calls_that_find_the_session_expired_together_renew_it_once():
-    """Two calls get the same 404 at once: one new initialize, then both are sent again on the new session."""
+@pytest.mark.parametrize("renewed", ["s-2", "s-1"], ids=["new-id", "same-id"])
+async def test_calls_that_find_the_session_expired_together_renew_it_once(renewed):
+    """Two calls get the same 404 at once: one new initialize, then both are sent again on the new session, also when the server gives it the id of the old one."""
     fake = FakeHTTP("legacy")
     arrived: list[Any] = []
     both = asyncio.Event()
 
     async def expire_together(body, request):
-        if request.headers.get("mcp-session-id") != "s-1":
+        if len(arrived) == 2:
             return None  # the new session: answered as usual
         arrived.append(body["id"])
         if len(arrived) == 2:
             both.set()
         await both.wait()
-        fake.session = "s-2"
+        fake.session = renewed
         return FakeHTTP.error(404, None, -32600, "Session not found")
 
     fake.overrides["tools/call"] = expire_together
@@ -2104,7 +2115,7 @@ async def test_calls_that_find_the_session_expired_together_renew_it_once():
         )
     assert (one.text, two.text) == ("one", "two")
     assert len(fake.posted("initialize")) == 2 and len(fake.calls) == 2
-    assert [h["mcp-session-id"] for h, _ in fake.posted("tools/call")[2:]] == ["s-2", "s-2"]
+    assert [h["mcp-session-id"] for h, _ in fake.posted("tools/call")[2:]] == [renewed, renewed]
 
 
 @pytest.mark.asyncio
@@ -2887,7 +2898,9 @@ async def test_a_tool_error_from_the_server_is_a_result_the_model_reads(tmp_path
         m.tool_call_id: m.content for m in result.messages if getattr(m, "role", "") == "tool"
     }
     assert outputs["c1"] == "Error (exception): The disk is full."
-    assert outputs["c2"] == "5"  # the server decides what its arguments mean
+    # T-4: checked before it is sent. The test server would have echoed the number.
+    assert outputs["c2"].startswith("Error (bad_arguments): ")
+    assert "text: expected string, got 5" in outputs["c2"]
     assert result.stop_reason is StopReason.ANSWER
 
 
@@ -3563,6 +3576,8 @@ def load_module(path: Path) -> Any:
 # the checks read the flags their annotations give (T-1: only a trusted server's count).
 async def check_official(server: MCPClient, era: str) -> None:
     assert server.era == era and server.server_info.get("name") == "official"
+    # Before tools() the schemas are not known here, and the server's own check answers.
+    assert (await server.call_tool("add", {"a": "x"})).is_error
     tools = {t.mcp_name: t for t in await server.tools()}
     assert set(tools) == {"add", "delete_file", "send_email"}
     assert not tools["add"].side_effect and tools["delete_file"].requires_approval
@@ -3573,7 +3588,8 @@ async def check_official(server: MCPClient, era: str) -> None:
         {"result": 42},
         False,
     )
-    assert (await server.call_tool("add", {"a": "x"})).is_error
+    with pytest.raises(ValueError, match='"b" is missing; a: expected integer'):
+        await server.call_tool("add", {"a": "x"})  # now the client knows the schema
     llm = FakeLLM(calls(call("official__add", {"a": 1, "b": 2}, id="c1")), reply("3"))
     run = await Agent("fake", provider=llm, tools=list(tools.values())).arun("1 + 2?")
     assert run.stop_reason is StopReason.ANSWER

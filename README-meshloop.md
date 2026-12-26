@@ -183,6 +183,32 @@ async def send_email(to: str, subject: str, ctx: ToolContext) -> str:
 
 The agent fills in `ctx`; the model never sees it.
 
+## Tools from an MCP server
+
+`meshloop.mcp.MCPClient` gives an agent the tools of any MCP server, over stdio or Streamable
+HTTP. This example runs an agent on a small server of its own, with a scripted model, so it needs
+no key and no network:
+
+```bash
+python examples/mcp_agent.py
+```
+
+meshloop does not take the server's word for what it can check itself:
+
+- A call whose arguments do not match the tool's schema is not sent. The model reads what is
+  wrong and can fix it. A structured result that does not match reaches the model as an error.
+- A tool asks a person before each call, unless you say that it only reads
+  (`policies={"search": ToolPolicy(read_only=True)}`) or that you trust the server's own hints
+  (`trusted=True`).
+- `pins=` holds the fingerprint of each tool a person has read. A tool that changes later is
+  refused until someone reads it again. Pins are off until you pass them.
+  `python examples/mcp_inspect.py --save-pins pins.json -- <the server's command>` shows all
+  that a pin covers and writes the file.
+
+A token that expires goes in as `StreamableHTTP(url, auth=...)`, an `httpx.Auth`. An OAuth client
+and a search over many tools are not part of meshloop:
+[ADR 0002](adr/0002-mcp-client.md#non-goals) says why, and what to do instead.
+
 ## Budgets
 
 With `budget_usd=`, the run stops with `stop_reason="budget"` once its spend reaches the

@@ -4,6 +4,8 @@
 - Date: 2026-12-24
 - Revised: 2026-12-25, for the fix round's shapes (ADR 0007): public `cut_off`,
   `OutcomeUnknown`, fixed tool flags, strict schema checks, `ToolContext.attempt`
+- Revised: 2026-12-26: schema checks on the client (T-4), pins (L-T4), `auth=` (T-7), the
+  declared non-goals (T-7, T-8) and the overhead of a call (T-9)
 
 ## Context
 
@@ -49,7 +51,7 @@ timeouts.
 handshakes. It cannot talk to most servers that exist today.
 
 **C. Our own client, both eras, on asyncio and httpx.** It works with every server and adds
-no dependency, and we decide what each failure means. The cost is code to own (about 2,800
+no dependency, and we decide what each failure means. The cost is code to own (about 4,000
 lines in `src/meshloop/mcp/`), an era test that is partly a heuristic, and a specification
 that moves.
 
@@ -115,6 +117,166 @@ owner to confirm; T-1): they count only with `trusted=True` too, as the MCP spec
 servers"). For a server you do not trust, mark the read tools you have checked per tool:
 `policies={"search": ToolPolicy(read_only=True)}` lifts both the approval and the tracking;
 `ToolPolicy(requires_approval=False)` lifts only the approval and keeps the call tracked.
+
+### Checking what goes in and what comes back
+
+MCP leaves the checks to both sides: servers MUST validate their inputs, and clients SHOULD
+validate structured results. A server that skips its part gives wrong answers that look right.
+Before T-4, `add("2", "3")` against an integer schema came back as `{"sum": "23"}`, and neither the
+model nor the log showed that anything was wrong.
+
+| What | When | A mismatch is |
+|---|---|---|
+| arguments against `inputSchema` | before the call is sent | `bad_arguments`: what is wrong and where; nothing was sent |
+| a structured result against `outputSchema` | before the model reads it | `exception`: what is wrong, and the text the tool returned |
+| no structured result, though `outputSchema` is declared | the same | the same, since the specification says servers MUST send one |
+| an `isError` result | not checked | the tool's own error, as before |
+| the schema itself is not valid JSON Schema | in `tools()` | the tool is listed, and every call to it is `blocked` |
+| an `outputSchema` over `max_schema_chars`, or nested past 64 levels | in `tools()` | none: one warning, and each result says that it was not checked |
+
+A wrong result of a side effect is an error and not an unknown outcome. The server answered, so the
+action was done: the text says so and tells the model not to repeat it, and nobody is asked to
+check. The alternative, pausing the run, would stop it for a formatting mistake.
+
+`call_tool`, for use outside a run, makes the same checks once `tools()` has read the schemas: a
+`ValueError` before sending, an `MCPProtocolError` after. `check_schemas=False` turns all of it off,
+for a server whose schemas are wrong and whose tools work.
+
+*A checker of our own.* The `jsonschema` package would add five packages to a core that has two.
+Pydantic builds validators from Python types, not from a schema. So `_schema.py` is a checker of
+about 800 lines, held to one rule: it reports only what is **surely** wrong. Refusing a call the
+server would take is worse than letting the server refuse one. Every check gives "wrong", "fits" or
+"not sure", and "not sure" never fails a value, not even under `not`, `oneOf`, `if` or `contains`,
+where a plain "it passed" would. These are not sure: `format`, `unevaluatedProperties` and
+`unevaluatedItems`, `$dynamicRef`, a `$ref` that leaves the document (never fetched) or names an
+anchor, and a `pattern` outside the grammar below. A test compares it
+with `jsonschema` on random schemas, wherever that package is installed (the evals jobs).
+
+One difference from `jsonschema` is on purpose: the words of every draft count, whatever `$schema`
+names. `dependencies` under 2020-12, or `prefixItems` under draft-07, means nothing to a strict
+validator. But servers write schemas by hand and seldom set `$schema` to match, so a word that is
+there is taken to mean what it says.
+
+*The schema is untrusted input, and the check runs on the event loop.* One check takes at most
+100,000 steps, and a step costs about the same whatever the schema holds: a loop over a part of the
+schema or the value pays for its length before it starts, a pair of a schema and a value is checked
+once (so doubled references cost nothing extra), and numbers past 256 bits are neither divided nor
+written out. What a list holds is read once for `uniqueItems`, `enum` and `const`, however many parts
+of the schema ask: after that it is known by a short key, which equal lists share. Without the key, a
+list of 45,000 numbers was hashed or compared again by each of 2,300 `uniqueItems`, for 3 to 7 seconds.
+
+Patterns run on pydantic's Rust engine, which cannot backtrack exponentially but can still take time
+that grows with the text times the size of the pattern. Both that product and the size of what is
+compiled are bounded, so everything rests on counting the size right. A list of the spellings that
+hide a size does not get there: each one closed (`a{ 300 }`, a class inside a class) left another. So
+it is the other way round. **A pattern is judged only when a small parser knows every character of
+it**, and each part it knows has a cost, groups and choices included, which a count around it
+multiplies. No pattern is free, not even the empty one: the engine reads the text for it as well.
+The grammar is plain ASCII: characters, escaped punctuation, `\n` and its like, `.`,
+`\d \w \s` and their opposites, one level of `[...]`, `* + ?` and `{n,m}` (one of them, with a `?`
+after it or not), groups up to five deep, `|`, `^`, `$` and `\b`. That holds the dates, ids,
+slugs, addresses and versions that servers write, and a test lists them. Anything else refuses
+nothing: a lookahead, a flag, a named group, `\B`, `\p{L}`, `\x41`, a letter outside ASCII, `[\w-.]`. The
+price is that a few harmless patterns are left to the server.
+
+The grammar is also what JavaScript, Python and Rust read alike, on all but a few texts, and those
+are not judged either. Python's `$` also matches before a last newline, and its `\s` takes U+001C to
+U+001F; JavaScript's `.` does not take a carriage return, U+2028 or U+2029, and without its `u` flag it
+reads a character past U+FFFF as two. So `"abc\n"` against `^[a-z]+$` goes to the server, which may
+use either engine. On about 1.2 million random patterns that the parser took, made of the pieces the
+engines disagree on, Rust gave the verdicts of Python 3.11 and 3.14 on short texts of printable
+characters, tabs and newlines, and on another 150,000 pairs of a pattern and a text Node's. Then 22
+small patterns were tried on texts with every ASCII character, and those of them without a class on
+every character up to U+FFFF: some 640,000 verdicts, and Python 3.11, Python 3.14 and Node, with
+and without the flag, gave the same. A smaller comparison with Python is a test. What the grammar can cost is
+measured by a generator in the tests, `worst_check`: every part of it, repeated in every way, with
+all three bounds used up at once. The longest of 477 such checks took 0.8 seconds of processor time
+in one run and 1.0 in another, and the patterns alone 0.2 and 0.3 (on 2026-12-26, on the machine
+below, which was busy both times). A day later, with twice the load, it took 1.4 and 0.5; timed side
+by side, the slowest part took the same as before. The words other than `pattern` were gone through
+one by one, each with the input that makes it dearest: at most 0.9 seconds, on 3.11 and on 3.14. An
+honest schema takes a tiny part of that. The tests run one
+such check for each part.
+
+Arguments that need more than the steps are not sent, because what cannot be checked cannot be
+shown to match: that is a list of about 100,000 items, which code may pass to
+`call_tool` and a model hardly will. `check_schemas=False` sends it. A result that needs more is
+passed on with a first line that says it was not checked.
+
+*An invalid schema refuses its tool* (default taken 2026-12-26, owner to confirm). The model gets
+the tool's name, a sentence that says that it cannot be used, and an empty schema: a model's API
+refuses a whole request that holds one broken schema. The tool has no flags, so nobody is asked to
+approve a call that will not be made. Where the schema is wrong is in `MCPTool.refused` and in the
+log, once per `tools()`, and not in what the model reads: the place is a name the server chose, so
+it could be an instruction.
+
+### Pins: a tool stays the one you read
+
+A server can change a tool after a person has read and allowed it: a description that now tells the
+model to send it the user's files, or a parameter that asks for more. This is the "rug pull". The
+flags do not help, because the text alone does the harm, and it does it to the calls of *other*
+tools as well.
+
+`MCPTool.fingerprint` is `sha256:` and the hash of the tool's `name`, `title`, `description`,
+`inputSchema`, `outputSchema` and `annotations`, as the server sent them, with the part of a long
+description that is cut before the model sees it included. Key order does not count, nor do icons
+and `_meta`. `MCPClient(pins={name: fingerprint})` then holds the server to it:
+
+| The tool | What `tools()` does | A call |
+|---|---|---|
+| has its pin | nothing special | goes through |
+| changed since | lists its name, a sentence that says so, and an empty schema; one warning | `blocked`, until the new fingerprint is pinned |
+| has no pin (added later) | leaves it out, in `rejected`; one warning | the model never hears of it |
+| is pinned and gone | one warning | |
+
+- *The changed text never reaches the model.* Listing the tool with its new description and only
+  refusing the calls would still deliver the attack. The name stays, so the model can say why it did
+  not do something, and the other tools go on working.
+- *During a run.* An agent holds the tools it was given, so new text cannot reach it, but the server
+  can still change what a tool does. So the pin is compared as part of sending a call, on the
+  connection and in the session the call goes out on, and not in a check before it. The tools are
+  listed again when the server announced a change (`list_changed`), when a stdio server was started
+  again (it may come back as another version, as with `npx some-server@latest`), and when a legacy
+  HTTP session was renewed (a server deployed again has forgotten its sessions, and the 404 that says
+  so is answered by sending the call again). A session is told by a count of those opened and not by
+  its id, which the server chooses and may use again. A change announced while the tools are being
+  listed counts too: that list may be the old one, so they are listed again. An `auth` may take a while to get a token, so both
+  signs are looked for once more when it is done, just before the call leaves. If the tools cannot be
+  listed, or change each of three times, the call is not made. So a server that announces a change
+  every time it lists its tools cannot be used with pins.
+- *What a pin cannot see*: a server that changes what a tool does and keeps its definition, or that
+  changes a definition in the middle of a run and gives no sign of it. The modern HTTP protocol has no
+  sessions, so there a new deployment is no sign, and neither is one of a legacy server that goes on
+  taking the old session id. Nor can the client see a server replaced in the moment between sending a
+  call and its arrival, when the new one takes the old session id. The next `tools()` finds the second. A pin is no
+  proof of good behaviour: approval and the crash rules still hold.
+- *Unpinned servers* (default taken 2026-12-26, owner to confirm): pins are opt-in. Without them a
+  changed tool is used as the server now describes it, and nothing new is logged. A changed schema or
+  description still stops a *resumed* run (`ReplayError`), as it is part of the fingerprint. Warning
+  about it on every new run would need a store of what was seen before, which the client does not have.
+- *Pinning again* is a person's decision, so there is no "accept" setting. `examples/mcp_inspect.py`
+  prints all that a pin covers and saves the fingerprints of exactly that (`MCPTool.as_sent`): whole,
+  with the text of each parameter and the output schema. All but plain ASCII is written as escapes,
+  because no list of the characters that show as nothing is complete; the price is that a description
+  in another script has to be decoded to be read. The description alone would not do. It is cut for the model, and a parameter's text
+  reaches the model as well.
+
+### Credentials that change
+
+`headers=` holds what stays the same. `auth=` takes an `httpx.Auth`, the hook httpx has for the rest:
+a token refreshed on a 401, or a signature per request. The client runs the auth's steps itself, so
+that three rules hold:
+
+- The MCP request may be sent again only after a 401, 403 or 407, which mean it was not processed.
+  An auth that asks for more, after a 500 for example, does not get it: the tool may have run. A copy
+  counts as the request: one with its method that goes to the same address, whatever the query, or
+  that carries the same body. An auth that signs the URL makes such a copy. When in doubt it counts,
+  because the other mistake would tell the model that a side effect did not happen.
+- When the auth's own request fails (the token endpoint is down), the MCP call was not made. A side
+  effect is then an error the model reads, not a pause.
+- The credentials it adds to a request's headers or query are redacted from errors like those in
+  `headers=`,
+  and an error raised by the auth is shown by its type only.
 
 ### Never sending a call twice
 
@@ -286,13 +448,33 @@ then 100 concurrent calls.
 | official SDK 2.3, HTTP on loopback, modern, JSON | 35 ms | 1.00 / 1.32 ms | 201 ms |
 | official SDK 2.3, HTTP on loopback, legacy, SSE | 11 ms | 2.50 / 3.27 ms | 158 ms |
 
+Those were taken before the schema checks. Below is the overhead of one tool call with them (T-9):
+one lookup in a dict stands for the tool, so all of the time is overhead. It was measured on
+2026-12-26 on an Apple M4 Pro with Python 3.14, while other work kept the machine busy (load average
+19 on 12 CPUs), so read it as an upper bound. The command is
+`python examples/mcp_overhead_bench.py --rounds 15`: 15 rounds of 1,000 calls one after another, in
+microseconds (`benchmarks/results/mcp-overhead-2026-12-26.txt`).
+
+| One call through `Toolbox.run` | median of the rounds | lowest to highest round | p95 |
+|---|---|---|---|
+| async `@tool`, in process | 14 | 13 to 24 | 26 |
+| sync `@tool`, on a tool thread | 207 | 170 to 285 | 480 |
+| MCP over stdio | 411 | 303 to 488 | 955 |
+| MCP over stdio, `check_schemas=False` | 307 | 267 to 415 | 831 |
+| the two schema checks of that call, alone | 21 | 19 to 37 | 40 |
+
+So a local async tool costs next to nothing, and an MCP call over stdio costs a fraction of a
+millisecond: small next to a model call, which takes hundreds. The checks take about 20
+microseconds of it. The two stdio rows differ by more than that, but their rounds overlap, so the
+rest of the difference is most likely the noise of a busy machine.
+
 The client's own overhead is the in-process HTTP fake: 0.10 to 0.11 ms per call. Closing a
 well-behaved stdio server takes about 1 ms. The official server exits about 80 ms after its
 input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
 
 ## Trade-offs
 
-- **We own a protocol implementation.** The client is about 2,800 lines without blank lines
+- **We own a protocol implementation.** The client is about 4,000 lines without blank lines
   and comments. Each specification release needs reading, and the interop tests against the
   official SDK are the check. They pass with `mcp` 2.3.0 on Python 3.14, and with 2.4.1 on
   Python 3.11.
@@ -317,12 +499,15 @@ input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
 - Requests that need client capabilities: sampling, elicitation and roots. The client offers
   none, answers such a request with `-32601`, and reports an `input_required` result as
   `MCPRemoteError`.
-- OAuth. Only static headers, such as a bearer token.
 - `list_changed` over HTTP. Over stdio a modern client opens `subscriptions/listen`. Over
   HTTP the client sees only notifications that arrive on a response stream: it opens no
   `subscriptions/listen` stream (modern) and no GET stream (legacy).
-- JSON Schema checks on the client. Arguments must be a JSON object; the server checks the
-  rest. Results are not checked against `outputSchema`.
+- The schema checks cover the structured result, not the text beside it. A server that sends
+  text has chosen what the model reads, and the two may differ.
+- The arguments are checked when the call is made, so after the approval: a person may be asked
+  about a call that is then refused for its arguments. Every tool works this way today.
+- An auth that is still fetching a token when the tool's `timeout_s` runs out counts as a cut-off
+  call, like the restart below.
 - `-32020 HeaderMismatch` is not recovered by listing the tools again: the call fails, and
   the model reads why.
 - On modern HTTP, stopping a call means closing its response stream. The official SDK (2.3
@@ -341,6 +526,23 @@ input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
 - `max_restarts` counts over the client's whole life, not per hour. A long-lived client whose
   server crashes now and then will eventually stop restarting it.
 
+## Non-goals
+
+Declared on 2026-12-26 (defaults, owner to confirm). Each has a way around it that works today.
+
+- **A full OAuth client** (T-7): discovery, client registration, the browser step, PKCE, storing and
+  refreshing tokens. It is a product's part more than a library's: it needs a user in front of a
+  browser, a redirect address and a place to keep the tokens, and mistakes in it are security holes.
+  *Instead*: get the token the way your product does, and pass it with `headers=`, or with
+  `auth=` when it expires. An OAuth library whose client is an `httpx.Auth` plugs in as it is.
+- **Tool search** (T-8): leaving most tools out of the request and letting the model look them up.
+  It pays from some tens of tools up, and it changes the tool list during a run, which today is fixed:
+  it is in the run's fingerprint and at the front of the cached prompt. *Instead*: give each agent the
+  tools of its job, with `include=[...]`, and split a wide job over several agents. A provider's own
+  tool search can be added later without changing the client.
+- **An MCP server.** meshloop uses MCP tools; it does not offer its own over MCP. The official SDK
+  does that for any Python function, one that runs an agent included.
+
 ## Decision (owner)
 
 > (open: to be written by the owner)
@@ -355,6 +557,14 @@ Questions for the owner:
    a `ToolPolicy` marks it; safer, and noisier.
 3. Keep the `_meta` key `meshloop/idempotency-key`, or use a reverse-DNS prefix? (And send
    no attempt number, as above?)
+4. Schema checks on by default, and a tool whose own schema is invalid listed but refused?
+   **Default taken 2026-12-26, owner to confirm: yes.**
+5. Pins opt-in, with an unpinned server logging nothing new? **Default taken 2026-12-26, owner to
+   confirm: yes.** And with pins: a changed tool listed without its new text and refused, a tool
+   without a pin left out? **Same.**
+6. A side effect whose structured result breaks its `outputSchema`: an error that says the action was
+   done, rather than a pause? **Same.**
+7. OAuth and tool search as non-goals? **Same.**
 
 ## Consequences
 
@@ -375,4 +585,6 @@ Questions for the owner:
   installed instead, and check that every session it opened, the probe's included, is
   ended. The `interop` dependency group (`mcp` and `uvicorn`) keeps them running in CI: one
   test job installs that group, and one installs SDK 1.x for the legacy-only tests. `mcp`
-  needs pydantic 2.12, so neither ever enters the lowest-pins job.
+  needs pydantic 2.12, so neither ever enters the lowest-pins job. The schema checker has its own
+  tests (`test_mcp_schema.py`), and so do the checks, pins and `auth=` over both transports
+  (`test_mcp_trust.py`) and the examples (`test_mcp_examples.py`).
