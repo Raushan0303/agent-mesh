@@ -1,4 +1,4 @@
-# 0010: Security modules: the egress guard and the threat model
+# 0010: Security modules: egress, redaction, secrets, the taint gate and the sandbox
 
 - Status: proposed
 - Date: 2026-12-25
@@ -16,9 +16,9 @@ which it leaves to the product, and which tests prove the defences.
 
 This record covers the security modules. Its first part, written with L-S2 (merge M29), is
 the egress guard (`meshloop.net`) and the threat model (`THREAT_MODEL.md`, the L-S1 draft).
-The taint gate (L-C14), untrusted marking (L-C15), the sandbox (L-S3) and the secret registry
-(L-S4) add their sections when they merge. ADR 0009 owns every name, field, event and the
-decision order; this part adds none of them: no event, no field, and no name in
+Sections H to L, written on 2026-12-26, add redaction and the secret registry (L-S4), the module
+halves of the taint gate (L-C14) and of marking (L-C15), and the sandbox (L-S3). ADR 0009 owns every name, field, event and the
+decision order; no part of this record adds one: no event, no field, and no name in
 `meshloop.__all__`.
 
 Each section gives the problem, the choice, the other options, why, and the cost.
@@ -215,6 +215,185 @@ that renames a cited test or moves a cited file fails the test, and updates the 
 final version (M61) points every line at its own commit and checks the ASI names against
 the official OWASP text.
 
+## H. What is redacted, and where
+
+**Problem.** Error text was searched for two things: a user and password before a URL's host, and
+query values. Many secrets stand elsewhere. A Telegram bot's token and a Slack webhook's key are in
+the URL's path, a sign-in token is in its fragment, and a `Bearer` header or a database password
+with a `/` in it is in no place the old rule looked. A verifier's error was not redacted at all, and
+its traceback went to the log at WARNING.
+
+**Choice.** `meshloop._redact` holds every rule, and meshloop's helpers call it on each error a tool
+or a verifier raises, before the text is cut, stored, sent or logged. Two kinds of rule:
+- *Known values*, registered by the app (section I), are masked wherever they stand.
+- *Shapes*: in a URL, the user and password, every query value, the fragment, and each path segment
+  that looks generated or follows a word such as `webhook`; `Authorization` and `Cookie` headers;
+  `Bearer` and `Basic` values; `password=` and names like it; private keys; and tokens whose prefix
+  names their vendor.
+
+Shapes are only for errors, for what a verifier says, and for log lines, never for the output of a
+tool that succeeded: a shape can be wrong, and that output is data the model needs exactly. A
+verifier's `happened` text becomes the call's output, so it follows the same rule.
+
+**Other options.**
+- Only registered values: exact, but it protects nothing the app forgot to register.
+- Shapes on every output as well: an order id or a commit hash in a page would become `***`.
+- An entropy score over all text: many false hits, and still no rule a reader can check.
+
+**Why.** Text hidden wrongly costs the model a detail. Text shown wrongly costs a key.
+
+**Cost.** A UUID or a long hash in the path of a URL in an error is masked, although it may be only
+an order's id. When an `@` follows, the digits after a colon in a URL count as the start of a
+password, not as a port, unless the URL is a web address, a repository (`git+https`) or an image
+(`docker`, `oci`). Shapes are a net with holes: a password in the middle
+of a sentence has none. THREAT_MODEL.md lists the known ones.
+
+These rules run on the event loop, over text a server may have written: a redirect's target is
+quoted in the client's error. So each takes time in proportion to the text, and a test holds each
+rule to it, on plain text and inside one long URL. An error's first 64 KB are searched, which takes
+0.1 to 0.2 s at worst on a laptop; a `ToolFailure`, which the tool's own code wrote, up to its first
+million characters, or up to the tool's `max_output_chars` if that is more. (Earlier versions had two slow patterns: 6,000 characters of `a:a:a:` in a URL
+held the loop for 37 s, and 20,000 dots after `token=` for 6 s.)
+
+What follows the searched part is dropped, and so is the last word before it, up to 4,096 characters
+of it; the text then says that it was cut. The limit can fall inside a secret, and neither half of
+one has to look like a secret. Ending the search at a space and searching the rest on its own was
+tried and refused: it shows the key of an `Authorization: Bearer <key>` cut after `Bearer`, and the
+later lines of a private key. A password that was taken for a port (`nonnumeric port: 'it's my pass`)
+can hold spaces and its own quote, so on the line where the search ends it is hidden up to the limit,
+with anything after it on that line.
+
+A quoted path (`'/repo/hooks/x.py'`) is not read as a URL's, since it is far more often a file's. Only
+Telegram's, Slack's and Discord's keys are found there, and the values of `?name=` and `&name=`.
+`password=None` and an empty value stay: they are the cause of the failure, not a secret.
+
+## I. The secret registry
+
+**Problem.** Only the app knows what its secrets are. Without being told, meshloop can guess at
+shapes in errors, and can do nothing about a tool that succeeds and returns a key.
+
+**Choice.** `meshloop.secrets.SecretRegistry`: `add(name, value)` once, `get(name)` in a tool, and
+`reveal()` where the value is sent. A `Secret` prints as `***` and cannot be pickled. From `add` on,
+the value is masked in the whole process, in the forms it is likely to be written in (as it is,
+JSON-escaped, percent-encoded, HTML-escaped, hexadecimal, base64): in tool errors, in what a
+verifier says and in every line meshloop logs, always; in the result of a tool that succeeded, with
+`RedactSecrets()` in `hooks=`; in other libraries' log lines, with `SecretLogFilter` on a handler.
+A value under 8 characters is refused, since masking it would blank ordinary words.
+
+**Other options.**
+- A registry per agent: safer against one tenant's value hiding text in another's run, but a log
+  line belongs to no agent, and a value that is masked for one agent and shown by another is a leak.
+- Masking inside the journal: it would catch every event, but the model would by then have read the
+  value, and a log that differs from what was sent cannot be replayed.
+- Masking the system prompt, the input and arguments as well: the request would no longer be what
+  the caller wrote, and a tool would get `***` for an argument.
+
+**Why.** Both texts and logs are written by the whole process, so what is secret is a fact about the
+process. The place to mask is where a text enters the run, before it is stored and sent: the log,
+the next request, a trace and an export are all made from it.
+
+**Cost.** Masking stops accidents, not a tool that means to leak: a value split in two, reversed,
+encrypted or encoded twice passes. The app must register before the first run. The result of a tool
+that succeeded depends on a hook until the runner itself does it (open item 8).
+
+## J. The taint gate
+
+**Problem.** Text from outside can carry an order, and the model may follow it. No detector tells
+such text apart reliably, so the damage must be stopped where it happens: at the call.
+
+**Choice.** `meshloop.guard.TaintGate` asks where an argument came from. When a call to a sink (a
+tool with `side_effect`, or one named in `sinks=`) carries a value that stands in outside text and
+in no trusted text, a person decides. Outside text is every tool result except those of the tools in
+`trusted=`, errors included, and the facts `meshloop.memory` puts in the input.
+- A trusted tool vouches only for what it did not get from the run. A page can order "look up
+  eve@evil.example", and the tool answers "0 customers match eve@evil.example". So once the model
+  has passed a value it read outside to any tool, trusted results of that turn and later ones do not
+  vouch for it, also when it was passed in parts. A trusted tool's error vouches for nothing, and is
+  no outside text either.
+- `mode="value"` compares arguments: a whole argument of 4 characters or more; a number, or a value
+  of an enum or a pattern, at any length; and, inside a longer text, each address, host name and
+  long number, and each whole line or sentence. Case, spacing, look-alike and invisible characters,
+  and HTML and percent encoding make no difference.
+- `mode="run"` asks about every call to a sink once the run has read outside text.
+- `always_ask=` names arguments that need a person after any outside text, whatever their value.
+
+The gate is judged from the run's log and its own settings alone, so a resume decides the same. A
+call is judged by the results of the turns before its own: the model had not read its own turn's
+results when it wrote the call, and counting them would make the decision depend on which of them a
+crash let through. The settings are part of the run's fingerprint. Without a gate nothing changes,
+the fingerprint included.
+
+This is the module half. It has no effect until `Agent(guard=)` calls it (L-C14).
+
+**Other options.**
+- A classifier or a second model that looks for injections: it can be talked round by the same text,
+  costs a call, and answers differently on a resume.
+- Tracking taint through values in memory: it is lost in a crash, and the model's own rewriting
+  breaks it anyway.
+- Asking about every side effect, always: `requires_approval` does that today, and people stop
+  reading what they approve.
+
+**Why.** The question "does this value stand in a stranger's text" has an exact answer, the same
+each time, and one that can be shown to the person who decides.
+
+**Cost.** Value mode does not find a value the model worked out or rewrote (an address spelled in
+words, cents for dollars, a translation): run mode does, and asks more. It errs towards asking: a
+common enum word or a number that is also on the page asks too, and so does an address the model
+looked up by the address itself, even when your database knows it: look it up by an id, or trust the
+tool that gave it. A trusted tool that changes a value before it repeats it, or that gives back what
+a stranger stored in it, still clears it.
+
+A check reads the run's text again, on the event loop. On a laptop, with 100 results of 20,000
+characters, it takes about 0.1 s for an argument of up to 7,000 characters, and 0.2 to 0.7 s for one
+of 40,000 (twice that when the machine is busy). A run with long pages and long arguments can narrow the checked ones with `sinks=`.
+Keeping the prepared texts between the calls of one run would save most of it (open item 9).
+
+## K. Marking outside text
+
+**Choice.** `mark` puts a result from outside between `<tool_output ... trust="untrusted">` tags, and
+`add_note` adds one sentence to the system prompt that says what they mean. A tag of ours inside the
+text loses its `<`, also with spaces or invisible characters in it, so the text cannot end its own
+mark. Marking changes only what is sent, never the log, and gives the same bytes each time, so the
+prompt cache holds. The strings are fixed: a run in flight must send the same bytes when it resumes.
+
+**Why, and what it is not.** A model that is told which text is data obeys it less often. That is a
+lower chance, not a guarantee, so marking goes with the gate and never instead of it.
+
+## L. The sandbox
+
+**Problem.** Code a model wrote may have been written by a page it read. meshloop had no safe place
+to run it, so a product would reach for a shell tool.
+
+**Choice.** `meshloop.sandbox.DockerSandbox` runs each piece of code in a new container: no network,
+a read-only root with a small `/tmp` where nothing can be executed, every capability dropped,
+`no-new-privileges`, an unprivileged user, and limits on memory (no swap), processes, CPU and time.
+Nothing is mounted and no variable is passed. The code goes in on standard input, never on the
+command line. Output past a cap is read and dropped. The container is removed however the run ends:
+the runner asks Docker again until the container is gone and its client is done, for up to 15 s, also
+while the run is being cancelled. When Docker's daemon cannot be reached at all, the call fails at
+once: most likely no container was made. The daemon can also go away between making the container and
+starting it, and Docker's client then says the same, so a WARNING names the container and the command
+that removes it. `sandbox_tool(sandbox)` is the tool. It is opt-in, `import
+meshloop` never needs Docker, and the caller gives the image:
+
+    DockerSandbox("python:3.13-slim@sha256:<digest>")
+
+Pin it by digest, since a tag can point at another image tomorrow. meshloop never pulls it
+(`--pull never`): pull it when you deploy. There is no option to mount a folder
+or to open the network.
+
+**Other options.**
+- A subprocess with resource limits: it keeps the host's files and network.
+- Restricted Python in the same process: one language feature left open is enough to escape it.
+- A micro-VM or a hosted sandbox: stronger, and a service to run or to pay for. `runtime="runsc"`
+  (gVisor) is the step between, where it is installed.
+
+**Cost.** A container shares the host's kernel, so a kernel bug can still let code out, and whoever
+may use Docker's socket is root on the machine. If the process is killed in the middle, or Docker
+stops answering, a container can stay; each has the label `meshloop.sandbox`. CI checks the exact
+command line and the clean-up with a stand-in for Docker. One test runs a real container, only when
+`MESHLOOP_DOCKER_TESTS=1` asks for it.
+
 ## Open items
 
 1. Model calls. `OpenAICompatible` builds its own `httpx.AsyncClient`, which honours the
@@ -236,6 +415,13 @@ the official OWASP text.
    `import meshloop.net` still works and `guarded_client` refuses the transport (section A).
    Bounding httpx below 1.0 as well is the owner's call.
 7. Happy Eyeballs (section C).
+8. A registered secret in the result of a tool that succeeded is masked by the `RedactSecrets` hook.
+   The tool runner could do it for every agent, before the output is cut; the hook would then have
+   nothing left to do.
+9. `Agent(guard=)` (L-C14, L-C15): the approval step of the decision order asks the gate, and the
+   request builder marks the messages. The run could keep each result's prepared text, so that a
+   check costs only what is new.
+10. A CI job with Docker for the sandbox's real test.
 
 ## Decision (owner)
 
@@ -246,6 +432,13 @@ the official OWASP text.
 > E: the choice above (the error): default taken 2026-12-25, owner to confirm.
 > F: the choice above (names): default taken 2026-12-25, owner to confirm.
 > G: the choice above (the threat model page): default taken 2026-12-25, owner to confirm.
+> H: the choice above (what is redacted, and where): default taken 2026-12-26, owner to confirm.
+> I: the choice above (the secret registry): default taken 2026-12-26, owner to confirm.
+> J: the choice above (the taint gate; judged from the log only, and absent it changes nothing):
+> default taken 2026-12-26, owner to confirm.
+> K: the choice above (marking outside text): default taken 2026-12-26, owner to confirm.
+> L: the choice above (the sandbox: Docker, opt-in, the caller's image): default taken 2026-12-26,
+> owner to confirm.
 
 ## Consequences
 
@@ -257,3 +450,8 @@ the official OWASP text.
   0009 needs nothing from this part.
 - A product fetches every URL the model can influence through `guarded_client`, and keeps
   `follow_redirects=False` for side effects.
+- New on 2026-12-26: `src/meshloop/_redact.py`, `secrets.py`, `guard.py` and `sandbox.py`, each with
+  its tests. Their names stay in their modules, and `import meshloop` loads none of the last three.
+  More kinds of secret than before become `***` in a tool's error.
+- A product registers its secrets before the first run, and gives code from strangers a stronger
+  runtime than Docker's default.
