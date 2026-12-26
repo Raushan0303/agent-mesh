@@ -41,8 +41,8 @@ jobs:
       # the SDK's types, meshloop.otel against the OpenTelemetry API's, and
       # meshloop.journal_postgres against psycopg's (it also passes without psycopg).
       - run: python -m pip install ".[anthropic,otel,postgres]" --group dev
-      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py
-      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py
+      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
       - run: mypy  # strict, settings in pyproject.toml
       - run: MYPYPATH=src mypy examples/evals_example.py  # the example users copy, as strict as the package
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
@@ -99,6 +99,10 @@ jobs:
       - if: matrix.deps == 'evals-lowest'
         run: python -m pip install ".[evals]" "httpx==0.27.0" "pydantic==2.7.0" "jsonschema==4.18.0"
       - run: python -m pytest tests/sdk tests/conformance -q -rs
+      # The claims tagged env="anthropic" need the SDK, so this job proves them. It writes
+      # nothing: PROOFS.md lists the default environment's claims only.
+      - if: matrix.deps == 'anthropic'
+        run: python scripts/proofs.py --check --env anthropic
 
   memory-graphiti:
     # meshloop.memory against the real graphiti-core, on its embedded Relate graph: no server,
@@ -214,8 +218,9 @@ jobs:
           /tmp/clean/bin/pip install dist/*.whl
           cd /tmp && /tmp/clean/bin/python -c "import meshloop; print(meshloop.__version__)"
       # After the package checks, so this install cannot change what was built. Without the
-      # anthropic extra: no claim may depend on it. With the interop group, the otel extra and
-      # the otel-test group: the MCP interop claim needs the official MCP SDK, and the
+      # anthropic extra: no claim in PROOFS.md may depend on it (the env="anthropic" claims are
+      # proven in the test job's anthropic leg). With the interop group, the otel extra and the
+      # otel-test group: the MCP interop claim needs the official MCP SDK, and the
       # OpenTelemetry claims need the OpenTelemetry SDK.
       - run: python -m pip install ".[otel]" --group dev --group interop --group otel-test
       # Fails when a proof test fails, or when PROOFS.md no longer matches the proof tests.

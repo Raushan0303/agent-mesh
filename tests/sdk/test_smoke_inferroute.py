@@ -80,6 +80,14 @@ def env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     return monkeypatch
 
 
+# The claims the tests below prove; scripts/proofs.py writes them into PROOFS.md.
+SMOKE_CLAIM = (
+    "the InferRoute smoke script warns first, sends nothing unless INFERROUTE_SMOKE=1, runs "
+    "under its budget, and never shows the key"
+)
+
+
+@pytest.mark.proof(SMOKE_CLAIM)
 @pytest.mark.parametrize("value", [None, "", "0", "true", "yes", " 1"])
 def test_without_inferroute_smoke_it_warns_first_and_sends_nothing(env, capsys, value):
     """The gateway may call a paid upstream, so the script says so on its first line, the file's and the first it prints, names the preset's address and key variable, and refuses to send anything unless INFERROUTE_SMOKE is exactly 1 (not 0, not any other value)."""
@@ -102,6 +110,7 @@ def test_without_inferroute_smoke_it_warns_first_and_sends_nothing(env, capsys, 
     assert SCRIPT.read_text().splitlines()[0].startswith('"""' + first.split(";")[0])
 
 
+@pytest.mark.proof(SMOKE_CLAIM)
 def test_the_address_is_shown_without_its_user_password_query_or_fragment(env, capsys):
     """MESHLOOP_INFERROUTE_BASE_URL can carry a credential in its user part, its query or its fragment: the address the script prints keeps only the scheme, the host and the path."""
     env.setenv(
@@ -117,6 +126,7 @@ def test_the_address_is_shown_without_its_user_password_query_or_fragment(env, c
     assert "SECRET" not in out.out + out.err and "smoke:" not in out.out
 
 
+@pytest.mark.proof(SMOKE_CLAIM)
 def test_a_smoke_run_prints_each_calls_routed_model_and_cost_and_never_the_key(
     env, capsys, tmp_path
 ):
@@ -155,6 +165,7 @@ def test_a_smoke_run_prints_each_calls_routed_model_and_cost_and_never_the_key(
     assert not [form for form in forms(FAKE_KEY) if form in written]
 
 
+@pytest.mark.proof(SMOKE_CLAIM)
 def test_a_call_without_a_reported_cost_fails_the_smoke(env, capsys):
     """The smoke proves that InferRoute reports what the run needs: a reply with cost_usd null (InferRoute could not price it) is a failure, exit status 1."""
     env.setenv("INFERROUTE_SMOKE", "1")
@@ -171,6 +182,7 @@ def test_a_call_without_a_reported_cost_fails_the_smoke(env, capsys):
     assert "FAILED" in out
 
 
+@pytest.mark.proof(SMOKE_CLAIM)
 def test_the_smoke_runs_under_its_budget(env, capsys, tmp_path):
     """The run gets --budget as budget_usd, and InferRoute's reported cost counts against it: with a budget below the first call's cost, the run stops after that call (stop_reason budget), and the second reply is never asked for."""
     env.setenv("INFERROUTE_SMOKE", "1")

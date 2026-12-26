@@ -93,6 +93,7 @@ from meshloop.types import (
     Usage,
     UserMessage,
 )
+from tests.sdk.test_usage import INFERROUTE_CLAIM  # one claim, proven in both files
 
 T = TypeVar("T")
 
@@ -4207,6 +4208,7 @@ def usage_block(prompt: int, completion: int) -> dict[str, Any]:
     }
 
 
+@pytest.mark.proof(INFERROUTE_CLAIM)
 @pytest.mark.asyncio
 async def test_a_run_through_the_inferroute_preset_logs_the_routed_model_and_its_cost(
     env: pytest.MonkeyPatch, offline: FakeServer
@@ -4246,6 +4248,7 @@ async def test_a_run_through_the_inferroute_preset_logs_the_routed_model_and_its
     assert [payload["model"] for payload in offline.payloads] == ["auto", "auto"]
 
 
+@pytest.mark.proof(INFERROUTE_CLAIM)
 @pytest.mark.asyncio
 async def test_a_streamed_run_through_inferroute_takes_its_model_and_cost_from_the_usage_chunk(
     env: pytest.MonkeyPatch, offline: FakeServer

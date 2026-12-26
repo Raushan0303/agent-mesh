@@ -476,18 +476,33 @@ def test_a_preset_whose_server_reports_no_cost_needs_a_price_for_a_budget(model:
     Agent(model, api_key="test-key", budget_usd=0.05, provider_options={"reports_cost": True})
 
 
+INFERROUTE_CLAIM = (
+    "a run through the inferroute preset takes a budget without prices and logs each call's "
+    "routed model and reported cost, streamed or not"
+)
+
+
 @pytest.mark.parametrize(
-    ("model", "reports_cost"),
-    [("openrouter/anthropic/claude-sonnet-4.5", True), ("inferroute/auto", None)],
-    ids=["openrouter", "inferroute"],
+    ("model", "reports_cost", "options"),
+    [
+        pytest.param("openrouter/anthropic/claude-sonnet-4.5", True, {}, id="openrouter"),
+        pytest.param(
+            "inferroute/auto",
+            True,
+            {},
+            id="inferroute",
+            marks=pytest.mark.proof(INFERROUTE_CLAIM),
+        ),
+        pytest.param("inferroute/auto", None, {"reports_cost": None}, id="not-known"),
+    ],
 )
 def test_a_preset_whose_server_reports_costs_takes_a_budget_without_a_price(
-    model: str, reports_cost: bool | None, caplog, monkeypatch
+    model: str, reports_cost: bool | None, options: dict, caplog, monkeypatch
 ):
-    """LEAD-1(b): OpenRouter reports each reply's cost (usage.cost), so its preset says so, and a budget needs no price there; the agent only warns that a lost call cannot be bounded. InferRoute's preset leaves reports_cost unset (not known), so the agent also warns that, unless the server reports costs, the run stops after its first reply."""
+    """LEAD-1(b): OpenRouter reports each reply's cost (usage.cost), and InferRoute does too (cost_usd, H4), so their presets say so, and a budget needs no price there; the agent only warns that a lost call cannot be bounded. A server whose reporting is not known (reports_cost=None) gets one more warning: unless it reports costs, the run stops after its first reply."""
     monkeypatch.setattr(meshloop.agent, "_warned", set())
     with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
-        agent = Agent(model, api_key="test-key", budget_usd=0.05)
+        agent = Agent(model, api_key="test-key", budget_usd=0.05, provider_options=options)
     assert getattr(agent.provider, "reports_cost", "missing") is reports_cost
     (warning,) = [r.getMessage() for r in caplog.records if r.name == "meshloop.agent"]
     assert f"no price for model {model!r}" in warning

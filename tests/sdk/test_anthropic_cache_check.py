@@ -102,6 +102,29 @@ def priced(usage: dict[str, Any]) -> float:
 # ---------------------------------------------------------------------------------------------
 
 
+# The claims the tests below prove; scripts/proofs.py writes them into PROOFS.md.
+# env="anthropic": they need the anthropic SDK, so CI's anthropic job proves them.
+DRY_RUN_AND_REFUSALS = (
+    "the live cache check sends nothing on a dry run, and a live run refuses without the "
+    "paid-run wrapper's budget and a key"
+)
+NO_KEY_IN_OUTPUT = (
+    "the live cache check never prints or writes the API key or an auth token, in any encoding"
+)
+COST_AND_BUDGET = (
+    "the live cache check's cost is every exchange priced from its own usage, at its worst "
+    "case when the reply is lost; meshloop's budget stops the cache check, and no probe "
+    "request that could pass the budget is sent"
+)
+VERDICT_BARS = (
+    "the live cache check's verdicts hold the reference's bars: three calls whose reads "
+    "cover the whole static prefix and at least 0.9 of each prompt from call 2, and a "
+    "thinking probe that is conclusive only with a signed block, a clean control, the "
+    "conversation check's own 400 or listing, and a drop for prefix_binding_mismatch"
+)
+
+
+@pytest.mark.proof(DRY_RUN_AND_REFUSALS, env="anthropic")
 def test_the_dry_run_sends_nothing_out_and_writes_what_the_lead_reads(tmp_path, capsys):
     """The JSON holds what the wrapper and the lead read: the model, the date, the prices and
     their source, every call's usage, the read ratio, the probe's results, the verdicts,
@@ -158,6 +181,7 @@ def test_the_dry_run_sends_nothing_out_and_writes_what_the_lead_reads(tmp_path, 
     assert "result: passed" in out
 
 
+@pytest.mark.proof(NO_KEY_IN_OUTPUT, env="anthropic")
 def test_a_400_keeps_its_status_and_error_type_and_never_its_message(tmp_path):
     """The task's rule for the probe: a 400 is recorded by its status and its error type. Its
     message (which can echo the request) is read once, for whether it names the conversation
@@ -179,6 +203,7 @@ def test_a_400_keeps_its_status_and_error_type_and_never_its_message(tmp_path):
     assert "Invalid `signature`" not in text and "different conversation" not in text
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_the_requests_are_the_documented_shapes(tmp_path):
     """What went out: the cache check's breakpoints at one lifetime and its forced tool call;
     the beta header on every probe request; the keep-tail edit with the tool round verbatim;
@@ -220,6 +245,7 @@ def test_the_requests_are_the_documented_shapes(tmp_path):
     }
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_without_the_field_a_block_that_reached_the_model_is_counted(tmp_path):
     """The other documented outcome of arm A: no 400, and the block that failed the check
     listed as thinking_mismatch_allowed (the beta header lists it)."""
@@ -232,6 +258,7 @@ def test_without_the_field_a_block_that_reached_the_model_is_counted(tmp_path):
     assert probe["arm_b"]["outcome"] == "dropped"
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_a_cache_that_reads_nothing_fails_the_check_and_shows_meshloops_warning(tmp_path):
     """The verdicts can fail: with a cache that never holds anything, calls 2 and 3 read
     nothing, and meshloop's "read nothing from the cache" warning lands in the JSON."""
@@ -270,6 +297,7 @@ def test_a_one_hour_cache_is_sent_and_priced_at_twice_input(tmp_path):
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 def test_cost_usd_is_every_exchange_priced_from_its_own_usage(tmp_path):
     """cost_usd (which the wrapper's ledger reads) is the sum over every exchange, each priced
     from the usage the API returned; a 400 ran nothing and costs nothing. For the cache check
@@ -291,6 +319,7 @@ def test_cost_usd_is_every_exchange_priced_from_its_own_usage(tmp_path):
     assert cache["informational"]["meshloop_cost_agrees"] is True
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 def test_usage_cost_splits_the_writes_by_lifetime_and_prices_a_long_prompt_higher():
     usage = {
         "input_tokens": 1000,
@@ -337,6 +366,7 @@ def exchange(**fields: Any) -> Any:
     return made
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 def test_an_exchange_without_a_whole_reply_counts_at_its_worst_case():
     """What the ledger charges when a reply did not end: a reply that broke off after
     message_start pays its prompt as counted and all the output it could have written; one
@@ -360,6 +390,7 @@ def test_an_exchange_without_a_whole_reply_counts_at_its_worst_case():
     assert exchange(state="not_sent").cost() == (0.0, "not_sent", None)
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 def test_a_probe_request_that_would_pass_the_budget_is_not_sent(tmp_path, monkeypatch):
     """The probe sends a request only when what was spent plus its worst case fits in
     PAID_BUDGET_USD: here the cache check fits and the probe's first request does not, so it
@@ -380,6 +411,7 @@ def test_a_probe_request_that_would_pass_the_budget_is_not_sent(tmp_path, monkey
 # ---------------------------------------------------------------------------------------------
 
 
+@pytest.mark.proof(DRY_RUN_AND_REFUSALS, env="anthropic")
 @pytest.mark.parametrize(
     ("budget", "key", "missing"),
     [
@@ -419,6 +451,7 @@ def test_a_live_run_refuses_without_the_wrappers_budget_and_a_key(
     assert not any(form in text for form in forms(FAKE_KEY))
 
 
+@pytest.mark.proof(NO_KEY_IN_OUTPUT, env="anthropic")
 def test_a_key_in_the_environment_never_reaches_any_output(tmp_path, capsys, caplog, monkeypatch):
     """The live path reads ANTHROPIC_API_KEY and sends it. Here the fake echoes the credential
     it got into its error messages, a response header and its replies' text, as a careless
@@ -461,6 +494,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
 
+@pytest.mark.proof(DRY_RUN_AND_REFUSALS, env="anthropic")
 def test_the_script_refuses_when_run_as_a_program_without_the_wrapper(tmp_path):
     """The command line the wrapper runs: without PAID_BUDGET_USD it stops before it builds
     anything that could send, here with the child's network blocked."""
@@ -479,6 +513,7 @@ def test_the_script_refuses_when_run_as_a_program_without_the_wrapper(tmp_path):
     assert "refused: PAID_BUDGET_USD is not set" in done.stderr and not out.exists()
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 def test_the_cache_checks_agent_stops_once_its_spend_passes_the_budget(tmp_path, monkeypatch):
     """The cache check hands PAID_BUDGET_USD to meshloop as budget_usd, with prices=, so that
     meshloop's own budget can stop it: with a budget below call 1's cost ($0.000340 on the
@@ -495,6 +530,7 @@ def test_the_cache_checks_agent_stops_once_its_spend_passes_the_budget(tmp_path,
     assert len(fake.requests) == 1
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 @pytest.mark.parametrize(
     ("times", "sent"),
     [
@@ -558,6 +594,7 @@ class ReadsLess(check.FakeAPI):
         return usage
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 @pytest.mark.parametrize(
     ("short", "ratio_ok", "prefix_ok"),
     [
@@ -593,6 +630,7 @@ class DirtyControl(check.FakeAPI):
         return failing
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_a_control_that_fails_the_check_makes_the_probe_inconclusive(tmp_path):
     """The control replays the tool round with no edit, so it must come back clean: when it
     does not, the arms say nothing about the edit, and the probe is not conclusive."""
@@ -605,6 +643,7 @@ def test_a_control_that_fails_the_check_makes_the_probe_inconclusive(tmp_path):
     assert probe["conclusive"] is False and code == 1
 
 
+@pytest.mark.proof(DRY_RUN_AND_REFUSALS, env="anthropic")
 def test_a_live_run_writes_its_result_before_it_sends(tmp_path, monkeypatch):
     """Inside the wrapper the result file exists, with status running and no cost, before the
     first request, so a run that dies hard leaves no stale result and no made-up cost: the
@@ -632,6 +671,7 @@ def test_a_live_run_writes_its_result_before_it_sends(tmp_path, monkeypatch):
     assert final["status"] == "error" and final["error"] == "RuntimeError: the run died"
 
 
+@pytest.mark.proof(NO_KEY_IN_OUTPUT, env="anthropic")
 def test_the_sdks_debug_log_setting_is_ignored(tmp_path):
     """ANTHROPIC_LOG=debug makes the SDK, at its first import, send its own and httpx2's log to
     stderr, response headers included. The script drops the setting before that import: run as
@@ -653,6 +693,7 @@ def test_the_sdks_debug_log_setting_is_ignored(tmp_path):
     assert done.stderr == ""
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 def test_the_prices_follow_the_reference():
     """The rates the script prices with, against the reference's multiples: reads 0.1x input,
     5-minute writes 1.25x, 1-hour writes 2x, on both cards."""
@@ -663,6 +704,7 @@ def test_the_prices_follow_the_reference():
     assert check.LONG_PROMPT == 100_000 and check.CACHE_MINIMUM == 512
 
 
+@pytest.mark.proof(NO_KEY_IN_OUTPUT, env="anthropic")
 def test_scrub_removes_every_form_of_the_key_and_anything_shaped_like_one():
     """The last guard on every line and on the JSON: the key as is, JSON-escaped, with its
     slashes escaped, and percent-encoded, plus any other text shaped like an Anthropic key."""
@@ -694,6 +736,7 @@ def _raises(exc: Exception) -> Any:
     return handler
 
 
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
 @pytest.mark.parametrize(
     ("handler", "raised", "state", "billed_as"),
     [
@@ -766,6 +809,7 @@ class OtherRejection(check.FakeAPI):
         return super()._error(status, kind, message, credential, headers)
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_a_400_for_another_reason_is_not_counted_as_the_checks_answer(tmp_path):
     """Arm A's question is what the conversation check does after the edit. A 400 whose
     message does not name that check answers something else: the probe says so, and is not
@@ -783,6 +827,7 @@ def test_a_400_for_another_reason_is_not_counted_as_the_checks_answer(tmp_path):
     assert probe["conclusive"] is False and code == 1
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_a_block_dropped_for_another_reason_is_not_the_edits_drop(tmp_path):
     """Arm B must drop the block for the edit, "prefix_binding_mismatch". A drop for another
     documented reason (here "model_binding_mismatch", a model that cannot read the block) is
@@ -828,6 +873,7 @@ class Unsigned(check.FakeAPI):
         return blocks, stop_reason, output
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 @pytest.mark.parametrize("how", ["no-block", "empty-signature"])
 def test_a_tool_round_without_a_signed_block_is_sent_once_more(tmp_path, how):
     """The probe needs a signed thinking block to replay: a tool round that brings only its
@@ -846,6 +892,7 @@ def test_a_tool_round_without_a_signed_block_is_sent_once_more(tmp_path, how):
     assert len(record["exchanges"]) == 9  # the cache check's 3, then 6 for the probe
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_a_probe_that_never_gets_a_signed_block_stops_after_two_rounds(tmp_path):
     """Two tool rounds without a signed thinking block: the probe stops there and sends no
     replay, since there is nothing to replay."""
@@ -879,6 +926,7 @@ class StopsAfterTwo(check.FakeAPI):
         return super()._reply(body, credential, n)
 
 
+@pytest.mark.proof(VERDICT_BARS, env="anthropic")
 def test_a_cache_check_of_fewer_than_three_calls_fails(tmp_path):
     """The check is three calls of one conversation: with two, the reads it saw may still be
     right, but the check did not run as designed, and it fails."""
@@ -915,6 +963,7 @@ class EchoesTheToken(check.FakeAPI):
         return super()._refusal(body, betas)
 
 
+@pytest.mark.proof(NO_KEY_IN_OUTPUT, env="anthropic")
 def test_an_auth_token_in_the_environment_is_scrubbed_too(tmp_path, capsys, caplog, monkeypatch):
     """ANTHROPIC_AUTH_TOKEN is a credential too, and need not look like an Anthropic key (so
     the key-shaped pattern does not catch it): when it is set, every output is scrubbed of it,

@@ -2742,6 +2742,20 @@ def cache_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "meshloop.providers.anthropic"]
 
 
+# The claims the tests below prove; scripts/proofs.py writes them into PROOFS.md.
+# env="anthropic": they need the anthropic SDK, so CI's anthropic job proves them.
+CACHE_MISS_WARNING = (
+    "a later Claude call that reads nothing from a prefix long enough to cache logs one "
+    "warning per model, dated ids included, and stays quiet when nothing could have been "
+    "read"
+)
+CACHE_PRICE_WARNING = (
+    "a cache-write price at the other cache lifetime's rate logs a warning per model when "
+    "the agent is made, and a price that fits logs none"
+)
+
+
+@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.asyncio
 async def test_a_later_call_that_reads_nothing_from_the_cache_logs_a_warning(caplog):
     """cost.md G5 (L-P2): the second call of a conversation read nothing from the cache (cache_read_input_tokens 0), though its tools and system prompt are past the model's minimum, so the call before had cached them. Nothing fails, and every such call pays for the prefix again: the provider says so, with the model, the estimated size and the minimum."""
@@ -2757,6 +2771,7 @@ async def test_a_later_call_that_reads_nothing_from_the_cache_logs_a_warning(cap
     assert "minimum of 512" in warning
 
 
+@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.parametrize(
     ("model", "minimum"),
     [
@@ -2777,6 +2792,7 @@ async def test_a_dated_model_id_is_checked_against_its_models_minimum(model, min
     assert f"minimum of {minimum}" in warning
 
 
+@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.parametrize(
     ("options", "request_", "usage"),
     [
@@ -2826,6 +2842,7 @@ async def test_the_cache_warning_stays_quiet_when_nothing_could_be_read(
     assert cache_warnings(caplog) == []
 
 
+@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.asyncio
 async def test_the_cache_warning_is_shown_once_per_model(caplog):
     """A prefix that changes on every call misses on every call: one warning per model says it, not one per call."""
@@ -2840,6 +2857,7 @@ async def test_the_cache_warning_is_shown_once_per_model(caplog):
     assert "'claude-sonnet-5-5'" in warnings[1]
 
 
+@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.asyncio
 async def test_through_the_agent_a_second_call_that_reads_nothing_logs_the_warning(caplog):
     """From the second call of a run: call 1 writes the prefix, call 2 should read it. Here it reads nothing, and the warning comes once, for call 2."""
@@ -2860,6 +2878,7 @@ async def test_through_the_agent_a_second_call_that_reads_nothing_logs_the_warni
     assert "read nothing from the cache" in warning
 
 
+@pytest.mark.proof(CACHE_PRICE_WARNING, env="anthropic")
 @pytest.mark.parametrize(("cache", "ttl"), [("5m", "5m"), ("1h", "1h"), ("off", None)])
 def test_the_provider_names_how_long_its_cache_entries_live(cache, ttl):
     """cost.md WP-3: the agent reads cache_ttl to check the cache-write price it was given; with caching off there is no lifetime."""
@@ -2876,6 +2895,7 @@ def price_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
+@pytest.mark.proof(CACHE_PRICE_WARNING, env="anthropic")
 @pytest.mark.parametrize(
     ("cache", "cache_write", "right"),
     [
@@ -2900,6 +2920,7 @@ def test_a_cache_write_price_for_the_other_lifetime_logs_a_warning(
     assert f"cache_write={right:g}" in warning
 
 
+@pytest.mark.proof(CACHE_PRICE_WARNING, env="anthropic")
 @pytest.mark.parametrize(
     ("cache", "cache_write"),
     [
@@ -2923,6 +2944,7 @@ def test_a_cache_write_price_that_fits_the_lifetime_logs_no_warning(
     assert price_warnings(caplog) == []
 
 
+@pytest.mark.proof(CACHE_PRICE_WARNING, env="anthropic")
 def test_a_free_model_with_a_cache_price_builds_without_a_warning(caplog, monkeypatch):
     """A price of zero (a free or a local model) has no rate to compare a cache-write price with: the agent is made, and nothing is logged about it."""
     monkeypatch.setattr(meshloop.agent, "_warned", set())
@@ -2935,6 +2957,7 @@ def test_a_free_model_with_a_cache_price_builds_without_a_warning(caplog, monkey
     assert price_warnings(caplog) == []
 
 
+@pytest.mark.proof(CACHE_PRICE_WARNING, env="anthropic")
 def test_each_mispriced_model_gets_its_own_warning(caplog, monkeypatch):
     """The warning is shown once per model and lifetime, not once in all: two models priced at the 5-minute write rate under cache="1h" give two warnings, one naming each; the same Agent made again adds none; the first model priced at the 1-hour rate under cache="5m" is a third mistake, and gets a third warning."""
     monkeypatch.setattr(meshloop.agent, "_warned", set())

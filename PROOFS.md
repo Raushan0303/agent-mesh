@@ -5,7 +5,7 @@ Each claim below is backed by tests that ran and passed, not by a description.
 `@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs
 `python scripts/proofs.py --check`, which fails when this file is out of date.
 
-43 claims, backed by 473 test cases. A test function
+45 claims, backed by 486 test cases. A test function
 with several cases (a parametrized test, or a test run once per journal) counts
 each case.
 
@@ -27,6 +27,7 @@ each case.
 | a resume runs under the stricter of the logged limits and its own | `tests/sdk/test_durability.py::test_a_crashed_run_resumed_by_a_worker_without_a_budget_still_stops_at_it`<br>`tests/sdk/test_durability.py::test_a_resume_runs_under_the_stricter_of_the_logged_limits_and_its_own` (8 cases) | holds: 9 of 9 passed |
 | a run continues only with the configuration and input that started it | `tests/sdk/test_agent.py::test_a_run_resumes_only_with_the_configuration_and_input_that_started_it` (5 cases) | holds: 5 of 5 passed |
 | a run started with recalled facts recalls once: resumed in a new process after memory changed, it reads its facts back from the log and sends byte-identical requests | `tests/sdk/test_memory.py::test_a_resumed_run_reads_its_facts_back_and_never_recalls_again` | holds: 1 of 1 passed |
+| a run through the inferroute preset takes a budget without prices and logs each call's routed model and reported cost, streamed or not | `tests/sdk/test_openai_compat.py::test_a_run_through_the_inferroute_preset_logs_the_routed_model_and_its_cost`<br>`tests/sdk/test_openai_compat.py::test_a_streamed_run_through_inferroute_takes_its_model_and_cost_from_the_usage_chunk`<br>`tests/sdk/test_usage.py::test_a_preset_whose_server_reports_costs_takes_a_budget_without_a_price` | holds: 3 of 3 passed |
 | a run's trace comes from its log alone: exporting it later gives the same spans | `tests/sdk/test_otel.py::test_an_export_a_year_later_gives_the_same_spans` | holds: 1 of 1 passed |
 | a secret in a URL in a tool's error reaches neither the model nor the log | `tests/sdk/test_agent.py::test_an_api_key_in_a_failed_requests_url_reaches_neither_the_model_nor_the_log` | holds: 1 of 1 passed |
 | a secret in a memory backend's error never reaches the run log or the model | `tests/sdk/test_memory.py::test_a_secret_in_a_backend_error_never_reaches_the_log` (2 cases) | holds: 2 of 2 passed |
@@ -50,6 +51,7 @@ each case.
 | on_event is called at most once per event, even across a crash | `tests/sdk/test_durability.py::test_on_event_is_at_most_once_across_a_crash` | holds: 1 of 1 passed |
 | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials | `tests/sdk/test_evals.py::test_pass_at_k_and_pass_hat_k_match_counting_every_subset` (7 cases) | holds: 7 of 7 passed |
 | spend stays within the budget plus the last call's worst case, crashes included | `tests/sdk/test_durability.py::test_the_budget_counts_model_calls_lost_in_crashes`<br>`tests/sdk/test_usage.py::test_attempts_lost_in_a_call_that_failed_count_against_the_budget` | holds: 2 of 2 passed |
+| the InferRoute smoke script warns first, sends nothing unless INFERROUTE_SMOKE=1, runs under its budget, and never shows the key | `tests/sdk/test_smoke_inferroute.py::test_a_call_without_a_reported_cost_fails_the_smoke`<br>`tests/sdk/test_smoke_inferroute.py::test_a_smoke_run_prints_each_calls_routed_model_and_cost_and_never_the_key`<br>`tests/sdk/test_smoke_inferroute.py::test_the_address_is_shown_without_its_user_password_query_or_fragment`<br>`tests/sdk/test_smoke_inferroute.py::test_the_smoke_runs_under_its_budget`<br>`tests/sdk/test_smoke_inferroute.py::test_without_inferroute_smoke_it_warns_first_and_sends_nothing` (6 cases) | holds: 10 of 10 passed |
 | the examples in the documents run as written | `tests/sdk/test_docs_examples.py::test_each_example_runs_as_written` (9 cases) | holds: 9 of 9 passed |
 | two callers that reach the same step perform it once | `tests/sdk/test_durability.py::test_a_double_submitted_approval_pays_once` (4 cases)<br>`tests/sdk/test_durability.py::test_two_workers_that_reach_the_same_model_call_send_it_once`<br>`tests/sdk/test_durability.py::test_two_workers_that_reach_the_same_side_effect_run_it_once` | holds: 6 of 6 passed |
 | two run ids never share a log file | `tests/sdk/test_durability.py::test_two_run_ids_never_share_a_log` | holds: 1 of 1 passed |

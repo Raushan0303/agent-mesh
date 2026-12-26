@@ -7,6 +7,12 @@ change is listed under "Unreleased".
 
 ### Added
 
+- Two cache warnings for `AnthropicProvider`: the Agent warns, when it is made, if a model's
+  `cache_write` price fits the other cache lifetime's rate, and the provider warns once per
+  model when a later call reads nothing from the cache although its prefix is long enough.
+  The provider names its cache lifetime (`cache_ttl`).
+- The `inferroute` preset reports costs (`reports_cost=True`): InferRoute's `cost_usd` and its
+  routed model (`x_routing.model`) are logged, so a budget there needs no prices.
 - `PostgresJournal` (`meshloop.journal_postgres`, the `postgres` extra): the runs of many
   machines and many tenants in one Postgres database, with fenced leases on the database's
   clock, the key `(tenant, run_id, seq)`, and row-level security with a key per tenant. Its

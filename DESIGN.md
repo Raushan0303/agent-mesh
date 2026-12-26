@@ -638,16 +638,21 @@ with `budget_usd` set an unknown cost stops the run with `error`, except that a 
 AnthropicProvider caches with one lifetime for every breakpoint (`cache="5m"` by default, or `"1h"`;
 `"off"` sends none), so `Price.cache_write` is that lifetime's write price. For Claude Opus 5.5 ($4
 input, $20 output, $0.20 cache read, per million tokens), it is $5 per million tokens for "5m" and
-$8 for "1h". Anthropic reports tokens and no price (`reports_cost = False`), so a budget with this
-provider needs `prices=`.
+$8 for "1h". The Agent warns, when it is made, if a model's `cache_write` fits the other lifetime's
+rate (1.25x input for "5m", 2x for "1h"); the provider warns once per model when a later call of a
+conversation reads nothing from the cache although its tools and system prompt are above the
+model's minimum cacheable size. Anthropic reports tokens and no price (`reports_cost = False`), so a
+budget with this provider needs `prices=`.
 
 Whether a provider reports each reply's cost decides what a budget needs (`reports_cost`). The
 presets say so for their servers: openai, groq, vllm and ollama report none, so `budget_usd` without
 a price for the model is a `ConfigError` when the Agent is made, naming the model. openrouter reports
 costs, so a budget needs no price there; the agent only warns that a lost call cannot be bounded
-without one. inferroute is not known, and the agent warns that unless the server reports costs, the
-run stops after its first reply. A preset moved with `MESHLOOP_<P>_BASE_URL` keeps its preset's
-value. For a gateway in front of such a server that adds the costs, pass
+without one. inferroute reports each reply's cost too (`cost_usd`, null when it cannot price the
+call) and names the model it routed to (`x_routing.model`), so a budget needs no price there either.
+A server whose reporting is not known (`reports_cost=None`) gets one more warning: unless it reports
+each reply's cost, the run stops after its first reply. A preset moved with `MESHLOOP_<P>_BASE_URL`
+keeps its preset's value. For a gateway in front of such a server that adds the costs, pass
 `provider_options={"reports_cost": True}`, which wins over the preset. `base_url=` makes a plain
 OpenAI-compatible provider, whose `reports_cost` is unknown unless passed.
 
@@ -1063,14 +1068,16 @@ Proof for layer 8: "on_event is called at most once per event, even across a cra
 
 Each row of [PROOFS.md](PROOFS.md) is a claim and the tests behind it. `python scripts/proofs.py`
 writes the file only when every one of those tests passed, and CI runs `--check`, which fails when
-the file no longer matches the tests. No proof rests on a test that is skipped without the
-`anthropic` extra. The MCP interop claim needs the official MCP SDK, which the `interop` group
-installs, and the OpenTelemetry claims need the OpenTelemetry SDK, which the `otel-test` group
-installs, so the CI step that runs `--check` installs both groups and the `otel` extra. A proof test
-that needs a service only one CI job has is in that job's environment: the one its marker names
-(`proof(claim, env="postgres")`), or else the service its `integration("postgres")` mark names.
-The postgres job proves those with `proofs.py --check --env postgres`. PROOFS.md does not list
-them yet, since it lists the default environment's claims only.
+the file no longer matches the tests. No proof in PROOFS.md rests on a test that is skipped without
+the `anthropic` extra: the claims whose tests need it are tagged `env="anthropic"`, and CI's job
+with the extra proves them (`proofs.py --check --env anthropic`). The MCP interop claim needs the
+official MCP SDK, which the `interop` group installs, and the OpenTelemetry claims need the
+OpenTelemetry SDK, which the `otel-test` group installs, so the CI step that runs `--check` installs
+both groups and the `otel` extra. A proof test that needs a service only one CI job has is in that
+job's environment: the one its marker names (`proof(claim, env="postgres")`), or else the service
+its `integration("postgres")` mark names. The postgres job proves those with
+`proofs.py --check --env postgres`. PROOFS.md does not list them yet, since it lists the default
+environment's claims only.
 
 | Guarantee in this document | Proof row in PROOFS.md |
 |---|---|
@@ -1090,6 +1097,7 @@ them yet, since it lists the default environment's claims only.
 | URL secrets in tool errors are redacted from what is stored and sent | a secret in a URL in a tool's error reaches neither the model nor the log |
 | Requests only grow, and every prefix break is counted ([Cache safety](#cache-safety)) | each request starts with the previous one byte for byte, and each break is counted |
 | Cache token counts are kept exactly ([Usage and cost](#usage-and-cost)) | cache read and write tokens survive the server, the log and a replay exactly |
+| A budget through the inferroute preset needs no prices ([Usage and cost](#usage-and-cost)) | a run through the inferroute preset takes a budget without prices and logs each call's routed model and reported cost, streamed or not |
 | Two run ids never share a file ([Journals](#journals)) | two run ids never share a log file |
 | A worker paused past its lease is fenced out (`SqliteJournal`, [The lease](#the-lease)) | a worker paused past its lease is fenced out: none of its writes land, so it never repeats a side effect that the run's new driver already ran |
 | `kill -9` during appends leaves a clean SQLite log | kill -9 in the middle of appends leaves the SQLite log a clean prefix that holds every acknowledged record |
