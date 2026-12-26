@@ -1,0 +1,249 @@
+# Lint, test and package the SDK on every push and pull request.
+#
+# The SDK tests install the core dependencies only (httpx and pydantic, with anyio and
+# httpcore, httpx's own dependencies, which meshloop.net imports directly) plus the test tools,
+# except the test jobs named after what they add: "anthropic" adds the optional anthropic
+# extra (the lint job has it too, so mypy checks the Anthropic provider), "interop" and
+# "interop-legacy" add the official MCP SDK and uvicorn, for meshloop.mcp's interop tests,
+# and "evals" and "evals-lowest" add the optional evals extra (jsonschema), for the JSON
+# Schema grader's tests. The memory-graphiti job adds the graphiti extra, to test
+# meshloop.memory against the real graphiti-core.
+# The otel job adds the otel extra (the lint job has it too, so mypy checks meshloop.otel)
+# and the OpenTelemetry SDK, for meshloop.otel's tests. The postgres job adds the postgres
+# extra (psycopg; the lint job has it too, so mypy checks meshloop.journal_postgres against
+# psycopg's types) and a throwaway Postgres server, for PostgresJournal's tests.
+# Every other job skips those tests, and that is the proof that `meshloop` needs nothing
+# else: the platform's packages in app/ are never installed here.
+# Every action is pinned to a full commit SHA, with its version in a comment, so a tag that
+# is moved cannot change what runs here (SEC-9); Dependabot (.github/dependabot.yml) proposes
+# each update as a pull request.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      # With the anthropic, otel and postgres extras: mypy checks the Anthropic provider against
+      # the SDK's types, meshloop.otel against the OpenTelemetry API's, and
+      # meshloop.journal_postgres against psycopg's (it also passes without psycopg).
+      - run: python -m pip install ".[anthropic,otel,postgres]" --group dev
+      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py benchmarks/otel_overhead.py scripts/smoke_inferroute.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py benchmarks/otel_overhead.py scripts/smoke_inferroute.py
+      - run: mypy  # strict, settings in pyproject.toml
+      - run: MYPYPATH=src mypy examples/evals_example.py  # the example users copy, as strict as the package
+      # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
+      - run: python examples/journal_sqlite_bench.py --records 50 --runs 2
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.deps }} deps)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        deps: [latest]
+        include:
+          - { os: macos-latest, python: "3.14", deps: latest }
+          - { os: windows-latest, python: "3.14", deps: latest }
+          # The oldest versions pyproject.toml allows: proves the stated lower bounds.
+          - { os: ubuntu-latest, python: "3.11", deps: lowest }
+          # With the optional anthropic extra: the Anthropic provider's tests run against the
+          # real SDK. Every other job goes without it, skips those tests, and so proves that
+          # meshloop needs nothing beyond its core dependencies.
+          - { os: ubuntu-latest, python: "3.14", deps: anthropic }
+          # With the official MCP SDK (the interop group): meshloop.mcp's interop tests run
+          # against its server over stdio and Streamable HTTP, and skip everywhere else.
+          # Never with the lowest pins: mcp needs pydantic>=2.12. SDK 2.x brings
+          # opentelemetry-api (not the OpenTelemetry SDK), as the anthropic extra does.
+          - { os: ubuntu-latest, python: "3.14", deps: interop }
+          # With MCP SDK 1.x, which speaks only the legacy protocol: its interop tests skip
+          # wherever SDK 2.x is installed, so they run only here.
+          - { os: ubuntu-latest, python: "3.14", deps: interop-legacy }
+          # With the optional evals extra (jsonschema): the JSON Schema grader's tests, at the
+          # newest jsonschema, and at its lower bound (4.18.0) with the lowest core versions.
+          - { os: ubuntu-latest, python: "3.14", deps: evals }
+          - { os: ubuntu-latest, python: "3.11", deps: evals-lowest }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install . --group dev
+      - if: matrix.deps == 'lowest'
+        run: python -m pip install "httpx==0.27.0" "pydantic==2.7.0"
+      - if: matrix.deps == 'anthropic'
+        run: python -m pip install ".[anthropic]"
+      - if: matrix.deps == 'interop'
+        run: python -m pip install --group interop
+      - if: matrix.deps == 'interop-legacy'
+        run: python -m pip install "mcp>=1.26,<2" "uvicorn>=0.31.1"
+      - if: matrix.deps == 'evals'
+        run: python -m pip install ".[evals]"
+      - if: matrix.deps == 'evals-lowest'
+        run: python -m pip install ".[evals]" "httpx==0.27.0" "pydantic==2.7.0" "jsonschema==4.18.0"
+      - run: python -m pytest tests/sdk tests/conformance -q -rs
+      # The claims tagged env="anthropic" need the SDK, so this job proves them. It writes
+      # nothing: PROOFS.md lists the default environment's claims only.
+      - if: matrix.deps == 'anthropic'
+        run: python scripts/proofs.py --check --env anthropic
+
+  # The eval gate (evals/gate.py): a scripted agent's suite against its committed baseline,
+  # then three planted regressions (a prompt, a tool and a model change) that must turn the
+  # gate red, so a gate that stopped working fails too. No model is called and nothing is paid.
+  evals-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[anthropic]" --group dev  # mypy follows evals into the provider
+      - run: ruff check evals
+      - run: ruff format --check evals
+      - run: MYPYPATH=src mypy evals  # as strict as the package
+      - run: python -m evals.gate
+
+  memory-graphiti:
+    # meshloop.memory against the real graphiti-core, on its embedded Relate graph: no server,
+    # no network, no model. The test job proves meshloop.memory works without it. The lowest
+    # job must never install it: graphiti-core needs pydantic 2.11.5 and httpx 0.28.1.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[graphiti]" "graphiti-core[relate]" --group dev
+      - run: python -m pytest tests/sdk/test_memory.py -q
+      # The example as a script, the way rule R9 runs it: stand-ins for Graphiti's three
+      # clients and FakeLLM for the agent, so it needs no network and no key.
+      - run: python examples/memory_graphiti.py --offline
+
+  # meshloop.otel with the OpenTelemetry API and SDK: at the lowest versions pyproject.toml
+  # allows (1.30.0, with the lowest core versions) and at the latest. No other test job has the
+  # SDK, so every other one skips the tests that need it. Some have the API, through a package
+  # that requires it (the anthropic SDK and MCP SDK 2.x do), but the test legs with no extra
+  # (`. --group dev`) have no OpenTelemetry package at all: they prove that meshloop imports and
+  # runs without it. No `scripts/proofs.py --check` here: the package job runs it once.
+  otel:
+    name: otel (py${{ matrix.python }}, ${{ matrix.deps }} deps)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", deps: lowest }
+          - { python: "3.14", deps: latest }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[otel]" --group dev --group otel-test
+      - if: matrix.deps == 'lowest'
+        run: >-
+          python -m pip install "httpx==0.27.0" "pydantic==2.7.0"
+          "opentelemetry-api==1.30.0" "opentelemetry-sdk==1.30.0"
+      - run: python -m pytest tests/sdk tests/conformance -q -rs
+
+  # PostgresJournal against a real Postgres 16, a service container that lives as long as the
+  # job. MESHLOOP_PG_DSN names it; the tests make a schema and two roles of their own for each
+  # test, and drop them after (tests/throwaway_postgres.py), so the DSN's role must be a
+  # superuser, as the image's POSTGRES_USER is. The password is a throwaway, not a secret: the
+  # server takes connections from this job only. tests/nonet.py lets only tests marked
+  # integration("postgres") reach it, at its loopback port. Every other job has no psycopg or
+  # no DSN, and skips those tests. The proof tests in the postgres environment (tagged
+  # env="postgres", or marked integration("postgres")) are proven here, by
+  # `proofs.py --env postgres`; PROOFS.md lists the default environment's claims only, until
+  # the outcomes of every job are merged into it.
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: meshloop
+          POSTGRES_PASSWORD: ci-throwaway
+          POSTGRES_DB: meshloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshloop -d meshloop"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      MESHLOOP_PG_DSN: "host=127.0.0.1 port=5432 dbname=meshloop user=meshloop password=ci-throwaway"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[postgres]" --group dev
+      - run: python -m pytest tests/sdk tests/conformance -q -rs
+      # Fails when a proof test of the postgres environment fails or skips. It writes nothing.
+      - run: python scripts/proofs.py --check --env postgres
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install build twine
+      - run: python -m build  # the sdist, and the wheel built from it
+      # The description PyPI would show must render, and must be the SDK's README.
+      - run: python -m twine check --strict dist/*
+      - run: |
+          python -m zipfile -e dist/*.whl /tmp/wheel
+          metadata=$(ls /tmp/wheel/meshloop-*.dist-info/METADATA)
+          grep -q "^Name: meshloop$" "$metadata"
+          grep -q "^# meshloop$" "$metadata"
+          if grep -qi "agentmesh" "$metadata"; then
+            echo "the wheel's METADATA names AgentMesh: readme= points at the wrong README"
+            exit 1
+          fi
+      # The wheel must carry the typing marker, and must import outside the repo.
+      - run: python -m zipfile -l dist/*.whl | grep -q "meshloop/py.typed"
+      - run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          cd /tmp && /tmp/clean/bin/python -c "import meshloop; print(meshloop.__version__)"
+      # After the package checks, so this install cannot change what was built. Without the
+      # anthropic extra: no claim in PROOFS.md may depend on it (the env="anthropic" claims are
+      # proven in the test job's anthropic leg). With the interop group, the otel extra and the
+      # otel-test group: the MCP interop claim needs the official MCP SDK, and the
+      # OpenTelemetry claims need the OpenTelemetry SDK.
+      - run: python -m pip install ".[otel]" --group dev --group interop --group otel-test
+      # Fails when a proof test fails, or when PROOFS.md no longer matches the proof tests.
+      - run: python scripts/proofs.py --check

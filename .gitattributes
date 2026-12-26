@@ -1,0 +1,6 @@
+# Run logs and the test data pinned byte for byte. Each JSONL line carries a checksum over its
+# exact bytes, and the golden logs are pinned by SHA-256, so git must never rewrite their line
+# endings. GitHub's Windows runners check out with core.autocrlf=true, which turns every "\n"
+# into "\r\n"; on the first Windows CI run that broke all 13 golden-v1-shapes logs.
+*.jsonl -text
+tests/sdk/data/** -text

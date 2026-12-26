@@ -1,0 +1,731 @@
+{
+ "$defs": {
+  "ApprovalDecided": {
+   "additionalProperties": false,
+   "properties": {
+    "approved": {
+     "type": "boolean"
+    },
+    "call_id": {
+     "type": "string"
+    },
+    "type": {
+     "const": "approval_decided",
+     "default": "approval_decided",
+     "type": "string"
+    }
+   },
+   "required": [
+    "call_id",
+    "approved"
+   ],
+   "type": "object"
+  },
+  "ApprovalRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "call": {
+     "$ref": "#/$defs/ToolCall"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "approval_requested",
+     "default": "approval_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call"
+   ],
+   "type": "object"
+  },
+  "AssistantMessage": {
+   "additionalProperties": false,
+   "properties": {
+    "content": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "provider_state": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ProviderState"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "refusal": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "role": {
+     "const": "assistant",
+     "default": "assistant",
+     "type": "string"
+    },
+    "tool_calls": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/ToolCall"
+     },
+     "type": "array"
+    }
+   },
+   "type": "object"
+  },
+  "CancelRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "cancel_requested",
+     "default": "cancel_requested",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "ModelFailed": {
+   "additionalProperties": false,
+   "properties": {
+    "error": {
+     "type": "string"
+    },
+    "lost_attempts": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "retryable": {
+     "type": "boolean"
+    },
+    "status": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "model_failed",
+     "default": "model_failed",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "error",
+    "retryable"
+   ],
+   "type": "object"
+  },
+  "ModelRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reserved_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "model_requested",
+     "default": "model_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "reserved_usd",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "ModelResponded": {
+   "additionalProperties": false,
+   "properties": {
+    "cache_safe": {
+     "type": "boolean"
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "finish_reason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "latency_ms": {
+     "type": "number"
+    },
+    "lost_attempts": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "message": {
+     "$ref": "#/$defs/AssistantMessage"
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "prefix_hash": {
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "model_responded",
+     "default": "model_responded",
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "turn",
+    "message",
+    "usage",
+    "cost_usd",
+    "finish_reason",
+    "model",
+    "latency_ms",
+    "prefix_hash",
+    "cache_safe"
+   ],
+   "type": "object"
+  },
+  "OutcomeRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "call": {
+     "$ref": "#/$defs/ToolCall"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "outcome_requested",
+     "default": "outcome_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call"
+   ],
+   "type": "object"
+  },
+  "ProviderState": {
+   "additionalProperties": false,
+   "properties": {
+    "data": {
+     "type": "string"
+    },
+    "dialect": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "dialect",
+    "data"
+   ],
+   "type": "object"
+  },
+  "RunFinished": {
+   "additionalProperties": false,
+   "properties": {
+    "answer": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "error": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "stop_reason": {
+     "$ref": "#/$defs/StopReason"
+    },
+    "type": {
+     "const": "run_finished",
+     "default": "run_finished",
+     "type": "string"
+    }
+   },
+   "required": [
+    "stop_reason"
+   ],
+   "type": "object"
+  },
+  "RunLimits": {
+   "additionalProperties": false,
+   "properties": {
+    "budget_usd": {
+     "anyOf": [
+      {
+       "exclusiveMinimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "loop_limit": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "max_context_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "max_turns": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "type": "object"
+  },
+  "RunStarted": {
+   "additionalProperties": false,
+   "properties": {
+    "fingerprint": {
+     "type": "string"
+    },
+    "input": {
+     "type": "string"
+    },
+    "limits": {
+     "$ref": "#/$defs/RunLimits"
+    },
+    "model": {
+     "type": "string"
+    },
+    "nonce": {
+     "default": "",
+     "type": "string"
+    },
+    "reset_tool_choice": {
+     "default": false,
+     "type": "boolean"
+    },
+    "run_id": {
+     "type": "string"
+    },
+    "system": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "type": {
+     "const": "run_started",
+     "default": "run_started",
+     "type": "string"
+    }
+   },
+   "required": [
+    "run_id",
+    "input",
+    "model",
+    "fingerprint"
+   ],
+   "type": "object"
+  },
+  "StopReason": {
+   "enum": [
+    "answer",
+    "max_turns",
+    "max_tokens",
+    "budget",
+    "needs_approval",
+    "loop_detected",
+    "cancelled",
+    "error",
+    "outcome_unknown",
+    "refused",
+    "provider_unavailable",
+    "context_full"
+   ],
+   "type": "string"
+  },
+  "ToolCall": {
+   "additionalProperties": false,
+   "properties": {
+    "arguments": {
+     "type": "string"
+    },
+    "id": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "arguments"
+   ],
+   "type": "object"
+  },
+  "ToolFinished": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "duration_ms": {
+     "default": 0,
+     "type": "number"
+    },
+    "error": {
+     "anyOf": [
+      {
+       "enum": [
+        "unknown_tool",
+        "bad_arguments",
+        "timeout",
+        "exception",
+        "denied",
+        "blocked"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "name": {
+     "type": "string"
+    },
+    "output": {
+     "type": "string"
+    },
+    "reported": {
+     "default": false,
+     "type": "boolean"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_finished",
+     "default": "tool_finished",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "output"
+   ],
+   "type": "object"
+  },
+  "ToolOutputStored": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "duration_ms": {
+     "minimum": 0,
+     "type": "number"
+    },
+    "handle": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "text": {
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_output_stored",
+     "default": "tool_output_stored",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "handle",
+    "text",
+    "duration_ms"
+   ],
+   "type": "object"
+  },
+  "ToolStarted": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "default": "",
+     "type": "string"
+    },
+    "call_id": {
+     "type": "string"
+    },
+    "idempotency_key": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_started",
+     "default": "tool_started",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "idempotency_key"
+   ],
+   "type": "object"
+  },
+  "Usage": {
+   "additionalProperties": false,
+   "properties": {
+    "cache_read_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "cache_write_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "input_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "output_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "type": "object"
+  }
+ },
+ "additionalProperties": false,
+ "properties": {
+  "at": {
+   "anyOf": [
+    {
+     "type": "number"
+    },
+    {
+     "type": "null"
+    }
+   ],
+   "default": null
+  },
+  "event": {
+   "discriminator": {
+    "mapping": {
+     "approval_decided": "#/$defs/ApprovalDecided",
+     "approval_requested": "#/$defs/ApprovalRequested",
+     "cancel_requested": "#/$defs/CancelRequested",
+     "model_failed": "#/$defs/ModelFailed",
+     "model_requested": "#/$defs/ModelRequested",
+     "model_responded": "#/$defs/ModelResponded",
+     "outcome_requested": "#/$defs/OutcomeRequested",
+     "run_finished": "#/$defs/RunFinished",
+     "run_started": "#/$defs/RunStarted",
+     "tool_finished": "#/$defs/ToolFinished",
+     "tool_output_stored": "#/$defs/ToolOutputStored",
+     "tool_started": "#/$defs/ToolStarted"
+    },
+    "propertyName": "type"
+   },
+   "oneOf": [
+    {
+     "$ref": "#/$defs/RunStarted"
+    },
+    {
+     "$ref": "#/$defs/ModelRequested"
+    },
+    {
+     "$ref": "#/$defs/ModelResponded"
+    },
+    {
+     "$ref": "#/$defs/ModelFailed"
+    },
+    {
+     "$ref": "#/$defs/ToolStarted"
+    },
+    {
+     "$ref": "#/$defs/ToolFinished"
+    },
+    {
+     "$ref": "#/$defs/ToolOutputStored"
+    },
+    {
+     "$ref": "#/$defs/ApprovalRequested"
+    },
+    {
+     "$ref": "#/$defs/ApprovalDecided"
+    },
+    {
+     "$ref": "#/$defs/OutcomeRequested"
+    },
+    {
+     "$ref": "#/$defs/CancelRequested"
+    },
+    {
+     "$ref": "#/$defs/RunFinished"
+    }
+   ]
+  },
+  "seq": {
+   "type": "integer"
+  },
+  "v": {
+   "default": 1,
+   "type": "integer"
+  }
+ },
+ "required": [
+  "seq",
+  "event"
+ ],
+ "type": "object"
+}
