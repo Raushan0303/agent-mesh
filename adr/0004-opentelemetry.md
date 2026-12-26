@@ -4,7 +4,9 @@
 - Date: 2026-12-24, revised 2026-12-25 after review, and again on 2026-12-25 for the logs
   the fix round writes (model requests and failures, outages, refusals, cancels, money);
   on 2026-12-26 the run context is sent as the run span, and the cost goes out under the
-  names backends read (see "The run span and the backend cost keys")
+  names backends read (see "The run span and the backend cost keys"); later that day the run
+  span is sent again after a kill, the backends' cost keys moved from the segments to the
+  model calls, and the names got a version policy and tracing a measured cost
 
 ## Context
 
@@ -50,7 +52,7 @@ That is what Python's `json.dumps(parts, separators=(",", ":"))` writes, and cod
 language must write the same bytes. The SHA-256 of those bytes gives the ids. Bytes 0 to 15,
 read big-endian, are the trace id. Bytes 16 to 23 are the span id of a "run context". An id
 of 0 becomes 1. The run context is the remote, sampled parent of every top-level span of
-the run, and since 2026-12-26 it is also sent once, as the run span (see "The run span and
+the run, and since 2026-12-26 it is also sent, as the run span (see "The run span and
 the backend cost keys"). Every process and every export computes the same ids from the
 log alone. A test pins three ids, one of them for a run id with an accent and an emoji. A
 changed recipe would split every run in progress during a deploy over two traces.
@@ -190,9 +192,12 @@ minus at its start:
 Both money attributes are left out while the fold cannot tell the cost: absent means
 unknown, never zero. So the segments of an exported run add up to `RunResult.cost_usd`, up
 to float rounding. Tests check this over every golden log, against what `Agent.aget`
-reports for it, and over a live run whose model call a crash cut off. A `chat` span carries
-its reply's own cost as the log records it and its lost attempts, but no share of the
-reservations: that would be a sum of the module's own.
+reports for it, and over a live run whose model call a crash cut off.
+
+A `chat` span carries its reply's own cost as the log records it (`meshloop.usage.cost_usd`)
+and its lost attempts. What the whole call cost the run, reservations included, goes out under
+the backends' cost keys (see "The run span and the backend cost keys"). That is not a sum of
+the module's own either: it is how far the fold's `cost_usd` moved over the call.
 
 The reservation is named `meshloop.usage.reserved_usd`, not `meshloop.cost.reserved_usd`. It
 is a part of `meshloop.usage.cost_usd`, which the module already sends, so the two belong in
@@ -242,7 +247,8 @@ tracing that id. Give each journal its own hook.
 ### A crash in the middle of a segment
 
 The open segment span dies with the process, like any telemetry that was not yet sent. The
-process that resumes the run folds the history and opens a segment span marked
+process that resumes the run folds the history, sends the run span again (see "The run span and
+the backend cost keys"), and opens a segment span marked
 `meshloop.run.continued = true` for the rest of that segment. An export of the log gives one
 span for the whole segment instead. The child spans are the same, which a test checks.
 
@@ -250,9 +256,9 @@ span for the whole segment instead. The child spans are the same, which a test c
 
 | Span | Kind | Attributes |
 |---|---|---|
-| `run` or `run <agent_name>` (the trace's root, zero-length, sent once) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root` |
-| `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason`, `meshloop.usage.cost_usd`, `gen_ai.usage.cost`, `operation.cost` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
-| `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd`, `meshloop.prompt.cache_safe`, `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
+| `run` or `run <agent_name>` (the trace's root, zero-length) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root` |
+| `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason`, `meshloop.usage.cost_usd` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
+| `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd` (the reply's own cost), `gen_ai.usage.cost` and `operation.cost` (what the call cost the run, its reservations included, on every kind of `chat` span whose cost the log can tell), `meshloop.prompt.cache_safe`, `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
 | `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
 
 A run that stops without doing its job (`error`, `max_turns`, `max_tokens`, `budget`,
@@ -332,8 +338,34 @@ run context's own ids, so every segment, sent by any process at any time, hangs 
   `gen_ai.conversation.id`), with `gen_ai.operation.name`, the provider and model, and
   `langsmith.is_root = true`, the attribute LangSmith names for a root. It carries no
   content.
-- **Only the first process sends it.** A process that resumes a run folds its history in
-  silence, so it sends no second root. An export of a whole log sends exactly one.
+- **The process that sees the run begin sends it.** An export of a whole log sends exactly
+  one.
+- **It is sent again when the log shows that a process was cut off.** Until 2026-12-26 nobody
+  sent it twice, and a run whose first process was killed before the batch processor's first
+  batch went out (5 seconds, by the SDK's default) had no root, for ever. Now, when a process
+  takes over a run whose last segment stopped in the middle of work, it sends the run span
+  before its own segment. It cannot know whether an earlier one arrived, so a backend may get
+  one more equal copy for each process that takes the run over after a kill or an outage. All
+  the copies are one span: the same trace id, span id, time, name and attributes, since all of
+  them come from the log (and from the settings, so give every process the same ones). A backend
+  that keys spans by id keeps one. OTLP exporters retry, so a backend must expect a span to
+  arrive twice anyway; but this was not tested against a live backend.
+- **It is sent again after a provider outage too**, when another process goes on with the run.
+  The log cannot tell a worker that stopped cleanly after `provider_unavailable` from one that
+  was killed before its spans went out. Outages are rare, and equal copies, which carry no cost,
+  do less harm than a trace with no root. The copies do add up: a run that meets four outages,
+  each retried in a new process, and is then answered sends its run span five times. A process
+  that lives on and retries the run with the same hook sends no copy.
+- **A pause cut off between two of its requests counts as a kill.** The next process sees it at
+  the pause's next request: at once, or, when a person had answered the first request by then,
+  at the first record that asks about a call the pause should have asked about.
+- **A run that only paused never sends two.** Many runs pause, and after a whole pause the
+  resume does not send the run span. The same holds for a run that waits for a person in an
+  open segment (a resume that decided only some calls writes no record of its pause), and for
+  a run that the same hook let go of and picked up again. One case looks like a kill and is
+  not: a process that stops driving a run in the middle of a segment and lives on (its task was
+  cancelled, say), when another process then goes on with the run. That process sends one more
+  copy, equal as above.
 - **How it gets the run context's ids.** The OpenTelemetry API cannot start a span with ids
   of the caller's choosing. The SDK's tracer draws a root span's ids from its
   `id_generator`, so meshloop wraps the generator of its own tracer (scope `meshloop`) once,
@@ -345,16 +377,77 @@ run context's own ids, so every segment, sent by any process at any time, hangs 
   the run context as before.
 
 The cost goes out again under the names backends read money from: `gen_ai.usage.cost`
-(Langfuse) and `operation.cost` (Logfire), next to `meshloop.usage.cost_usd`, on the
-**segments only**. A `chat` span keeps its reply's cost under `meshloop.usage.cost_usd` alone.
-A backend sums such keys over a trace, and the segments already add up to
-`RunResult.cost_usd`, reservations included, so either key summed over a trace is the run's
-cost, and no reply is counted twice. Both are left out, like the cost itself, while the fold
-cannot tell it. A test checks both points over every golden log.
+(Langfuse) and `operation.cost` (Logfire), on the **`chat` spans only**. They were on the
+segments only until later on 2026-12-26. Langfuse documents a cost on generations (its name for
+model calls) only, and works out a generation's cost from its tokens when none is sent, so it
+would probably have shown an estimate of its own. The conventions have no name for money: a test
+checks that neither key is in OpenTelemetry's semantic-conventions package.
+
+- Each `chat` span carries **what its call cost the run**: its reply's cost, plus the
+  reservation of each attempt that got no reply. So a failed call and a cut-off request have a
+  cost too: 0 for a failure that surely was not billed, else their reservations. The sum over
+  the generations is therefore `RunResult.cost_usd`, not just the replies' part of it.
+- The **segments carry neither key**. A backend that sums a key over all the spans of a trace,
+  whatever their kind, gets the run's cost as well, and counts no call twice. What a segment
+  cost stays under `meshloop.usage.cost_usd`, which no backend adds up by itself.
+- A call whose cost the log cannot tell (a reply with no price, or a lost attempt with no
+  reservation) has neither key: absent means unknown, and 0 would mean free. A backend may then
+  show its own estimate for that call.
+- A request still in the air at the end of a log has no span yet, so an export of such a log
+  sums to less than `RunResult.cost_usd`, by that request's reservation. After a kill, the live
+  spans the process had not sent are missing, with their cost; an export has them all.
+
+Tests check the sum over every golden log, and over every conformance run whose cost is known,
+live and exported. The conformance check gives a price to every case that does not set a budget
+itself, so that is every case but the one whose story is a cost nobody knows; there, the calls
+whose cost the log cannot tell must carry no key. Its totals line says how many runs were summed
+and how many of those cost more than 0. No live backend was contacted: which keys Langfuse,
+Logfire and LangSmith read is what their documentation says, not what was seen in them.
 
 Defaults taken 2026-12-26, owner to confirm: the run span is zero-length and named for the
-run (`run`, or `run <agent_name>`); the cost keys are `gen_ai.usage.cost` and
-`operation.cost`, always sent, on segments only.
+run (`run`, or `run <agent_name>`), and is sent again only after a segment or a pause that was
+cut off, or after a provider outage, one more equal copy for each process that takes the run
+over after one; the cost keys are `gen_ai.usage.cost` and `operation.cost`, always sent, on
+`chat` spans only.
+
+### Is a trace complete?
+
+`tests/conformance/test_trace_completeness.py` plays every case of the conformance suite, on
+every journal, with the live hook watching. From the log's records alone it lists each model
+call, each tool call and cut-off attempt, each question to a person, and each pause and stop.
+Each must be in the live trace and in the export exactly once, at its record's time, under one
+root, with nothing else beside it. Each model call must also carry the cost the log gives it, or
+none when the log cannot tell. The run prints the totals, and PROOFS.md says how many
+conformance runs passed.
+
+### The names and their versions
+
+The names are an interface: dashboards, alerts and saved queries use them. The policy (default
+taken 2026-12-26, owner to confirm):
+
+- **One version of the conventions at a time.** `gen_ai.*` and `error.type` are the names of
+  semantic conventions 1.41.0 (`SEMCONV_VERSION`). Every span says so: the instrumentation
+  scope's `schema_url` is `SCHEMA_URL`. No setting and no environment variable changes it, so two
+  processes of one meshloop version never name one run's spans differently.
+- **Moving to another version is a release of its own.** It changes `SEMCONV_VERSION`, comes in
+  a minor release (0.x to 0.x+1), never in a patch, and its CHANGELOG entry lists every old
+  name with its new one. A run in progress during that deploy has spans of both versions, each
+  saying which. We follow the conventions only when they mark the GenAI names stable, or when a
+  backend we support stops reading the ones we send, not at each of their releases.
+- **`meshloop.*` names are ours.** Adding one is an ordinary change. Renaming or dropping one
+  takes two minor releases: the first sends the old and the new name together and says so in the
+  CHANGELOG, the second drops the old one. A name never changes its meaning or its unit: a new
+  meaning gets a new name.
+- **The backends' keys** (`gen_ai.usage.cost`, `operation.cost`, `langsmith.is_root`) are in no
+  standard. They follow what each backend documents, and a change to one is a CHANGELOG entry.
+  If the conventions get a name for cost, it is added next to them.
+- **The trace id recipe never changes** within its version string (`meshloop/otel/trace/v1`).
+
+Before the first release (0.1.0) nothing is promised yet, so names may still change with a
+CHANGELOG entry alone, as the cost keys did. Tests hold the list: a name added, renamed or
+dropped anywhere in the module's source, or another `SCHEMA_URL`, fails until it is placed; the
+spans of every golden log carry only listed names; and every `gen_ai.*` name but the
+cost key must be in OpenTelemetry's own package.
 
 ## Decision (owner)
 
@@ -417,8 +510,18 @@ run (`run`, or `run <agent_name>`); the cost keys are `gen_ai.usage.cost` and
 
 - **A run span needs the SDK's tracer.** Without a tracer whose ids can be chosen (see "The
   run span and the backend cost keys") no run span is sent, and the trace has no root, as
-  before 2026-12-26. A run whose first records reached no hook (a hook added mid-run, or a
-  crash before the first record was shown) has no run span live; its export has one.
+  before 2026-12-26. A run that began without a hook and paused before one was added has no run
+  span live; its export has one.
+- **A kill just after a pause can still lose the root.** A process that is killed within the
+  batch processor's delay of a clean pause, in the first seconds of a run, takes the run span
+  and the whole first segment with it. The log shows a complete pause, as it does when all went
+  well, so the resume does not send the root again: doing so would send two roots for most runs
+  that pause. A process that may be killed while it waits should call its tracer provider's
+  `force_flush()` once `arun` returns, on a worker thread. `export_run` of the log repairs such
+  a trace's root and segments at any time, but the other spans that did arrive are then there
+  twice, under other span ids, and their cost counts twice. The same is true of a pause that was
+  cut off when nothing in the log shows it: the calls it never asked about were decided without
+  being asked about, or the run ended first.
 - **The trace ids are not random.** They are hashes, spread evenly, so ratio sampling works.
   But they do not carry the W3C "random" flag. They also do not suit backends that need
   time-based ids, such as AWS X-Ray's own format. Anyone who has the log can compute a
@@ -447,7 +550,8 @@ run (`run`, or `run <agent_name>`); the cost keys are `gen_ai.usage.cost` and
   that point, the fold had already counted its reservation, in the segment the crash lost. So
   a continued segment can show less than its calls cost, even a negative amount, and the
   live segments of such a run do not add up to `RunResult.cost_usd`. The export's segments
-  do.
+  do. The `chat` spans have no such gap: each carries its own call's whole cost, whichever
+  process sent it.
 - **Letting go of a run in the middle of writing a pause splits that pause.** If every other
   run is in flight, the hook may let go of a run between two requests of one pause. Its
   pause is then two segments: one ends at the first request, and a continued one holds the
@@ -482,15 +586,42 @@ run (`run`, or `run <agent_name>`); the cost keys are `gen_ai.usage.cost` and
   stated as the instrumentation scope's `schema_url`. The GenAI conventions are still in
   development and have moved to their own repository. Its first release, v0.1.0, renames
   some of these names (for example, `cache_creation` becomes `cache_write`) and reworks the
-  client metrics. Following it means a new `SEMCONV_VERSION` and a mapping of the names.
+  client metrics. "The names and their versions" says when meshloop follows.
 - **No context from the caller.** The segments hang from the run context, never from a span
   that is current where `arun` is called. A run that should show up inside a web request's
   trace needs a span link, which is not built.
 
 ## Measurements
 
+### What tracing costs a run
+
+`python benchmarks/otel_overhead.py --turns 20 --rounds 300` plays the same scripted run
+with and without the live hook, 300 times each, in alternation. One run is 20 model calls
+that each ask for a tool, and an answer: 64 records, 43 spans. The
+model answers at once and the log is in memory, so what is left is meshloop's own work. The
+hook sends to a `BatchSpanProcessor` whose exporter drops the spans; encoding and sending them
+is the exporter's cost, and not in the numbers. Each cell is a median, with the 10th to the 90th
+percentile in brackets, and "added" compares runs of the same round.
+
+| Arm | Run, wall ms | Added, wall ms | Added, CPU ms | Added per record, wall µs |
+|---|---|---|---|---|
+| off | 8.810 (8.410 to 10.203) | - | - | - |
+| off again | 8.784 (8.411 to 10.086) | -0.003 (-0.743 to 0.490) | -0.007 (-0.518 to 0.479) | 0.0 |
+| live | 11.476 (10.900 to 13.263) | 2.614 (2.041 to 3.509) | 2.632 (2.172 to 3.328) | 40.8 |
+| live, content | 13.037 (12.401 to 15.034) | 4.187 (3.632 to 5.378) | 4.173 (3.742 to 5.187) | 65.4 |
+
+"off again" is a second arm with no hook: its spread is the noise of the machine, so a
+difference that small means nothing. The machine: Darwin arm64, 12 CPUs, Python 3.14.6, the
+OpenTelemetry SDK 1.46.2, shared with other work (load averages 6.2, 4.7, 7.5). Every number
+is in `benchmarks/results/otel-overhead-20turns.json`, and a test holds this table to it. So
+the hook adds a few milliseconds to a run of 21 model calls. A real model call takes far
+longer than that.
+
+### The fold and the export
+
 Python 3.14, macOS, the OpenTelemetry SDK 1.44 with an in-memory exporter
-(`SimpleSpanProcessor`), and hand-made logs of model calls that each ask for one tool:
+(`SimpleSpanProcessor`), and hand-made logs of model calls that each ask for one tool. These
+come from a script that was not kept in the repository, so read them as orders of magnitude:
 
 | What | Result |
 |---|---|

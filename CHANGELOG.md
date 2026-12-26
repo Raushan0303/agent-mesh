@@ -7,6 +7,24 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
+  first spans go out. The process that goes on with the run sees in the log that a segment was cut
+  off in the middle of work or of writing a pause, or ended at a provider outage, and sends the
+  run span again: the same ids, time and attributes. A run that only paused never gets two; a
+  backend may get one more equal copy for each process that takes the run over after a kill or an
+  outage. A kill within the first seconds after a clean pause can still lose it (N3; ADR 0004).
+- `meshloop.otel`: the backends' cost keys, `gen_ai.usage.cost` and `operation.cost`, are on the
+  `chat` spans (the generations) and no longer on the segments. Each is what that call cost the
+  run, the reservations of its lost attempts included, so they add up to `RunResult.cost_usd` and
+  nothing is counted twice (N4; ADR 0004).
+- Tests: `tests/conformance/test_trace_completeness.py` plays every conformance case on every
+  journal and checks, live and exported, that each model call, tool call, pause and stop in the
+  log has exactly one span, and that each model call carries the cost the log gives it. It
+  prints the totals, and PROOFS.md has the count (L-B4).
+- `benchmarks/otel_overhead.py`: what the live hook adds to a run, with its spread and a control
+  arm. The committed result is in `benchmarks/results/`, and ADR 0004 shows it (L-B5).
+- ADR 0004 has a version policy for the names of spans' attributes and events, and a test that
+  fails when one is added, renamed or dropped without a decision (O-8).
 - `meshloop.evals`: `Outcome.OUTAGE`. A trial whose run stopped at its own budget while its
   replies alone were under it (the provider's lost attempts, each charged at its reservation,
   spent the rest) is an outage, not a failure: in no rate, never reused, started over next time,
@@ -66,12 +84,14 @@ change is listed under "Unreleased".
   [DESIGN.md](DESIGN.md#the-decision-order).
 - `meshloop.otel`: every trace now has one root, a zero-length run span (`run`, or
   `run <agent_name>`) with the run context's ids and `langsmith.is_root`, that every segment
-  hangs from, so Langfuse can build the trace and LangSmith no longer drops its spans. Only
-  the process that sees a run begin sends it (a hook made before the global tracer provider was
-  set sends it too), and an export sends exactly one. Segments also
-  carry their cost as `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a
-  trace is `RunResult.cost_usd`. With a tracer that is not the OpenTelemetry SDK's, no run
-  span is sent, as before. See [ADR 0004](adr/0004-opentelemetry.md).
+  hangs from: Langfuse documents that it needs one to build the trace, and LangSmith that it drops
+  spans whose parent never arrives. The process that sees a run begin sends it (a hook made before
+  the global tracer provider was set sends it too), and an export sends exactly one. The cost also
+  goes out as `gen_ai.usage.cost` and `operation.cost`, the keys Langfuse and Logfire document.
+  This was checked on the exported spans, against the backends' documentation: no live backend
+  was tested, so what each one shows as a run's cost was not seen. With a tracer that is not
+  the OpenTelemetry SDK's, no run span is sent, as before. See
+  [ADR 0004](adr/0004-opentelemetry.md).
 - `meshloop.context`: `estimate_tokens` (a request's size before it is sent, exact where the
   last reply's counts reach and bounded beyond), the offload helpers (`preview`, `handle_for`,
   `page`, the `read_result` tool schema) and `Compaction` (when a run summarizes, and how
