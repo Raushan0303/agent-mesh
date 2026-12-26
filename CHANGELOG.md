@@ -72,6 +72,9 @@ change is listed under "Unreleased".
 
 ### Changed
 
+- `SqliteJournal`: a worker that starts while SQLite is deleting its rollback journal (or the
+  WAL) no longer fails with `StorageError` "has 0 names (hard links)". The file is gone, not
+  linked twice. Seen once when eight workers started on one new file.
 - Copies of one call (same tool, same arguments) in one reply to an `idempotent` tool now
   share the first copy's idempotency key, and run one after another, each once the one before
   has a result: a payment API that drops a repeated key charges once, where before each copy

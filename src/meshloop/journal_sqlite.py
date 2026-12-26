@@ -1325,6 +1325,8 @@ def _check_files(path: Path, *, write: bool) -> None:
             if not suffix:
                 raise
             continue
+        if suffix and info.st_nlink == 0:
+            continue  # deleted as we looked: SQLite removes -journal once its write is in
         if not stat.S_ISREG(info.st_mode):
             raise OSError(
                 errno.EINVAL, "not a regular file, so not one the journal made", str(name)
@@ -1339,7 +1341,11 @@ def _check_files(path: Path, *, write: bool) -> None:
             if info.st_uid != os.geteuid():
                 raise OSError(errno.EPERM, "belongs to another user", str(name))
             if info.st_mode & 0o077:
-                os.chmod(name, 0o600)
+                try:
+                    os.chmod(name, 0o600)
+                except FileNotFoundError:
+                    if not suffix:
+                        raise  # beside the file, one deleted since the look is fine, as above
 
 
 def _make_directory(directory: Path, full_fsync: bool) -> None:

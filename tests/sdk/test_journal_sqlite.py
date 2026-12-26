@@ -648,6 +648,44 @@ async def test_a_hard_link_planted_at_a_journal_path_is_refused_and_its_target_k
 
 
 @POSIX_FILES
+@pytest.mark.parametrize("gone_by", ["the look", "the chmod"])
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+async def test_a_file_sqlite_deletes_while_the_journal_looks_at_it_is_no_error(
+    tmp_path, monkeypatch, suffix, gone_by
+):
+    """SQLite deletes its rollback journal once a new file's first write is in, and the last
+    connection to leave deletes the WAL. A worker that starts at that moment can see the file
+    with no name left (a stat that says 0 links), or lose it before the chmod. Neither is a
+    planted hard link: it is a missing file, which is fine. Eight workers starting on one new
+    file met this once in many runs."""
+    path = tmp_path / "runs.db"
+    async with SqliteJournal(path) as seeded:
+        await seeded.append("run-1", RECORDS[0])
+    real_stat, real_chmod = os.stat, os.chmod
+    looked = []
+
+    def stat_as_it_goes(name, *args, **kwargs):
+        if not str(name).endswith(f"runs.db{suffix}"):
+            return real_stat(name, *args, **kwargs)
+        looked.append(str(name))
+        fields = list(real_stat(path))
+        fields[0] = 0o100644  # st_mode: others may read it, so a write makes it 0600
+        fields[3] = 0 if gone_by == "the look" else 1  # st_nlink
+        return os.stat_result(fields)
+
+    def chmod_too_late(name, *args, **kwargs):
+        if str(name).endswith(f"runs.db{suffix}"):
+            raise FileNotFoundError(2, "No such file or directory", str(name))
+        return real_chmod(name, *args, **kwargs)
+
+    monkeypatch.setattr(journal_sqlite.os, "stat", stat_as_it_goes)
+    monkeypatch.setattr(journal_sqlite.os, "chmod", chmod_too_late)
+    journal_sqlite._check_files(path, write=True)
+    journal_sqlite._check_files(path, write=False)
+    assert len(looked) == 2
+
+
+@POSIX_FILES
 @LINKED
 @PLANTED_AT
 async def test_a_fifo_planted_at_a_journal_path_is_refused_at_once(tmp_path, where, linked):
