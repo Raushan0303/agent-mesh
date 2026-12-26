@@ -18,8 +18,8 @@ the same answers as a run that never stopped (ADR 0009, sections 2.11 to 2.13):
   before it, so it is never sent again after a summary replaces part of that history.
 
 Nothing here is a top-level name: import it from ``meshloop.context``. The agent's steps
-that use it (the ``context_full`` stop, the stored output, the summary call) live in
-agent.py.
+that use it (the ``context_full`` stop, the stored output, the summary call) come with the
+CORE train (L-C10 to L-C12); until then the agent does not call this module.
 """
 
 from __future__ import annotations

@@ -225,6 +225,9 @@ def test_a_previous_request_with_no_messages_and_other_settings_is_not_a_start()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("output_type", [Answer, Ville], ids=["ascii", "non-ascii"])
+@pytest.mark.proof(
+    "without an earlier count to start from, the context estimate counts exactly the input tokens the agent reserves money for"
+)
 async def test_the_whole_request_estimate_is_the_agents_reservation(output_type):
     """ADR 0009 section 2.10: the estimate computes the same ``tokens_in`` the agent
     reserves for. A price of $1 per input token and nothing for output makes each
@@ -332,6 +335,9 @@ CASES = [pytest.param(text, id=name) for name, text in ADVERSARIAL.items()] + [
 
 
 @pytest.mark.parametrize("case", CASES)
+@pytest.mark.proof(
+    "the context estimate's most is never below the UTF-8 bytes a request adds, plus the 2,048-token margin"
+)
 def test_most_is_never_below_the_bytes_of_the_new_part(case):
     """The hard limit relies on ``most`` never undercounting: a byte-level tokenizer never
     makes more tokens than bytes, so counting a token per byte is a bound. Rendering only

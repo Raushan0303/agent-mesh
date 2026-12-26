@@ -148,6 +148,9 @@ def test_2001_characters_leave_out_exactly_one():
     assert text[1500] not in shown
 
 
+@pytest.mark.proof(
+    "the preview of a stored tool result is at most 2,500 characters, however long the result"
+)
 def test_a_preview_of_a_huge_result_stays_small():
     """The request cost behind the offload claim: a 200,000-character result costs each
     request at most 2,500 characters of preview, with a real handle."""
@@ -194,6 +197,7 @@ def random_text(rng: random.Random, size: int) -> str:
 
 
 @pytest.mark.parametrize("seed", range(40))
+@pytest.mark.proof("the pages of a stored tool result join to the original text exactly")
 def test_the_pages_join_to_the_original_text(seed):
     """Reading a stored result from offset 0, a page at a time, gives back every character
     in order, with nothing lost or doubled at a page boundary, whatever the page size and
@@ -250,6 +254,7 @@ SCHEMA_JSON = (
 )
 
 
+@pytest.mark.proof("the read_result tool schema renders byte for byte as ADR 0009 fixes it")
 def test_the_read_result_schema_is_byte_identical_to_the_adr():
     """The model reads this schema in every request of a run that offloads, so its bytes
     are frozen (ADR 0009 R-7): one changed byte, or a key in another order, would break the

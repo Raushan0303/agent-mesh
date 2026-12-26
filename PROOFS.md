@@ -5,7 +5,7 @@ Each claim below is backed by tests that ran and passed, not by a description.
 `@pytest.mark.proof("<claim>")`. Edit the tests, never this file. CI runs
 `python scripts/proofs.py --check`, which fails when this file is out of date.
 
-48 claims, backed by 750 test cases. A test function
+56 claims, backed by 1120 test cases. A test function
 with several cases (a parametrized test, or a test run once per journal) counts
 each case.
 
@@ -13,6 +13,8 @@ each case.
 |---|---|---|
 | 30+ failure cases end in a defined stop reason; 0 hangs, 0 crashes | `tests/conformance/test_conformance.py::test_failure_case_ends_in_a_defined_stop_reason` (228 cases)<br>`tests/conformance/test_conformance.py::test_the_table_has_at_least_30_cases` | holds: 229 of 229 passed |
 | A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown | `tests/sdk/test_mcp.py::test_a_side_effect_cut_off_by_a_dead_server_pauses_the_run_and_never_repeats`<br>`tests/sdk/test_mcp.py::test_a_side_effect_that_times_out_pauses_the_run_and_is_cancelled_on_the_server`<br>`tests/sdk/test_mcp.py::test_a_side_effect_whose_http_stream_breaks_pauses_the_run`<br>`tests/sdk/test_mcp.py::test_a_side_effect_whose_session_ends_mid_call_pauses_the_run` | holds: 4 of 4 passed |
+| Compaction.through_turn never keeps a turn that carries provider reasoning after a summary: it then summarizes every turn | `tests/sdk/test_compaction.py::test_a_kept_turn_with_provider_reasoning_means_simple_compaction` (10 cases) | holds: 10 of 10 passed |
+| Compaction.through_turn summarizes nothing while a tool round cut off by a crash waits for a person to say what happened | `tests/sdk/test_compaction.py::test_an_outcome_unknown_pause_from_a_real_crash_cannot_be_summarized` | holds: 1 of 1 passed |
 | THREAT_MODEL.md has one row for each OWASP id, and every test it names exists | `tests/sdk/test_threat_model.py::test_every_owasp_id_has_exactly_one_row`<br>`tests/sdk/test_threat_model.py::test_every_test_the_page_names_exists_and_runs` | holds: 2 of 2 passed |
 | The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools | `tests/sdk/test_mcp.py::test_an_agent_runs_mcp_tools_over_every_transport_and_era` (4 cases) | holds: 4 of 4 passed |
 | a crash at any write resumes without repeating work the log records | `tests/sdk/test_agent.py::test_a_crash_at_any_write_resumes_without_repeating_logged_work` (36 cases)<br>`tests/sdk/test_durability.py::test_a_crash_right_after_a_reply_is_stored_never_asks_the_model_for_it_again`<br>`tests/sdk/test_durability.py::test_a_torn_last_record_is_dropped_and_its_step_worked_out_again` | holds: 38 of 38 passed |
@@ -53,9 +55,15 @@ each case.
 | no model call is sent before the log has stored its request | `tests/sdk/test_durability.py::test_no_model_call_is_sent_once_the_log_cannot_be_written`<br>`tests/sdk/test_durability.py::test_no_model_call_is_sent_while_a_real_log_cannot_store_it` | holds: 2 of 2 passed |
 | on_event is called at most once per event, even across a crash | `tests/sdk/test_durability.py::test_on_event_is_at_most_once_across_a_crash` | holds: 1 of 1 passed |
 | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials | `tests/sdk/test_evals.py::test_pass_at_k_and_pass_hat_k_match_counting_every_subset` (7 cases) | holds: 7 of 7 passed |
+| rent_or_buy waits where the full log would just compact, if any one reply's token counts are missing | `tests/sdk/test_compaction.py::test_unknown_usage_only_makes_rent_or_buy_fire_later` (4 cases) | holds: 4 of 4 passed |
 | spend stays within the budget plus the last call's worst case, crashes included | `tests/sdk/test_durability.py::test_the_budget_counts_model_calls_lost_in_crashes`<br>`tests/sdk/test_usage.py::test_attempts_lost_in_a_call_that_failed_count_against_the_budget` | holds: 2 of 2 passed |
 | the InferRoute smoke script warns first, sends nothing unless INFERROUTE_SMOKE=1, runs under its budget, and never shows the key | `tests/sdk/test_smoke_inferroute.py::test_a_call_without_a_reported_cost_fails_the_smoke`<br>`tests/sdk/test_smoke_inferroute.py::test_a_smoke_run_prints_each_calls_routed_model_and_cost_and_never_the_key`<br>`tests/sdk/test_smoke_inferroute.py::test_the_address_is_shown_without_its_user_password_query_or_fragment`<br>`tests/sdk/test_smoke_inferroute.py::test_the_smoke_runs_under_its_budget`<br>`tests/sdk/test_smoke_inferroute.py::test_without_inferroute_smoke_it_warns_first_and_sends_nothing` (6 cases) | holds: 10 of 10 passed |
+| the context estimate's most is never below the UTF-8 bytes a request adds, plus the 2,048-token margin | `tests/sdk/test_context.py::test_most_is_never_below_the_bytes_of_the_new_part` (311 cases) | holds: 311 of 311 passed |
 | the examples in the documents run as written | `tests/sdk/test_docs_examples.py::test_each_example_runs_as_written` (9 cases) | holds: 9 of 9 passed |
+| the pages of a stored tool result join to the original text exactly | `tests/sdk/test_offload.py::test_the_pages_join_to_the_original_text` (40 cases) | holds: 40 of 40 passed |
+| the preview of a stored tool result is at most 2,500 characters, however long the result | `tests/sdk/test_offload.py::test_a_preview_of_a_huge_result_stays_small` | holds: 1 of 1 passed |
+| the read_result tool schema renders byte for byte as ADR 0009 fixes it | `tests/sdk/test_offload.py::test_the_read_result_schema_is_byte_identical_to_the_adr` | holds: 1 of 1 passed |
 | two callers that reach the same step perform it once | `tests/sdk/test_durability.py::test_a_double_submitted_approval_pays_once` (4 cases)<br>`tests/sdk/test_durability.py::test_two_workers_that_reach_the_same_model_call_send_it_once`<br>`tests/sdk/test_durability.py::test_two_workers_that_reach_the_same_side_effect_run_it_once` | holds: 6 of 6 passed |
 | two run ids never share a log file | `tests/sdk/test_durability.py::test_two_run_ids_never_share_a_log` | holds: 1 of 1 passed |
 | with 40 past sessions, recalling 5 facts sends at least 10x fewer prompt tokens on a 2-call task than carrying the full history, and at least 3x fewer than carrying every past question and answer, and every fact the answer needs is still in the prompt | `tests/sdk/test_memory.py::test_recall_sends_far_fewer_tokens_than_the_full_history` | holds: 1 of 1 passed |
+| without an earlier count to start from, the context estimate counts exactly the input tokens the agent reserves money for | `tests/sdk/test_context.py::test_the_whole_request_estimate_is_the_agents_reservation` (2 cases) | holds: 2 of 2 passed |

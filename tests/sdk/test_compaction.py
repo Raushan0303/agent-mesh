@@ -283,6 +283,9 @@ def test_keep_tail_summarizes_all_but_the_last_keep_turns(keep_turns, through):
         pytest.param({1, 4}, 5, id="a summarized and a kept turn"),
     ],
 )
+@pytest.mark.proof(
+    "Compaction.through_turn never keeps a turn that carries provider reasoning after a summary: it then summarizes every turn"
+)
 def test_a_kept_turn_with_provider_reasoning_means_simple_compaction(
     provider_state, with_state, through
 ):
@@ -400,6 +403,9 @@ class CrashAfterFirstStart(Hooks):
 
 
 @pytest.mark.asyncio
+@pytest.mark.proof(
+    "Compaction.through_turn summarizes nothing while a tool round cut off by a crash waits for a person to say what happened"
+)
 async def test_an_outcome_unknown_pause_from_a_real_crash_cannot_be_summarized():
     """A real run: a lookup, then two emails asked for at once; the process dies right
     after the first email's intent record. The resumed run pauses with ``outcome_unknown``.
@@ -652,6 +658,9 @@ def test_rent_or_buy_does_not_count_the_kept_turns_as_rent():
     "unknown",
     [1, 3, 5, 6],
     ids=["the first call", "a middle call", "the call after the old turns", "the last call"],
+)
+@pytest.mark.proof(
+    "rent_or_buy waits where the full log would just compact, if any one reply's token counts are missing"
 )
 def test_unknown_usage_only_makes_rent_or_buy_fire_later(unknown):
     """A reply without token counts adds no rent, and a missing count prices compacting at

@@ -7,6 +7,11 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `meshloop.context`: `estimate_tokens` (a request's size before it is sent, exact where the
+  last reply's counts reach and bounded beyond), the offload helpers (`preview`, `handle_for`,
+  `page`, the `read_result` tool schema) and `Compaction` (when a run summarizes, and how
+  much) (ADR 0009, sections 2.11 to 2.13). The agent does not use them yet: the steps that do
+  come with the CORE train (L-C10 to L-C12).
 - `meshloop.net`: `guarded_client(EgressPolicy(...))`, an httpx client that reaches only the
   hosts, ports and public addresses its policy allows, redirect hops, streams and DNS answers
   included, and raises `EgressDenied` (in `meshloop.errors`) before anything is sent. See
