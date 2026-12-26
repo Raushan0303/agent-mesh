@@ -528,8 +528,9 @@ cost key must be in OpenTelemetry's own package.
   run's trace id. That is the point, and trace ids are not secrets.
 - **Some pause ends are sent late.** The hook cannot tell at the request that a pause is
   complete when a later call of the turn could still be asked about. That happens when the
-  model asks for a call that needs no approval after one that does, or for an idempotent
-  call that is cut off after a side effect that needs a person. The segment is then sent at
+  model asks for a call that needs no approval after one that does, or, with
+  `sequential_side_effects=False`, for an idempotent call that is cut off after a side effect
+  that needs a person (by default no side effect starts after it). The segment is then sent at
   the resume, or at `close()`. A process that exits without calling `close()` never sends
   that segment. Its times are right whenever it is sent.
 - **A resume that decides only some calls pauses again without a record.** The agent

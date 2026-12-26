@@ -3052,11 +3052,12 @@ async def test_a_side_effect_cut_off_by_its_timeout_pauses_and_resumes_in_one_tr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("in_turn", [True, False], ids=["one at a time", "at once"])
 @pytest.mark.parametrize("email_first", [True, False], ids=["email first", "charge first"])
 async def test_an_outcome_pause_ends_late_only_when_a_later_cut_off_call_will_be_retried(
-    sinks, email_first
+    sinks, email_first, in_turn
 ):
-    """A known limit, pinned. An email (a side effect) and a charge (an idempotent side effect) both pass their timeouts in one turn. Only the email needs a person; the charge will simply run again. With the charge asked for after the email, the log cannot show at the email's request that no request follows for the charge, so the segment stays open until the person's report, then ends at the request's time. With the charge first, it is sent at the pause. Either way live and export agree."""
+    """A known limit, pinned. An email (a side effect) and a charge (an idempotent side effect) both pass their timeouts in one turn. Only the email needs a person; the charge will simply run again. With the charge asked for after the email, the log cannot show at the email's request that no request follows for the charge, so the segment stays open until the person's report, then ends at the request's time. With the charge first, it is sent at the pause. It also is when side effects run one at a time, the default: a charge after the email never starts, so it is not cut off. Either way live and export agree."""
     attempts = 0
 
     @tool(side_effect=True, timeout_s=0.05)
@@ -3079,7 +3080,13 @@ async def test_an_outcome_pause_ends_late_only_when_a_later_cut_off_call_will_be
     script = FakeLLM(calls(*((email, card) if email_first else (card, email))), reply("Done."))
     live, after = sinks(), sinks()
     journal = MemoryJournal()
-    agent = refund_agent(script, journal, live.hook(journal=journal), tools=[send_email, charge])
+    agent = refund_agent(
+        script,
+        journal,
+        live.hook(journal=journal),
+        tools=[send_email, charge],
+        sequential_side_effects=in_turn,
+    )
     async with asyncio.timeout(TIMEOUT_S):
         paused = await agent.arun(QUESTION, run_id="r1")
         sent_at_pause = len(roots(live.spans()))
@@ -3087,7 +3094,7 @@ async def test_an_outcome_pause_ends_late_only_when_a_later_cut_off_call_will_be
         log = await journal.load("r1")
     export_run(log, tracer_provider=after.provider)
     assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN and done.ok
-    assert sent_at_pause == (0 if email_first else 1)
+    assert sent_at_pause == (0 if email_first and not in_turn else 1)
     assert shape(live.spans()) == shape(after.spans())
     request = next(r for r in log if isinstance(r.event, OutcomeRequested))
     assert roots(live.spans())[0].end_time == ns(request.at)
