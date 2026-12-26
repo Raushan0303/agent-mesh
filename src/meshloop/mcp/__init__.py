@@ -25,6 +25,10 @@ What holds:
 * Annotations from the server are hints from a party that may be untrusted, so they count
   only with ``trusted=True``. A tool has side effects unless ``readOnlyHint`` is true; a
   destructive one (the default) needs approval. ``ToolPolicy`` overrides.
+* A call's arguments are checked against the tool's ``inputSchema`` before it is sent, and a
+  structured result against its ``outputSchema``: a mismatch is an error the model reads.
+* ``MCPClient(pins=...)`` refuses a tool that changed since a person read it, and
+  ``StreamableHTTP(auth=...)`` takes an ``httpx.Auth`` for a token that is refreshed.
 * Both eras of MCP: 2026-07-28 (stateless, ``server/discover``) and 2024-11-05 to
   2025-11-25 (``initialize``), over stdio and Streamable HTTP. The legacy HTTP+SSE
   transport (2024-11-05) is not supported.

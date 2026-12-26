@@ -3011,12 +3011,17 @@ async def test_a_lock_file_replaced_while_it_was_being_locked_is_locked_again(
         await refused_at_once(other.lease("run-1"))
 
 
-@pytest.mark.skipif(not journal_module._PINS, reason="writers lock the log on POSIX only")
-async def test_two_writers_without_the_lease_cannot_both_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("locks", ["the log", "the lock file"])
+async def test_two_writers_without_the_lease_cannot_both_write(tmp_path, monkeypatch, locks):
     """JOURNAL-9: two journals (two workers) appending without the lease both pass the size
     check before either writes, so the size check alone lets both lines in. A journal that
-    writes without the lease also locks the log while it writes: the second one is refused,
-    and the log holds one line per seq."""
+    writes without the lease also locks the log while it writes, or the run's lock file where
+    a log cannot be locked (Windows): the second one is refused, and the log holds one line
+    per seq."""
+    if locks == "the lock file":
+        monkeypatch.setattr(journal_module, "_PINS", False)
+    elif not journal_module._PINS:
+        pytest.skip("Windows cannot lock the log itself")
     first, second = JsonlJournal(tmp_path), JsonlJournal(tmp_path)
     first_says, second_says = (
         Record(seq=1, event=RunFinished(stop_reason=StopReason.ANSWER, answer=answer))
@@ -3036,6 +3041,43 @@ async def test_two_writers_without_the_lease_cannot_both_write(tmp_path, monkeyp
                 gate.release.set()
                 await writing
         assert await JsonlJournal(tmp_path).load("run-1") == [RECORDS[0], first_says]
+
+
+async def test_a_writer_that_uses_the_lock_file_leaves_the_run_free_and_heeds_a_lease(
+    tmp_path, monkeypatch
+):
+    """Where the log cannot be locked (Windows), a write without the lease holds the run's lock
+    file for its own length only: the next write and the next lease get it. While another
+    journal has the lease, the write is refused, and the holder's own writes go on."""
+    monkeypatch.setattr(journal_module, "_PINS", False)
+    holder, other = JsonlJournal(tmp_path), JsonlJournal(tmp_path)
+    async with asyncio.timeout(TIMEOUT_S):
+        await other.append("run-1", RECORDS[0])
+        async with holder.lease("run-1"):
+            with pytest.raises(LogError, match="being written by another writer") as refused:
+                await other.append("run-1", RECORDS[1])
+            assert not isinstance(refused.value, RunBusyError)  # as where the log is locked
+            await holder.append("run-1", RECORDS[1])
+        assert await JsonlJournal(tmp_path).load("run-1") == RECORDS[:2]
+
+
+async def test_a_lock_file_that_cannot_be_locked_refuses_no_write(tmp_path, monkeypatch):
+    """A file system without locks: a write without the lease has the size check alone, as it
+    has where the log itself is locked. Any other failure to lock stops the write."""
+    monkeypatch.setattr(journal_module, "_PINS", False)
+    fails = errno.ENOLCK
+
+    def cannot_lock(fd: int) -> bool:
+        raise OSError(fails, os.strerror(fails))
+
+    monkeypatch.setattr(journal_module, "_try_lock_file", cannot_lock)
+    journal = JsonlJournal(tmp_path)
+    async with asyncio.timeout(TIMEOUT_S):
+        await journal.append("run-1", RECORDS[0])
+        fails = errno.EIO
+        with pytest.raises(StorageError):
+            await journal.append("run-1", RECORDS[1])
+        assert await JsonlJournal(tmp_path).load("run-1") == RECORDS[:1]
 
 
 async def test_a_failed_write_never_cuts_off_what_another_writer_wrote_after_it(

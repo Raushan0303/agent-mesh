@@ -379,9 +379,21 @@
     "result": "killed",
     "fingerprint": "d601385086350c82"
   },
+  "mcp-announced-change-not-looked-at": {
+    "result": "killed",
+    "fingerprint": "fdcf2db4befd6c77"
+  },
   "mcp-arguments-dropped": {
     "result": "killed",
     "fingerprint": "d693636f4a4fb626"
+  },
+  "mcp-arguments-not-checked": {
+    "result": "killed",
+    "fingerprint": "3fc114de4b25bedb"
+  },
+  "mcp-changed-tool-used-as-it-is": {
+    "result": "killed",
+    "fingerprint": "300148342b81ac37"
   },
   "mcp-dead-connection-is-an-error": {
     "result": "killed",
@@ -391,9 +403,29 @@
     "result": "killed",
     "fingerprint": "89c22b332323857a"
   },
+  "mcp-pin-leaves-out-the-annotations": {
+    "result": "killed",
+    "fingerprint": "2a2da6043d471b37"
+  },
+  "mcp-refused-tool-keeps-its-new-text": {
+    "result": "killed",
+    "fingerprint": "f8cfc1f6720d37c8"
+  },
+  "mcp-result-not-checked": {
+    "result": "killed",
+    "fingerprint": "b5fac72a56868829"
+  },
+  "mcp-schema-checks-only-the-top": {
+    "result": "killed",
+    "fingerprint": "6254e9c7999e6fe1"
+  },
   "mcp-sent-flag-ignored": {
     "result": "killed",
     "fingerprint": "a1a665e4dca59039"
+  },
+  "mcp-session-told-by-its-id": {
+    "result": "killed",
+    "fingerprint": "fd34d746de52a312"
   },
   "memory-down-a-failed-recall-raises": {
     "result": "killed",

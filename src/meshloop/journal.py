@@ -121,7 +121,8 @@ _LOCK_TRIES = 3  # times a lock file that keeps being replaced is locked again
 # The lease also locks the log itself (its "pin"), and a writer without the lease locks the
 # log while it writes, where locks belong to an open file, as flock's do. On Windows locks
 # are mandatory byte locks, which would block the journal's own writes, and an open file
-# cannot be deleted or replaced there anyway.
+# cannot be deleted or replaced there anyway: a writer without the lease takes the lease's
+# lock file for the length of the write instead (``_write_apart``).
 _PINS = fcntl is not None and sys.platform != "win32"
 _FULL_FSYNC: int | None = getattr(fcntl, "F_FULLFSYNC", None)  # macOS only
 _NO_FULL_FSYNC = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY}
@@ -729,7 +730,8 @@ class JsonlJournal:
                 else:  # if someone else wrote, the rule below would judge by an old view
                     _check_size(path, _size(path), writer.end)
                 if check_append(writer.records, record, run_id):
-                    self._write(run_id, path, writer, line)
+                    with self._write_apart(run_id, path, writer):
+                        self._write(run_id, path, writer, line)
                     writer.records.append(record)
                 else:
                     self._confirm(path, writer)
@@ -742,6 +744,33 @@ class JsonlJournal:
             if not isinstance(writer.records[-1].event, RunFinished):
                 slot.writer = writer  # a finished run is never written again: forget it
 
+    @contextlib.contextmanager
+    def _write_apart(self, run_id: str, path: Path, writer: _Writer) -> Iterator[None]:
+        """Where the log itself cannot be locked (Windows, see ``_PINS``), hold the run's lock
+        file during a write without the lease: the size check alone lets two writers that both
+        passed it both write, and both would be told that their record is stored."""
+        with self._guard:
+            lease = self._leases.get(run_id)
+            leased = lease is not None and lease.held
+        if _PINS or leased:
+            yield
+            return
+        if not writer.synced:
+            self._make_directory()
+        fd = None
+        try:
+            fd = self._lock_file(run_id, _beside(path, ".lock"))
+        except RunBusyError:
+            raise _written_elsewhere(path) from None
+        except OSError as exc:
+            if exc.errno not in _CANNOT_LOCK:
+                raise  # else the size check alone, as for a log on such a file system
+        try:
+            yield
+        finally:
+            if fd is not None:
+                self._close_held(fd)
+
     def _write(self, run_id: str, path: Path, writer: _Writer, line: bytes) -> None:
         """Append one line after the end this journal knows, and make it durable.
 
@@ -750,7 +779,7 @@ class JsonlJournal:
         unlocks the log before it closes it: a child forked during the write shares the
         lock, and closing alone would leave the lock to the child. With the lease, the log
         stays locked (its pin) until the lease ends, and the lease's first write keeps the
-        file it locked as the pin. (Windows has no pins: see ``_PINS``.)
+        file it locked as the pin. (Windows has no pins: see ``_write_apart``.)
         """
         if not writer.synced:
             self._make_directory()
@@ -767,11 +796,7 @@ class JsonlJournal:
             if locks:
                 locked = _lock_if_possible(fd)
                 if locked is False:
-                    raise LogError(
-                        f"{path} is being written by another writer right now, so nothing "
-                        "was written. Drive each run from one place at a time "
-                        "(journal.lease(run_id))."
-                    )
+                    raise _written_elsewhere(path)
                 if locked and lease is not None:  # the lease's first write made the log
                     with self._guard:
                         lease.pin = fd
@@ -1249,6 +1274,13 @@ def _check_size(path: Path, size: int, expected: int) -> None:
             "writer has changed it, so nothing was written. Drive each run from one place "
             "at a time (journal.lease(run_id)); the next append reads the file again."
         )
+
+
+def _written_elsewhere(path: Path) -> LogError:
+    return LogError(
+        f"{path} is being written by another writer right now, so nothing was written. Drive "
+        "each run from one place at a time (journal.lease(run_id))."
+    )
 
 
 def _write_all(fd: int, data: bytes) -> None:

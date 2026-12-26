@@ -196,8 +196,11 @@ class Server:
         self.answered = threading.Condition()
         self.subscription: Any = None
         self.tools = tool_list()
-        if options.tools:
-            with open(options.tools) as file:
+        self.load_tools()
+
+    def load_tools(self) -> None:
+        if self.options.tools:
+            with open(self.options.tools) as file:
                 self.tools = json.load(file)
 
     # ---- output ------------------------------------------------------------------------
@@ -460,6 +463,7 @@ class Server:
                 self.write({"jsonrpc": "2.0", "id": request_id, "result": args["result"]})
             return
         if name == "change":
+            self.load_tools()  # a test may have written other tools to the file
             notice: dict[str, Any] = {
                 "jsonrpc": "2.0",
                 "method": "notifications/tools/list_changed",
@@ -496,6 +500,7 @@ def main() -> None:
     parser.add_argument("--answer-version", default=None)
     parser.add_argument("--log", default=None)
     parser.add_argument("--tools", default=None, help="a JSON file with the tool definitions")
+    parser.add_argument("--server-name", default=SERVER_INFO["name"])
     parser.add_argument("--page-size", type=int, default=0)
     parser.add_argument("--noise", action="store_true")
     parser.add_argument("--stderr-bytes", type=int, default=0)
@@ -514,6 +519,7 @@ def main() -> None:
         "--spawn-child", default=None, help="start a long-lived child; write its pid here"
     )
     options = parser.parse_args()
+    SERVER_INFO["name"] = options.server_name
     if options.log:
         with open(options.log, "a") as file:
             file.write(json.dumps({"started": os.getpid()}) + "\n")

@@ -128,6 +128,29 @@ change is listed under "Unreleased".
 - Docs: a queue, timers and a UI are non-goals, and README and DESIGN say so; a change of a
   database layout is a forward migration, tested from the version before it, for which a test now
   requires a golden file (defaults taken 2026-12-26, owner to confirm).
+- `MCPClient(pins={name: fingerprint})` and `MCPTool.fingerprint`, a SHA-256 of a tool's name,
+  title, description, schemas and annotations as the server sent them. A tool that changed since it
+  was pinned (the "rug pull") is listed without the server's new text, and every call to it is
+  refused until the new fingerprint is pinned; a tool with no pin is left out (`rejected`). The pin is
+  compared on the very connection and session that a call goes out on: a server that says its tools
+  changed, was started again, or lost its HTTP sessions (a new deployment) is looked at again first,
+  also when it gives the new session the id of the old one, again when it announces a change while it
+  is looked at, and once more after an `auth` that took its
+  time. What a server writes to stderr stays out
+  of what the model reads when that look fails.
+  Pins are opt-in: without them nothing changes and nothing new is logged. `examples/mcp_inspect.py`
+  gains `--save-pins`, which prints all that a pin covers (`MCPTool.as_sent`) in plain ASCII, so no
+  character that does not show can hide in it, and `--pins` (L-T4;
+  ADR 0002).
+- `StreamableHTTP(auth=...)`: an `httpx.Auth` for credentials that change, such as a token that is
+  refreshed on a 401. What it adds to a request's headers or query is redacted from errors, a token
+  endpoint that is down means "the call was not made", and it cannot have a request sent again that
+  the server may have processed, nor a signed copy of it. An OAuth client and tool search are now declared non-goals, with what
+  to do instead (T-7, T-8; ADR 0002).
+- `examples/mcp_agent.py`: an agent that uses the tools of an MCP server, end to end, with a
+  scripted model and a server of the standard library (`examples/tiny_mcp_server.py`); a test runs
+  it (T-10). `examples/mcp_overhead_bench.py` measures the overhead of one tool call, in process and
+  over MCP; ADR 0002 has the numbers (T-9).
 - `meshloop.evals`: `Outcome.OUTAGE`. A trial whose run stopped at its own budget while its
   replies alone were under it (the provider's lost attempts, each charged at its reservation,
   spent the rest) is an outage, not a failure: in no rate, never reused, started over next time,
@@ -247,6 +270,10 @@ change is listed under "Unreleased".
 
 ### Changed
 
+- `JsonlJournal` on Windows: a write without the run's lease holds `<file>.lock` while it writes, so
+  of two writers at one place one is refused with `LogError`. Before, only a size check stood between
+  them, and both could be told that their record was stored while the log kept a pair that no reader
+  accepts. Found by `journal_kit`'s "one-winner" check on the Windows job.
 - Secrets outside a URL's query no longer reach the log, the model or the journal through a tool's
   error: a key in a URL's path (a Telegram bot's token, a Slack webhook) or fragment, a `Bearer` or
   other `Authorization` header, a cookie, a database URL's password (also with a `/` in it),
@@ -268,6 +295,21 @@ change is listed under "Unreleased".
   alone does not), there is no way back, and an older version then refuses the file: an old worker
   that is still running can store nothing more, so a side effect it is in the middle of is left
   without a result, and its run waits for a person.
+- `MCPClient` checks a call's arguments against the tool's `inputSchema` before it is sent, and a
+  structured result against its `outputSchema`. Before, `add("2", "3")` on an integer schema came
+  back as `"23"`. A mismatch is an error the model reads: `bad_arguments`, with nothing sent, or
+  `exception` with what the tool returned. `call_tool` raises `ValueError` and `MCPProtocolError` for
+  the same, once `tools()` has read the schemas. Behaviour changes: a server that turned `"5"` into
+  5 itself no longer gets the chance; a tool that declares an `outputSchema` and sends no structured
+  result is an error, as in the official SDK; a tool whose schema is not valid JSON Schema is listed
+  but refused (`MCPTool.refused` says why), so a run paused on such a tool cannot be resumed
+  (`ReplayError`); arguments too large to check (a list of about 100,000 items) are not sent, while
+  a result too large to check, or an `outputSchema` over `max_schema_chars`, is passed on and says
+  that it was not checked. A `pattern` is judged only when it is all of a short grammar that every
+  engine reads alike (ADR 0002 has it); any other, such as one with a lookahead or a flag, refuses
+  nothing, and neither does any pattern on a text that engines read apart, such as one that ends in a
+  newline. `MCPClient(check_schemas=False)` leaves the checks to the server, as
+  before (T-4; ADR 0002).
 - `OpenAICompatible`: a `Retry-After` longer than `max_retry_after_s` (60 s) ends the call at
   once, as `AnthropicProvider` already did. It used to wait 60 s and try again, twice, for a quota
   that resets hours later, then fail anyway. The error stays retryable.

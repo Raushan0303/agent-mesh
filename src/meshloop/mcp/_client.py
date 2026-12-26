@@ -42,7 +42,8 @@ import contextlib
 import itertools
 import logging
 import random
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType, TracebackType
 from typing import Any, Literal, TypeVar
 
@@ -58,13 +59,14 @@ from ._errors import (
     MCPRemoteError,
     MCPTimeoutError,
 )
-from ._http import HTTPConnection, SessionExpired, StreamableHTTP
+from ._http import HTTPConnection, NoLongerRight, SessionExpired, StreamableHTTP
+from ._pins import ToolChanged, checked_pins
+from ._schema import Unchecked
 from ._stdio import Stdio, StdioConnection
 from ._tools import (
     _NAME,
     CallResult,
     Definition,
-    HeaderParam,
     MCPTool,
     Rejected,
     ToolPolicy,
@@ -90,12 +92,18 @@ _MAX_PAGES = 100
 _MAX_RETRY_WAIT_S = 10.0
 _MESSAGE_CHARS = 500  # of a server's error message
 _STDERR_TAIL_CHARS = 1_500
+_MAX_AUTH_SECRETS = 64  # credentials an auth added to requests, kept to redact them
+_MAX_LOOKS = 3  # at the tools of a server that opens a new session each time, before one call
 _CLOSE_WAIT_S = 10.0  # how long close() waits for a connect in progress to give up
 
 Era = Literal["modern", "legacy"]
 Connection = StdioConnection | HTTPConnection
+# Which server process or deployment a request goes to, as far as the client can tell: the
+# connection and, for legacy HTTP, the number of the session its requests go to now.
+_Session = tuple[Connection | None, int]
 T = TypeVar("T")
 _NO_OVERRIDE: Any = object()
+_UNPINNED = "it has no pin, and this client uses pinned tools only"
 
 
 class _ProbeKilledServer(Exception):
@@ -125,6 +133,14 @@ class MCPClient:
       give in ``include``, ``exclude``, ``policies`` or ``rename`` must exist on the server,
       or ``tools()`` raises ``ConfigError``: a misspelled policy must not silently not apply.
     * ``rename``: MCP name to the exact name the model sees, to settle a collision.
+    * ``check_schemas``: check each call's arguments against the tool's ``inputSchema``
+      before it is sent, and a structured result against its ``outputSchema`` (on by default).
+      A mismatch is an error the model reads and can fix. A tool whose schema is itself not
+      valid JSON Schema is listed, and every call to it is refused.
+    * ``pins``: MCP name to ``MCPTool.fingerprint``, for each tool a person has looked at. A
+      tool that has changed since is listed without the server's text, and every call to it is
+      refused until its new fingerprint is pinned; a tool with no pin is left out (see
+      ``rejected``). None, the default: no tool is pinned, and a changed tool is used as it is.
     * ``versions``: the protocol versions to accept, newest first.
     * ``request_timeout_s``: for listing, discovery and the handshake. ``call_timeout_s``:
       the default ``timeout_s`` of each tool. ``probe_timeout_s``: how long a stdio server
@@ -148,6 +164,8 @@ class MCPClient:
         include: Iterable[str] | None = None,
         exclude: Iterable[str] = (),
         rename: Mapping[str, str] | None = None,
+        check_schemas: bool = True,
+        pins: Mapping[str, str] | None = None,
         versions: Sequence[str] = SUPPORTED_VERSIONS,
         request_timeout_s: float = 30.0,
         call_timeout_s: float = 60.0,
@@ -165,6 +183,8 @@ class MCPClient:
             raise ConfigError("transport must be Stdio(...) or StreamableHTTP(...)")
         if not isinstance(trusted, bool):
             raise ConfigError("trusted must be True or False")
+        if not isinstance(check_schemas, bool):
+            raise ConfigError("check_schemas must be True or False")
         self.transport = transport
         self.trusted = trusted
         self._policy = policy if policy is not None else ToolPolicy()
@@ -182,6 +202,8 @@ class MCPClient:
         for mcp_name, new in self._rename.items():
             if not isinstance(new, str) or not _NAME.fullmatch(new):
                 raise ConfigError(f"rename[{mcp_name!r}] must be 1-64 letters, digits, '_' or '-'")
+        self._check_schemas = check_schemas
+        self._pins = checked_pins(pins)
         self._modern, self._legacy = _checked_versions(versions)
         for label, value in (
             ("request_timeout_s", request_timeout_s),
@@ -207,7 +229,8 @@ class MCPClient:
         self._max_description_chars = max_description_chars
         self._max_schema_chars = max_schema_chars
         self._max_output_chars = max_output_chars
-        self._secrets = sorted({s for s in transport.secrets() if s}, key=len, reverse=True)
+        self._secrets = [s for s in transport.secrets() if s]
+        self._auth_secrets: deque[str] = deque(maxlen=_MAX_AUTH_SECRETS)
         self._rng = random.Random()
 
         self._conn: Connection | None = None
@@ -222,7 +245,15 @@ class MCPClient:
         self._version: str | None = None
         self._listen_id: int | None = None
         self._stderr = ""
-        self._header_params: dict[str, tuple[HeaderParam, ...]] = {}
+        self._known: dict[str, Definition] = {}  # from the last tools(), by MCP name
+        # The tools as last listed, for the pins: each one's fingerprint, the session that
+        # listed them (None: it changed meanwhile), and how many changes the server had
+        # announced. When either has moved, a pinned tool is looked at again before a call.
+        self._now: dict[str, str] = {}
+        self._listed_on: _Session | None = None
+        self._changes = 0
+        self._changes_seen = 0
+        self._pins_lock = asyncio.Lock()
         self._tools_changed = False
         self._rejected: Mapping[str, str] = MappingProxyType({})
         self.server_info: Mapping[str, Any] = MappingProxyType({})
@@ -342,21 +373,35 @@ class MCPClient:
 
         A definition that cannot be used (no name, a schema that is not an object or is too
         large, a broken ``x-mcp-header``) is left out with a warning and listed in
-        ``rejected``; the other tools stay usable. Two tools that would get the same name
+        ``rejected``; the other tools stay usable. So is a tool with no pin, when ``pins`` is
+        set. A tool that is listed but refused (its schema is invalid, or it changed since it
+        was pinned) says why in ``MCPTool.refused``. Two tools that would get the same name
         raise ``ConfigError``.
         """
         self._tools_changed = False
-        definitions, rejected = self._read(await self._list())
-        self._header_params = {d.name: d.headers for d in definitions}
-        offered = {d.name for d in definitions}
-        self._check_names(offered, rejected)
+        offered, rejected = await self._learn()
+        for name in [n for n in offered if self._is_chosen(n) and n not in self._known]:
+            offered.remove(name)
+            rejected[name] = _UNPINNED
+            logger.warning("MCP server %r: left out tool %r: %s", self.name, name[:100], _UNPINNED)
+        self._check_names(set(offered), rejected)
         built: list[MCPTool] = []
         names: dict[str, str] = {}
-        for definition in definitions:
-            if definition.name in self._exclude or (
-                self._include is not None and definition.name not in self._include
-            ):
-                continue
+        for definition in [self._known[n] for n in offered if self._is_chosen(n)]:
+            if definition.refused is not None:
+                logger.warning(
+                    "MCP server %r: tool %r is refused: %s",
+                    self.name,
+                    definition.name[:100],
+                    definition.refused,
+                )
+            if definition.results_unchecked is not None:
+                logger.warning(
+                    "MCP server %r: the results of tool %r are not checked: %s",
+                    self.name,
+                    definition.name[:100],
+                    definition.results_unchecked,
+                )
             tool = self._adapt(definition)
             if tool.name in names:
                 raise ConfigError(
@@ -388,6 +433,12 @@ class MCPClient:
         ``name`` that is not a string, arguments JSON cannot carry (NaN, Infinity, an object
         that is not a JSON type), a value no ``x-mcp-header`` can carry, or a ``timeout_s``
         that is not a positive number of seconds.
+
+        Once ``tools()`` has told the client the tool's schemas, they are checked here too:
+        arguments that do not match are a ``ValueError``, and so is a tool that is refused; a
+        structured result that does not match is an ``MCPProtocolError`` (the tool did run).
+        With ``pins``, the tools are listed first if they were not, and a tool that is not as
+        it was pinned is never called.
         """
         if not isinstance(name, str):
             raise ValueError(f"name must be the MCP name of a tool, not a {type(name).__name__}")
@@ -398,17 +449,28 @@ class MCPClient:
             jsonrpc.encode({"arguments": args})
         except ValueError as exc:
             raise ValueError(f"the arguments of {name!r} cannot be sent: {exc}") from None
+        known = await self._usable(name)
+        problem = known.argument_problem(args) if known is not None else None
+        if problem is not None:
+            raise ValueError(f"the call to {name!r} cannot be sent: {self._redact(problem)}")
         try:
-            headers = param_headers(self._header_params.get(name, ()), args)
+            headers = param_headers(known.headers if known is not None else (), args)
         except ToolFailure as exc:  # a value no x-mcp-header can carry
             raise ValueError(str(exc)) from None
-        return await self._call(
-            name,
-            args,
-            meta=None,
-            headers=headers,
-            timeout_s=self._call_timeout_s if timeout_s is None else timeout_s,
-        )
+        try:
+            result = await self._call(
+                name,
+                args,
+                meta=None,
+                headers=headers,
+                timeout_s=self._call_timeout_s if timeout_s is None else timeout_s,
+                fingerprint=known.fingerprint if known is not None else None,
+            )
+        except ToolChanged as exc:
+            raise ValueError(f"the tool {name!r} cannot be called: {exc}") from None
+        if known is not None:
+            self._check_result(known, result)
+        return result
 
     async def ping(self) -> None:
         """Check that the server answers. A legacy server gets ``ping``; a modern one, where
@@ -420,6 +482,127 @@ class MCPClient:
         )
 
     # ---- tools -------------------------------------------------------------------------
+
+    def _is_chosen(self, name: str) -> bool:
+        return name not in self._exclude and (self._include is None or name in self._include)
+
+    async def _learn(self) -> tuple[list[str], dict[str, str]]:
+        """List the tools and remember in ``_known`` how each may be called: a changed pinned
+        tool as refused, and one without a pin not at all. Returns the names the server
+        offers, in its order, and what had to be left out."""
+        if self._pins is not None:
+            await self.connect()  # as anyone who asks for the tools: with its tries, and stderr
+        definitions, rejected = await self._look()
+        self._known = {}
+        for definition in definitions:
+            pin = None if self._pins is None else self._pins.get(definition.name)
+            if self._pins is None or pin == definition.fingerprint:
+                self._known[definition.name] = definition
+            elif pin is not None:
+                self._known[definition.name] = definition.refuse(str(ToolChanged()))
+        offered = [d.name for d in definitions]
+        gone = sorted(set(self._pins or ()) - set(offered))
+        if gone:
+            logger.warning("MCP server %r no longer offers the pinned tools %s", self.name, gone)
+        return offered, rejected
+
+    async def _look(self) -> tuple[list[Definition], dict[str, str]]:
+        """The definitions the server lists now, their fingerprints kept for the pins.
+
+        An error from here may be read by the model (``_look_for_a_call``), so this must not go
+        through ``connect()``, whose errors quote the server's stderr."""
+        if self._pins is not None:
+            await self._connection()  # first, so that the session below is the one that lists
+        changes, session = self._changes, _session_of(self._conn)
+        definitions, rejected = self._read(await self._list())
+        self._now = {d.name: d.fingerprint for d in definitions}
+        self._changes_seen = changes  # not one announced meanwhile: the list may be older than it
+        self._listed_on = session if session == _session_of(self._conn) else None
+        return definitions, rejected
+
+    async def _connection_for(self, pin: tuple[str, str] | None) -> Connection:
+        """The connection to send a request on. ``pin`` is the name and fingerprint of a pinned
+        tool that the request calls: ``ToolChanged`` when the server at the other end of this
+        connection, in this session, offers another one.
+
+        This is part of sending, and not a check made before it, because a new connection or
+        session can come in between: a server started again, or one that was deployed again and
+        forgot its sessions, may offer other tools. The caller must send at once, with no await
+        before the request has read the session it goes to. An auth may wait after that, so the
+        request asks ``_as_it_is_now`` once the auth is done.
+
+        The tools are listed again only for a new session, or when the server said that they
+        changed, so a call usually costs no extra request. A server that changes a tool within a
+        session and does not say so is found out at the next ``tools()``."""
+        if pin is None:
+            return await self._connection()
+        name, fingerprint = pin
+        for _ in range(_MAX_LOOKS):
+            conn = await self._connection()
+            async with self._pins_lock:
+                if not self._list_holds(conn):
+                    await self._look_for_a_call()
+            if self._list_holds(conn):  # not when the server changed while it was listing
+                if self._now.get(name) != fingerprint:
+                    raise ToolChanged
+                return conn
+        raise self._pins_not_checked("its tools or its session change each time they are listed")
+
+    def _list_holds(self, conn: Connection) -> bool:
+        """Whether the last look at the tools was in this session, with no change announced since
+        it began."""
+        return self._listed_on == _session_of(conn) and self._changes_seen == self._changes
+
+    def _as_it_is_now(self, conn: Connection) -> Callable[[], bool]:
+        """Whether what a pin was just compared with still holds: the same session, and no
+        change of the tools announced since."""
+        compared_with = _session_of(conn), self._changes
+        return lambda: compared_with == (_session_of(conn), self._changes)
+
+    async def _look_for_a_call(self) -> None:
+        try:
+            await self._look()
+        except MCPError as exc:
+            raise self._pins_not_checked(str(exc)) from None
+
+    def _pins_not_checked(self, why: str) -> MCPConnectionError:
+        return MCPConnectionError(
+            f"the tools of the MCP server {self.name!r} could not be checked against their pins: "
+            f"{why}",
+            sent=False,
+            retryable=False,
+        )
+
+    async def _usable(self, name: str) -> Definition | None:
+        """What is known of a tool that ``call_tool`` is about to call; None when ``tools()``
+        never told. ``ValueError`` for a tool that must not be called."""
+        if self._pins is not None and not self._known:
+            await self._learn()
+        known = self._known.get(name)
+        if known is None:
+            if self._pins is not None:
+                raise ValueError(f"the tool {name!r} cannot be called: {_UNPINNED}")
+            return None
+        if known.refused is not None:
+            raise ValueError(f"the tool {name!r} cannot be called: {known.refused}")
+        return known
+
+    def _check_result(self, known: Definition, result: CallResult) -> None:
+        try:
+            problem = known.result_problem(result)
+        except Unchecked as exc:
+            logger.warning(
+                "MCP server %r: a result of tool %r was not checked against its output schema: %s",
+                self.name,
+                known.name[:100],
+                exc,
+            )
+            return
+        if problem is not None:
+            raise MCPProtocolError(
+                f"the tool {known.name!r} of the MCP server {self.name!r} ran, but its result "
+                f"does not match its own output schema: {self._redact(problem)}"
+            )
 
     async def _list(self) -> list[Any]:
         """Every page of ``tools/list``, with bounds a hostile server cannot get around."""
@@ -475,6 +658,7 @@ class MCPClient:
                     http=http,
                     max_description_chars=self._max_description_chars,
                     max_schema_chars=self._max_schema_chars,
+                    check_schemas=self._check_schemas,
                 )
                 if definition.name in seen:
                     raise Rejected(
@@ -518,6 +702,8 @@ class MCPClient:
         side_effect, requires_approval, idempotent = resolve_flags(
             definition.annotations, trusted=self.trusted, policy=policy
         )
+        if definition.refused is not None:  # no call is made: nothing to approve or to track
+            side_effect = requires_approval = idempotent = False
         return MCPTool(
             self,
             definition,
@@ -537,13 +723,21 @@ class MCPClient:
         meta: Mapping[str, Any] | None,
         headers: Mapping[str, str],
         timeout_s: float | None,
+        fingerprint: str | None,
     ) -> CallResult:
-        """One ``tools/call``. Never sent twice once it may have left (``safe=False``)."""
+        """One ``tools/call``. Never sent twice once it may have left (``safe=False``). With
+        ``pins``, ``ToolChanged`` when the tool no longer has this fingerprint."""
         params: dict[str, Any] = {"name": name, "arguments": arguments}
         if meta:
             params["_meta"] = dict(meta)
+        pin = None if self._pins is None or fingerprint is None else (name, fingerprint)
         response = await self._request(
-            "tools/call", params, timeout_s=timeout_s, safe=False, headers=headers
+            "tools/call",
+            params,
+            timeout_s=timeout_s,
+            safe=False,
+            headers=headers,
+            pin=pin,
         )
         return _call_result(self._result(response, f"tools/call {name!r}"))
 
@@ -557,17 +751,27 @@ class MCPClient:
         timeout_s: float | None,
         safe: bool,
         headers: Mapping[str, str] | None = None,
+        pin: tuple[str, str] | None = None,
     ) -> jsonrpc.Message:
         """Send one request; return the response message. Tries again, with a new id each
-        time, only what is safe to repeat (see the module docstring)."""
+        time, only what is safe to repeat (see the module docstring). ``pin``: see
+        ``_connection_for``, which looks at it before each try."""
         try:
             async with asyncio.timeout(timeout_s) as scope:
-                attempt = 0
+                attempt = looks = 0
                 renewed = False
                 while True:
                     try:
-                        conn = await _before_sending(self._connection())
-                        return await conn.request(self._message(method, params), headers)
+                        conn = await _before_sending(self._connection_for(pin))
+                        message = self._message(method, params)
+                        if pin is None or isinstance(conn, StdioConnection):
+                            return await conn.request(message, headers)
+                        return await conn.request(message, headers, self._as_it_is_now(conn))
+                    except NoLongerRight:  # while its auth ran: compare the pin again
+                        looks += 1
+                        if looks == _MAX_LOOKS:
+                            why = "they change each time a call is about to be sent"
+                            raise self._pins_not_checked(why) from None
                     except SessionExpired as expired:  # 404: the server did not take it
                         if renewed:
                             raise MCPConnectionError(
@@ -661,9 +865,17 @@ class MCPClient:
         )
 
     def _redact(self, text: str) -> str:
-        for secret in self._secrets:
+        for secret in sorted({*self._secrets, *self._auth_secrets}, key=len, reverse=True):
             text = text.replace(secret, "***")
         return text
+
+    def _learn_secrets(self, secrets: Iterable[str]) -> None:
+        """Credentials that ``StreamableHTTP(auth=...)`` put on a request. The latest are
+        kept: a refreshed token replaces the old one, and a signature is new each time."""
+        for secret in secrets:
+            if secret in self._auth_secrets:
+                self._auth_secrets.remove(secret)  # now the latest again
+            self._auth_secrets.append(secret)
 
     def _backoff(self, attempt: int, retry_after: float | None) -> float:
         if retry_after is not None:
@@ -720,7 +932,9 @@ class MCPClient:
                 self.transport, self._on_message, self.name
             )
             return conn
-        return HTTPConnection(self.transport, self._on_message, self.name, self._redact)
+        return HTTPConnection(
+            self.transport, self._on_message, self.name, self._redact, self._learn_secrets
+        )
 
     async def _open(self) -> Connection:
         """Start a connection and agree on a version. A stdio server that dies of the probe
@@ -919,11 +1133,11 @@ class MCPClient:
                 f"the MCP server {self.name!r} did not accept {method} within {timeout_s:g} seconds"
             ) from None
 
-    async def _renew_session(self, conn: Connection, expired: str) -> None:
+    async def _renew_session(self, conn: Connection, expired: int) -> None:
         """A legacy HTTP session ended (404): start a new one, unless a request that failed
-        at the same time already did (the session id is no longer the one that expired)."""
+        at the same time already did (``expired`` is no longer the last one opened)."""
         async with self._open_lock:
-            if isinstance(conn, HTTPConnection) and conn.session_id == expired:
+            if isinstance(conn, HTTPConnection) and conn.sessions == expired:
                 await self._initialize(conn, renew=True)
 
     def _take_server_facts(self, result: dict[str, Any], server_info: dict[str, Any]) -> None:
@@ -951,7 +1165,12 @@ class MCPClient:
             )
         if method == "notifications/tools/list_changed":
             self._tools_changed = True
+            self._changes += 1
         return None
+
+
+def _session_of(conn: Connection | None) -> _Session:
+    return conn, conn.sessions if isinstance(conn, HTTPConnection) else 0
 
 
 async def _before_sending(work: Awaitable[T]) -> T:
