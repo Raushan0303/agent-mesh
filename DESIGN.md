@@ -926,8 +926,9 @@ It retries only what can succeed on a retry (ADR 0007 A): timeouts, dropped conn
 409, 429, every 5xx except 501 and 505 (500, 502, 503, 504, Cloudflare's 520-524 and 529 among
 them), and a 200 whose error object names one of those. It never retries 501, 505 or another 4xx.
 A server's `x-should-retry` header overrides this rule. Waits use exponential backoff with full
-jitter. `retry-after-ms` or `Retry-After` overrides the computed wait, up to `max_retry_after_s`
-(60 s), and `max_retry_time_s` can bound the retries in time. A retry has no side effects, but an
+jitter. `retry-after-ms` or `Retry-After` overrides the computed wait; one longer than
+`max_retry_after_s` (60 s) ends the call at once, as retryable, since trying sooner would only fail
+again (default taken 2026-12-26, owner to confirm), and `max_retry_time_s` can bound the retries in time. A retry has no side effects, but an
 attempt that reached the server and got no usable reply may have been billed: such attempts are
 reported as `lost_attempts`, and the agent charges them against the budget.
 
