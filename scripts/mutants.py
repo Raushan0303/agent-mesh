@@ -187,8 +187,22 @@ MEM_TOKENS = (
     "past question and answer, and every fact the answer needs is still in the prompt"
 )
 GATE = (
-    "the eval gate fails on a per-case drop beyond its noise band, and on a changed or removed "
-    "case unless it is accepted"
+    "the eval gate fails when one case falls from every trial passing to none, when a suite too "
+    "small to test loses more than half of its pass rate, and on a changed or removed case unless "
+    "it is accepted"
+)
+GATE_HONEST = (
+    "the eval gate fails an unchanged agent that passes 80% or 90% of the time in at most 5% of "
+    "comparisons (measured at 4x3, 40x5, 40x10 and 40x1 cases x trials), and catches the drop it "
+    "says it can detect at least 3 times in 4"
+)
+CI_GATE = (
+    "the eval suite CI gates holds its committed baseline, and a planted prompt, tool or model "
+    "regression turns the gate red"
+)
+INTERVAL = (
+    "a pass rate's 95% interval holds the true rate about 95 times in 100, averaged over true "
+    "rates from 5% to 95% and counted exactly for 3, 5, 10 and 200 trials"
 )
 EXACT_BUDGET = (
     "a run that spends exactly its budget stops at it, before the tools its last reply asked for"
@@ -205,6 +219,8 @@ PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
 MCP_CLIENT = "src/meshloop/mcp/_client.py"
 REPORT = "src/meshloop/evals/report.py"
+STATS = "src/meshloop/evals/stats.py"
+EVALS_GATE = "evals/gate.py"
 RUNNER = "src/meshloop/evals/runner.py"
 INMEMORY = "src/meshloop/memory/inmemory.py"
 GRAPHITI = "src/meshloop/memory/graphiti.py"
@@ -1190,17 +1206,17 @@ MUTANTS: tuple[Mutant, ...] = (
         "gate-case-drops-not-checked",
         GATE,
         REPORT,
-        "        problems += _case_drops(pairs, bands, strict)\n",
+        "        problems += _drops(pairs, max_drop=max_drop, exact=exact)\n",
         "",
-        "only the mean is checked: one case falls to nothing while another rises to hide it",
+        "no fall is checked, of the mean or of a case: only changed and removed cases fail",
     ),
     Mutant(
-        "gate-band-ignored-for-a-thin-case",
+        "gate-collapse-left-to-the-tests",
         GATE,
         REPORT,
-        "            bands[case_id] = max_drop if band is None else max(max_drop, band)",
-        "            bands[case_id] = 1.0 if band is None else max(max_drop, band)",
-        "a case too thin for a noise band may fall all the way and still pass the gate",
+        "not (exact or collapsed or i in significant)",
+        "not (exact or i in significant)",
+        "among 40 cases of 3 trials, a case that went from 3 of 3 to 0 of 3 passes as luck",
     ),
     Mutant(
         "gate-changed-case-passes",
@@ -1217,6 +1233,94 @@ MUTANTS: tuple[Mutant, ...] = (
         "    gone = [c for c in removed if c not in accept]",
         "    gone: list[str] = []",
         "a failing case can be deleted to turn the gate green",
+    ),
+    Mutant(
+        "gate-small-suite-may-collapse",
+        GATE,
+        REPORT,
+        "    if stats.lost_most(pairs) and ",
+        "    if False and ",
+        "four of four trials passed before and one of four now, and luck gets the blame",
+    ),
+    Mutant(
+        "gate-detects-with-cases-that-cannot-fall",
+        GATE_HONEST,
+        STATS,
+        "        return math.fsum(count * min(fall, noise.rate) for noise, count in cases) / m",
+        "        return fall",
+        "cases that never pass count as falling too, so the drop it says it detects is wrong",
+    ),
+    Mutant(
+        "gate-no-correction-for-the-number-of-cases",
+        GATE_HONEST,
+        STATS,
+        "        bound = _tarone_bound([least for _, least in left.values()], rate)",
+        "        bound = 2 * rate",
+        "each case is tested alone at 5%, so 40 cases of an unchanged agent often fail (N1)",
+    ),
+    Mutant(
+        "gate-any-fall-of-the-mean-fails",
+        GATE_HONEST,
+        REPORT,
+        "    if p_value <= stats.mean_test_rate(pairs, _TEST_RATE):",
+        "    if p_value <= 1.0:",
+        "a fall of the mean beyond max_drop fails even when luck explains it",
+    ),
+    Mutant(
+        "gate-one-trial-counts-as-every-trial",
+        GATE_HONEST,
+        STATS,
+        "            min(self.trials_before, self.trials) >= 2\n",
+        "            min(self.trials_before, self.trials) >= 1\n",
+        "at one trial per case, every coin flip from pass to fail fails the gate",
+    ),
+    Mutant(
+        "gate-too-quiet",
+        GATE_HONEST,
+        REPORT,
+        "_TEST_RATE = stats.FALSE_ALARM_RATE / 2",
+        "_TEST_RATE = stats.FALSE_ALARM_RATE / 200",
+        "the gate hardly ever fails, for an agent that got worse too",
+    ),
+    Mutant(
+        "ci-gate-always-ok",
+        CI_GATE,
+        REPORT,
+        "            ok=not problems,",
+        "            ok=True,",
+        "the comparison finds the problems and passes all the same",
+    ),
+    Mutant(
+        "ci-gate-ignores-the-suite",
+        CI_GATE,
+        EVALS_GATE,
+        "    failed = not comparison.ok",
+        "    failed = False",
+        "the script prints the regression of the agent that ships, and exits 0",
+    ),
+    Mutant(
+        "ci-gate-ignores-a-missed-regression",
+        CI_GATE,
+        EVALS_GATE,
+        "        failed = failed or why is not None",
+        "        failed = failed",
+        "a gate that stopped catching planted regressions leaves CI green",
+    ),
+    Mutant(
+        "interval-one-sided",
+        INTERVAL,
+        STATS,
+        "    z = NormalDist().inv_cdf(0.5 + confidence / 2)",
+        "    z = NormalDist().inv_cdf(confidence)",
+        "the interval is a 90% one, called 95%",
+    ),
+    Mutant(
+        "interval-normal-approximation",
+        INTERVAL,
+        STATS,
+        " + z * z / (4 * trials * trials)) / shrink",
+        ") / shrink",
+        "with few trials the interval is far too narrow near 0 and 1",
     ),
     # Layer 1, limits: the budget is spent when the spend reaches it.
     Mutant(

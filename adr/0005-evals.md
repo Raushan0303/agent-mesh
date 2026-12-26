@@ -237,7 +237,9 @@ one. The built-in graders are:
 - On the final answer: `exact`, `contains`, `regex` and `json_schema`; and `output` on the
   structured answer (`RunResult.output`, the answer parsed into the agent's `output_type`).
 - On the log: `approved_before` (no `send_email` ran before an approval), `max_calls`,
-  `called` and `not_called`, `max_cost`, and `stopped_with`.
+  `called` and `not_called`, `called_with` (the arguments the model sent, compared as JSON
+  values), `in_order` (each tool in a later reply than the one before it: the calls of one
+  reply run at once, so they are in no order), `max_cost`, and `stopped_with`.
 - On the outside world: `final_state`.
 - Your own: `@grader` (a function), and `judge`.
 
@@ -300,12 +302,11 @@ Other choices:
 - A comparison with a baseline uses only cases that both reports have with the same
   `case_key` and `grading_key`, because a changed case measures something else. It reports
   the mean change and its paired standard error (Miller, 2024, "Adding Error Bars to
-  Evals"). It fails when the pass rate drops by more than `max_drop` (and, since amendment
-  E5, on a per-case drop beyond its noise band and on a changed or removed case nobody
-  accepted).
-- The gate is a fixed threshold, not a significance test. With a few dozen cases a test
-  rarely fires, and a threshold is predictable. The standard error is printed so a person
-  can judge the noise.
+  Evals"). It fails when the pass rate drops by more than `max_drop` and by more than luck
+  explains, for the mean or for one case (amendment N1), and on a changed or removed case
+  nobody accepted (amendment E5).
+- The gate was first a fixed threshold, not a significance test: a threshold is predictable.
+  That was wrong for an agent whose results vary, and amendment N1 replaced it.
 - A gate that cannot measure fails, with the reason: a baseline from another suite,
   unfinished trials in either report, errors in either report, or no case to compare.
   Each of these would otherwise pass without measuring anything, or fail for a reason
@@ -329,6 +330,9 @@ its graders were edited in the same change (listed as "changed", not compared); 
 failing case (listed as "removed"). A regression gate must not let a weakened grader or a deleted
 case through silently. Braintrust's CI action fails on any reported regression, and promptfoo on
 any failing test. So `Report.compare` keeps the mean rule and adds three:
+
+The two rules for a drop of one case are superseded by amendment N1; the two on changed and removed
+cases stand.
 
 - **A per-case drop beyond its noise band fails.** A case's band is the larger of `max_drop` and
   `CASE_DROP_Z` (1.645) pooled standard errors of the difference of its two pass rates, from its
@@ -363,9 +367,121 @@ any failing test. So `Report.compare` keeps the mean rule and adds three:
 line, with blank lines and `#` comments skipped, so the acceptance and its reason are reviewed in
 the same change as the case. An accepted id that is neither changed nor removed does nothing.
 
-> E5: the gate fails on a per-case drop beyond the case's noise band (or beyond `max_drop` for a
-> case too thin for a band), and on changed or removed cases unless listed in an accept file:
-> default taken 2026-12-26, owner to confirm.
+> E5: the gate fails on changed or removed cases unless listed in an accept file: default taken
+> 2026-12-26, owner to confirm. (Its rule for a drop of one case is now N1's.)
+
+### N1 (2026-12-26): the gate's false alarms are bounded over the whole suite
+
+E5 tested each case on its own at about 5%, and compared the mean with a bare threshold. So the
+chance that something fired grew with the suite: an agent that did not change and passes 80% of
+the time failed 64% of comparisons at 40 cases x 5 trials, and 99.8% at 40 x 1 (the scorecard of
+2026-12-26, N1). A gate that is red most days gets ignored.
+
+A drop now fails the gate when it is larger than `max_drop` **and** luck does not explain it.
+`stats.py` holds the arithmetic, `report.py` the rules:
+
+- **Two exact tests share a 5% budget, half each.** One tests the mean, one the single cases.
+  Both are conditional (Fisher's exact test, and the same test over many cases): given how many
+  of a case's trials passed in both reports together, an unchanged agent is equally likely to
+  have put them anywhere. So the bound needs no estimate of the agent's pass rate, and holds at
+  3 trials, where a normal approximation does not. Trials are assumed independent.
+- **The mean gets the whole 5% when no case could be named.** At three trials or fewer, no split
+  of one case's trials is rarer than 1 in 20, so the tests of the cases can never fire and their
+  half would be lost. Whether that is so depends only on what the tests are conditional on, so
+  the 5% still bounds the two together.
+- **The cases share their 2.5% by Holm's method, with Tarone's refinement.** A case whose worst
+  possible split could never reach the bound cannot raise a false alarm, so it is not counted.
+  With few trials most cases are like that, and plain Holm is nearly blind: of 40 cases at 5
+  trials, one that falls from 95% to 0% is never named by plain Holm and is named in 97% of runs
+  this way; at 10 trials, a fall from 95% to 20% goes from 54% to 94%. The bound is the same.
+- **A case that falls from every trial passing to none always fails**, with two judged trials or
+  more on each side. This rule is outside the 5%, because an unchanged case can do it too: at most
+  1 time in 4^n at n trials. `Comparison.false_alarm_bound` is 5% plus that chance summed over the
+  cases, and the table prints it.
+- **One trial is not "every trial".** At one trial per case every flip from pass to fail looks
+  like a collapse, and an 80% agent flips several of 40 cases on every run. So at one trial only
+  the mean gates, the table says so, and `exact` (below) is the answer for a scripted agent. This
+  narrows what E5 promised for one trial per case, whose rule alone failed almost every run.
+- **A suite too small to test does not pass for that reason.** A gate that cannot measure does
+  not pass, so two rules fail a drop beyond `max_drop` that no test could judge:
+  - any drop of the mean, when luck could explain even the loss of every pass the baseline has:
+    up to four passes in cases of one trial (three cases that pass, or ten of which three do),
+    two of two, or two of three. "Could explain" is judged at the bound the test of the mean
+    would have for that loss, so the rule covers only what the test could never fail;
+  - a loss of more than half of the mean pass rate, when no drop of the mean could be caught 4
+    times in 5. Without it six cases of one trial could lose five and pass.
+
+  An unchanged agent can break both rules, so the table gives no bound in such a comparison.
+- **The blind spot that is left.** In such a suite a loss of up to half of the pass rate can
+  pass: six cases of one trial that lose three do (luck does that 1 time in 8). The table then
+  says that luck alone explains the fall, and that no drop can be detected. Failing it would fail
+  an unchanged agent more often still. A suite just large enough to test can pass a larger loss
+  when luck is not quite ruled out: one case of 10 trials that goes from 9 passes to 4 does (luck
+  does that in 2.9% of runs, and the bound is 2.5%), beside a line that says only a fall of about
+  65 points is caught reliably. More trials are the answer, or `exact` for a scripted agent.
+- **`exact=True` (`--exact`) is for an agent whose results do not vary**, such as one on a
+  scripted model: every fall beyond `max_drop` is real, also at one trial.
+- **The table says what an "OK" is worth.** Next to the verdict it prints the smallest drop of
+  the mean the gate catches 4 times in 5 and the mildest fall of one case that fails on its own.
+  The first is an estimate, checked by simulation. It is worked out case by case, since a case
+  that never passes cannot fall: the drop is one shared by the cases that can. A drop beyond
+  `max_drop` that passes is named, with how often luck does that. `Comparison.bands` and `strict`
+  are gone, and `p_value`, `min_detectable_drop`, `min_detectable_case`, `false_alarm_bound`,
+  `single_trial` and the intervals are new.
+
+Measured with seeded simulations of the gate's own decision (3,000 comparisons per false-alarm
+cell, 1,000 per power cell; `max_drop` 0.05; every case at the same true rate). The command
+`python -m evals.power` prints this table, and a test measures its first row again:
+
+| Cases x trials | Unchanged, 80% | Unchanged, 90% | Unchanged, 50% | Bound it prints | 80% to 70% caught | 80% to 60% caught | Drop caught 4 in 5 |
+|---|---|---|---|---|---|---|---|
+| 4 x 3 | 3.1% | 1.0% | 8.5% | 11.2% | 10% | 23% | 51 points |
+| 6 x 1 | 3.5% | 0.3% | 32.5% | 5.0%, in 32% of runs | 13% | 24% | 52 points |
+| 10 x 1 | 0.5% | 0.0% | 10.3% | 5.0%, in 92% of runs | 3% | 11% | 55 points |
+| 40 x 5 | 2.3% | 4.0% | 5.6% | 8.9% | 60% | 99% | 13 points |
+| 40 x 10 | 3.1% | 1.2% | 2.8% | 5.0% | 90% | 100% | 9 points |
+| 40 x 1 | 2.3% | 1.6% | 2.7% | 5.0% | 17% | 51% | 29 points |
+| 40 x 3 | 16.2% | 5.4% | 47.3% | 67.5% | 62% | 97% | 14 points |
+| 40 x 2 | 64.9% | 29.4% | 92.7% | 100.0% | 92% | 99% | 5 points |
+
+What the table says plainly: four cases of three trials see only a collapse, and one trial per
+case sees only a very large drop. The all-to-none rule is loud at two or three trials with many
+cases, so such a suite needs five trials: at 40 x 2 two unchanged runs in three are red, which is
+why it "catches" 5 points. Six cases of one trial see little: a fall from 80% to 60% is caught 1
+time in 4, and an unchanged agent at 50% is red in a third of runs, because its baseline often has
+four passes or fewer, too few to lose. The bound is about the runs whose table prints one. The price
+of the quiet is power: a 10-point drop at 40 x 5 was caught 87% of the time by the old mean rule
+alone, and is caught 60% of the time now. More trials buy it back.
+
+> N1: a 5% false-alarm budget over the whole comparison, half for the mean and half for the cases
+> (Holm, with Tarone's refinement), or all of it for the mean where no case could be named; a case
+> that falls from every trial passing to none always fails, from two trials up; at one trial per
+> case only the mean gates unless `exact` is set; in a suite too small to test, a loss of more than
+> half of the pass rate fails, and any drop when the baseline has too few passes to lose: default
+> taken 2026-12-26, owner to confirm.
+
+### E4 (2026-12-26): every pass rate has its interval
+
+A pass rate of 100% from 3 trials says little, and the reports did not say so. Each case's pass
+rate and the suite's now come with a 95% Wilson interval (3 of 3 is 44% to 100%), and so do the
+suite's pass@k and pass^k. Wilson, not the exact (Clopper-Pearson) interval: it holds the true
+rate about 95 times in 100 on average, where the exact one is wider than it needs to be. At its
+worst it holds less, 83% at 3 trials for a true rate near 5% or 95%.
+
+The suite's interval is for these cases, not for others like them. It treats the suite's trials as
+one pool of the same size (fewer, when cases have unequal trials), which can only make it too wide
+when cases differ. For pass@k and pass^k each case counts as one observation. The intervals are
+worked out when a report is read, never stored, so the report file is unchanged (version 1).
+
+### E2 (2026-12-26): CI gates a suite, and tests the gate
+
+The `evals-gate` job runs `python -m evals.gate`: a scripted shop agent (`evals/shop.py`) against
+the committed `evals/shop-baseline.json`, compared with `exact`. The same gate then runs three
+versions of the agent that are worse on purpose: a line lost from the prompt, a tool that changed
+from dollars to cents, and a cheaper model. Each must turn the gate red, and break exactly the
+cases it should; if one does not, the job fails. The scripted model reads the prompt and the tools'
+results, so those changes reach its behaviour. It still says nothing about a real model: a prompt
+change that only a real model would notice needs recorded replies (L-E3) or a paid run (L-E5).
 
 ### X1 (2026-12-26): an outage that spends a run's own budget is an outage
 
@@ -479,8 +595,13 @@ is continued, not ended.
   next to the record. It is never read, and it is not cleaned up.
 - **Planning is sequential.** The store is read one trial at a time before anything runs.
 - **Statistics are basic.** Rates are means over cases, and the standard error assumes
-  independent cases. There are no clustered errors, weights or confidence intervals on
-  pass@k.
+  independent cases. The gate's tests assume independent trials: trials that fail together (a
+  provider having a bad hour) raise more false alarms than the bound says. There are no
+  weights, and no interval for how the agent would do on other cases.
+- **A check's name includes its module.** `final_state`, `output` and `@grader` functions are
+  known by their full name, so a suite run as a script (`__main__.check`) and the same suite
+  imported (`suite.check`) have different grading keys, and every such case reads as changed.
+  Make the baseline and the report the same way.
 - **Nobody approves for the eval.** A run that pauses for an approval (an agent with no
   `approve=`) is graded as it stands: it gave no answer, so answer graders fail it, and
   `stopped_with("needs_approval")` can pass it. Without a world, a run paused on an

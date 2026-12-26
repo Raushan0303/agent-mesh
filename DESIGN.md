@@ -1136,14 +1136,32 @@ provider did not send are never read as zero: `usage_known` says so, and the tab
 as partial. Reports are JSON plus a table, with each case's pass rate, pass@k and pass^k (the
 unbiased estimators), and `Report.compare` is the CI gate: it fails on a drop larger than
 `max_drop`, and whenever it cannot measure (another suite, unfinished trials, errors or outages in
-either report, no case in common). The mean alone can hide a regression, so the gate also fails
-when one case's pass rate falls beyond its noise band (the larger of `max_drop` and 1.645 pooled
-standard errors of the case's two pass rates, a one-sided two-proportion test on its own trial
-counts; a case too thin for a band, such as one trial per report, or a baseline of one pass, or of
-two from four trials up, with the same number of trials in both, is held to `max_drop` alone), and
-when a case changed or was removed and `accept=` (the CLI's `--accept FILE`) does not
-name it (ADR 0005, amendment E5). Proof: "the eval gate fails on a per-case drop beyond its noise
-band, and on a changed or removed case unless it is accepted".
+either report, no case in common).
+
+A pass rate moves by luck, so a drop fails the gate only when it is larger than `max_drop` and
+luck does not explain it (ADR 0005, amendment N1). Two exact tests decide that: one of the mean
+over all cases, and one of each case, since the mean hides a case that falls while another rises.
+Each gets 2.5%, and the tests of the cases share theirs by Holm's method, so the two together
+fail an unchanged agent in at most 5% of comparisons, however many cases there are. (Where no
+case could be named, as at one trial each, the mean gets all 5%.) A case that falls from every
+trial passing to none, with two trials or more, always fails. That rule is outside the 5%: an
+unchanged case can do it at most 1 time in 4^trials, which matters at 2 or 3 trials and many
+cases (40 cases of 3 trials that pass 80% of the time: 16% of runs), so use 5 trials or more
+there. The table prints the bound with that rule in it, and the smallest drop the gate could
+have caught, next to the verdict.
+
+A suite too small to test does not pass for that reason. Any drop fails when luck could explain
+even the loss of all the baseline's passes, and a loss of more than half of the pass rate fails
+when no drop could be caught reliably. Such a comparison has no bound on false alarms, and a
+smaller drop in it can pass, with a warning.
+
+Each pass rate has its 95% interval (Wilson). For an agent whose results do not vary, such as one
+on a scripted model, `exact=True` (`--exact`) counts every fall as real.
+
+The gate also fails when a case changed or was removed and `accept=` (the CLI's `--accept FILE`)
+does not name it (amendment E5). CI gates a suite of its own (`evals/gate.py`) against a
+committed baseline, and runs the gate on three regressions planted on purpose, a prompt, a tool
+and a model change, which must turn it red.
 
 ## Where each layer plugs in
 
@@ -1233,7 +1251,10 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |
 | A provider outage is never an agent failure, and a missing token count is never zero ([Evals](#evals)) | an eval never counts a provider outage as an agent failure, and never reads missing token counts as zero |
 | A report's pass@k and pass^k are exact ([Evals](#evals)) | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials |
-| The eval gate catches a masked drop, a weakened grader and a deleted case ([Evals](#evals)) | the eval gate fails on a per-case drop beyond its noise band, and on a changed or removed case unless it is accepted |
+| The eval gate catches a collapsed case, a weakened grader and a deleted case ([Evals](#evals)) | the eval gate fails when one case falls from every trial passing to none, when a suite too small to test loses more than half of its pass rate, and on a changed or removed case unless it is accepted |
+| The eval gate does not cry wolf, and says what it can see ([Evals](#evals)) | the eval gate fails an unchanged agent that passes 80% or 90% of the time in at most 5% of comparisons (measured at 4x3, 40x5, 40x10 and 40x1 cases x trials), and catches the drop it says it can detect at least 3 times in 4 |
+| Every pass rate has an honest interval ([Evals](#evals)) | a pass rate's 95% interval holds the true rate about 95 times in 100, averaged over true rates from 5% to 95% and counted exactly for 3, 5, 10 and 200 trials |
+| CI gates an eval suite, and tests the gate itself ([Evals](#evals)) | the eval suite CI gates holds its committed baseline, and a planted prompt, tool or model regression turns the gate red |
 | Spending exactly the budget stops the run ([Usage and cost](#usage-and-cost)) | a run that spends exactly its budget stops at it, before the tools its last reply asked for |
 | A run that meshloop f4814ea paused (the products' pin) continues today ([Schema policy](#schema-policy)) | a run that meshloop f4814ea paused, today's meshloop continues to its end |
 | Recalled facts enter through the log, so a resumed run sends the same bytes ([Memory](#memory)) | a run started with recalled facts recalls once: resumed in a new process after memory changed, it reads its facts back from the log and sends byte-identical requests |

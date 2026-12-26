@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from ..errors import ConfigError
+from ..tools import _redact_urls
 from ..types import clean_text
 
 try:
@@ -201,7 +202,13 @@ def safe_str(value: object) -> str:
 
 def describe(exc: BaseException) -> str:
     """``Type: message`` for a report, the message cut to 500 characters."""
-    return f"{type(exc).__name__}: {safe_str(exc)[:_DETAIL_CHARS]}"
+    return f"{type(exc).__name__}: {redacted(exc)[:_DETAIL_CHARS]}"
+
+
+def redacted(exc: BaseException) -> str:
+    """The message of ``exc`` for a record or a report, which are saved and handed around: the
+    secrets of the URLs in it are redacted, as in the log."""
+    return _redact_urls(safe_str(exc))
 
 
 def qualified_name(fn: Callable[..., Any]) -> str:

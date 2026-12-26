@@ -147,6 +147,7 @@ from ..events import (
 from ..journal import Journal, LeasingJournal
 from ..result import RunResult
 from ..state import RunState
+from ..tools import _log_failure
 from ..types import Price, StopReason, Usage, clean_text
 from ._util import being_cancelled, describe, digest, maybe_await, provider_settings
 from .graders import GradeContext, Grader, reached_a_tool
@@ -159,7 +160,6 @@ if TYPE_CHECKING:
 
     from .suite import Case, Suite
 
-logger = logging.getLogger("meshloop.evals")
 
 # How many attempts of one trial may end in a way that says nothing about the agent (a
 # failed model call, a budget the provider's lost attempts spent, a pause on a side effect
@@ -1018,7 +1018,9 @@ class Runner:
             if grade.grader != grader.name:  # a report counts passes by the grader's name
                 grade = grade.model_copy(update={"grader": grader.name})
             return grade
-        logger.warning("grader %r raised %s", grader.name, type(failure).__name__, exc_info=failure)
+        # Redacted, and without the traceback: a grader that calls a service raises errors that
+        # quote its URL, key and all, and a WARNING reaches stderr by default (N5).
+        _log_failure(logging.WARNING, "grader %r raised %s", grader.name, exc=failure)
         return grader.undecided(f"the grader raised {describe(failure)}")
 
     # ---- results -------------------------------------------------------------------------

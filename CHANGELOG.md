@@ -14,14 +14,32 @@ change is listed under "Unreleased".
   gate fails on outages as on errors (X1; ADR 0005, amendment X1). A report without outages
   leaves the counts out of its JSON, so an older meshloop still reads it as a baseline. Replies
   that cost exactly the budget spent it: that run is a failure, never an outage.
-- `meshloop.evals`: the CI gate fails when one case's pass rate falls beyond its noise band (the
-  larger of `max_drop` and 1.645 pooled standard errors of the case's two pass rates), and on a
-  changed or removed case unless `Report.compare(accept=...)` or the CLI's `--accept FILE` names
-  it. A case too thin for a band (one trial per report, the eval's default, or a baseline of one
-  pass, or of two from four trials up, with the same number of trials in both) is held to `max_drop` alone, so a masked fall from pass to
-  fail at one trial per case fails the gate, and so does 2 of 40 to 1 of 40 at `max_drop=0`: give
-  such a case a `max_drop` that covers one trial. `Comparison` gains `bands`, `accepted` and `strict`. A suite that changes or drops a case now needs
-  the case accepted once (E5; ADR 0005, amendment E5).
+- `meshloop.evals`: the CI gate no longer fails on luck. A drop fails it only when it is larger
+  than `max_drop` and an unchanged agent would hardly ever show it: two exact tests, of the mean
+  and of the single cases (Holm's correction), fail an unchanged agent in at most 5% of
+  comparisons between them, however many cases there are. Before, an 80% agent that had not
+  changed failed 64% of runs at 40 cases x 5 trials. A case that falls from every trial passing
+  to none, with two trials or more, always fails. At one trial per case only the mean gates. A
+  suite too small to test does not pass for that reason: a loss of more than half of its pass
+  rate fails, and so does any drop when its baseline has too few passes to lose. For an agent on
+  a scripted model, `Report.compare(exact=True)` or the CLI's `--exact` counts every fall as real
+  (N1; ADR 0005, amendment N1, with the measured false alarms and power).
+- `meshloop.evals`: the gate fails on a changed or removed case unless
+  `Report.compare(accept=...)` or the CLI's `--accept FILE` names it (E5; ADR 0005, amendment E5).
+- `meshloop.evals`: every pass rate has its 95% interval (`pass_rate_interval` on a case and on a
+  report, `pass_at_k_interval` and `pass_hat_k_interval` on a report, an "interval" column in the
+  tables, and `wilson()`), and a comparison prints the smallest drop it could have caught next to
+  its verdict, worked out case by case, since a case that never passes cannot fall (E4, L-E1).
+  When no trial passed in the baseline, it says that there is no drop to detect.
+- `python -m evals.power` measures the gate's false alarms and power, the table of ADR 0005.
+- `meshloop.evals`: two graders. `called_with(tool, arguments)` checks the arguments the model
+  sent, and `in_order(*tools)` the order of its calls (E14).
+- CI: the `evals-gate` job gates a scripted suite (`evals/`) against a committed baseline, and
+  fails when a planted prompt, tool or model regression does not turn that gate red (E2, L-E2).
+- `meshloop.evals`: a grader that raises is logged without its traceback, and the secrets of URLs
+  in its error, or in the text of an assertion that fails its check, are redacted in the log, the
+  trial's record and the report (N5). The line is now logged by `meshloop.tools`, not
+  `meshloop.evals`.
 - Two price warnings, once each, when a cost meshloop computes from `prices=` is known to be low:
   a reply from another model that has no price (priced at the sent model's), and a prompt past
   Claude Haiku 5.5's 100K-token price tier priced below the rate above it, at either rate (L-K2a:

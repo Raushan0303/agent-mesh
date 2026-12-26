@@ -108,6 +108,24 @@ jobs:
       - if: matrix.deps == 'anthropic'
         run: python scripts/proofs.py --check --env anthropic
 
+  # The eval gate (evals/gate.py): a scripted agent's suite against its committed baseline,
+  # then three planted regressions (a prompt, a tool and a model change) that must turn the
+  # gate red, so a gate that stopped working fails too. No model is called and nothing is paid.
+  evals-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install . --group dev
+      - run: ruff check evals
+      - run: ruff format --check evals
+      - run: MYPYPATH=src mypy evals  # as strict as the package
+      - run: python -m evals.gate
+
   memory-graphiti:
     # meshloop.memory against the real graphiti-core, on its embedded Relate graph: no server,
     # no network, no model. The test job proves meshloop.memory works without it. The lowest
