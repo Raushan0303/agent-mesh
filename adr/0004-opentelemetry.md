@@ -2,7 +2,9 @@
 
 - Status: proposed
 - Date: 2026-12-24, revised 2026-12-25 after review, and again on 2026-12-25 for the logs
-  the fix round writes (model requests and failures, outages, refusals, cancels, money)
+  the fix round writes (model requests and failures, outages, refusals, cancels, money);
+  on 2026-12-26 the run context is sent as the run span, and the cost goes out under the
+  names backends read (see "The run span and the backend cost keys")
 
 ## Context
 
@@ -47,8 +49,9 @@ record. The array is written with no spaces, and every character outside ASCII b
 That is what Python's `json.dumps(parts, separators=(",", ":"))` writes, and code in another
 language must write the same bytes. The SHA-256 of those bytes gives the ids. Bytes 0 to 15,
 read big-endian, are the trace id. Bytes 16 to 23 are the span id of a "run context". An id
-of 0 becomes 1. The run context is never sent: it is the remote, sampled parent of every
-top-level span of the run. Every process and every export computes the same ids from the
+of 0 becomes 1. The run context is the remote, sampled parent of every top-level span of
+the run, and since 2026-12-26 it is also sent once, as the run span (see "The run span and
+the backend cost keys"). Every process and every export computes the same ids from the
 log alone. A test pins three ids, one of them for a run id with an accent and an emoji. A
 changed recipe would split every run in progress during a deploy over two traces.
 
@@ -247,7 +250,8 @@ span for the whole segment instead. The child spans are the same, which a test c
 
 | Span | Kind | Attributes |
 |---|---|---|
-| `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason`, `meshloop.usage.cost_usd` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
+| `run` or `run <agent_name>` (the trace's root, zero-length, sent once) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root` |
+| `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason`, `meshloop.usage.cost_usd`, `gen_ai.usage.cost`, `operation.cost` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
 | `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd`, `meshloop.prompt.cache_safe`, `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
 | `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
 
@@ -309,6 +313,49 @@ denied, or a hook blocked, never ran, and a cut-off request, a record without a 
 failure whose request has none was not timed: each gets a span but no duration. A reply
 without token counts records no token point.
 
+### The run span and the backend cost keys
+
+Until 2026-12-26 the run context was never sent, so no span of a trace had no parent. A probe
+over the 14 frozen golden logs found 68 spans, 0 roots, and 23 spans whose parent never
+arrives. Backends lose such traces quietly: Langfuse "requires that a root span is sent" and
+takes the trace's name and fields from it, and LangSmith keeps a child whose parent never
+arrives only until it expires, then drops it with no error.
+
+So the process that sees a run begin sends a **run span**: the trace's one root, with the
+run context's own ids, so every segment, sent by any process at any time, hangs from it.
+
+- It is **zero-length**, at the run's first record. A run may wait for days across many
+  processes, and a span cannot stay open that long, nor be ended by another process. Sent at
+  once, it reaches the backend before any segment does.
+- It is **named for the run**: `run`, or `run <agent_name>`, low in cardinality as the
+  conventions ask of span names. The run id is in its attributes (`meshloop.run.id`,
+  `gen_ai.conversation.id`), with `gen_ai.operation.name`, the provider and model, and
+  `langsmith.is_root = true`, the attribute LangSmith names for a root. It carries no
+  content.
+- **Only the first process sends it.** A process that resumes a run folds its history in
+  silence, so it sends no second root. An export of a whole log sends exactly one.
+- **How it gets the run context's ids.** The OpenTelemetry API cannot start a span with ids
+  of the caller's choosing. The SDK's tracer draws a root span's ids from its
+  `id_generator`, so meshloop wraps the generator of its own tracer (scope `meshloop`) once,
+  in `_PlantedIds`: the thread that sends a run span plants the run's two ids for that one
+  call, and every other call, on any thread, gets the generator's own ids. The span starts
+  under an empty context, never under the caller's current span. A tracer that is not the
+  SDK's has no generator to wrap, and one that ignores its generator gives other ids: then
+  no run span is sent, rather than a root in a trace of its own, and the segments hang from
+  the run context as before.
+
+The cost goes out again under the names backends read money from: `gen_ai.usage.cost`
+(Langfuse) and `operation.cost` (Logfire), next to `meshloop.usage.cost_usd`, on the
+**segments only**. A `chat` span keeps its reply's cost under `meshloop.usage.cost_usd` alone.
+A backend sums such keys over a trace, and the segments already add up to
+`RunResult.cost_usd`, reservations included, so either key summed over a trace is the run's
+cost, and no reply is counted twice. Both are left out, like the cost itself, while the fold
+cannot tell it. A test checks both points over every golden log.
+
+Defaults taken 2026-12-26, owner to confirm: the run span is zero-length and named for the
+run (`run`, or `run <agent_name>`); the cost keys are `gen_ai.usage.cost` and
+`operation.cost`, always sent, on segments only.
+
 ## Decision (owner)
 
 > _Open. To be written by the project owner._
@@ -361,13 +408,17 @@ without token counts records no token point.
   run's spans share one trace id, the run is then kept or dropped whole, in every process.
   Setting `remote_parent_sampled=TraceIdRatioBased(r)` on the service's main provider does
   the same for runs, but it also changes the sampling of every other span in the service
-  whose parent came from another service. A test checks this: 60 runs, each with all its
-  segments or none.
+  whose parent came from another service. A test checks this: 60 runs, each with its run span
+  and all its segments, or nothing. The run span is a root, so the root sampler decides it:
+  with a plain `ParentBased(TraceIdRatioBased(r))` every segment is kept but about a share
+  `1 - r` of runs lose their run span. The same test pins this.
 
 ## Limits
 
-- **The run context is never sent.** Backends show the trace with its root span missing,
-  and some print a warning about an unknown parent. This is the cost of one trace per run.
+- **A run span needs the SDK's tracer.** Without a tracer whose ids can be chosen (see "The
+  run span and the backend cost keys") no run span is sent, and the trace has no root, as
+  before 2026-12-26. A run whose first records reached no hook (a hook added mid-run, or a
+  crash before the first record was shown) has no run span live; its export has one.
 - **The trace ids are not random.** They are hashes, spread evenly, so ratio sampling works.
   But they do not carry the W3C "random" flag. They also do not suit backends that need
   time-based ids, such as AWS X-Ray's own format. Anyone who has the log can compute a

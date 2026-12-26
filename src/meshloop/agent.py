@@ -40,7 +40,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, TypeVar, get_args
+from typing import Any, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ValidationError
 
@@ -159,6 +159,26 @@ _STILL_RUNNING = (
     "so it may still take effect. A report is refused until it ends; the next arun after "
     "that records how it ended"
 )
+# The steps of the decision order (DESIGN.md, "The decision order"), in the order
+# ``Agent._decide`` checks them: when two could decide, the earlier one does. The Literal's own
+# order is the order. A test reaches every step, and pins the order of the pairs that can hold
+# at once, so a step nobody reaches, or two steps swapped, fails CI.
+_DecisionStep = Literal[
+    "refused",  # 1  the model declined, or the content filter stopped the reply
+    "final",  # 2  a reply with no calls: answer, max_tokens, or error
+    "model_failed",  # 3  a model failure that will not pass
+    "cut_off",  # 4  a cut-off call only a person can settle
+    "cost_unknown",  # 5  a budget is set and a cost is unknown
+    "cancelled",  # 6  a cancel, asked for now or in the log
+    "budget",  # 7  the budget is spent
+    "loop",  # 8  the same call, with the same result, again
+    "approval",  # 9  a call needs a person's decision
+    "run_tools",  # 10 calls wait for their results
+    "max_turns",  # 11 max_turns model calls were made
+    "breaker",  # 12 MODEL_ATTEMPTS requests of one turn got no reply
+    "call_model",  # 13 otherwise
+]
+_DECISION_ORDER: tuple[_DecisionStep, ...] = get_args(_DecisionStep)
 # Why a cut-off call that could run again (idempotent) waits for a person instead, by the
 # stop the run is waiting to make.
 _STOPPING = {
@@ -721,17 +741,22 @@ class Agent:
         return logged.stricter(self.limits)
 
     def _decide(self, state: RunState, *, cancelled: bool) -> Action:
+        return self._decide_step(state, cancelled=cancelled)[1]
+
+    def _decide_step(self, state: RunState, *, cancelled: bool) -> tuple[_DecisionStep, Action]:
+        """What happens next, and the step of ``_DECISION_ORDER`` that decided it. Pure: it
+        reads only the state and the Agent's settings."""
         limits = self._limits(state)
         turn = state.last_turn
         if turn is not None:
             declined = _declined(turn)
             if declined is not None:  # never act on a reply that was declined or filtered
-                return declined
+                return "refused", declined
             if not turn.calls:  # a final answer, kept even when its cost is unknown
-                return self._final(turn)
+                return "final", self._final(turn)
         failure = state.model_failure
         if failure is not None and not failure.retryable:
-            return Finish(StopReason.ERROR, error=_failure_text(failure))
+            return "model_failed", Finish(StopReason.ERROR, error=_failure_text(failure))
         # A cancel asked for before is in the log (cancel_requested): it holds whoever
         # continues the run, with or without the event.
         stop = self._stop(state, limits, cancelled=cancelled or state.cancel_requested)
@@ -741,11 +766,11 @@ class Agent:
             # again does not either: a person says what it did, then the run stops.
             stuck = state.cut_off_calls() if stop is not None else self._waiting_on_person(state)
             if stuck:
-                return AwaitOutcome(
+                return "cut_off", AwaitOutcome(
                     turn.number,
                     stuck,
                     cancel=cancelled and not state.cancel_requested,
-                    stopping=_STOPPING[stop.reason] if stop is not None else None,
+                    stopping=_STOPPING[stop[1].reason] if stop is not None else None,
                 )
         if stop is not None:
             return stop
@@ -754,7 +779,7 @@ class Agent:
                 for call in turn.pending:
                     count = state.repeats(call, limits.loop_limit)
                     if count is not None:
-                        return Finish(
+                        return "loop", Finish(
                             StopReason.LOOP_DETECTED,
                             error=f"the model asked for {call.name} with the same arguments "
                             f"{count} times, and its result stopped changing",
@@ -771,28 +796,32 @@ class Agent:
                 and c.id not in state.decisions
             )
             if undecided:
-                return AskApproval(turn.number, undecided)
-            return RunTools(turn.number, turn.pending)
+                return "approval", AskApproval(turn.number, undecided)
+            return "run_tools", RunTools(turn.number, turn.pending)
         if limits.max_turns is not None and len(state.turns) >= limits.max_turns:
-            return Finish(StopReason.MAX_TURNS, error=f"used all {limits.max_turns} model calls")
+            used = f"used all {limits.max_turns} model calls"
+            return "max_turns", Finish(StopReason.MAX_TURNS, error=used)
         if state.unanswered_requests >= MODEL_ATTEMPTS:  # the breaker (ADR 0007 A)
-            return Finish(StopReason.ERROR, error=_breaker_note(state))
-        return CallModel()
+            return "breaker", Finish(StopReason.ERROR, error=_breaker_note(state))
+        return "call_model", CallModel()
 
-    def _stop(self, state: RunState, limits: RunLimits, *, cancelled: bool) -> Finish | None:
-        """How the run must end now, before any other step, or None: a budget whose spend
-        can no longer be told, a cancel, a budget spent (ADR 0007 decision order, 5 to 7).
+    def _stop(
+        self, state: RunState, limits: RunLimits, *, cancelled: bool
+    ) -> tuple[_DecisionStep, Finish] | None:
+        """How the run must end now, before any other step, and the step that says so, or
+        None: a budget whose spend can no longer be told, a cancel, a budget spent (ADR 0007
+        decision order, 5 to 7).
 
         ``_decide`` ends the run with it only once no call is cut off: it pauses for those
         first (CORE-5), and the pause names them. So the reason never has a cut-off call to
         mention."""
         if limits.budget_usd is not None and not state.cost_known:
-            return Finish(StopReason.ERROR, error=self._unknown_cost(state))
+            return "cost_unknown", Finish(StopReason.ERROR, error=self._unknown_cost(state))
         if cancelled:
-            return Finish(StopReason.CANCELLED)
+            return "cancelled", Finish(StopReason.CANCELLED)
         if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
-            return Finish(StopReason.BUDGET, error=spent)
+            return "budget", Finish(StopReason.BUDGET, error=spent)
         return None
 
     def _unknown_cost(self, state: RunState) -> str:

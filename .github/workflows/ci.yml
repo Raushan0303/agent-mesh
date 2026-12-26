@@ -45,8 +45,8 @@ jobs:
       # the SDK's types, meshloop.otel against the OpenTelemetry API's, and
       # meshloop.journal_postgres against psycopg's (it also passes without psycopg).
       - run: python -m pip install ".[anthropic,otel,postgres]" --group dev
-      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
-      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
+      - run: ruff check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
+      - run: ruff format --check src tests/sdk tests/conformance tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py scripts/smoke_inferroute.py
       - run: mypy  # strict, settings in pyproject.toml
       - run: MYPYPATH=src mypy examples/evals_example.py  # the example users copy, as strict as the package
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.

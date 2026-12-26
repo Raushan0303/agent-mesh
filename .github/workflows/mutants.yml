@@ -1,0 +1,51 @@
+# Plant the mutants of scripts/mutants.py under the SDK's headline claims, and fail when a
+# claim's proof tests let one survive, or when scripts/mutant-outcomes.json (the record that
+# PROOFS.md's "killed k/n" and "holds (weak)" are written from) no longer says what this run
+# found (L-P4). A survivor means a weak test: strengthen the test until the mutant dies. It
+# runs the proof tests once per mutant, so it runs nightly and on demand, never on a push or a
+# pull request: the ci workflow's tests/sdk/test_mutants.py checks on every push that each
+# mutant can still be planted and has a recorded outcome for the mutant as it is now.
+#
+# The environment is the one that writes PROOFS.md (the ci workflow's package job): the otel
+# extra and the dev, interop and otel-test groups, so every default-environment claim's tests
+# run rather than skip.
+name: mutants
+
+on:
+  schedule:
+    - cron: "17 3 * * *"  # nightly, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      claim:
+        description: "only the mutants of claims that contain this text (empty: every mutant)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[otel]" --group dev --group interop --group otel-test
+      # The input reaches the script as an environment variable, never pasted into the shell.
+      # The outcome of every mutant, and each survivor's test output, is in the job's log.
+      - env:
+          CLAIM: ${{ inputs.claim }}
+        run: |
+          if [ -n "$CLAIM" ]; then
+            python scripts/mutants.py --check --claim "$CLAIM"
+          else
+            python scripts/mutants.py --check
+          fi

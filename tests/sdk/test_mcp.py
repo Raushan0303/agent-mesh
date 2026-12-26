@@ -2830,6 +2830,7 @@ async def test_an_agent_runs_mcp_tools_over_every_transport_and_era(kind, tmp_pa
     """The model calls two MCP tools in one turn; both results come back, in order, and the run answers."""
     async with asyncio.timeout(TIMEOUT_S), mcp_server(kind, tmp_path) as server:
         tools = await server.tools()
+        assert server.era == ("legacy" if kind.endswith("legacy") else "modern")
         llm = FakeLLM(
             calls(
                 call(

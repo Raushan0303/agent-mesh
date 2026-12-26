@@ -332,7 +332,9 @@ def test_each_check_catches_the_fault_it_is_for() -> None:
     broken = broken.replace(
         "test_the_schema_forbids_extra_fields`", "test_the_schema_forbids_extra_feelds`"
     )
-    broken = broken.replace("`src/meshloop/agent.py:867`", "`src/meshloop/agent.py:99999`")
+    broken = re.sub(
+        r"`src/meshloop/agent\.py:\d+`", "`src/meshloop/agent.py:99999`", broken, count=1
+    )
     broken = broken.replace("| partial: planned in L-S4", "| partial: planned later", 1)
     table = rows(broken)
     assert id_problems(table) == ["ASI07 has 0 rows"]

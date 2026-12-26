@@ -1,0 +1,1531 @@
+"""Plant small bugs ("mutants") under the SDK's headline claims, and check that their proof tests
+catch every one.
+
+A proof test that still passes with a bug planted in the code it proves is weak: the claim reads
+"holds" whether or not the code keeps it. So each headline claim of PROOFS.md has 2 to 5 mutants
+below, each one exact replacement of a few characters in one source file: swap two steps, drop a
+check, count one thing too few. For each mutant this script copies the repository to a
+temporary folder, plants the mutant there, and runs the proof tests of the mutant's claim. A
+mutant is **killed** when a test fails (or the run times out: a bug that makes a run hang is
+caught too), and **survives** when every test passes. The working tree is never changed.
+
+    python scripts/mutants.py                 # run every mutant, and record the outcomes
+    python scripts/mutants.py --check         # run them; record nothing; exit 1 unless every
+                                              # one was killed and the record already says so
+    python scripts/mutants.py --claim budget  # only the mutants of claims that contain "budget"
+    python scripts/mutants.py --list          # list the mutants and exit
+    python scripts/mutants.py --json out.json # also write the outcomes, with test output, as JSON
+
+The outcome of each mutant, killed or survived, is recorded in ``scripts/mutant-outcomes.json``
+(a run of some mutants records those and keeps the rest), with the mutant's fingerprint: a hash
+of its claim, file, old and new text. An outcome whose fingerprint no longer matches was found
+for another mutant, so it counts as never run: an edited mutant reads "holds (weak)" until it
+is run again, and ``tests/sdk/test_mutants.py`` fails on every push meanwhile. PROOFS.md is written from that record
+by ``scripts/proofs.py``: each claim's "Mutants" cell reads "killed k/n", and a claim with a
+mutant that survived, or was never run, reads "holds (weak)". Nobody edits the record by hand.
+
+Exit status 0 when every mutant was killed, 1 when one survived or could not run (its text is no
+longer in its file exactly once, its claim has no proof test, or the claim's tests fail before
+any mutant is planted). A survivor means a weak test: strengthen the test until it dies, never
+delete the mutant. CI runs ``--check`` nightly and on demand (the ``mutants`` workflow), not on
+every push, since it runs the proof tests once per mutant.
+
+Which claims have mutants: every claim of DESIGN.md's "Guarantees and their proofs" table (the
+headline claims) has 2 to 5, unless ``UNPLANTED`` below says why none can tell its tests apart
+(a claim about documents, a third-party server, or a measured number). Other claims of the sheet
+may have them too.
+
+``tests/sdk/test_mutants.py`` runs on every push and checks that each mutant still applies (its
+text is in its file exactly once, and the claim it names is a proof claim), that each has a
+recorded outcome, and that every headline claim has its mutants or its reason. So a change that
+moves the code a mutant targets fails at once, and the mutant is updated with it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RECORD = ROOT / "scripts" / "mutant-outcomes.json"  # mutant id -> its outcome and fingerprint
+SUITES = ("tests/sdk", "tests/conformance")
+TIMEOUT_S = 600  # one mutant's run of its claim's tests; a hang past this counts as killed
+# What the temporary copy leaves out: version control, caches and built files. Bytecode is
+# never written either (PYTHONDONTWRITEBYTECODE): a planted mutant can have exactly the size of
+# the original text, and a cached .pyc of the same size and second would hide it.
+IGNORE = shutil.ignore_patterns(
+    ".git", "__pycache__", "*.pyc", ".venv", "node_modules", "dist", "build", ".mypy_cache",
+    ".ruff_cache", ".pytest_cache",
+)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Mutant:
+    """One planted bug: ``old`` becomes ``new`` in ``path``, and a proof test of ``claim``
+    must fail. ``old`` must be in the file exactly once."""
+
+    id: str
+    claim: str
+    path: str
+    old: str
+    new: str
+    why: str
+
+    @property
+    def fingerprint(self) -> str:
+        """A short hash of what the mutant plants and under which claim (its ``why`` is prose,
+        and left out). An outcome is recorded with it, so an edit to the mutant, such as a
+        retarget to another file, voids the outcome found for the mutant before."""
+        planted = json.dumps([self.claim, self.path, self.old, self.new])
+        return hashlib.sha256(planted.encode("utf-8")).hexdigest()[:16]
+
+
+# ---- the headline claims (each exactly as its proof marker writes it) --------------------------
+
+ORDER = (
+    "the decision order is pinned: every step is reached, and where two steps could both "
+    "decide, the earlier one does"
+)
+CUT_OFF = "a side effect cut off by a crash is never run again blindly"
+RESUME = "a crash at any write resumes without repeating work the log records"
+BUDGET = "spend stays within the budget plus the last call's worst case, crashes included"
+OUTAGE = "a provider outage leaves the run open; 5 requests for one turn with no reply end it"
+ONCE = "two callers that reach the same step perform it once"
+FENCE = (
+    "a worker paused past its lease is fenced out: none of its writes land, so it never "
+    "repeats a side effect that the run's new driver already ran"
+)
+BITS = "a flipped bit in a JSONL log is a LogError, never a different event"
+TOOL_ERROR = "a tool's failure becomes an error result the model can read"
+KEY = "no error message of OpenAICompatible holds its API key"
+CACHE = "each request starts with the previous one byte for byte, and each break is counted"
+CONTEXT = (
+    "the context estimate's most is never below the UTF-8 bytes a request adds, plus the "
+    "2,048-token margin"
+)
+EVAL_OUTAGE = (
+    "an eval never counts a provider outage as an agent failure, and never reads missing "
+    "token counts as zero"
+)
+PASS_K = "pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials"
+LIVE_EXPORT = (
+    "an exported run log gives the same OpenTelemetry spans as the live hook, across a pause "
+    "and a resume in a new process"
+)
+ROOT_SPAN = (
+    "every exported trace has exactly one root, the run span, and every other span hangs "
+    "from it; the backend cost keys add up to the run's cost"
+)
+
+EGRESS = "a guarded client reaches only allowed hosts, redirects and streams included"
+MCP_CUT_OFF = (
+    "A side-effecting MCP call that is not idempotent, cut off by a dead connection or a "
+    "timeout, is never repeated: the run pauses with outcome_unknown"
+)
+
+STOPS = "30+ failure cases end in a defined stop reason; 0 hangs, 0 crashes"
+MCP_TOOLS = (
+    "The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an "
+    "agent as meshloop tools"
+)
+FINISHED = "a finished run is answered from its log, with no model or tool call"
+CONFIG = "a run continues only with the configuration and input that started it"
+LIMITS = "a resume runs under the stricter of the logged limits and its own"
+WRITE_AHEAD = "no model call is sent before the log has stored its request"
+SHAPE = "a log no run could have written is refused, and the agent never writes one"
+DECISION = "a decision belongs to one run's log and can be repeated but never changed"
+URL_SECRET = "a secret in a URL in a tool's error reaches neither the model nor the log"
+CACHE_TOKENS = "cache read and write tokens survive the server, the log and a replay exactly"
+INFERROUTE = (
+    "a run through the inferroute preset takes a budget without prices and logs each call's "
+    "routed model and reported cost, streamed or not"
+)
+FILES = "two run ids never share a log file"
+STORAGE = "a storage failure raises StorageError, and the run resumes once it is fixed"
+GOLDEN = "every version 1 golden log still loads and folds"
+ON_EVENT = "on_event is called at most once per event, even across a crash"
+EVAL_RESUME = "a crashed eval resumes without buying any model reply twice"
+EVAL_BUDGET = (
+    "a suite without a world overruns its budget by at most one model call per trial running "
+    "at once"
+)
+EXPORT_LATER = "a run's trace comes from its log alone: exporting it later gives the same spans"
+EXPORTS = "every log the fix round can write exports without error: golden-v1 and golden-v1-shapes"
+MEM_RECALL_ONCE = (
+    "a run started with recalled facts recalls once: resumed in a new process after memory "
+    "changed, it reads its facts back from the log and sends byte-identical requests"
+)
+MEM_KEYED = "a keyed memory write is stored once, however many times it is retried"
+MEM_NO_RAW = (
+    "a keyed memory write is stored once even when Graphiti keeps no raw episode text "
+    "(store_raw_episode_content=False)"
+)
+MEM_TIMEOUT = "a memory write cut off by a timeout runs again with the same key and is stored once"
+MEM_QUEUE = (
+    "memory writes that queue behind each other in one turn finish without being extracted "
+    "twice: a call cut off by its deadline is run again and waits for the same write"
+)
+MEM_DOWN = (
+    "memory down is not the run down: a recall that fails or hangs at the start of a run "
+    "starts the run with a recorded note that memory was unavailable, and the run answers"
+)
+MEM_SECRET = "a secret in a memory backend's error never reaches the run log or the model"
+MEM_TOKENS = (
+    "with 40 past sessions, recalling 5 facts sends at least 10x fewer prompt tokens on a "
+    "2-call task than carrying the full history, and at least 3x fewer than carrying every "
+    "past question and answer, and every fact the answer needs is still in the prompt"
+)
+GATE = (
+    "the eval gate fails on a per-case drop beyond its noise band, and on a changed or removed "
+    "case unless it is accepted"
+)
+EXACT_BUDGET = (
+    "a run that spends exactly its budget stops at it, before the tools its last reply asked for"
+)
+PINNED = "a run that meshloop f4814ea paused, today's meshloop continues to its end"
+
+AGENT = "src/meshloop/agent.py"
+STATE = "src/meshloop/state.py"
+OTEL = "src/meshloop/otel.py"
+TYPES = "src/meshloop/types.py"
+EVENTS = "src/meshloop/events.py"
+JOURNAL = "src/meshloop/journal.py"
+PROMPT = "src/meshloop/prompt.py"
+TOOLS = "src/meshloop/tools.py"
+MCP_CLIENT = "src/meshloop/mcp/_client.py"
+REPORT = "src/meshloop/evals/report.py"
+RUNNER = "src/meshloop/evals/runner.py"
+INMEMORY = "src/meshloop/memory/inmemory.py"
+GRAPHITI = "src/meshloop/memory/graphiti.py"
+MEMORY_TOOLS = "src/meshloop/memory/tools.py"
+MEMORY_CONTEXT = "src/meshloop/memory/context.py"
+MEMORY_BASE = "src/meshloop/memory/base.py"
+
+MUTANTS: tuple[Mutant, ...] = (
+    # Layer 1, the harness: the decision order (DESIGN.md, "The decision order"). The claim's
+    # tests decide a log for every pair of steps that can hold at once; five swaps are planted
+    # here (the cap): the three that once passed every test (5/6, 6/7, 11/12), and the two
+    # that only other claims' tests caught (4 before 5-7, 5-7 before 8-10). Planted by hand
+    # on 2026-12-26, the claim's tests also killed 8/9 and 10/11 swapped, max_turns off by
+    # one, the loop before the stops (8 before 5-7), a rejected key after them (3 after 5-7)
+    # and the stops before a final reply (5-7 before 1-2).
+    Mutant(
+        "order-budget-before-cancel",
+        ORDER,
+        AGENT,
+        """        if cancelled:
+            return "cancelled", Finish(StopReason.CANCELLED)
+        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
+            spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
+            return "budget", Finish(StopReason.BUDGET, error=spent)""",
+        """        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
+            spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
+            return "budget", Finish(StopReason.BUDGET, error=spent)
+        if cancelled:
+            return "cancelled", Finish(StopReason.CANCELLED)""",
+        "steps 6 and 7 swapped: a cancel as the budget runs out ends the run 'budget'",
+    ),
+    Mutant(
+        "order-cancel-before-unknown-cost",
+        ORDER,
+        AGENT,
+        """        if limits.budget_usd is not None and not state.cost_known:
+            return "cost_unknown", Finish(StopReason.ERROR, error=self._unknown_cost(state))
+        if cancelled:
+            return "cancelled", Finish(StopReason.CANCELLED)""",
+        """        if cancelled:
+            return "cancelled", Finish(StopReason.CANCELLED)
+        if limits.budget_usd is not None and not state.cost_known:
+            return "cost_unknown", Finish(StopReason.ERROR, error=self._unknown_cost(state))""",
+        "steps 5 and 6 swapped: a budget that can no longer be measured hides behind a cancel",
+    ),
+    Mutant(
+        "order-breaker-before-max-turns",
+        ORDER,
+        AGENT,
+        """        if limits.max_turns is not None and len(state.turns) >= limits.max_turns:
+            used = f"used all {limits.max_turns} model calls"
+            return "max_turns", Finish(StopReason.MAX_TURNS, error=used)
+        if state.unanswered_requests >= MODEL_ATTEMPTS:  # the breaker (ADR 0007 A)
+            return "breaker", Finish(StopReason.ERROR, error=_breaker_note(state))""",
+        """        if state.unanswered_requests >= MODEL_ATTEMPTS:  # the breaker (ADR 0007 A)
+            return "breaker", Finish(StopReason.ERROR, error=_breaker_note(state))
+        if limits.max_turns is not None and len(state.turns) >= limits.max_turns:
+            used = f"used all {limits.max_turns} model calls"
+            return "max_turns", Finish(StopReason.MAX_TURNS, error=used)""",
+        "steps 11 and 12 swapped: the breaker's error hides the max_turns the caller set",
+    ),
+    Mutant(
+        "order-stop-before-the-cut-off-pause",
+        ORDER,
+        AGENT,
+        "        stop = self._stop(state, limits, cancelled=cancelled or state.cancel_requested)\n",
+        "        stop = self._stop(state, limits, cancelled=cancelled or state.cancel_requested)\n"
+        "        if stop is not None:\n"
+        "            return stop\n",
+        "steps 5-7 before step 4: a stop ends the run and buries a side effect nobody checked",
+    ),
+    Mutant(
+        "order-the-calls-before-the-stops",
+        ORDER,
+        AGENT,
+        "        if stop is not None:\n            return stop\n        if turn is not None and turn.pending:",
+        "        if stop is not None and not (turn is not None and turn.pending):\n"
+        "            return stop\n        if turn is not None and turn.pending:",
+        "steps 8-10 before 5-7: a cancelled or spent run still runs, or asks about, more tools",
+    ),
+    # Layer 1 and 3: a cut-off side effect is never run again blindly.
+    Mutant(
+        "cut-off-every-call-reruns",
+        CUT_OFF,
+        AGENT,
+        "            or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "            or not (state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "a cut-off side effect that is not idempotent runs again as if it were",
+    ),
+    Mutant(
+        "cut-off-idempotent-reruns-forever",
+        CUT_OFF,
+        AGENT,
+        "            or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "            or not self._idempotent(c)",
+        "an idempotent call that keeps being cut off never waits for a person",
+    ),
+    Mutant(
+        "cut-off-ignores-a-waiting-stop",
+        CUT_OFF,
+        AGENT,
+        "stuck = state.cut_off_calls() if stop is not None else self._waiting_on_person(state)",
+        "stuck = self._waiting_on_person(state)",
+        "with a stop waiting, an idempotent cut-off call is run again instead of reported",
+    ),
+    # Layer 3, the runtime: a resume repeats nothing the log records.
+    Mutant(
+        "resume-reruns-finished-calls",
+        RESUME,
+        STATE,
+        "        return tuple(c for c in self.calls if c.id not in self.results)",
+        "        return tuple(self.calls)",
+        "a call that has a result is still pending, so a resume runs it again",
+    ),
+    Mutant(
+        "resume-forgets-a-started-call",
+        RESUME,
+        STATE,
+        "        return tuple(c for c in turn.pending if c.id in self.started_calls)",
+        "        return ()",
+        "a call a crash cut off looks never started, so a resume runs it blind",
+    ),
+    # Layer 7, cost: the budget bound counts what crashes and failures may have billed.
+    Mutant(
+        "budget-drops-the-reservation",
+        BUDGET,
+        STATE,
+        "        return self._reply_cost + self.reserved_usd",
+        "        return self._reply_cost",
+        "a model call with no reply in the log costs nothing",
+    ),
+    Mutant(
+        "budget-forgets-a-lost-request",
+        BUDGET,
+        STATE,
+        """                if self.pending_request is not None:  # the last request never got a reply
+                    self._charge_lost(1, self.pending_request)""",
+        """                if self.pending_request is not None:  # the last request never got a reply
+                    pass""",
+        "a request a crash cut off is not charged when the call is sent again",
+    ),
+    Mutant(
+        "budget-forgets-lost-attempts",
+        BUDGET,
+        STATE,
+        """            case ModelFailed():
+                self._charge_lost(event.lost_attempts, self.pending_request)""",
+        """            case ModelFailed():
+                self._charge_lost(0, self.pending_request)""",
+        "the attempts inside a failed call that may have been billed are not counted",
+    ),
+    # Layer 3: an outage leaves the run open, and the breaker ends a turn after 5 requests.
+    Mutant(
+        "outage-breaker-off",
+        OUTAGE,
+        AGENT,
+        "        if state.unanswered_requests >= MODEL_ATTEMPTS:  # the breaker (ADR 0007 A)",
+        "        if False:  # the breaker (ADR 0007 A)",
+        "the breaker never trips: a provider that stays down is asked forever",
+    ),
+    Mutant(
+        "outage-is-a-stop",
+        OUTAGE,
+        AGENT,
+        "return failure is not None and failure.retryable and state.unanswered_requests < MODEL_ATTEMPTS",
+        "return False",
+        "an outage that may pass ends the run instead of leaving it open",
+    ),
+    # Layer 6, security: the API key never reaches an error.
+    Mutant(
+        "key-left-in-messages",
+        KEY,
+        "src/meshloop/providers/openai_compat.py",
+        "        message = self._redact(clean_text(text[:_MAX_QUOTE]))",
+        "        message = clean_text(text[:_MAX_QUOTE])",
+        "a key the server echoes back is quoted in the error",
+    ),
+    # Layer 3: a JSONL log refuses damaged lines.
+    Mutant(
+        "jsonl-crc-not-checked",
+        BITS,
+        "src/meshloop/journal.py",
+        '        if body[-10:-2] != b"%08x" % zlib.crc32(head):',
+        "        if False:",
+        "a damaged line with a checksum is read as whatever it now says",
+    ),
+    # Layer 8, observability: the root span, and live equals export.
+    Mutant(
+        "root-no-run-span",
+        ROOT_SPAN,
+        OTEL,
+        "                ops.append(self._run_span(at))",
+        "                pass",
+        "no run span: the trace has no root, and LangSmith drops it",
+    ),
+    Mutant(
+        "root-under-the-callers-span",
+        ROOT_SPAN,
+        OTEL,
+        "            context=Context(),",
+        "            context=None,",
+        "the run span hangs from whatever span is current, so it is no root",
+    ),
+    Mutant(
+        "root-cost-keys-on-chat-spans",
+        ROOT_SPAN,
+        OTEL,
+        """            attributes[_COST] = cost
+        if event.lost_attempts:""",
+        """            attributes[_COST] = cost
+            attributes.update(dict.fromkeys(_COST_ALIASES, cost))
+        if event.lost_attempts:""",
+        "chat spans carry the backend cost keys too, so a backend counts each reply twice",
+    ),
+    Mutant(
+        "root-random-ids",
+        ROOT_SPAN,
+        OTEL,
+        "    with planter.planted(trace_id, span_id):",
+        "    with contextlib.nullcontext():",
+        "the run span gets random ids, so it is a trace of its own",
+    ),
+    Mutant(
+        "root-trace-id-called-random",
+        ROOT_SPAN,
+        OTEL,
+        "            return False  # a hash of the run, not random bits (ADR 0004, Limits)",
+        "            pass",
+        "the run span says its trace id is random (the wrapped generator's answer), so it "
+        "carries a flag its segments lack",
+    ),
+    Mutant(
+        "live-export-history-emitted",
+        LIVE_EXPORT,
+        OTEL,
+        "            spans.trace.apply(earlier, emit=False)",
+        "            self._emitter.emit(spans, spans.trace.apply(earlier, emit=True))",
+        "a process that resumes a run sends the spans of the records it only read",
+    ),
+    Mutant(
+        "live-export-gap-leaves-segment-open",
+        LIVE_EXPORT,
+        OTEL,
+        """        del self._runs[run_id]
+        self._end(spans)
+        if self._journal is None:""",
+        """        del self._runs[run_id]
+        if self._journal is None:""",
+        "a run that went on in another process leaves this process's segment never ended",
+    ),
+    # Layer 3: two drivers never both perform a step.
+    Mutant(
+        "once-tool-starts-alike",
+        ONCE,
+        AGENT,
+        """                        attempt_id=uuid.uuid4().hex,
+                    ),
+                    hook_errors=errors,""",
+        """                        attempt_id="the-same-every-time",
+                    ),
+                    hook_errors=errors,""",
+        "two drivers write the same tool_started, so the journal takes the second for a retry",
+    ),
+    Mutant(
+        "once-requests-alike",
+        ONCE,
+        AGENT,
+        """                reserved_usd=self._reservation(request, rendered),
+                attempt_id=uuid.uuid4().hex,""",
+        """                reserved_usd=self._reservation(request, rendered),
+                attempt_id="the-same-every-time",""",
+        "two drivers write the same model_requested, so both send the model call",
+    ),
+    Mutant(
+        "once-journal-takes-a-different-event",
+        ONCE,
+        "src/meshloop/journal.py",
+        "        if existing[record.seq].event != record.event:",
+        "        if False:",
+        "a different event at a taken seq passes for a harmless repeat",
+    ),
+    # Layer 3: a stale worker is fenced out of the SQLite journal.
+    Mutant(
+        "fence-stale-write-after-release",
+        FENCE,
+        "src/meshloop/journal_sqlite.py",
+        """        if mine is not None and mine.epoch is not None:
+            if row is not None""",
+        """        if mine is not None and mine.epoch is None:
+            if row is not None""",
+        "a stale holder is fenced only while another caller holds the run, not once it let go",
+    ),
+    Mutant(
+        "fence-off-for-a-lease-holder",
+        FENCE,
+        "src/meshloop/journal_sqlite.py",
+        """            if row is not None and row.holder == mine.holder and row.epoch == mine.epoch:
+                return""",
+        """            return""",
+        "a journal that once held the lease writes whoever holds it now",
+    ),
+    Mutant(
+        "jsonl-damaged-last-line-dropped",
+        BITS,
+        "src/meshloop/journal.py",
+        r'            if last and b"\x00" in body and _cut_off(body):',
+        "            if last:",
+        "a damaged last line passes for a torn write and is dropped quietly",
+    ),
+    # Layer 2, tools and MCP.
+    Mutant(
+        "tool-error-loses-its-message",
+        TOOL_ERROR,
+        "src/meshloop/tools.py",
+        "    detail = clean_text(_safe_str(exc))[:_ERROR_DETAIL_CHARS]",
+        '    detail = ""',
+        "the model reads that a tool failed, but not why",
+    ),
+    Mutant(
+        "tool-unknown-lists-no-tools",
+        TOOL_ERROR,
+        "src/meshloop/tools.py",
+        '            names = ", ".join(sorted(self._tools)) or "none"',
+        '            names = "none"',
+        "a call to a tool that does not exist does not say which ones do",
+    ),
+    Mutant(
+        "tool-error-text-can-raise",
+        TOOL_ERROR,
+        "src/meshloop/tools.py",
+        "    renderers: tuple[Callable[[object], str], ...] = (str, repr)",
+        "    renderers: tuple[Callable[[object], str], ...] = (str,)",
+        "an exception whose str() raises is no longer described by its repr()",
+    ),
+    Mutant(
+        "mcp-dead-connection-is-an-error",
+        MCP_CUT_OFF,
+        "src/meshloop/mcp/_tools.py",
+        """            raise cut_off(self, "exception", _lost_text(server, exc)) from None
+        except MCPError as exc:""",
+        """            raise ToolFailure("exception", _lost_text(server, exc)) from None
+        except MCPError as exc:""",
+        "a side effect whose connection died after sending is an error the model retries",
+    ),
+    Mutant(
+        "cut-off-side-effect-is-a-plain-failure",
+        MCP_CUT_OFF,
+        "src/meshloop/tools.py",
+        """    if t.side_effect:
+        return OutcomeUnknown(""",
+        """    if False:
+        return OutcomeUnknown(""",
+        "a side effect the Toolbox cut off at its timeout is an error the model retries",
+    ),
+    Mutant(
+        "mcp-sent-flag-ignored",
+        MCP_CUT_OFF,
+        "src/meshloop/mcp/_tools.py",
+        "            if not exc.sent:",
+        "            if True:",
+        "a request that reached the server is treated as one that never left",
+    ),
+    # Layer 4, context: the estimate never undercounts.
+    Mutant(
+        "context-no-margin-after-a-reply",
+        CONTEXT,
+        "src/meshloop/context.py",
+        "            counted = usage.input_tokens + _MARGIN_TOKENS",
+        "            counted = usage.input_tokens",
+        "after a reply, the estimate leaves out what the server adds",
+    ),
+    Mutant(
+        "context-new-part-at-the-typical-rate",
+        CONTEXT,
+        "src/meshloop/context.py",
+        "                most=counted + new_bytes,",
+        "                most=counted + _ceil_div(new_bytes, _TYPICAL_BYTES_PER_TOKEN),",
+        "the hard bound counts the new part at 4 bytes a token",
+    ),
+    Mutant(
+        "context-no-margin-for-a-whole-request",
+        CONTEXT,
+        "src/meshloop/context.py",
+        "        most=size + _MARGIN_TOKENS,",
+        "        most=size,",
+        "a request estimated whole leaves out what the server adds",
+    ),
+    # Layer 5, evals.
+    Mutant(
+        "pass-at-k-biased",
+        PASS_K,
+        "src/meshloop/evals/report.py",
+        "    return 1.0 - math.comb(n - c, k) / math.comb(n, k)",
+        "    return 1.0 - (1.0 - c / n) ** k",
+        "pass@k drawn with replacement: the biased estimator",
+    ),
+    Mutant(
+        "pass-hat-k-biased",
+        PASS_K,
+        "src/meshloop/evals/report.py",
+        "    return math.comb(c, k) / math.comb(n, k)",
+        "    return (c / n) ** k",
+        "pass^k drawn with replacement: the biased estimator",
+    ),
+    Mutant(
+        "eval-outage-graded",
+        EVAL_OUTAGE,
+        "src/meshloop/evals/runner.py",
+        "    return last if isinstance(last, ModelFailed) else None",
+        "    return None",
+        "a run the provider's outage left open is graded, so the outage reads as a failure",
+    ),
+    Mutant(
+        "eval-missing-tokens-read-as-zero",
+        EVAL_OUTAGE,
+        "src/meshloop/evals/runner.py",
+        "            self.usage_known = self.usage_known and state.usage_known",
+        "            self.usage_known = True",
+        "a reply without token counts adds zero tokens and says nothing",
+    ),
+    # Layer 6, security.
+    Mutant(
+        "key-escaped-echo-missed",
+        KEY,
+        "src/meshloop/providers/openai_compat.py",
+        r"""            "".join(r"\\u" + _any_case(f"{unit:04x}") for unit in escapes),
+""",
+        "",
+        "a key the server echoes JSON-escaped is quoted in the error",
+    ),
+    Mutant(
+        "key-escapes-one-case-only",
+        KEY,
+        "src/meshloop/providers/openai_compat.py",
+        """    return "".join(f"[{d}{d.upper()}]" if d.isalpha() else d for d in hex_digits)""",
+        "    return hex_digits",
+        "a key echoed with upper-case hex escapes is quoted in the error",
+    ),
+    Mutant(
+        "egress-userinfo-allowed",
+        EGRESS,
+        "src/meshloop/net.py",
+        "        if url.userinfo:",
+        "        if False:",
+        "a URL that hides its host behind a user name is let through",
+    ),
+    Mutant(
+        "egress-any-port",
+        EGRESS,
+        "src/meshloop/net.py",
+        "        if port in ports or (None in ports and port in default_ports):",
+        "        if True:",
+        "an allowed host is reached on any port",
+    ),
+    Mutant(
+        "egress-suffix-without-a-dot",
+        EGRESS,
+        "src/meshloop/net.py",
+        'host.endswith("." + suffix)',
+        "host.endswith(suffix)",
+        "a wildcard for example.com lets evilexample.com through",
+    ),
+    # Layer 7, cost and caching.
+    Mutant(
+        "cache-always-safe",
+        CACHE,
+        "src/meshloop/prompt.py",
+        "    return previous is None or current.startswith(previous)",
+        "    return True",
+        "a request that rewrote its prefix is not counted as a break",
+    ),
+    Mutant(
+        "cache-breaks-not-counted",
+        CACHE,
+        STATE,
+        "                    self.prefix_breaks += 1",
+        "                    self.prefix_breaks += 0",
+        "the fold counts no prefix break",
+    ),
+    Mutant(
+        "cache-logged-prefix-ignored",
+        CACHE,
+        AGENT,
+        "                and (last is None or last.response.prefix_hash == sent_prefix),",
+        "                and True,",
+        "a resume under a changed prefix (tools reordered) is not counted as a break",
+    ),
+    Mutant(
+        "live-export-close-forgets-open-runs",
+        LIVE_EXPORT,
+        OTEL,
+        """            for run_id, spans in runs:
+                self._end(spans)
+                self._let_go(run_id, spans)""",
+        """            for run_id, spans in runs:
+                self._let_go(run_id, spans)""",
+        "close() lets go of a run without ending the segment it holds open",
+    ),
+    # ---- the rest of DESIGN.md's guarantees table (the headline claims) ----------------------
+    # Layer 1: every failure case ends in a defined stop reason.
+    Mutant(
+        "stops-a-filtered-reply-is-an-answer",
+        STOPS,
+        AGENT,
+        '    if response.finish_reason == "content_filter":\n        return Finish(',
+        '    if response.finish_reason == "content_filter" and False:\n        return Finish(',
+        "a reply the content filter stopped is read as an answer instead of refused",
+    ),
+    Mutant(
+        "stops-a-cut-off-reply-is-an-answer",
+        STOPS,
+        AGENT,
+        '        if finish_reason == "length":',
+        '        if finish_reason == "length" and False:',
+        "a reply cut off by the output-token limit ends the run as a full answer",
+    ),
+    # Layer 3: a finished run is answered from its log.
+    Mutant(
+        "finished-a-finished-log-is-not-seen",
+        FINISHED,
+        STATE,
+        "            case RunFinished():\n                self.finished = event",
+        "            case RunFinished():\n                pass",
+        "the fold never sees run_finished, so a finished run is driven again",
+    ),
+    Mutant(
+        "finished-the-result-loses-the-answer",
+        FINISHED,
+        AGENT,
+        "        reason, answer, error = finished.stop_reason, finished.answer, finished.error",
+        "        reason, answer, error = finished.stop_reason, None, finished.error",
+        "a finished run read back from its log has lost its answer",
+    ),
+    # Layer 3: a run continues only with the configuration and input that started it.
+    Mutant(
+        "config-fingerprint-not-checked",
+        CONFIG,
+        AGENT,
+        "            if started.fingerprint != agent.fingerprint:",
+        "            if False:",
+        "a run continues under another model, system prompt or tool set",
+    ),
+    Mutant(
+        "config-input-not-checked",
+        CONFIG,
+        AGENT,
+        "            if input is not None and clean_text(input) != started.input:",
+        "            if False:",
+        "a run continues under another input than the one it started with",
+    ),
+    # Layer 3: a resume runs under the stricter limits.
+    Mutant(
+        "limits-the-logged-limits-ignored",
+        LIMITS,
+        AGENT,
+        "        return logged.stricter(self.limits)",
+        "        return self.limits",
+        "a resume by a looser agent loosens the limits the run started with",
+    ),
+    Mutant(
+        "limits-the-looser-one-wins",
+        LIMITS,
+        TYPES,
+        "    return min(a, b)",
+        "    return max(a, b)",
+        "of two limits, the looser one holds",
+    ),
+    # Layer 3: no model call before its request is stored.
+    Mutant(
+        "write-ahead-the-request-is-not-awaited",
+        WRITE_AHEAD,
+        AGENT,
+        "        await run.append(\n"
+        "            ModelRequested(\n"
+        "                turn=turn,\n"
+        "                reserved_usd=self._reservation(request, rendered),\n"
+        "                attempt_id=uuid.uuid4().hex,\n"
+        "            )\n"
+        "        )\n",
+        "        asyncio.ensure_future(\n"
+        "            run.append(\n"
+        "                ModelRequested(\n"
+        "                    turn=turn,\n"
+        "                    reserved_usd=self._reservation(request, rendered),\n"
+        "                    attempt_id=uuid.uuid4().hex,\n"
+        "                )\n"
+        "            )\n"
+        "        )\n",
+        "the request is written alongside the call, so a log that cannot store it still sends",
+    ),
+    Mutant(
+        "write-ahead-a-failed-write-reported-stored",
+        WRITE_AHEAD,
+        JOURNAL,
+        "            except OSError as exc:\n                raise StorageError(\n"
+        '                    f"run {run_id!r}: could not store seq',
+        "            except OSError as exc:\n                return  # as if it were stored\n"
+        "                raise StorageError(\n"
+        '                    f"run {run_id!r}: could not store seq',
+        "a JSONL log that could not store a record says it did, so the call goes out",
+    ),
+    # Layer 3: a log no run could have written is refused.
+    Mutant(
+        "shape-a-second-start-taken",
+        SHAPE,
+        STATE,
+        "        if self.started is not None and isinstance(event, RunStarted):",
+        "        if False:",
+        "a log with a second run_started is read",
+    ),
+    Mutant(
+        "shape-a-second-result-taken",
+        SHAPE,
+        STATE,
+        "        if call_id in turn.results:",
+        "        if False:",
+        "a call with two results is read, the later one winning",
+    ),
+    Mutant(
+        "shape-events-after-the-end-taken",
+        SHAPE,
+        STATE,
+        "        if self.finished is not None:\n            raise LogError(",
+        "        if False:\n            raise LogError(",
+        "a log goes on after its run_finished",
+    ),
+    # Layer 1: approvals.
+    Mutant(
+        "decision-a-changed-decision-taken",
+        DECISION,
+        AGENT,
+        "            elif previous != approved:",
+        "            elif False:",
+        "a decision given again with the other answer is silently ignored instead of refused",
+    ),
+    Mutant(
+        "decision-a-repeat-is-written-again",
+        DECISION,
+        AGENT,
+        "            if previous is None:\n                new.append((call_id, approved))",
+        "            if previous is None or previous == approved:\n"
+        "                new.append((call_id, approved))",
+        "a decision given again as it was is written a second time, so the repeat fails",
+    ),
+    # Layer 6: URL secrets in a tool's error are redacted.
+    Mutant(
+        "url-secret-the-error-is-not-redacted",
+        URL_SECRET,
+        AGENT,
+        "        text = _redact_urls(outcome.output) if outcome.error is not None else outcome.output",
+        "        text = outcome.output",
+        "a tool's error is stored and sent with the URL's secrets in it",
+    ),
+    Mutant(
+        "url-secret-query-values-kept",
+        URL_SECRET,
+        TOOLS,
+        '            f"{name}=***" if equals else name',
+        "            name + equals + _",
+        "a key in a URL's query string is kept",
+    ),
+    # Layer 7: cache token counts.
+    Mutant(
+        "cache-tokens-read-tokens-not-added",
+        CACHE_TOKENS,
+        TYPES,
+        "            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,",
+        "            cache_read_tokens=self.cache_read_tokens,",
+        "a run's usage counts the cache reads of its first reply only",
+    ),
+    Mutant(
+        "cache-tokens-write-tokens-not-added",
+        CACHE_TOKENS,
+        TYPES,
+        "            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,",
+        "            cache_write_tokens=self.cache_write_tokens,",
+        "a run's usage counts the cache writes of its first reply only",
+    ),
+    # Layer 7: a budget through the inferroute preset needs no prices.
+    Mutant(
+        "inferroute-the-preset-reports-no-cost",
+        INFERROUTE,
+        "src/meshloop/providers/__init__.py",
+        '"http://localhost:8070/v1", "INFERROUTE_API_KEY", False, reports_cost=True',
+        '"http://localhost:8070/v1", "INFERROUTE_API_KEY", False, reports_cost=False',
+        "the inferroute preset says its server reports no cost, so a budget needs prices",
+    ),
+    Mutant(
+        "inferroute-the-routed-model-ignored",
+        INFERROUTE,
+        "src/meshloop/providers/openai_compat.py",
+        '    routed = _text_or_none(routing.get("model")) if isinstance(routing, dict) else None',
+        "    routed = None",
+        "the log keeps the model asked for, not the one InferRoute routed the call to",
+    ),
+    # Layer 3, journals: two run ids never share a file.
+    Mutant(
+        "files-the-hash-ignores-case",
+        FILES,
+        JOURNAL,
+        '        digest = hashlib.sha256(run_id.encode("utf-8", "surrogatepass")).hexdigest()[:16]',
+        '        digest = hashlib.sha256(run_id.lower().encode("utf-8", "surrogatepass")).hexdigest()[:16]',
+        "run ids that differ only in case share a file",
+    ),
+    Mutant(
+        "files-named-by-the-prefix-alone",
+        FILES,
+        JOURNAL,
+        '        return self.directory / f"{prefix}-{digest}.jsonl"',
+        '        return self.directory / f"{prefix}.jsonl"',
+        "a file is named by the readable prefix only, which two ids can share",
+    ),
+    # Layer 3: a storage failure is a StorageError, and the run resumes.
+    Mutant(
+        "storage-the-os-error-escapes",
+        STORAGE,
+        JOURNAL,
+        "            except OSError as exc:\n                raise StorageError(\n"
+        '                    f"run {run_id!r}: could not store seq',
+        "            except ArithmeticError as exc:\n                raise StorageError(\n"
+        '                    f"run {run_id!r}: could not store seq',
+        "a full disk raises a bare OSError, not StorageError",
+    ),
+    Mutant(
+        "storage-the-run-writes-on-after-a-failed-write",
+        STORAGE,
+        AGENT,
+        "            except BaseException as exc:\n                self._failed_write = exc\n"
+        "                raise",
+        "            except BaseException as exc:\n                raise",
+        "after a write whose fate is unknown, the arun goes on writing at the next seq",
+    ),
+    # Layer 3: every version 1 golden log still loads and folds.
+    Mutant(
+        "golden-limits-required",
+        GOLDEN,
+        EVENTS,
+        "    limits: RunLimits = Field(default_factory=RunLimits)",
+        "    limits: RunLimits",
+        "a log written before limits were recorded no longer loads",
+    ),
+    Mutant(
+        "golden-a-reply-needs-a-request",
+        GOLDEN,
+        STATE,
+        "                if isinstance(event, ModelResponded):\n"
+        "                    self._check_call_ids(event)",
+        "                if isinstance(event, ModelResponded):\n"
+        "                    if self.pending_request is None:\n"
+        '                        raise LogError("a model reply with no request before it")\n'
+        "                    self._check_call_ids(event)",
+        "a log written before model_requested existed no longer folds",
+    ),
+    # Layer 8: on_event at most once.
+    Mutant(
+        "on-event-the-last-record-shown-again",
+        ON_EVENT,
+        AGENT,
+        "        return cls(agent, run_id, await agent.journal.load(run_id))",
+        "        records = await agent.journal.load(run_id)\n"
+        "        for record in records[-1:]:  # in case a crash hid it\n"
+        "            await agent._emit(run_id, record)\n"
+        "        return cls(agent, run_id, records)",
+        "a resume shows the last stored record again, so an observer can see it twice",
+    ),
+    Mutant(
+        "on-event-shown-twice",
+        ON_EVENT,
+        AGENT,
+        "            self._commit(record)\n            try:\n"
+        "                await self.agent._emit(self.run_id, record)",
+        "            self._commit(record)\n            try:\n"
+        "                await self.agent._emit(self.run_id, record)\n"
+        "                await self.agent._emit(self.run_id, record)",
+        "each stored record is shown to the observers twice",
+    ),
+    # Layer 5, evals: a crashed eval buys nothing twice; the budget bound.
+    Mutant(
+        "eval-resume-a-new-run-id",
+        EVAL_RESUME,
+        RUNNER,
+        '        base = f"eval/{self.suite.name}/{case.id}/{trial}"',
+        '        base = f"eval/{self.suite.name}/{case.id}/{trial}-{id(self)}"',
+        "each invocation names its runs anew, so a resume starts them again and pays twice",
+    ),
+    Mutant(
+        "eval-resume-an-open-run-is-restarted",
+        EVAL_RESUME,
+        RUNNER,
+        "                plan.settled = isinstance(events[-1], RunFinished)\n"
+        "                return False",
+        "                plan.settled = isinstance(events[-1], RunFinished)\n"
+        "                if not plan.settled:  # cut off: start it over\n"
+        "                    plan.attempt += 1\n"
+        "                    continue\n"
+        "                return False",
+        "a run a crash cut off is started over instead of continued, so its replies are bought "
+        "again",
+    ),
+    Mutant(
+        "eval-budget-a-reply-with-calls-goes-on",
+        EVAL_BUDGET,
+        RUNNER,
+        "            if event.message.tool_calls and self._stops():",
+        "            if False:",
+        "a run goes on after the reply that spent the suite's budget",
+    ),
+    Mutant(
+        "eval-budget-checked-at-twice-the-limit",
+        EVAL_BUDGET,
+        RUNNER,
+        "        return self.limit is not None and self.spent >= self.limit",
+        "        return self.limit is not None and self.spent >= 2 * self.limit",
+        "the suite counts its budget as spent only at twice the limit",
+    ),
+    # Layer 8: an export depends on the log alone.
+    Mutant(
+        "export-a-chat-span-ends-at-the-clock",
+        EXPORT_LATER,
+        OTEL,
+        "                    span.end(end_time=max(op.end_ns, op.start_ns))",
+        "                    span.end()",
+        "a chat or tool span ends when it is exported, not when its record says",
+    ),
+    Mutant(
+        "export-a-segment-ends-at-the-clock",
+        EXPORT_LATER,
+        OTEL,
+        "                    root.end(end_time=end)",
+        "                    root.end()",
+        "a segment ends when it is exported, not when its log says",
+    ),
+    Mutant(
+        "export-no-stop-reason",
+        EXPORTS,
+        OTEL,
+        "            attributes[_STOP_REASON] = stop.value\n            if stop in FAILED_STOPS:",
+        "            if stop in FAILED_STOPS:",
+        "the last segment does not say how the run ended",
+    ),
+    Mutant(
+        "export-a-cancel-not-marked",
+        EXPORTS,
+        OTEL,
+        "                ops.append(_Mark(CANCEL_REQUESTED, at, where))",
+        "                pass",
+        "a cancel request in the log leaves no event on the trace",
+    ),
+    # Layer 4, memory.
+    Mutant(
+        "memory-keyed-the-key-is-not-looked-up",
+        MEM_KEYED,
+        INMEMORY,
+        "                earlier = self._keys.get((group, key))",
+        "                earlier = None",
+        "a retried keyed write is stored again",
+    ),
+    Mutant(
+        "memory-keyed-a-done-episode-extracted-again",
+        MEM_KEYED,
+        GRAPHITI,
+        "            if _state(stored) == DONE:",
+        "            if False:",
+        "a keyed write Graphiti already finished is extracted again",
+    ),
+    Mutant(
+        "memory-raw-the-digest-is-not-read",
+        MEM_NO_RAW,
+        GRAPHITI,
+        "    if digest is not None and isinstance(recorded, str) and recorded:",
+        "    if False:",
+        "with the raw text blanked, a repeat of a keyed write looks like a different episode",
+    ),
+    Mutant(
+        "memory-raw-no-digest-written",
+        MEM_NO_RAW,
+        GRAPHITI,
+        "            {STATE: PENDING} if digest is None else {STATE: PENDING, DIGEST: digest}",
+        "            {STATE: PENDING}",
+        "no digest is stored with the episode, so a blanked one cannot be matched",
+    ),
+    Mutant(
+        "memory-timeout-a-new-key-each-attempt",
+        MEM_TIMEOUT,
+        MEMORY_TOOLS,
+        "                key=ctx.idempotency_key,  # the same when a cut-off call runs again",
+        "                key=None,",
+        "a write cut off by its timeout runs again with no key, and is stored twice",
+    ),
+    Mutant(
+        "memory-timeout-the-write-is-not-idempotent",
+        MEM_TIMEOUT,
+        MEMORY_TOOLS,
+        "            idempotent=memory.idempotent is True,",
+        "            idempotent=False,",
+        "memory_add is not marked idempotent, so a write cut off by its timeout is never retried",
+    ),
+    Mutant(
+        "memory-queue-a-running-write-not-joined",
+        MEM_QUEUE,
+        GRAPHITI,
+        "        running = self._writes.running(slot)",
+        "        running = None",
+        "a call run again while its first write still waits starts a second extraction",
+    ),
+    Mutant(
+        "memory-queue-the-group-lock-dropped",
+        MEM_QUEUE,
+        GRAPHITI,
+        "        async with self._writes.lock(group):",
+        "        async with asyncio.Lock():  # a new lock each time: no queue",
+        "writes to one group no longer queue, so two extract at once",
+    ),
+    Mutant(
+        "memory-down-a-failed-recall-raises",
+        MEM_DOWN,
+        MEMORY_CONTEXT,
+        "        try:\n            return recall.result()\n        except Exception as error:",
+        "        try:\n            return recall.result()\n        except ArithmeticError as error:",
+        "a recall that fails fails the run",
+    ),
+    Mutant(
+        "memory-down-a-hung-recall-waits",
+        MEM_DOWN,
+        MEMORY_CONTEXT,
+        "                waiting, timeout=self.recall_timeout_s, return_when=asyncio.FIRST_COMPLETED",
+        "                waiting, timeout=None, return_when=asyncio.FIRST_COMPLETED",
+        "a recall that hangs holds the run's start forever",
+    ),
+    Mutant(
+        "memory-secret-the-error-text-quoted",
+        MEM_SECRET,
+        MEMORY_BASE,
+        '    return f"The memory backend could not {operation} ({type(error).__name__})"',
+        '    return f"The memory backend could not {operation} ({error})"',
+        "a backend error's text, which can quote a connection string, reaches the log",
+    ),
+    Mutant(
+        "memory-secret-a-subclass-message-trusted",
+        MEM_SECRET,
+        MEMORY_BASE,
+        "    if isinstance(error, MemoryBackendError):",
+        "    if True:",
+        "any error's own message is quoted, not only meshloop's own backend errors",
+    ),
+    Mutant(
+        "memory-recall-once-a-resume-recalls",
+        MEM_RECALL_ONCE,
+        MEMORY_CONTEXT,
+        "            existing = await agent.aget(run_id)",
+        "            existing = None",
+        "a resumed run recalls again, and starts over with other facts",
+    ),
+    Mutant(
+        "memory-recall-once-a-resume-with-its-question-recalls",
+        MEM_RECALL_ONCE,
+        MEMORY_CONTEXT,
+        "        if run_id is not None:\n            existing = await agent.aget(run_id)",
+        "        if run_id is not None and input is None:\n"
+        "            existing = await agent.aget(run_id)",
+        "a resume that repeats its question is taken for a new run and recalls again",
+    ),
+    Mutant(
+        "memory-fewer-tokens-no-limit",
+        MEM_TOKENS,
+        MEMORY_CONTEXT,
+        "        found = await self.memory.recall(query, group=group, limit=self.limit)\n"
+        "        return own_facts(found, group, limit=self.limit)",
+        "        found = await self.memory.recall(query, group=group, limit=10**6)\n"
+        "        return own_facts(found, group, limit=10**6)",
+        "the recall brings every fact that shares a word, not the best few",
+    ),
+    Mutant(
+        "memory-fewer-tokens-worst-match-first",
+        MEM_TOKENS,
+        INMEMORY,
+        "            key=lambda pair: (-pair[0], -pair[1].episode.at.timestamp(), -pair[1].order),",
+        "            key=lambda pair: (pair[0], -pair[1].episode.at.timestamp(), -pair[1].order),",
+        "the recall ranks the worst matches first, so the facts the answer needs are left out",
+    ),
+    # Layer 6, evals: the gate.
+    Mutant(
+        "gate-case-drops-not-checked",
+        GATE,
+        REPORT,
+        "        problems += _case_drops(pairs, bands, strict)\n",
+        "",
+        "only the mean is checked: one case falls to nothing while another rises to hide it",
+    ),
+    Mutant(
+        "gate-band-ignored-for-a-thin-case",
+        GATE,
+        REPORT,
+        "            bands[case_id] = max_drop if band is None else max(max_drop, band)",
+        "            bands[case_id] = 1.0 if band is None else max(max_drop, band)",
+        "a case too thin for a noise band may fall all the way and still pass the gate",
+    ),
+    Mutant(
+        "gate-changed-case-passes",
+        GATE,
+        REPORT,
+        "    edited = [c for c in changed if c not in accept]",
+        "    edited: list[str] = []",
+        "a case whose grader was weakened passes without anyone accepting it",
+    ),
+    Mutant(
+        "gate-removed-case-passes",
+        GATE,
+        REPORT,
+        "    gone = [c for c in removed if c not in accept]",
+        "    gone: list[str] = []",
+        "a failing case can be deleted to turn the gate green",
+    ),
+    # Layer 1, limits: the budget is spent when the spend reaches it.
+    Mutant(
+        "exact-budget-goes-on",
+        EXACT_BUDGET,
+        AGENT,
+        "        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:",
+        "        if limits.budget_usd is not None and state.cost_usd > limits.budget_usd:",
+        "a run that has spent exactly its budget pays for another step",
+    ),
+    Mutant(
+        "exact-budget-runs-the-last-tools",
+        EXACT_BUDGET,
+        AGENT,
+        "        if stop is not None:\n            return stop\n        if turn is not None and turn.pending:",
+        "        if stop is not None and not (turn is not None and turn.pending):\n"
+        "            return stop\n        if turn is not None and turn.pending:",
+        "the budget is seen only after the tools of the reply that spent it have run",
+    ),
+    # Layer 3, durability across versions: the products' pinned release.
+    Mutant(
+        "pinned-log-without-checksums-refused",
+        PINNED,
+        JOURNAL,
+        "            checksummed = has_checksum\n",
+        "            checksummed = True\n            if not has_checksum:\n"
+        '                raise LogError(f"{path}: line {number} has no checksum")\n',
+        "a log written before checksums existed can no longer be loaded",
+    ),
+    Mutant(
+        "pinned-fingerprint-changes",
+        PINNED,
+        PROMPT,
+        '        "system": system or "",\n        "tools": [',
+        '        "system": system,\n        "format": 2,\n        "tools": [',
+        "a new field in the fingerprint makes every run paused before it refuse to resume",
+    ),
+    # Layer 2, tools: MCP servers.
+    Mutant(
+        "mcp-arguments-dropped",
+        MCP_TOOLS,
+        MCP_CLIENT,
+        '        params: dict[str, Any] = {"name": name, "arguments": arguments}',
+        '        params: dict[str, Any] = {"name": name, "arguments": {}}',
+        "a tool is called without the arguments the model gave",
+    ),
+    Mutant(
+        "mcp-legacy-server-taken-for-modern",
+        MCP_TOOLS,
+        MCP_CLIENT,
+        '        self._era, self._version = "legacy", version\n',
+        '        self._era, self._version = "modern", version\n',
+        "after the legacy handshake the client talks to the server as if it were modern",
+    ),
+)
+
+
+# Headline claims with no mutant, and why none can tell their tests apart. Every other claim
+# of DESIGN.md's "Guarantees and their proofs" table has 2 to 5 mutants above
+# (tests/sdk/test_mutants.py checks it).
+UNPLANTED: dict[str, str] = {
+    "the examples in the documents run as written": (
+        "it checks the documents, not the SDK: a bug planted in the SDK breaks an example only "
+        "through a claim that has its own mutants"
+    ),
+    "meshloop's MCP client works with the official MCP Python SDK server": (
+        "interop with a third-party server: what it proves is that the other side behaves as "
+        "the protocol says; meshloop's own MCP code carries the cut-off claim's mutants"
+    ),
+    "kill -9 in the middle of appends leaves the SQLite log a clean prefix that holds every "
+    "acknowledged record": (
+        "what a kill tests is SQLite's own atomic commit; meshloop's part is one INSERT per "
+        "append inside BEGIN IMMEDIATE, and its one natural mutant (no transaction) is killed "
+        "by these tests (planted by hand, 2026-12-26); a second would have to break SQLite"
+    ),
+}
+
+DESIGN_TABLE = "| Guarantee in this document | Proof row in PROOFS.md |"
+
+
+def headline_claims(design: str) -> list[str]:
+    """The claims of DESIGN.md's "Guarantees and their proofs" table, in its order: the
+    guarantees the design promises, each with its proof row."""
+    claims = []
+    for line in design[design.index(DESIGN_TABLE) :].splitlines()[2:]:  # past the header rows
+        if not line.startswith("|"):
+            break
+        claims.append(line.rsplit(" | ", 1)[1].removesuffix(" |").strip())
+    return claims
+
+
+# ---- running them --------------------------------------------------------------------------------
+
+
+@dataclass
+class Outcome:
+    mutant: str
+    claim: str
+    result: str  # killed | survived | error
+    detail: str
+    seconds: float
+
+
+def claim_tests(root: Path) -> dict[str, list[str]]:
+    """The default environment's proof tests in ``root``, by claim, as test function ids
+    (every case of a parametrized test carries the same claim)."""
+    code = (
+        "import json, sys\n"
+        "sys.path.insert(0, 'scripts')\n"
+        "import pytest, proofs\n"
+        "collector = proofs.Collector()\n"
+        f"pytest.main([*{list(SUITES)!r}, '-q', '--collect-only', '-m', 'proof',"
+        " '-p', 'no:cacheprovider'], plugins=[collector])\n"
+        "print('CLAIMS=' + json.dumps(collector.claims))\n"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, env=_env(), capture_output=True, text=True
+    )
+    line = next((ln for ln in run.stdout.splitlines() if ln.startswith("CLAIMS=")), None)
+    if line is None:
+        raise SystemExit(f"could not collect the proof tests:\n{run.stdout}\n{run.stderr}")
+    by_claim: dict[str, set[str]] = defaultdict(set)
+    for test_id, claim in json.loads(line.removeprefix("CLAIMS=")).items():
+        by_claim[claim].add(test_id.split("[", 1)[0])
+    return {claim: sorted(ids) for claim, ids in by_claim.items()}
+
+
+def _env() -> dict[str, str]:
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+
+def run_tests(root: Path, tests: Iterable[str]) -> tuple[str, str]:
+    """('passed' | 'failed' | 'timeout' | 'error', the tail of pytest's output)."""
+    command = [sys.executable, "-m", "pytest", *tests, "-q", "-x", "-p", "no:cacheprovider"]
+    try:
+        run = subprocess.run(
+            command, cwd=root, env=_env(), capture_output=True, text=True, timeout=TIMEOUT_S
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout", f"no result in {TIMEOUT_S} s"
+    tail = "\n".join(run.stdout.strip().splitlines()[-3:])
+    if run.returncode == 0:
+        return "passed", tail
+    if run.returncode == 1:
+        return "failed", tail
+    return "error", f"pytest exit code {run.returncode}: {tail}"
+
+
+def stale(mutant: Mutant, root: Path = ROOT) -> str | None:
+    """Why ``mutant`` cannot be planted in ``root``, or None when it can."""
+    path = root / mutant.path
+    if not path.is_file():
+        return f"{mutant.path} does not exist"
+    count = path.read_text(encoding="utf-8").count(mutant.old)
+    if count != 1:
+        return f"its text is in {mutant.path} {count} times, not once"
+    if mutant.old == mutant.new:
+        return "it changes nothing"
+    return None
+
+
+def plant(mutant: Mutant, root: Path) -> Outcome:
+    """Run the claim's tests with ``mutant`` planted in the copy at ``root``, then take it out."""
+    started = time.monotonic()
+    path = root / mutant.path
+    original = path.read_text(encoding="utf-8")
+    path.write_text(original.replace(mutant.old, mutant.new), encoding="utf-8")
+    try:
+        status, tail = run_tests(root, TESTS[mutant.claim])
+    finally:
+        path.write_text(original, encoding="utf-8")
+    result = {"failed": "killed", "timeout": "killed", "passed": "survived"}.get(status, "error")
+    return Outcome(mutant.id, mutant.claim, result, tail, round(time.monotonic() - started, 1))
+
+
+TESTS: dict[str, list[str]] = {}  # claim -> its proof tests, filled in by main
+
+
+Record = dict[str, dict[str, str]]  # mutant id -> {"result": ..., "fingerprint": ...}
+
+
+def recorded(path: Path = RECORD) -> Record:
+    """The record as written: for each mutant id, the outcome its last run found ("killed" or
+    "survived") and the fingerprint of the mutant that run planted. An entry written before
+    fingerprints were recorded (a bare outcome) has none, so it counts as never run."""
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        str(k): {"result": entry} if isinstance(entry, str) else {**entry}
+        for k, entry in raw.items()
+    }
+
+
+def current_outcomes(record: Record, mutants: Iterable[Mutant] = MUTANTS) -> dict[str, str]:
+    """The outcome of each mutant whose record is for the mutant as it is now: same id, same
+    fingerprint. A mutant missing here was never run in its present form."""
+    now = {m.id: m.fingerprint for m in mutants}
+    return {
+        mutant_id: entry["result"]
+        for mutant_id, entry in record.items()
+        if now.get(mutant_id) == entry.get("fingerprint")
+    }
+
+
+def updated_record(
+    outcomes: Iterable[Outcome], before: Record, mutants: Iterable[Mutant] = MUTANTS
+) -> Record:
+    """The record after this run: its killed and survived outcomes over the earlier ones. An
+    earlier outcome stays only while it is current: a mutant that could not run keeps it (the
+    run says nothing about it), but one that was edited or removed since loses it."""
+    chosen = tuple(mutants)
+    fingerprints = {m.id: m.fingerprint for m in chosen}
+    merged = {k: before[k] for k in current_outcomes(before, chosen)}
+    for o in outcomes:
+        if o.result in ("killed", "survived"):
+            merged[o.mutant] = {"result": o.result, "fingerprint": fingerprints[o.mutant]}
+    return dict(sorted(merged.items()))
+
+
+def write_record(record: Record, path: Path = RECORD) -> None:
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--claim", help="only the mutants of claims that contain this text")
+    parser.add_argument("--mutant", help="only the mutant with this id")
+    parser.add_argument("--list", action="store_true", help="list the mutants and exit")
+    parser.add_argument("--json", type=Path, help="also write the outcomes to this file")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="record nothing; exit 1 unless every mutant run was killed and is recorded so",
+    )
+    args = parser.parse_args()
+
+    chosen = [
+        m
+        for m in MUTANTS
+        if (args.claim is None or args.claim in m.claim)
+        and (args.mutant is None or m.id == args.mutant)
+    ]
+    if args.list:
+        for m in chosen:
+            print(f"{m.id:42} {m.path}\n    {m.why}\n    claim: {m.claim}")
+        return 0
+    if not chosen:
+        print("no mutant matches", file=sys.stderr)
+        return 1
+
+    outcomes: list[Outcome] = []
+    with tempfile.TemporaryDirectory(prefix="meshloop-mutants-") as folder:
+        root = Path(folder) / "repo"
+        shutil.copytree(ROOT, root, ignore=IGNORE)
+        TESTS.update(claim_tests(root))
+        runnable = []
+        for m in chosen:
+            why = stale(m, root)
+            if why is None and m.claim not in TESTS:
+                why = "its claim has no proof test in the default environment"
+            if why is not None:
+                outcomes.append(Outcome(m.id, m.claim, "error", why, 0.0))
+            else:
+                runnable.append(m)
+        # The claims' tests must pass before any mutant is planted, or a "killed" means nothing.
+        for claim in sorted({m.claim for m in runnable}):
+            status, tail = run_tests(root, TESTS[claim])
+            if status != "passed":
+                for m in [m for m in runnable if m.claim == claim]:
+                    outcomes.append(Outcome(m.id, claim, "error", f"unmutated: {tail}", 0.0))
+                runnable = [m for m in runnable if m.claim != claim]
+        for m in runnable:
+            outcome = plant(m, root)
+            outcomes.append(outcome)
+            print(f"{outcome.result:8} {m.id} ({outcome.seconds} s)", flush=True)
+
+    report(outcomes)
+    if args.json is not None:
+        args.json.write_text(json.dumps([asdict(o) for o in outcomes], indent=2) + "\n")
+    all_killed = all(o.result == "killed" for o in outcomes)
+    before = recorded()
+    after = updated_record(outcomes, before)
+    if not args.check:
+        write_record(after)
+        print(f"recorded in {RECORD.relative_to(ROOT)}; run scripts/proofs.py to update PROOFS.md")
+        return 0 if all_killed else 1
+    if after != before:
+        changed = sorted(k for k in after.keys() | before.keys() if after.get(k) != before.get(k))
+        print(f"\n{RECORD.relative_to(ROOT)} is out of date for: {', '.join(changed)}.")
+        print("Run `python scripts/mutants.py`, then `python scripts/proofs.py`, and commit both.")
+        return 1
+    return 0 if all_killed else 1
+
+
+def report(outcomes: list[Outcome]) -> None:
+    by_claim: dict[str, list[Outcome]] = defaultdict(list)
+    for outcome in outcomes:
+        by_claim[outcome.claim].append(outcome)
+    print("\nclaim: mutants killed")
+    for claim, items in sorted(by_claim.items()):
+        killed = sum(o.result == "killed" for o in items)
+        print(f"  {killed} of {len(items)}: {claim}")
+    bad = [o for o in outcomes if o.result != "killed"]
+    for o in bad:
+        print(f"\n{o.result.upper()}: {o.mutant}\n  claim: {o.claim}\n  {o.detail}")
+    total = sum(o.result == "killed" for o in outcomes)
+    print(f"\n{total} of {len(outcomes)} mutants killed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

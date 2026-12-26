@@ -1,0 +1,462 @@
+{
+  "budget-drops-the-reservation": {
+    "result": "killed",
+    "fingerprint": "90d35ea84b687d3f"
+  },
+  "budget-forgets-a-lost-request": {
+    "result": "killed",
+    "fingerprint": "bf28c9604d3b4385"
+  },
+  "budget-forgets-lost-attempts": {
+    "result": "killed",
+    "fingerprint": "8e44fca366f90d00"
+  },
+  "cache-always-safe": {
+    "result": "killed",
+    "fingerprint": "1dd0ce487768e3a9"
+  },
+  "cache-breaks-not-counted": {
+    "result": "killed",
+    "fingerprint": "ada23bc8991f8912"
+  },
+  "cache-logged-prefix-ignored": {
+    "result": "killed",
+    "fingerprint": "35df4d1d0291426d"
+  },
+  "cache-tokens-read-tokens-not-added": {
+    "result": "killed",
+    "fingerprint": "0e3f757a918a13c7"
+  },
+  "cache-tokens-write-tokens-not-added": {
+    "result": "killed",
+    "fingerprint": "ba04bb93d59bf1a1"
+  },
+  "config-fingerprint-not-checked": {
+    "result": "killed",
+    "fingerprint": "6fae889005f688a1"
+  },
+  "config-input-not-checked": {
+    "result": "killed",
+    "fingerprint": "331027d115a2047e"
+  },
+  "context-new-part-at-the-typical-rate": {
+    "result": "killed",
+    "fingerprint": "c4eccec85503bf00"
+  },
+  "context-no-margin-after-a-reply": {
+    "result": "killed",
+    "fingerprint": "21461288b7f4c3a3"
+  },
+  "context-no-margin-for-a-whole-request": {
+    "result": "killed",
+    "fingerprint": "075c2144bdbe828d"
+  },
+  "cut-off-every-call-reruns": {
+    "result": "killed",
+    "fingerprint": "c5d558f190b8b1f7"
+  },
+  "cut-off-idempotent-reruns-forever": {
+    "result": "killed",
+    "fingerprint": "5dcdd70d385a9465"
+  },
+  "cut-off-ignores-a-waiting-stop": {
+    "result": "killed",
+    "fingerprint": "7abad5b2c2f57dab"
+  },
+  "cut-off-side-effect-is-a-plain-failure": {
+    "result": "killed",
+    "fingerprint": "2c150edf036c3e79"
+  },
+  "decision-a-changed-decision-taken": {
+    "result": "killed",
+    "fingerprint": "871c4a5855087b2a"
+  },
+  "decision-a-repeat-is-written-again": {
+    "result": "killed",
+    "fingerprint": "5aeff9ed3e812037"
+  },
+  "egress-any-port": {
+    "result": "killed",
+    "fingerprint": "1d08f779533609da"
+  },
+  "egress-suffix-without-a-dot": {
+    "result": "killed",
+    "fingerprint": "47dedc244b735044"
+  },
+  "egress-userinfo-allowed": {
+    "result": "killed",
+    "fingerprint": "64e9e4844780fd02"
+  },
+  "eval-budget-a-reply-with-calls-goes-on": {
+    "result": "killed",
+    "fingerprint": "de5a79ebcec24bba"
+  },
+  "eval-budget-checked-at-twice-the-limit": {
+    "result": "killed",
+    "fingerprint": "2efa3e47c2fbaa32"
+  },
+  "eval-missing-tokens-read-as-zero": {
+    "result": "killed",
+    "fingerprint": "2b6ebe9a9a1a10d7"
+  },
+  "eval-outage-graded": {
+    "result": "killed",
+    "fingerprint": "b261b8dee38f12ed"
+  },
+  "eval-resume-a-new-run-id": {
+    "result": "killed",
+    "fingerprint": "42c745c652d398bb"
+  },
+  "eval-resume-an-open-run-is-restarted": {
+    "result": "killed",
+    "fingerprint": "1e0c8f2e1bbc507c"
+  },
+  "exact-budget-goes-on": {
+    "result": "killed",
+    "fingerprint": "ec93fe77d56d8620"
+  },
+  "exact-budget-runs-the-last-tools": {
+    "result": "killed",
+    "fingerprint": "7d345c545a6b7d45"
+  },
+  "export-a-cancel-not-marked": {
+    "result": "killed",
+    "fingerprint": "45725a523a05f966"
+  },
+  "export-a-chat-span-ends-at-the-clock": {
+    "result": "killed",
+    "fingerprint": "3147b6aa9bb57d68"
+  },
+  "export-a-segment-ends-at-the-clock": {
+    "result": "killed",
+    "fingerprint": "61de79cba0eefa71"
+  },
+  "export-no-stop-reason": {
+    "result": "killed",
+    "fingerprint": "1c31c0a0cf17ed89"
+  },
+  "fence-off-for-a-lease-holder": {
+    "result": "killed",
+    "fingerprint": "af40fd2a9cadc455"
+  },
+  "fence-stale-write-after-release": {
+    "result": "killed",
+    "fingerprint": "a6a5ce9a2b000781"
+  },
+  "files-named-by-the-prefix-alone": {
+    "result": "killed",
+    "fingerprint": "7a53fd38d3b91b3d"
+  },
+  "files-the-hash-ignores-case": {
+    "result": "killed",
+    "fingerprint": "9d54da3dfc71f1ea"
+  },
+  "finished-a-finished-log-is-not-seen": {
+    "result": "killed",
+    "fingerprint": "2a5ef51e1b74d95e"
+  },
+  "finished-the-result-loses-the-answer": {
+    "result": "killed",
+    "fingerprint": "99b1318a6f2f81ef"
+  },
+  "gate-band-ignored-for-a-thin-case": {
+    "result": "killed",
+    "fingerprint": "26c17b17f195cffd"
+  },
+  "gate-case-drops-not-checked": {
+    "result": "killed",
+    "fingerprint": "0cc97710bb3492e4"
+  },
+  "gate-changed-case-passes": {
+    "result": "killed",
+    "fingerprint": "aa252bc3cd68d2ed"
+  },
+  "gate-removed-case-passes": {
+    "result": "killed",
+    "fingerprint": "ddea407bd0b29c8a"
+  },
+  "golden-a-reply-needs-a-request": {
+    "result": "killed",
+    "fingerprint": "6ff7ba26ee9642a3"
+  },
+  "golden-limits-required": {
+    "result": "killed",
+    "fingerprint": "47d664c359fa31c9"
+  },
+  "inferroute-the-preset-reports-no-cost": {
+    "result": "killed",
+    "fingerprint": "5964f69ffabc0670"
+  },
+  "inferroute-the-routed-model-ignored": {
+    "result": "killed",
+    "fingerprint": "d534a70357fb634c"
+  },
+  "jsonl-crc-not-checked": {
+    "result": "killed",
+    "fingerprint": "fea114563d98975c"
+  },
+  "jsonl-damaged-last-line-dropped": {
+    "result": "killed",
+    "fingerprint": "d16143e050a6ecba"
+  },
+  "key-escaped-echo-missed": {
+    "result": "killed",
+    "fingerprint": "29ee2fa73afc10a2"
+  },
+  "key-escapes-one-case-only": {
+    "result": "killed",
+    "fingerprint": "fa038969aceb47e3"
+  },
+  "key-left-in-messages": {
+    "result": "killed",
+    "fingerprint": "68702ec4fa626fd2"
+  },
+  "limits-the-logged-limits-ignored": {
+    "result": "killed",
+    "fingerprint": "8421d5d92bb05f7a"
+  },
+  "limits-the-looser-one-wins": {
+    "result": "killed",
+    "fingerprint": "d8cdd96ac4216f1d"
+  },
+  "live-export-close-forgets-open-runs": {
+    "result": "killed",
+    "fingerprint": "e894733242dc8b2d"
+  },
+  "live-export-gap-leaves-segment-open": {
+    "result": "killed",
+    "fingerprint": "683b387a8b4d5f6a"
+  },
+  "live-export-history-emitted": {
+    "result": "killed",
+    "fingerprint": "d601385086350c82"
+  },
+  "mcp-arguments-dropped": {
+    "result": "killed",
+    "fingerprint": "d693636f4a4fb626"
+  },
+  "mcp-dead-connection-is-an-error": {
+    "result": "killed",
+    "fingerprint": "2435d41b8cbefc9a"
+  },
+  "mcp-legacy-server-taken-for-modern": {
+    "result": "killed",
+    "fingerprint": "89c22b332323857a"
+  },
+  "mcp-sent-flag-ignored": {
+    "result": "killed",
+    "fingerprint": "a1a665e4dca59039"
+  },
+  "memory-down-a-failed-recall-raises": {
+    "result": "killed",
+    "fingerprint": "468f65e65ce4a3f3"
+  },
+  "memory-down-a-hung-recall-waits": {
+    "result": "killed",
+    "fingerprint": "ec596886c66426c1"
+  },
+  "memory-fewer-tokens-no-limit": {
+    "result": "killed",
+    "fingerprint": "f3d90f63b8a4155e"
+  },
+  "memory-fewer-tokens-worst-match-first": {
+    "result": "killed",
+    "fingerprint": "0a843d466e8cc55a"
+  },
+  "memory-keyed-a-done-episode-extracted-again": {
+    "result": "killed",
+    "fingerprint": "832479128b3e1192"
+  },
+  "memory-keyed-the-key-is-not-looked-up": {
+    "result": "killed",
+    "fingerprint": "7e2388e6e9fddaf9"
+  },
+  "memory-queue-a-running-write-not-joined": {
+    "result": "killed",
+    "fingerprint": "e8474a7709838224"
+  },
+  "memory-queue-the-group-lock-dropped": {
+    "result": "killed",
+    "fingerprint": "5bab7292e6cbe92c"
+  },
+  "memory-raw-no-digest-written": {
+    "result": "killed",
+    "fingerprint": "a0120855288391da"
+  },
+  "memory-raw-the-digest-is-not-read": {
+    "result": "killed",
+    "fingerprint": "6fcdd86eb4cc3e0f"
+  },
+  "memory-recall-once-a-resume-recalls": {
+    "result": "killed",
+    "fingerprint": "c86c2205fc4f267e"
+  },
+  "memory-recall-once-a-resume-with-its-question-recalls": {
+    "result": "killed",
+    "fingerprint": "2c6c50e23c01c995"
+  },
+  "memory-secret-a-subclass-message-trusted": {
+    "result": "killed",
+    "fingerprint": "c4b62fe339d76549"
+  },
+  "memory-secret-the-error-text-quoted": {
+    "result": "killed",
+    "fingerprint": "ecb7d03813b0699c"
+  },
+  "memory-timeout-a-new-key-each-attempt": {
+    "result": "killed",
+    "fingerprint": "5d524bb8edc58933"
+  },
+  "memory-timeout-the-write-is-not-idempotent": {
+    "result": "killed",
+    "fingerprint": "d980082da286a90e"
+  },
+  "on-event-shown-twice": {
+    "result": "killed",
+    "fingerprint": "c951182727f0e1dc"
+  },
+  "on-event-the-last-record-shown-again": {
+    "result": "killed",
+    "fingerprint": "e03178a14b748343"
+  },
+  "once-journal-takes-a-different-event": {
+    "result": "killed",
+    "fingerprint": "298ab0c925d0d143"
+  },
+  "once-requests-alike": {
+    "result": "killed",
+    "fingerprint": "83c409e354850bde"
+  },
+  "once-tool-starts-alike": {
+    "result": "killed",
+    "fingerprint": "953335fcfd48660b"
+  },
+  "order-breaker-before-max-turns": {
+    "result": "killed",
+    "fingerprint": "fabccb019eac7cb6"
+  },
+  "order-budget-before-cancel": {
+    "result": "killed",
+    "fingerprint": "9b50e5188398f4eb"
+  },
+  "order-cancel-before-unknown-cost": {
+    "result": "killed",
+    "fingerprint": "a72cb2f716a85376"
+  },
+  "order-stop-before-the-cut-off-pause": {
+    "result": "killed",
+    "fingerprint": "df497da2f4ea7a85"
+  },
+  "order-the-calls-before-the-stops": {
+    "result": "killed",
+    "fingerprint": "0fd1ac41fec5b2ae"
+  },
+  "outage-breaker-off": {
+    "result": "killed",
+    "fingerprint": "f43b76c6c9d8f617"
+  },
+  "outage-is-a-stop": {
+    "result": "killed",
+    "fingerprint": "58a23b05a04490ef"
+  },
+  "pass-at-k-biased": {
+    "result": "killed",
+    "fingerprint": "260af41816252974"
+  },
+  "pass-hat-k-biased": {
+    "result": "killed",
+    "fingerprint": "3a6ecc1351ec60a7"
+  },
+  "pinned-fingerprint-changes": {
+    "result": "killed",
+    "fingerprint": "3d45fb7636e5692e"
+  },
+  "pinned-log-without-checksums-refused": {
+    "result": "killed",
+    "fingerprint": "38f79830ae6528b8"
+  },
+  "resume-forgets-a-started-call": {
+    "result": "killed",
+    "fingerprint": "6cdbba9908ff54c8"
+  },
+  "resume-reruns-finished-calls": {
+    "result": "killed",
+    "fingerprint": "115251de3c96ef77"
+  },
+  "root-cost-keys-on-chat-spans": {
+    "result": "killed",
+    "fingerprint": "d2c4f696207163a5"
+  },
+  "root-no-run-span": {
+    "result": "killed",
+    "fingerprint": "096ec261a8f43b16"
+  },
+  "root-random-ids": {
+    "result": "killed",
+    "fingerprint": "1d0e5ad0c1f29286"
+  },
+  "root-trace-id-called-random": {
+    "result": "killed",
+    "fingerprint": "87a2eec891830941"
+  },
+  "root-under-the-callers-span": {
+    "result": "killed",
+    "fingerprint": "3743ec2de06836c1"
+  },
+  "shape-a-second-result-taken": {
+    "result": "killed",
+    "fingerprint": "e38463fa00191e8c"
+  },
+  "shape-a-second-start-taken": {
+    "result": "killed",
+    "fingerprint": "4497e55c6f271e7e"
+  },
+  "shape-events-after-the-end-taken": {
+    "result": "killed",
+    "fingerprint": "a2438ff1e3ef39f6"
+  },
+  "stops-a-cut-off-reply-is-an-answer": {
+    "result": "killed",
+    "fingerprint": "834d872dc5064936"
+  },
+  "stops-a-filtered-reply-is-an-answer": {
+    "result": "killed",
+    "fingerprint": "5a262fede9e367d7"
+  },
+  "storage-the-os-error-escapes": {
+    "result": "killed",
+    "fingerprint": "3f3c8bd829e46d08"
+  },
+  "storage-the-run-writes-on-after-a-failed-write": {
+    "result": "killed",
+    "fingerprint": "e9d7be600c08c2a3"
+  },
+  "tool-error-loses-its-message": {
+    "result": "killed",
+    "fingerprint": "9e48a2a7d5b7e7a1"
+  },
+  "tool-error-text-can-raise": {
+    "result": "killed",
+    "fingerprint": "799e1ae2a188f8de"
+  },
+  "tool-unknown-lists-no-tools": {
+    "result": "killed",
+    "fingerprint": "4340f368e7d7154d"
+  },
+  "url-secret-query-values-kept": {
+    "result": "killed",
+    "fingerprint": "94504f1243f2fea1"
+  },
+  "url-secret-the-error-is-not-redacted": {
+    "result": "killed",
+    "fingerprint": "94293616df33886f"
+  },
+  "write-ahead-a-failed-write-reported-stored": {
+    "result": "killed",
+    "fingerprint": "96dbc4c8bd111e8c"
+  },
+  "write-ahead-the-request-is-not-awaited": {
+    "result": "killed",
+    "fingerprint": "d3575197a8ed6d4c"
+  }
+}

@@ -129,6 +129,21 @@ state by construction: there is no separate replay mode.
 
 Limits in 5, 7, 8 and 11 are the stricter of those in `run_started` and the Agent's own.
 
+The order is written once, as `_DECISION_ORDER` in `agent.py` (13 steps: the last is "call the
+model"), and `_decide` names the step that decided. `tests/sdk/test_decision_order.py` reaches
+every step with a log made for it, so a step added without a test fails CI. It also holds a
+table of every pair of steps (66; "call the model" decides only when nothing else holds): for
+the 49 pairs that can hold at once, a log where both do, which the earlier step must decide;
+for the other 17, the reason they cannot meet (for example, a final reply has no calls, and the
+log refuses a model request while a call has no result). A pair missing from the table fails
+CI. Among them: a final answer or a refusal before every stop (1 and 2 before 5 to 7), a model
+failure that will not pass before every stop (3 before 5 to 7), a cut-off call before every
+stop (4 before 5 to 7), an unknown cost before a cancel (5 before 6), a cancel before a spent
+budget (6 before 7), every stop before a loop and the calls of the last reply (5 to 7 before 8
+to 10), a loop before an approval (8 before 9), the calls of the last allowed reply before
+`max_turns` (9 and 10 before 11), and `max_turns` before the breaker (11 before 12). Proof: "the decision order is pinned: every step
+is reached, and where two steps could both decide, the earlier one does".
+
 A model call that fails in a way that may pass (`retryable`: an outage, a rate limit) is not a stop.
 `arun` returns at once with `stop_reason="provider_unavailable"`, and the run stays open, unless
 that was the turn's fifth request (step 12). The next `arun(run_id=...)` goes through the list
@@ -1139,7 +1154,7 @@ band, and on a changed or removed case unless it is accepted".
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); URL secrets in tool error text are redacted from what is stored and sent (not from process logs); the log knows which text came from tool outputs |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
-| 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run (ADR 0004, which says when the live spans can differ from the export's) |
+| 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from; segments carry the cost under `gen_ai.usage.cost` and `operation.cost` too, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
 
 Proof for layer 8: "on_event is called at most once per event, even across a crash".
 
@@ -1158,6 +1173,29 @@ its `integration("postgres")` mark names. The postgres job proves those with
 `proofs.py --check --env postgres`. PROOFS.md does not list them yet, since it lists the default
 environment's claims only.
 
+A proof that passes whatever the code does proves nothing, so the headline claims are checked
+against planted bugs. The headline claims are the rows of the table below: the guarantees this
+document makes. `scripts/mutants.py` holds 2 to 5 mutants for each, each one exact edit of the
+code the claim rests on (two decision steps swapped, a fence check dropped, a reservation left
+out of the money fold, the run span sent with random ids), unless its `UNPLANTED` list says why
+no mutant can tell the claim's tests apart (the documents' examples, interop with the official
+MCP server, SQLite's own atomic commit, and, until the MCP rewrite lands, the MCP transports;
+default taken 2026-12-26, owner to confirm). Other claims of PROOFS.md may have mutants too. The
+script plants each in a temporary copy of the repository and runs that claim's proof tests,
+which must fail, and records each outcome in `scripts/mutant-outcomes.json`, with a hash of what
+the mutant plants (its claim, file, old and new text). PROOFS.md is written from that record:
+each claim's "Mutants" cell reads "killed k/n", and a claim whose tests let a mutant survive, or
+whose mutant was never run, reads "holds (weak)", even though its tests pass. An outcome whose
+hash no longer matches its mutant was found for another mutant (one since retargeted or
+edited), so it counts as never run.
+The `mutants` workflow runs `mutants.py --check` nightly and on demand, not on every push, since
+it runs the proof tests once per mutant (default taken 2026-12-26, owner to confirm); it fails
+when a mutant survives or the record no longer says what the run found. On every push,
+`tests/sdk/test_mutants.py` checks that each mutant can still be planted, that each has a
+recorded outcome for the mutant as it is now, and that every headline claim has its mutants or
+its reason. A mutant that
+survives means a weak test: the test is strengthened until it dies, never the mutant deleted.
+
 | Guarantee in this document | Proof row in PROOFS.md |
 |---|---|
 | Every run ends in a stop reason, never in an exception or a hang, apart from the known limit in [Tools](#tools) ([Stop reasons](#stop-reasons-and-exceptions)) | 30+ failure cases end in a defined stop reason; 0 hangs, 0 crashes |
@@ -1167,6 +1205,7 @@ environment's claims only.
 | A resume runs under the stricter limits | a resume runs under the stricter of the logged limits and its own |
 | A model call is written down before it is sent ([The loop](#the-loop)) | no model call is sent before the log has stored its request |
 | A provider outage leaves the run open; the breaker ends a turn after 5 requests | a provider outage leaves the run open; 5 requests for one turn with no reply end it |
+| The decision order ([The decision order](#the-decision-order)) | the decision order is pinned: every step is reached, and where two steps could both decide, the earlier one does |
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
 | One driver per run ([One driver per run](#one-driver-per-run)) | two callers that reach the same step perform it once |
 | A log no run could have written is refused, and the agent never writes one ([The log](#the-log)) | a log no run could have written is refused, and the agent never writes one |
@@ -1207,6 +1246,7 @@ environment's claims only.
 | A run's OpenTelemetry trace comes from its log alone ([Where each layer plugs in](#where-each-layer-plugs-in), layer 8) | a run's trace comes from its log alone: exporting it later gives the same spans |
 | The export gives the live hook's spans, across a pause and a resume | an exported run log gives the same OpenTelemetry spans as the live hook, across a pause and a resume in a new process |
 | Every golden log exports through OpenTelemetry | every log the fix round can write exports without error: golden-v1 and golden-v1-shapes |
+| A trace has one root that backends can build it from, and its cost keys add up to the run's cost (ADR 0004, "The run span and the backend cost keys") | every exported trace has exactly one root, the run span, and every other span hangs from it; the backend cost keys add up to the run's cost |
 
 These guarantees have tests, but no proof row yet:
 

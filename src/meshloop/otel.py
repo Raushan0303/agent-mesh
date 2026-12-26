@@ -17,11 +17,17 @@ The spans follow the OpenTelemetry GenAI semantic conventions, as of semantic co
 1.41.0 (``SCHEMA_URL``). All the spans of a run are in one trace, and its id is derived from
 the run id and the run's nonce (``run_trace_id``)::
 
-    invoke_agent        segment 1: the run, until it pauses, its provider fails, or it ends
-      chat <model>          one per model request: answered, failed, or cut off
-      execute_tool <tool>   one per tool result, and one per attempt that was cut off
-    invoke_agent        segment 2: the run after a person answered
-      ...
+    run                     the root: zero-length, at the run's start, sent once
+      invoke_agent          segment 1: the run, until it pauses, its provider fails, or it ends
+        chat <model>            one per model request: answered, failed, or cut off
+        execute_tool <tool>     one per tool result, and one per attempt that was cut off
+      invoke_agent          segment 2: the run after a person answered
+        ...
+
+The run span has the ids of the run's context, which every process derives from the log, so
+segments sent by any process, hours later, hang from it. Backends need such a root: Langfuse
+builds the trace from it, and LangSmith drops a span whose parent never arrives (it is marked
+``langsmith.is_root``). Only the process that sees the run begin sends it.
 
 A pause (``needs_approval``, ``outcome_unknown``) ends a segment, and the resume starts the
 next one in the same trace, however many hours and processes later. So does a model call that
@@ -30,7 +36,9 @@ failed in a way that may pass (``provider_unavailable``): the run stays open unt
 are events on the segment spans. Money is read from the SDK's own fold (``RunState``), never
 summed here: a segment's ``meshloop.usage.cost_usd`` is what the run spent during it, the
 reservations of model calls with no reply included, so a run's segments add up to its
-``RunResult.cost_usd``. ``adr/0004-opentelemetry.md`` explains why.
+``RunResult.cost_usd``. Segments carry it again as ``gen_ai.usage.cost`` and
+``operation.cost``, the keys backends read money from, so a backend's sum over a trace is the
+run's cost. ``adr/0004-opentelemetry.md`` explains why.
 
 Message content is recorded only with ``capture_content=True``: prompts, replies, tool
 arguments and results, and error texts. Each content attribute is then cut to
@@ -38,10 +46,11 @@ arguments and results, and error texts. Each content attribute is then cut to
 results are plain text, and a cut one ends with a note of its full length.
 
 Sampling: the segments hang from a context that stands for the whole run, marked sampled,
-so a ``ParentBased`` sampler keeps every run whatever its root sampler says. To keep a share
-of runs, give the hook (and ``export_run``) a tracer provider of its own that samples on the
-trace id, ``TracerProvider(sampler=TraceIdRatioBased(r))``. A run is then kept or dropped
-whole, in every process, since all its spans share one trace id. Setting
+so a ``ParentBased`` sampler keeps every segment whatever its root sampler says; the run span
+is a root, so that sampler decides it. To keep a share of runs, give the hook (and
+``export_run``) a tracer provider of its own that samples on the trace id,
+``TracerProvider(sampler=TraceIdRatioBased(r))``. A run is then kept or dropped whole, run
+span included, in every process, since all its spans share one trace id. Setting
 ``remote_parent_sampled`` on the service's main provider would do the same, but it would also
 change the sampling of every other span in the service whose parent came from outside.
 
@@ -195,6 +204,14 @@ _CACHE_SAFE = "meshloop.prompt.cache_safe"
 _ATTEMPT = "meshloop.tool.attempt"
 _APPROVED = "meshloop.approval.approved"
 _TRUNCATED = "meshloop.content.truncated"
+# LangSmith keeps a span whose parent never arrives only once some span says it is the root.
+_IS_ROOT = "langsmith.is_root"
+# A segment's cost again, under the names backends read money from: gen_ai.usage.cost
+# (Langfuse) and operation.cost (Logfire). Only segments carry them, never chat spans, so a
+# backend that sums them over a trace gets RunResult.cost_usd, reservations included, and
+# counts no reply twice (default taken 2026-12-26, owner to confirm; see ADR 0004).
+_COST_ALIASES = ("gen_ai.usage.cost", "operation.cost")
+_RUN_SPAN = "run"  # the name of the run span, followed by the agent's name when it has one
 
 # Span events on a segment's invoke_agent span.
 APPROVAL_REQUESTED = "meshloop.approval.requested"
@@ -542,6 +559,16 @@ class _Content:
 
 
 @dataclass(frozen=True, slots=True)
+class _RunSpan:
+    """Send the run span: the trace's root, zero-length at the run's start, with the run
+    context's own ids, so every segment of the run hangs from it in every process."""
+
+    name: str
+    at_ns: int
+    attributes: Attributes
+
+
+@dataclass(frozen=True, slots=True)
 class _Open:
     """Start the root span of a segment (``invoke_agent``)."""
 
@@ -584,7 +611,7 @@ class _Close:
     description: str | None = None
 
 
-_Op = _Open | _Leaf | _Mark | _Close
+_Op = _RunSpan | _Open | _Leaf | _Mark | _Close
 
 
 @dataclass(slots=True)
@@ -758,6 +785,8 @@ class _Trace:
             ops += self._close(self.pause, money=before)  # it ended at the record before
         if isinstance(event, RunStarted):
             self._begin(event)
+            if emit:  # only the process that sees the run begin sends its run span
+                ops.append(self._run_span(at))
         if self.phase == "none":
             ops += self._open(start, before, emit=emit, continued=False)
         elif emit and not self.emitting:  # a segment this process did not see begin
@@ -818,6 +847,18 @@ class _Trace:
             self._system = _json_newest([_text_part(system)], limit) if system else (None, False)
         return self._system
 
+    def _run_span(self, at: int) -> _RunSpan:
+        """The trace's root, at the run's start. Zero-length, since a run may last for days
+        over many processes and a span cannot stay open that long: sent at once, it reaches
+        the backend before any segment. It carries what names the run, never content."""
+        attributes = self._common("invoke_agent")
+        attributes.update({_REQUEST_MODEL: self.model, _IS_ROOT: True})
+        name = _RUN_SPAN
+        if self.settings.agent_name is not None:
+            attributes[_AGENT_NAME] = self.settings.agent_name
+            name = f"{_RUN_SPAN} {self.settings.agent_name}"
+        return _RunSpan(name, at, attributes)
+
     def _open(self, start: int, before: _Money, *, emit: bool, continued: bool) -> list[_Op]:
         """Begin a segment at ``start``; ``before`` is what the run had spent until then."""
         if not continued:
@@ -866,7 +907,9 @@ class _Trace:
         attributes = self.totals.attributes()
         spent = money if money is not None else _Money.of(self.state)
         if spent.known:
-            attributes[_COST] = spent.cost - self.base.cost
+            cost = spent.cost - self.base.cost
+            attributes[_COST] = cost
+            attributes.update(dict.fromkeys(_COST_ALIASES, cost))
             attributes[_RESERVED] = spent.reserved - self.base.reserved
         if self.lost:
             attributes[_LOST] = self.lost
@@ -1273,6 +1316,100 @@ class _Trace:
 # ---- OpenTelemetry: the only code that calls the API ----------------------------------------
 
 
+class _PlantedIds:
+    """An SDK id generator that gives the thread that planted a (trace id, span id) pair
+    exactly that pair, and asks the generator it wraps otherwise.
+
+    The OpenTelemetry API cannot start a span with ids of the caller's choosing, and the run
+    span must have the run context's ids: segments sent by other processes, hours later,
+    name it as their parent by those ids alone. The SDK's tracer draws a root span's ids from
+    its ``id_generator``, so this wrapper is set there, on meshloop's own tracer only. The
+    plant is per thread, so a span another thread starts meanwhile keeps random ids."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self._planted = threading.local()
+
+    @contextlib.contextmanager
+    def planted(self, trace_id: int, span_id: int) -> Iterator[None]:
+        self._planted.ids = (trace_id, span_id)
+        try:
+            yield
+        finally:
+            self._planted.ids = None
+
+    def _ids(self) -> tuple[int, int] | None:
+        ids: tuple[int, int] | None = getattr(self._planted, "ids", None)
+        return ids
+
+    def generate_trace_id(self) -> int:
+        ids = self._ids()
+        return ids[0] if ids is not None else int(self.inner.generate_trace_id())
+
+    def generate_span_id(self) -> int:
+        """The planted span id once (the SDK draws it last, after the trace id), so a span
+        that a span processor starts on this thread while the run span starts gets its own."""
+        ids = self._ids()
+        if ids is None:
+            return int(self.inner.generate_span_id())
+        self._planted.ids = None
+        return ids[1]
+
+    def is_trace_id_random(self) -> bool:
+        if self._ids() is not None:
+            return False  # a hash of the run, not random bits (ADR 0004, Limits)
+        check = getattr(self.inner, "is_trace_id_random", None)
+        return bool(check()) if callable(check) else False
+
+
+_PLANT_LOCK = threading.Lock()  # one wrapper per tracer, however many threads ask at once
+
+
+def _id_planter(tracer: Tracer) -> _PlantedIds | None:
+    """The tracer's ``_PlantedIds``, set up on first use. None for a tracer whose ids cannot
+    be chosen: no SDK (the API's no-op tracer) or an SDK that does not draw them from an
+    ``id_generator``. A ``ProxyTracer`` (the global provider before one was set) is looked
+    through to the tracer it now forwards to."""
+    from opentelemetry.trace import ProxyTracer
+
+    real: Any = tracer
+    if isinstance(real, ProxyTracer):
+        real = getattr(real, "_tracer", None)
+    ids = getattr(real, "id_generator", None)
+    if ids is None or not callable(getattr(ids, "generate_span_id", None)):
+        return None
+    with _PLANT_LOCK:
+        ids = real.id_generator
+        if not isinstance(ids, _PlantedIds):
+            ids = real.id_generator = _PlantedIds(ids)
+    return ids
+
+
+def _send_run_span(tracer: Tracer, trace_id: int, span_id: int, op: _RunSpan) -> None:
+    """Send the run span with the run context's ids, as a root: its parent is an empty
+    context, never the caller's current span. Without a tracer that can take chosen ids,
+    no run span is sent (the segments hang from the run context as before), since one with
+    other ids would be a second trace."""
+    from opentelemetry.context import Context
+    from opentelemetry.trace import SpanKind
+
+    planter = _id_planter(tracer)
+    if planter is None:
+        return
+    with planter.planted(trace_id, span_id):
+        span = tracer.start_span(
+            op.name,
+            context=Context(),
+            kind=SpanKind.INTERNAL,
+            attributes=op.attributes,
+            start_time=op.at_ns,
+        )
+    made = span.get_span_context()
+    if made.is_valid and (made.trace_id, made.span_id) != (trace_id, span_id):
+        return  # the SDK did not take the ids: an unended span is never exported
+    span.end(end_time=op.at_ns)
+
+
 @dataclass(slots=True)
 class _Spans:
     """One run as this process traces it: its fold, and the segment span being recorded."""
@@ -1299,6 +1436,8 @@ class _Emitter:
 
         for op in ops:
             match op:
+                case _RunSpan():
+                    _send_run_span(self.tracer, spans.trace.trace_id, spans.trace.span_id, op)
                 case _Open():
                     context = trace.SpanContext(
                         spans.trace.trace_id,
