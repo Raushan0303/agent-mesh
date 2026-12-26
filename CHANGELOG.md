@@ -105,6 +105,9 @@ change is listed under "Unreleased".
 
 ### Changed
 
+- `OpenAICompatible`: a `Retry-After` longer than `max_retry_after_s` (60 s) ends the call at
+  once, as `AnthropicProvider` already did. It used to wait 60 s and try again, twice, for a quota
+  that resets hours later, then fail anyway. The error stays retryable.
 - `SqliteJournal`: a worker that starts while SQLite is deleting its rollback journal (or the
   WAL) no longer fails with `StorageError` "has 0 names (hard links)". The file is gone, not
   linked twice. Seen once when eight workers started on one new file.

@@ -594,7 +594,7 @@ class OpenAICompatible:
 
     def _delay(self, attempt: int, retry_after: float | None) -> float:
         if retry_after is not None:
-            return min(retry_after, self.max_retry_after_s)
+            return retry_after
         return self._uniform(0, min(self.backoff_cap_s, self.backoff_base_s * 2**attempt))
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -646,11 +646,14 @@ class _Tries:
 
     def failed(self, failure: _Failure, *, retry: bool = True) -> float | None:
         """Count ``failure``, and return the wait before the next attempt, or None when
-        there is none: the failure is final, the retries are used up, or the wait would end
-        after ``max_retry_time_s``."""
+        there is none: the failure is final, the retries are used up, the server asked for a
+        longer wait than ``max_retry_after_s`` (a quota that resets in hours: trying sooner
+        would only fail again), or the wait would end after ``max_retry_time_s``."""
         self.lost += failure.lost
         provider = self._provider
         if not (retry and failure.retryable) or self._retries >= provider.max_retries:
+            return None
+        if failure.retry_after is not None and failure.retry_after > provider.max_retry_after_s:
             return None
         wait = provider._delay(self._retries, failure.retry_after)
         budget = provider.max_retry_time_s

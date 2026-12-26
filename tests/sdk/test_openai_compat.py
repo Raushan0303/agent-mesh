@@ -2440,14 +2440,14 @@ async def test_a_network_that_stays_down_gives_a_retryable_error(
         pytest.param(503, "2", 60.0, 2.0, id="on-a-503-too"),
         pytest.param(429, "1.5", 60.0, 1.5, id="fractional-seconds"),
         pytest.param(429, "30", 60.0, 30.0, id="longer-than-the-backoff-cap"),
-        pytest.param(429, "3600", 5.0, 5.0, id="capped-by-max_retry_after_s"),
+        pytest.param(429, "5", 5.0, 5.0, id="exactly-max_retry_after_s"),
         pytest.param(429, "0", 60.0, 0.0, id="zero-means-now"),
     ],
 )
 async def test_retry_after_in_seconds_sets_the_wait(
     status: int, retry_after: str, max_retry_after_s: float, expected_delay: float
 ):
-    """The server knows when it will have room again: its Retry-After replaces the computed backoff, up to a cap."""
+    """The server knows when it will have room again: its Retry-After replaces the computed backoff."""
     server = FakeServer(fail(status, retry_after=retry_after), ok())
     provider, delays = make_provider(server, backoff_cap_s=8.0, max_retry_after_s=max_retry_after_s)
 
@@ -2478,14 +2478,13 @@ def http_date(seconds_from_now: float) -> str:
     ("seconds_from_now", "max_retry_after_s", "low", "high"),
     [
         pytest.param(30, 60.0, 28.0, 30.0, id="in-30-seconds"),  # HTTP dates drop the fraction
-        pytest.param(3600, 5.0, 5.0, 5.0, id="in-an-hour-capped"),
         pytest.param(-3600, 60.0, 0.0, 0.0, id="already-past-retry-now"),
     ],
 )
 async def test_retry_after_as_an_http_date_sets_the_wait(
     seconds_from_now: float, max_retry_after_s: float, low: float, high: float
 ):
-    """Retry-After may also be a date; the wait is the time until then, capped, and 0 if it has passed."""
+    """Retry-After may also be a date; the wait is the time until then, and 0 if it has passed."""
     server = FakeServer(fail(429, retry_after=http_date(seconds_from_now)), ok())
     provider, delays = make_provider(server, max_retry_after_s=max_retry_after_s)
 
@@ -2493,6 +2492,27 @@ async def test_retry_after_as_an_http_date_sets_the_wait(
 
     assert len(delays) == 1
     assert low <= delays[0] <= high
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked", ["18000", "a date"])
+@pytest.mark.parametrize("streamed", [False, True], ids=["complete", "stream"])
+async def test_a_retry_after_longer_than_the_most_it_waits_ends_the_call_at_once(asked, streamed):
+    """A quota that resets in five hours: waiting 60 s and asking again, twice, would only fail twice more. The call ends at once with the server's error, still marked retryable, so whoever runs the agent can try later."""
+    header = http_date(5 * 3600) if asked == "a date" else asked
+    server = FakeServer(fail(429, retry_after=header), ok())
+    provider, delays = make_provider(server)
+
+    with pytest.raises(ProviderError) as caught:
+        if streamed:
+            async with asyncio.timeout(10):
+                async for _ in provider.stream(HELLO):
+                    pass
+        else:
+            await bounded(provider.complete(HELLO))
+
+    assert caught.value.retryable and caught.value.status == 429
+    assert delays == [] and len(server.requests) == 1
 
 
 @pytest.mark.asyncio
