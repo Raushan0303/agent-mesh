@@ -2650,10 +2650,12 @@ async def main():
     if window == "taking the lease":
         await journal.append(run_id, first)  # the log exists, so the lease pins it
     pause_during(window)
-    threading.Thread(target=tool, daemon=True).start()
+    forking = threading.Thread(target=tool, daemon=True)
+    forking.start()
     async with journal.lease(run_id):
         if window == "the lease's first write":
             await journal.append(run_id, first)
+        await asyncio.to_thread(forking.join, 5)  # the lease can come before the id is stored
         sys.stdout.buffer.write(b"held %d\\n" % workers[0])
         sys.stdout.flush()
         await asyncio.to_thread(sys.stdin.readline)
