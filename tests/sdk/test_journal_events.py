@@ -1009,6 +1009,14 @@ async def test_two_journals_can_take_turns_driving_a_run(tmp_path):
 # ---- JsonlJournal: the files on disk ---------------------------------------------------------
 
 
+def files_in(directory: Path) -> list[Path]:
+    """Every file under ``directory``, but for a lock file beside the log it belongs to, which a
+    write without the lease makes on Windows. Any other lock file counts as a stray."""
+    files = [p for p in directory.rglob("*") if p.is_file()]
+    beside_a_log = {p.with_name(p.name + ".lock") for p in files if p.suffix == ".jsonl"}
+    return [p for p in files if p not in beside_a_log]
+
+
 async def test_each_run_is_one_file_of_json_lines(tmp_path):
     """One file per run, one envelope per line, and every line ends with a newline."""
     async with asyncio.timeout(TIMEOUT_S):
@@ -1017,7 +1025,7 @@ async def test_each_run_is_one_file_of_json_lines(tmp_path):
             await journal.append("alpha", record)
         await journal.append("beta", log_of("beta", 1)[0])
 
-        assert sorted(p.name for p in tmp_path.iterdir()) == [
+        assert sorted(p.name for p in files_in(tmp_path)) == [
             f"alpha-{sha16('alpha')}.jsonl",
             f"beta-{sha16('beta')}.jsonl",
         ]
@@ -1391,7 +1399,7 @@ async def test_an_unsafe_run_id_becomes_a_safe_file_inside_the_directory(tmp_pat
 
         await journal.append(run_id, log_of(run_id, 1)[0])
         assert await JsonlJournal(directory).load(run_id) == log_of(run_id, 1)
-        assert [p for p in tmp_path.rglob("*") if p.is_file()] == [path]  # nothing went elsewhere
+        assert files_in(tmp_path) == [path]  # nothing went elsewhere
 
 
 DIFFERENT_RUN_IDS = [
