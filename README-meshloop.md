@@ -671,6 +671,118 @@ with it. That is one more model call, and it counts for the budget and `max_turn
 quotes the answer, so the words of a validator of your own are not sent: write the rule in the field's
 `description`, which the model reads.
 
+## Evals
+
+An eval runs your agent on cases you wrote, checks what it did, and tells CI when it got worse.
+This one needs no key: a scripted model stands in. Save it as `support_evals.py`:
+
+```python
+from meshloop import Agent, Price, Usage, tool
+from meshloop.evals import Case, Setup, Suite, called, contains, max_cost, not_called
+from meshloop.testing import FakeLLM, call, calls, reply
+
+MODEL = "support-model"  # a real one: "groq/llama-3.3-70b-versatile"
+TOKENS = Usage(input_tokens=120, output_tokens=15)  # what the stand-in says a call takes
+
+
+@tool
+def lookup_order(order_id: str) -> str:
+    """The status of an order."""
+    return "it has shipped"
+
+
+def scripted(request):
+    """Stands in for the model: it looks the order up, then answers from what it read."""
+    asked, last = request.messages[1].content, request.messages[-1]
+    if "order" not in asked:
+        return reply("We are open from 9 to 5.", usage=TOKENS)
+    if last.role == "user":
+        return calls(call("lookup_order", {"order_id": "42"}), usage=TOKENS)
+    return reply(f"Order 42: {last.content}.", usage=TOKENS)
+
+
+def agent(setup: Setup | None = None) -> Agent:
+    return Agent(
+        MODEL,
+        provider=FakeLLM(*[scripted] * 5),  # for a real model, drop this line
+        system="You answer the customers of a shop. Look orders up first.",
+        tools=[lookup_order],
+        prices={MODEL: Price(input=0.59, output=0.79)},
+        max_output_tokens=1024,
+        journal=setup.journal if setup else None,  # an eval stores its runs, and can resume
+    )
+
+
+suite = Suite(
+    "support",
+    [
+        Case(
+            "where-is-42",
+            "Where is order 42?",
+            expect=[contains("shipped"), called("lookup_order"), max_cost(0.01)],
+        ),
+        Case("hours", "When are you open?", expect=[contains("9 to 5"), not_called("lookup_order")]),
+    ],
+    agent=agent,
+)
+
+if __name__ == "__main__":
+    report = suite.run(trials=3, budget_usd=0.50, store=".evals/support")
+    report.save("report.json")
+    print(report.table())
+```
+
+Run it, keep the first report as the baseline, and compare every later one with it:
+
+```bash
+python support_evals.py
+cp report.json baseline.json    # once; commit it
+python -m meshloop.evals compare report.json baseline.json --max-drop 0.05 --max-cost-rise 0.2
+```
+
+`compare` exits with 1 when the pass rate fell by more than 5 points and by more than luck
+explains, when a trial costs over a fifth more, when a case changed or was removed (`--accept FILE`
+names the ones you meant), or when a new or changed case passes no trial (`--accept-failing FILE`).
+It prints the cost, the tokens and the time next to the pass rates. An agent whose replies never
+vary, like this one, can add `--exact`.
+
+That costs money with a real model. What is free, on every change, is to **replay** a run that was
+recorded once: the model's replies come from its log, and the prompt, the tools' schemas and the
+loop are those of today.
+
+```bash
+python -m meshloop.evals golden golden/where-is-42.json --agent support_evals:agent \
+    --journal .evals/support/runs --run eval/support/where-is-42/0
+python -m meshloop.evals replay golden --agent support_evals:agent
+```
+
+The second line prints `where-is-42: OK (model calls replayed: 2)`. Now drop "Look orders up
+first." from the prompt, as a tidy-up might, and run it again. It exits with 1:
+
+```text
+where-is-42: CHANGED (model calls replayed: 2)
+  model calls 1-2: the system prompt changed at byte 63 (content)
+    was: ...nt":"You answer the customers of a shop. Look orders up first."}
+    now: ...nt":"You answer the customers of a shop."}
+  with the recorded replies, the loop still does the same
+  a replay cannot show how a real model answers a changed request: run the suite with the real model for that
+0 of 1 replayed as recorded
+```
+
+A replay shows what your agent now sends and does, and never how a real model reacts to it. It
+runs none of your tools, hooks or approvals either: their answers are in the log. If the change is
+meant, add `--update` and commit the new file. Any run of any journal can be replayed or kept this
+way. A golden case holds what the run held, so read it before you commit it (`--scrub` takes a
+function that removes personal data).
+
+- A store holds one version of the agent. After a change, use a new `store=` (CI starts empty).
+- `judge("Polite, and says what happens next.", model=...)` in `expect=` asks a model to grade.
+  Before you trust one, `python -m meshloop.evals label-sheet` writes its trials as a sheet for a
+  person to grade, and `calibrate` says how often the two disagree. Labels are of one run's answers:
+  after another run they are refused, so keep the report that a sheet was made from.
+- [examples/evals_example.py](examples/evals_example.py) has tools with a world to check, a
+  judge and approvals. [DESIGN.md](DESIGN.md#evals) says what each number is worth.
+
 ## Providers
 
 A model string `"provider/model"` picks the server, the variable that holds the key, and

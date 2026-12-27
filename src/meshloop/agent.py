@@ -262,8 +262,9 @@ _STILL_RUNNING = (
 _CHECK_STOPPED = "the run was stopped before the tool's check had answered"
 _OLD_COPY = (
     "Error (blocked): this call is a copy of an earlier one of the same reply, which has run. It "
-    "was not run as well, because its receiver may have forgotten their shared idempotency key "
-    "and could do it twice. Use the result of the earlier call."
+    "was not run as well, because what makes the two one action may be forgotten (their shared "
+    "idempotency key, or the run it started), and it could be done twice. Use the result of the "
+    "earlier call."
 )
 _NOT_APPROVED = ToolOutcome(
     output="Error (blocked): this call needs a person's approval, and nobody was asked, because "
@@ -2678,7 +2679,9 @@ class Agent:
     ) -> bool:
         """Whether ``call`` may run its agent. Not when this log says that the call's run was
         there, and the agent's journal no longer has it: started again, it would do all of its
-        work twice, so a person is asked. (A call without side effects may simply start again.)"""
+        work twice, so a person is asked. (A call without side effects may simply start again.)
+        A copy of that call, which shares its run and never started, is not run either; what a
+        person says about the first call is the answer to both."""
         known = ctx.idempotency_key in run.state.child_costs or call.id in run.state.child_waits
         if not known or not tool.side_effect:
             return True
@@ -2687,6 +2690,9 @@ class Agent:
                 return True
         except Exception as exc:  # its journal cannot be read: nothing runs until it can
             errors.append(exc)
+            return False
+        if call.id not in run.state.started_calls:
+            await run.append(_tool_result(turn, call, _OLD_COPY, "blocked"), hook_errors=errors)
             return False
         note = f"the log of the run it started, {ctx.idempotency_key}, is gone"
         await run.append(OutcomeRequested(turn=turn, call=call, note=note), hook_errors=errors)

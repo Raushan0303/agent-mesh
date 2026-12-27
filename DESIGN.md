@@ -2212,9 +2212,74 @@ Each pass rate has its 95% interval (Wilson). For an agent whose results do not 
 on a scripted model, `exact=True` (`--exact`) counts every fall as real.
 
 The gate also fails when a case changed or was removed and `accept=` (the CLI's `--accept FILE`)
-does not name it (amendment E5). CI gates a suite of its own (`evals/gate.py`) against a
-committed baseline, and runs the gate on three regressions planted on purpose, a prompt, a tool
-and a model change, which must turn it red.
+does not name it (amendment E5), and when a new or changed case passed none of its trials (EV-N2):
+in the next baseline it could not fall, so it would guard nothing. `accept_failing=`
+(`--accept-failing FILE`) names a case that is meant to fail for now; accepting the change does not.
+CI gates a suite of its own (`evals/gate.py`) against a committed baseline, and runs the gate on
+four regressions planted on purpose, a prompt, a tool, a model and a cost change, which must turn it
+red.
+
+A comparison always prints what a mean trial of the compared cases costs, in dollars, tokens and
+time, next to the pass rates; `max_cost_rise=` (`--max-cost-rise 0.2`) makes a larger rise of the
+agent's cost fail (EV-N1). It has no test of luck behind it, and an unknown cost fails it.
+
+A report names, for the agent and for each judge, the model asked for, every model that answered,
+a digest of the settings and the days of the first and last reply, all read from the logs (E6). A
+comparison warns when a judge's snapshot is not the one that graded the baseline, and when a judge
+runs on the model it judges. `meshloop.evals.calibration` measures a judge against a person's
+labels: agreement, Cohen's kappa, and how often it passes what a person failed, each with its 95%
+interval. It refuses fewer than 50 labels, or fewer than 10 of either verdict. A label belongs to one
+answer, and the next run of a suite has other answers under the same case and trial, so the sheet
+carries a key of each answer and labels whose key is not the report's are refused.
+
+### Replaying a recorded run
+
+`meshloop.evals.replay` runs today's agent on a recorded run, with the log in the place of the
+outside world (E3). A copy of the agent runs on a journal in memory. Its provider (its token count
+too), its toolbox's `run`, the tools' checks (`verify`), its hooks, `approve`, an agent used as a tool,
+the age of a key and the wait before a restart are replaced by stand-ins that read the log: the
+model's replies, summaries and failures, what each tool returned, spent and stopped, what its check
+found, what a person decided, reported or raised a limit to. Everything else is today's: `_decide`,
+the fold, `prompt.build_request`, the tools' schemas, flags and argument checks. Every parameter of `Agent` and `Tool` is placed as kept or replaced, and every
+event as compared or not, and tests walk the signatures and the event union, so a new one is placed
+on purpose. A log that holds an event the replay does not know is refused.
+
+It finds two kinds of difference:
+
+- **What is sent.** Requests are compared as the lines `prompt.render` writes, plus one for the
+  settings of the call. A difference names the part, the byte, the JSON field and the model calls.
+- **What is done.** The two logs are compared event by event, without times, random ids and costs.
+  The first event that differs is the divergence. A loop that asks for something the log has no
+  answer to (another model call, a call that never ran) stops there: nothing is made up. Side
+  effects that took turns and would now start together are a difference too, read from the setting,
+  since the two logs may look alike.
+
+A log holds no requests: only the system prompt, and one hash (`prefix_hash`) for each call. So a
+bare log can show that the tools changed, not which one, and never a change of `temperature` or of
+the prices; the result lists what it could not check. A **golden case** (`Golden`) is one JSON file
+with the log, the lines of every request, and the settings that show in neither
+(`evals/_settings.py`), so it names them all. Two of those settings are acted on: a result is cut at
+today's `max_output_chars`, and the recorded tokens are charged at today's prices, so a budget that
+would now stop the run does. When the cost did not come from the old prices alone (a router reported
+it), it counts as recorded and the result says that the budget was not checked. A test changes every
+setting that a replay keeps, one by one, and each must show as a change, a step or a note.
+`Golden.record` replays the log first and refuses an agent that does not reproduce it.
+`evals/golden_runs/` holds seven, made with the scripted model, and CI replays them (`python -m
+evals.golden`) with four changes planted on purpose.
+
+What a replay cannot show: how a real model reacts to a changed request. The replies are the ones it
+gave to the old one, so a changed prompt is reported as changed, never as better or worse. It also
+does not run a tool's code, a hook, `approve`, or the provider's translation of the request. A run
+whose end only its process knew (a thread that outlived its timeout, a restart that a hook blocked)
+is refused by name, and so is one that waited for an agent used as a tool: what that agent did
+meanwhile is in its own log. A run that crashed is not: the tests replay every row of the
+conformance table, and runs of agents made at random (`tests/sdk/test_evals_replay_random.py`), cut
+off after each of their records, as they are and after another process went on with them. One kind
+of run may be called changed when it is not: side effects ran side by side
+(`sequential_side_effects=False`) while the run was cancelled or its process died, since the log
+does not say which of them had begun. What a replay prints goes into a CI log, so registered secrets
+and texts shaped like one are hidden in it. `scrub=` scrubs an input one marked part at a time, so
+the marks on text from outside stay on the text they were on.
 
 ## Where each layer plugs in
 
@@ -2223,7 +2288,7 @@ and a model change, which must turn it red.
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); `tool(verify=...)`, a check of a side effect against the outside system (`meshloop.verify`) |
 | 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); `Agent(compaction=...)` replaces old turns by a summary in the prompt (ADR 0011); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
-| 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
+| 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs, `FakeLLM.from_records` for the replies of a stored one; `Golden` and `replay` for recorded runs |
 | 6 Security | `Hooks.before_tool` (a text blocks a call, `StopRun` ends the run); `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.net.guarded_transport` does so for an MCP client and any library that makes its own client; `meshloop.guard.TaintGate` asks for a person when outside text (an MCP server's descriptions included) may have steered a side effect, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
 | 7 Cost + caching | `Price` and its `tiers`, provider-reported cost, `cost_by_model`, `Usage.cache_read_tokens` and `cache_write_tokens`, `cache_hit_rate`, `prefix_breaks` and `prefix_break_causes`; a provider's `cache_ttl` and `cache_minimum` |
 | 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from; every span's id comes from the log, so the process that goes on with a run sends the run span and the segments again, and an export repairs a trace that a kill cut short; a child run links to the call that started it; tracing that hangs costs a run one `timeout_s` for its exporter and one for its journal, not one for each hang; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
@@ -2351,7 +2416,13 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The eval gate catches a collapsed case, a weakened grader and a deleted case ([Evals](#evals)) | the eval gate fails when one case falls from every trial passing to none, when a suite too small to test loses more than half of its pass rate, and on a changed or removed case unless it is accepted |
 | The eval gate does not cry wolf, and says what it can see ([Evals](#evals)) | the eval gate fails an unchanged agent that passes 80% or 90% of the time in at most 5% of comparisons (measured at 4x3, 40x5, 40x10 and 40x1 cases x trials), and catches the drop it says it can detect at least 3 times in 4 |
 | Every pass rate has an honest interval ([Evals](#evals)) | a pass rate's 95% interval holds the true rate about 95 times in 100, averaged over true rates from 5% to 95% and counted exactly for 3, 5, 10 and 200 trials |
-| CI gates an eval suite, and tests the gate itself ([Evals](#evals)) | the eval suite CI gates holds its committed baseline, and a planted prompt, tool or model regression turns the gate red |
+| CI gates an eval suite, and tests the gate itself ([Evals](#evals)) | the eval suite CI gates holds its committed baseline, and a planted prompt, tool, model or cost regression turns the gate red |
+| A comparison can hold the cost ([Evals](#evals)) | a gate with a cost limit fails when a trial costs more than the limit allows, and when the cost is not known |
+| A case that guards nothing is loud ([Evals](#evals)) | a new or changed case that passes no trial fails the gate until it is accepted as failing |
+| A judge can be measured against people ([Evals](#evals)) | a judge's calibration gives the agreement, Cohen's kappa and the false-pass rate of a table worked out by hand, and refuses too few labels and labels of other answers |
+| A recorded run replays for free ([Replaying a recorded run](#replaying-a-recorded-run)) | a recorded run whose side effects took turns, whole or cut off after any record, replays with no model call and no tool run and comes out as it was recorded, or is refused by name |
+| A golden case names what changed ([Replaying a recorded run](#replaying-a-recorded-run)) | a golden case fails when the agent would now send another byte or its loop would decide differently, and names the part, the byte and the model calls |
+| A golden case sees the settings that no log shows ([Replaying a recorded run](#replaying-a-recorded-run)) | a golden case does not pass in silence when a setting that no log shows changes: side effects that no longer take turns, a result now cut shorter and a price that would stop the run each fail it |
 | Spending exactly the budget stops the run ([Usage and cost](#usage-and-cost)) | a run that spends exactly its budget stops at it, before the tools its last reply asked for |
 | A model that charges more for longer prompts is priced and reserved at its steps ([Usage and cost](#usage-and-cost)) | a price with steps by prompt size charges and reserves each call at the rate of its own prompt, so the budget holds past a step |
 | A prompt cache that reads nothing back is said aloud ([Usage and cost](#usage-and-cost)) | calls that repeat a prompt long enough to cache and read none of it back log one warning per model, with any provider, and none when nothing could have been read |

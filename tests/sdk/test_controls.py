@@ -75,7 +75,7 @@ from meshloop.guard import TaintGate
 from meshloop.prompt import property_names, render
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.tools import idempotency_key, in_flight
+from meshloop.tools import NothingDone, idempotency_key, in_flight
 from meshloop.types import Approve, AssistantMessage, Deny, RunLimits, StopRun, ToolMessage
 
 pytestmark = pytest.mark.asyncio
@@ -1494,7 +1494,7 @@ class Broken(Hooks):
 def bounce(to: str) -> str:
     """Send an email that comes back."""
     done.append(f"send {to}")
-    raise ValueError(f"no such person: {to}")
+    raise NothingDone(f"no such person: {to}")
 
 
 @pytest.mark.proof(KEPT_BACK)

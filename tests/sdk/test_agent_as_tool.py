@@ -381,6 +381,31 @@ async def test_the_log_of_a_child_that_is_gone_is_a_question_for_a_person():
     assert done.ok and len(desk.payments) == 1
 
 
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_copy_of_a_call_whose_run_is_gone_does_not_block_the_run():
+    """The model asked for the same thing twice in one reply, so both calls share one run, and its log is gone. A person said what the first did. The second then asked about a call that had never started, which no log may hold: every later arun raised, and the run could never end. Now it is answered, and does not pay either."""
+
+    class Twice:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.messages[-1].role == "tool":
+                return reply("done", cost_usd=0.0)
+            same = {"input": "Pay bill b1."}
+            asks = [call("billing", same, id=f"ask{n}") for n in (1, 2)]
+            return calls(*asks, cost_usd=0.0)
+
+    desk = Desk(OUTAGE)
+    desk.model = Twice()  # type: ignore[assignment]
+    child = child_of(await desk.run())
+    del desk.journal._runs[child]
+    asks = await desk.again()
+    assert [c.id for c in asks.unknown_outcomes] == ["ask1"]
+    done = await desk.again(outcomes={"ask1": "The bill is paid."})
+    assert done.ok and len(desk.payments) == 1
+    ended = {e.call_id: (e.error, e.output) for e in events_of(done, ToolFinished)}
+    assert ended["ask1"] == (None, "The bill is paid.")
+    assert ended["ask2"][0] == "blocked" and "copy of an earlier one" in ended["ask2"][1]
+
+
 async def _nap(_seconds: float) -> None:
     return None
 

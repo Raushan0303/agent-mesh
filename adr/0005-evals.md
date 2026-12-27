@@ -478,12 +478,14 @@ worked out when a report is read, never stored, so the report file is unchanged 
 ### E2 (2026-12-26): CI gates a suite, and tests the gate
 
 The `evals-gate` job runs `python -m evals.gate`: a scripted shop agent (`evals/shop.py`) against
-the committed `evals/shop-baseline.json`, compared with `exact`. The same gate then runs three
+the committed `evals/shop-baseline.json`, compared with `exact`. The same gate then runs four
 versions of the agent that are worse on purpose: a line lost from the prompt, a tool that changed
-from dollars to cents, and a cheaper model. Each must turn the gate red, and break exactly the
+from dollars to cents, a cheaper model, and (since EV-N1) a tool that returns far more than anybody
+needs. Each must turn the gate red, for its own reason, and break exactly the
 cases it should; if one does not, the job fails. The scripted model reads the prompt and the tools'
 results, so those changes reach its behaviour. It still says nothing about a real model: a prompt
-change that only a real model would notice needs recorded replies (L-E3) or a paid run (L-E5).
+change that only a real model would notice needs a paid run (L-E5); a replay (E3) shows that the
+prompt changed, not what the model makes of it.
 
 ### X1 (2026-12-26): an outage that spends a run's own budget is an outage
 
@@ -512,6 +514,114 @@ is continued, not ended.
 
 > X1: a provider outage that ends a case is its own outcome (outage), excluded from pass rates and
 > reported separately: default taken 2026-12-26, owner to confirm.
+
+### E3 (2026-12-27): recorded runs, replayed on every change
+
+A scripted model (E2) reads what we taught it to read, and a paid run on every change costs too
+much. Between them there was nothing: a changed prompt or tool schema showed up only as the hash in
+a log, and a changed loop only where a test happened to look.
+
+| Option | Cost |
+|---|---|
+| A. Record the provider's HTTP traffic and play it back | Covers the provider's translation too, but it is one format for each provider, a change of a header breaks it, and the tools still run |
+| B. A cache of replies by the hash of the request | A changed prompt misses the cache, so exactly the change we ask about cannot be replayed |
+| C. Run today's agent on the log, which already holds every answer from outside | The provider's own code is not covered |
+
+**Taken: C.** Nothing new has to be recorded, so any run of any journal can be replayed, one from
+last month too. The model's replies are served in order, whatever is asked, and what would be asked
+is compared with what was. That gives two answers and keeps them apart: *the request changed* (which
+part, which byte, which calls) and *the loop decides differently* (the first step).
+
+A log does not hold the requests, only a hash of their fixed part. Every log would have to repeat
+the prompt and the tools for that, so a golden case holds them instead (and the settings that show
+in neither, such as prices and a tool's limits), worked out from the log and the agent at the moment
+it is recorded, after a check that this agent does reproduce the log.
+
+Some settings change what a run does without changing its log or, on their own, its requests.
+Replaying them only by comparing logs passed three changes that a real run would have shown: side
+effects that no longer take turns, a shorter `max_output_chars`, and prices under a budget. So the
+first is compared as a setting, and the other two are applied to the recorded results and tokens. The
+rest (a tool's `timeout_s`, `metadata`, `offload_over_chars` where nothing was long) are notes, since
+this run would have been the same. `metadata` is kept as digests: it may name a customer.
+
+A changed request fails the replay even though the loop does the same. A person then decides: run
+the suite with the real model, or accept the wording (`--update`), which keeps the old replies and
+is refused when the loop goes another way or the model is another one. What a replay cannot say is
+how the model would have answered; the output says that each time.
+
+> E3: a golden case fails on any changed byte of a request, and not only on a changed decision; a
+> limit the run never reached is a note. Side effects that no longer take turns fail it too, when the
+> run had two of them in one reply. Golden cases in this repository are made with the scripted
+> model until there is a key to record real ones with (`python -m evals.golden record`): default
+> taken 2026-12-27, owner to confirm.
+
+### EV-N1 (2026-12-27): what a trial costs, next to the pass rates
+
+An agent that went from 1,000 to 50,000 tokens a trial, and still passed every case, compared as
+"OK", and nothing in the output said so. A comparison now always prints a mean trial's cost, tokens
+and time in both reports, with the cases whose cost rose most. `max_cost_rise=0.2`
+(`--max-cost-rise`) fails the gate when the cost rose by more than a fifth.
+
+The number is the mean over the compared cases of each case's mean trial, without the judges, so
+more trials or a new case do not make an agent dearer. It is a mean: a cheap case can grow a lot
+inside an expensive suite, which is why the cases are named. Only the cost can fail the gate. Tokens
+follow it, and time depends on the hour. There is no test of luck: a real model's cost varies from
+run to run, so the limit must leave room for that. A cost that is unknown in either report fails a
+limit, and so does any cost after a baseline that was free.
+
+> EV-N1: the cost is always printed, and fails the gate only when the caller sets a limit: default
+> taken 2026-12-27, owner to confirm.
+
+### EV-N2 (2026-12-27): a new case that never passes
+
+A new case was listed by name and needed no acceptance (E5), whatever it did. One that failed every
+trial went into the next baseline, where it could not fall: a guard that guards nothing, and nobody
+told. The same hole was open for a case that was edited: `accept=` said that the change was meant,
+and the case then passed nothing without a word. A comparison now prints how each new and each
+changed case did, and one that passed no trial fails the gate unless `accept_failing=`
+(`--accept-failing FILE`) names it. That is a list of its own because "I meant to change it" and "it
+is meant to fail" are two statements, and the second must be made on purpose. It covers the change
+too, but only while the case passes nothing, so an old entry cannot let a weaker grader in. A case
+that passed no trial in either report cannot fail the gate, so it is named in every comparison. A
+new case that passes some of its trials passes the gate, and its count is shown.
+
+> EV-N2: a new or changed case that passes no trial fails the gate unless it is accepted as failing,
+> in a list apart from the accepted changes: default taken 2026-12-27, owner to confirm.
+
+### E6 (2026-12-27): who ran, who judged, and is the judge right
+
+A report held pass rates and not the model they were of. It now holds one entry for the agent and
+for each judge: the model asked for, the names the replies came under, a digest of the settings, and
+the time of the first and last reply. They are read from the logs, so a trial read back from a store
+says when it ran, not when the report was made; results stored before this are filled in from their
+logs. A comparison prints both sides. It warns when a judge was answered by another snapshot than in
+the baseline, or runs on the model it judges. These are warnings, since a provider moves a name
+without asking and a second judge is a decision; a changed judge *setting* still makes the case a
+changed one (E5).
+
+`calibrate` compares a judge with a person's labels on the same trials. It gives the agreement;
+Cohen's kappa, since a judge that passes everything agrees with most labels when most trials pass;
+and the false passes and false fails, each as a part of what the person failed or passed. The
+intervals are Wilson's for the rates. For kappa it is the middle 95% of the kappas of tables drawn
+from a Dirichlet posterior with Jeffreys' prior, seeded, because the usual standard error is zero
+for a judge that agreed every time. Simulated judges with a known kappa check it. Fewer than 50
+labels, or than 10 trials that the person passed or failed, are refused.
+
+A label is of an answer, and not of "trial 0 of case refund": that name comes back in every run of
+the suite with another answer under it, and labels put on the wrong answers gave a false-pass rate
+that looked like any other. The sheet therefore has a `key` for each row, a digest of the case and
+of the whole answer, and a label whose key is not the report's is refused. Another judge on the same
+answers keeps the keys, so one afternoon of labelling can compare two rubrics. Labels without a key
+(a sheet made by hand) are refused unless `accept_unkeyed=` says that they are of these answers. In a
+report from before 2026-12-27 the key of an answer longer than 1,000 characters covers only those.
+
+> E6: at least 50 labels and 10 of each verdict; no kappa is required of a judge before it may be
+> used in a gate; the sheet for the labels leaves the judge's verdict out; labels without a key are
+> refused unless somebody vouches for them: default taken 2026-12-27, owner to confirm. The labels
+> themselves and the paid run are the owner's.
+
+A report or a trial record written from now on names its models, so a meshloop from before this
+refuses both (they refuse unknown fields). Old reports, baselines and stores are read as before.
 
 ## Decision (owner)
 
@@ -596,6 +706,12 @@ is continued, not ended.
 - **Stale temporary files stay.** A crash during a record write can leave a `.tmp` file
   next to the record. It is never read, and it is not cleaned up.
 - **Planning is sequential.** The store is read one trial at a time before anything runs.
+- **A replay does not run what the log stands in for.** Tools, hooks, `approve` and the provider's
+  translation of a request are not run, so a change of their code is not seen, and neither is how a
+  real model answers a changed request (E3).
+- **A limit on the cost has no test of luck.** It is a plain comparison of two means (EV-N1).
+- **A calibration treats every label as separate evidence.** Trials of one case are not, so label
+  many cases rather than many trials; the output warns past two labels a case (E6).
 - **Statistics are basic.** Rates are means over cases, and the standard error assumes
   independent cases. The gate's tests assume independent trials: trials that fail together (a
   provider having a bad hour) raise more false alarms than the bound says. There are no

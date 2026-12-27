@@ -36,8 +36,10 @@ from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from ..errors import ConfigError
 from ..types import Frozen, StopReason, Usage, clean_text
-from . import stats
+from . import _who, stats
+from ._spending import Spending, check_limit, spending
 from ._util import read_file, write_atomically
+from ._who import ModelUsed
 
 REPORT_VERSION = 1
 # Float noise must not decide a CI gate: a drop of exactly max_drop is allowed.
@@ -141,6 +143,7 @@ class TrialResult(Frozen):
     outcome: Outcome
     stop_reason: StopReason | None = None
     answer: Text | None = None  # the first 1,000 characters; the whole answer is in the log
+    answer_digest: str | None = None  # of the whole answer; None from before it was recorded
     error: Text | None = None
     grades: tuple[Grade, ...] = ()
     cost_usd: Cost | None = 0.0
@@ -158,6 +161,9 @@ class TrialResult(Frozen):
     grading_key: str
     grader_keys: dict[str, str] = Field(default_factory=dict)
     timeout_s: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] | None = None  # of a timeout
+    # The models of the agent's runs and of each judge's, every attempt's. Empty in a result
+    # from before they were recorded.
+    models: tuple[ModelUsed, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -293,6 +299,27 @@ class CaseChange(Frozen):
         return self.pass_rate - self.baseline
 
 
+class NewCase(Frozen):
+    """A case that the baseline does not have, and how it did."""
+
+    case: str
+    passed: Count
+    judged: Count
+
+    @property
+    def never_passed(self) -> bool:
+        """Trials were judged, and none passed."""
+        return self.judged > 0 and self.passed == 0
+
+
+class ChangedCase(NewCase):
+    """A case that both reports have, and that is not the same case any more. The two counts are
+    of two different questions, or of two ways to grade one, so they are shown and not compared."""
+
+    baseline_passed: Count
+    baseline_judged: Count
+
+
 class Comparison(Frozen):
     """A report against a baseline, over the cases both have in the same version.
 
@@ -303,8 +330,13 @@ class Comparison(Frozen):
     ``ok`` is False when the pass rate fell by more than ``max_drop`` and by more than luck
     explains, for the mean or for one case (see ``Report.compare``), when a case went from
     every trial passing to none, when a case changed or was removed and is not in
-    ``accepted``, when either report has unfinished trials or trials it could not judge, or
-    when nothing could be compared; ``problems`` says which.
+    ``accepted``, when a new or changed case passed none of its trials and is not in
+    ``accepted_failing``, when the cost rose by more than ``max_cost_rise`` (if one was set),
+    when either report has unfinished trials or trials it could not judge, or when nothing
+    could be compared; ``problems`` says which.
+
+    ``spending`` is what a mean trial of the compared cases costs, in dollars, tokens and time,
+    now and in the baseline.
 
     What the verdict is worth: ``p_value`` is how often an unchanged agent's mean would fall
     at least this far. ``min_detectable_drop`` is the smallest fall of the mean, shared by
@@ -330,7 +362,10 @@ class Comparison(Frozen):
     added: tuple[str, ...]
     removed: tuple[str, ...]
     problems: tuple[str, ...]
-    accepted: tuple[str, ...] = ()  # changed or removed cases the caller accepted by name
+    accepted: tuple[str, ...] = ()  # changed or removed cases accepted by name
+    # New or changed cases that passed no trial, accepted by name as failing for now.
+    accepted_failing: tuple[str, ...] = ()
+    changed_cases: tuple[ChangedCase, ...] = ()  # those of ``changed``, and how each did
     exact: bool = False  # every fall beyond max_drop counted as real
     interval: Interval | None = None
     baseline_interval: Interval | None = None
@@ -339,6 +374,12 @@ class Comparison(Frozen):
     min_detectable_case: tuple[Count, Count] | None = None
     false_alarm_bound: Rate | None = None
     single_trial: tuple[str, ...] = ()  # compared cases with one judged trial in a report
+    max_cost_rise: float | None = None  # the limit that was set, if one was
+    spending: Spending | None = None  # None when nothing was compared
+    new: tuple[NewCase, ...] = ()  # the cases in ``added``, with how they did
+    never_passed: tuple[str, ...] = ()  # compared cases that passed no trial in either report
+    models: tuple[ModelUsed, ...] = ()  # which models ran and judged now (see Report.models)
+    baseline_models: tuple[ModelUsed, ...] = ()
 
     def table(self) -> str:
         """The comparison for a CI log."""
@@ -346,6 +387,8 @@ class Comparison(Frozen):
         if self.delta is not None:
             lines.append(self._headline(self.delta))
         lines += [f"FAIL: {problem}" for problem in self.problems] or ["OK"]
+        if self.spending is not None:
+            lines += self.spending.lines()
         if self.delta is not None:
             lines += self._what_it_can_see(self.delta)
         if self.changes:
@@ -364,17 +407,42 @@ class Comparison(Frozen):
             header = ["case", "now", "interval", "baseline", "interval", "change", "by-chance"]
             lines.append(_render(header, rows))
         if self.changed:
+            # A comparison from before the counts were kept has only the names.
+            counted = [
+                f"{c.case} ({c.passed} of {c.judged} passed; {c.baseline_passed} of "
+                f"{c.baseline_judged} before the change)"
+                for c in self.changed_cases
+            ]
             lines.append(
-                "not compared, the case or its graders changed: " + ", ".join(self.changed)
+                "not compared, the case or its graders changed: "
+                + ", ".join(counted or self.changed)
             )
         if self.unjudged:
             lines.append("not compared, no trial was judged: " + ", ".join(self.unjudged))
-        if self.added:
-            lines.append("new cases: " + ", ".join(self.added))
+        if self.never_passed:
+            lines.append(
+                "passed no trial, now or in the baseline, so these cases cannot show a "
+                "regression: " + ", ".join(self.never_passed)
+            )
+        if self.new:
+            lines.append(
+                "new cases: "
+                + ", ".join(f"{new.case} ({new.passed} of {new.judged} passed)" for new in self.new)
+            )
         if self.removed:
             lines.append("removed cases: " + ", ".join(self.removed))
         if self.accepted:
             lines.append("accepted: " + ", ".join(self.accepted))
+        if self.accepted_failing:
+            lines.append(
+                "accepted as failing for now, so they guard nothing yet: "
+                + ", ".join(self.accepted_failing)
+            )
+        lines += [f"now, {line}" for line in _who.lines(self.models)]
+        lines += [f"baseline, {line}" for line in _who.lines(self.baseline_models)]
+        lines += [
+            f"warning: {warning}" for warning in _who.warnings(self.models, self.baseline_models)
+        ]
         return "\n".join(lines)
 
     def _headline(self, delta: float) -> str:
@@ -482,6 +550,8 @@ class Report(Frozen):
     usage_known: bool = True  # False: some trial's tokens are partial
     judge_usage_known: bool = True
     outages: Count = 0  # see CaseReport.outages
+    # Which models ran and judged, on which settings and when. Empty in an older report.
+    models: tuple[ModelUsed, ...] = ()
 
     @model_validator(mode="after")
     def _counts_add_up(self) -> Report:
@@ -559,6 +629,7 @@ class Report(Frozen):
             budget_usd=budget_usd,
             usage_known=all(c.usage_known for c in cases),
             judge_usage_known=all(c.judge_usage_known for c in cases),
+            models=_who.merged(model for r in results for model in r.models),
         )
 
     @property
@@ -575,7 +646,9 @@ class Report(Frozen):
         *,
         max_drop: float = 0.0,
         accept: Collection[str] = (),
+        accept_failing: Collection[str] = (),
         exact: bool = False,
+        max_cost_rise: float | None = None,
     ) -> Comparison:
         """Compare with a baseline, for a CI gate.
 
@@ -611,7 +684,19 @@ class Report(Frozen):
         A case changed since the baseline fails the gate (its graders could have been
         weakened), and so does one that is gone (it could have been the failing one), unless
         ``accept`` names it: the person who changes a case says so in the same change. A new
-        case needs no acceptance.
+        case needs no acceptance when it passes.
+
+        A new or changed case that passes none of its trials fails the gate too, unless
+        ``accept_failing`` names it: in the next baseline it would be a case that cannot fall,
+        so it would look like a guard and never be one. ``accept`` does not cover that: "I
+        meant to change it" is not "it is meant to fail". ``accept_failing`` covers both, for
+        as long as the case passes nothing.
+
+        ``max_cost_rise`` is the largest rise of a mean trial's cost allowed, as a part of what
+        it was (0.2 is a fifth more), over the compared cases and without the judges. None, the
+        default, sets no limit; the cost, tokens and time are shown either way. A cost that is
+        unknown fails a limit. The rise is not tested for luck: leave room for what an agent on
+        a real model varies by.
 
         A comparison that cannot measure fails too, with the reason in ``problems``: a
         baseline of another suite, unfinished trials in either report, trials either report
@@ -624,8 +709,10 @@ class Report(Frozen):
             or not (math.isfinite(max_drop) and 0 <= max_drop <= 1)
         ):
             raise ConfigError(f"max_drop must be a number from 0 to 1, not {max_drop!r}")
-        if isinstance(accept, str) or not all(isinstance(case, str) for case in accept):
-            raise ConfigError(f"accept must be a collection of case ids, not {accept!r}")
+        for name, ids in (("accept", accept), ("accept_failing", accept_failing)):
+            if isinstance(ids, str) or not all(isinstance(case, str) for case in ids):
+                raise ConfigError(f"{name} must be a collection of case ids, not {ids!r}")
+        check_limit(max_cost_rise)
         before = {c.case: c for c in baseline.cases}
         now = {c.case: c for c in self.cases}
         pairs: list[CaseChange] = []
@@ -680,7 +767,19 @@ class Report(Frozen):
                 "no case can be compared: each one is new, removed, changed or has no judged trial"
             )
         problems += _drops(pairs, max_drop=max_drop, exact=exact)
-        problems += _unaccepted(changed, removed, accept)
+        edited = [_changed_case(before[case], now[case]) for case in changed]
+        new = [
+            NewCase(case=c.case, passed=c.passed, judged=c.judged)
+            for c in self.cases
+            if c.case not in before
+        ]
+        failing = [c for c in (*new, *edited) if c.never_passed]
+        meant = [c.case for c in failing if c.case in accept_failing]
+        problems += _unaccepted(changed, removed, {*accept, *meant})
+        problems += _never_passed([c for c in failing if c.case not in accept_failing])
+        spent = spending([(before[p.case], now[p.case]) for p in pairs])
+        too_dear = None if spent is None or max_cost_rise is None else spent.problem(max_cost_rise)
+        problems += [] if too_dear is None else [too_dear]
         return Comparison(
             ok=not problems,
             max_drop=max_drop,
@@ -696,17 +795,25 @@ class Report(Frozen):
             removed=tuple(removed),
             problems=tuple(problems),
             accepted=tuple(c for c in [*changed, *removed] if c in accept),
+            accepted_failing=tuple(meant),
+            changed_cases=tuple(edited),
             exact=exact,
+            max_cost_rise=max_cost_rise,
+            spending=spent,
+            new=tuple(new),
+            models=self.models,
+            baseline_models=baseline.models,
+            never_passed=tuple(p.case for p in pairs if not p.passed and not p.baseline_passed),
             **_worth(pairs, max_drop=max_drop, exact=exact),
         )
 
     # ---- JSON -----------------------------------------------------------------------------
 
     def to_json(self, *, indent: int | None = 2) -> str:
-        """The report as JSON. A report without outages leaves the ``outages`` counts out, so
-        it is the same version-1 file as before outages existed, and an older meshloop (whose
-        reports refuse unknown fields) still reads it as a baseline. One with an outage keeps
-        them: an older meshloop refuses it, which is right, as its gate would fail anyway."""
+        """The report as JSON. A report without outages leaves the ``outages`` counts out, as
+        version 1 had none at first. A report that names its models (every report of an eval
+        that ran from 2026-12-27 on) is refused by a meshloop from before that, whose reports
+        refuse unknown fields: read old reports with a new meshloop, not the other way round."""
         exclude = None if self.outages else _NO_OUTAGES
         return self.model_dump_json(indent=indent, exclude=exclude)
 
@@ -821,7 +928,8 @@ class Report(Frozen):
             notes.append(f"{_many(self.errors, 'error')}, in no rate: could not be judged")
         if self.outages:
             notes.append(f"{_many(self.outages, 'outage')}, in no rate: the provider lost calls")
-        lines = [title, _render(header, rows), "; ".join(notes)]
+        lines = [title, _render(header, rows), "; ".join(notes), *_who.lines(self.models)]
+        lines += [f"warning: {warning}" for warning in _who.warnings(self.models)]
         if self.unfinished:
             lines.append(
                 f"unfinished ({len(self.unfinished)}): "
@@ -945,6 +1053,29 @@ def _unaccepted(
             f"gone: {', '.join(gone)}. Accept {_them(gone)} by name if the removal is meant"
         )
     return problems
+
+
+def _changed_case(old: CaseReport, now: CaseReport) -> ChangedCase:
+    return ChangedCase(
+        case=now.case,
+        passed=now.passed,
+        judged=now.judged,
+        baseline_passed=old.passed,
+        baseline_judged=old.judged,
+    )
+
+
+def _never_passed(cases: Sequence[NewCase]) -> list[str]:
+    """The new and changed cases that passed no trial and that nobody accepted as failing, as
+    one problem."""
+    if not cases:
+        return []
+    named = ", ".join(f"{case.case} (0 of {case.judged})" for case in cases)
+    return [
+        f"{_many(len(cases), 'new or changed case')} passed no trial: {named}. A case that "
+        "fails from the start cannot show a regression: fix it, or name it in accept_failing "
+        "(--accept-failing) if it is meant to fail for now"
+    ]
 
 
 def _them(cases: Sequence[str]) -> str:

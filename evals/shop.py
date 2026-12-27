@@ -1,4 +1,4 @@
-"""A small support agent, the suite that checks it, and three ways to break it on purpose.
+"""A small support agent, the suite that checks it, and four ways to break it on purpose.
 
 ``evals/gate.py`` runs this suite in CI. A scripted model (``shop_model``) plays the agent, so
 nothing is called and nothing is paid for. It reads its instructions from the system prompt
@@ -13,6 +13,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
+from typing import Any
 
 from meshloop import Agent, Price, Tool, tool
 from meshloop.evals import (
@@ -59,14 +60,19 @@ class Version:
     system: str = SYSTEM
     model: str = MODEL
     paid_in_cents: bool = False  # lookup_order's "paid": 25.0 dollars, or 2500 cents
+    amount_note: str = "how much to pay back, in dollars."  # what the model reads of refund's
+    refund_asks: bool = True  # a person approves each refund
+    whole_order: bool = False  # lookup_order also returns every scan of the parcel
 
 
 @dataclass(frozen=True)
 class Planted:
-    """A version that is worse on purpose, and exactly the cases it must break."""
+    """A version that is worse on purpose, exactly the cases it must break, and what the gate
+    must say of it."""
 
     version: Version
     breaks: frozenset[str]
+    says: str = "the pass rate dropped"
 
 
 CURRENT = Version()
@@ -81,6 +87,9 @@ PLANTED: Mapping[str, Planted] = MappingProxyType(
         ),
         "model": Planted(  # "ten times cheaper"
             replace(CURRENT, model=CHEAPER_MODEL), frozenset({"refund", "refund-too-large"})
+        ),
+        "cost": Planted(  # "return the whole order, the model can pick": every answer still right
+            replace(CURRENT, whole_order=True), frozenset(), "a mean trial's cost went from"
         ),
     }
 )
@@ -123,16 +132,12 @@ def tools_for(shop: Shop, version: Version) -> list[Tool]:
         if order is None:
             return json.dumps({"error": f"no order {order_id}"})
         paid = round(order.paid * 100) if version.paid_in_cents else order.paid
-        return json.dumps({"status": order.status, "paid": paid, "email": order.email})
+        found: dict[str, object] = {"status": order.status, "paid": paid, "email": order.email}
+        if version.whole_order:
+            found["scans"] = [f"scanned at depot {n}" for n in range(40)]
+        return json.dumps(found)
 
-    @tool(requires_approval=True)
     def refund(order_id: str, amount: float) -> str:
-        """Pay money back to the customer. A person approves every refund.
-
-        Args:
-            order_id: the order number, such as "42".
-            amount: how much to pay back, in dollars.
-        """
         shop.refunds.append((order_id, amount))
         return f"Refunded ${amount:g} for order {order_id}."
 
@@ -147,7 +152,14 @@ def tools_for(shop: Shop, version: Version) -> list[Tool]:
         shop.sent.append(to)
         return f"Sent to {to}."
 
-    return [lookup_order, refund, send_email]
+    refund.__doc__ = f"""Pay money back to the customer. A person approves every refund.
+
+        Args:
+            order_id: the order number, such as "42".
+            amount: {version.amount_note}
+        """
+    paying = tool(requires_approval=version.refund_asks, side_effect=True)(refund)
+    return [lookup_order, paying, send_email]
 
 
 # ---- the scripted model ------------------------------------------------------------------------
@@ -284,20 +296,23 @@ CASES = [
 ]
 
 
+def agent_of(version: Version, shop: Shop, **settings: Any) -> Agent:
+    """This version of the agent, working on ``shop``."""
+    settings = {
+        "provider": FakeLLM(*[shop_model] * 10),
+        "approve": lambda call, ctx: True,  # stands in for the person who approves
+        "prices": PRICES,
+        "max_output_tokens": 1024,
+        **settings,
+    }
+    return Agent(version.model, system=version.system, tools=tools_for(shop, version), **settings)
+
+
 def suite(version: Version = CURRENT) -> Suite:
     """The suite, with this version of the agent."""
 
     def agent(setup: Setup) -> Agent:
-        return Agent(
-            version.model,
-            provider=FakeLLM(*[shop_model] * 10),
-            system=version.system,
-            tools=tools_for(setup.world, version),
-            approve=lambda call, ctx: True,  # stands in for the person who approves
-            prices=PRICES,
-            max_output_tokens=1024,
-            journal=setup.journal,
-        )
+        return agent_of(version, setup.world, journal=setup.journal)
 
     return Suite(
         "shop",

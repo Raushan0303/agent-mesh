@@ -156,7 +156,9 @@ from ..result import RunResult
 from ..state import RunState, waiting_reason
 from ..tools import _log_failure
 from ..types import Price, StopReason, Usage, clean_text
+from . import _who
 from ._util import being_cancelled, describe, digest, maybe_await, provider_settings
+from ._who import ModelUsed
 from .graders import GradeContext, Grader, reached_a_tool
 from .judge import Judge
 from .report import CaseReport, Grade, Outcome, Report, TrialResult, Unfinished
@@ -532,6 +534,7 @@ class _Tally:
     judge_cost: float | None = 0.0
     judge_usage: Usage = field(default_factory=Usage)
     judge_usage_known: bool = True
+    models: list[ModelUsed | None] = field(default_factory=list)  # who ran, one for each run
 
     def add(self, records: Sequence[Record], *, judge: bool) -> None:
         if not records:
@@ -670,6 +673,9 @@ class Runner:
             raise ReplayError(self._another_agent(plan))
         reused = self._reusable(plan)
         if reused is not None:
+            if not reused.models:  # stored before a result said which models ran: its logs do
+                models = _who.merged((await self._tally(plan)).models)
+                reused = reused.model_copy(update={"models": models})
             plan.reuse = reused
             self._count(reused.total_cost_usd)
             return plan
@@ -1078,11 +1084,26 @@ class Runner:
         that share a key share their runs, which are counted once."""
         tally = _Tally()
         graders = self.suite.graders(plan.case)
+        keys = self.suite.grader_keys(plan.case)
         for attempt in range(plan.attempt + 1):
             run_id = self.run_id(plan.case, plan.trial, attempt)
-            tally.add(await self.store.journal.load(run_id), judge=False)
-            for judged in dict.fromkeys(j for grader in graders for j in grader.run_ids(run_id)):
-                tally.add(await self.store.journal.load(judged), judge=True)
+            records = await self.store.journal.load(run_id)
+            tally.add(records, judge=False)
+            tally.models.append(
+                _who.used(records, role="agent", name=_who.AGENT, settings=plan.agent_key)
+            )
+            judged: dict[str, Sequence[Record]] = {}
+            for grader in graders:
+                for judgment in grader.run_ids(run_id):
+                    if judgment not in judged:
+                        judged[judgment] = await self.store.journal.load(judgment)
+                        tally.add(judged[judgment], judge=True)
+                    settings = keys[grader.name]
+                    tally.models.append(
+                        _who.used(
+                            judged[judgment], role="judge", name=grader.name, settings=settings
+                        )
+                    )
         return tally
 
     async def _result(
@@ -1104,6 +1125,7 @@ class Runner:
             outcome=outcome,
             stop_reason=result.stop_reason if result is not None else None,
             answer=answer[:_ANSWER_CHARS] if answer is not None else None,
+            answer_digest=digest(answer) if answer is not None else None,
             error=error,
             grades=grades,
             cost_usd=tally.cost,
@@ -1119,6 +1141,7 @@ class Runner:
             grading_key=self.suite.grading_key(plan.case),
             grader_keys=self.suite.grader_keys(plan.case),
             timeout_s=self.settings.timeout_s if outcome is Outcome.TIMEOUT else None,
+            models=_who.merged(tally.models),
         )
 
     async def _put(self, plan: _Plan, result: TrialResult | None) -> None:
