@@ -115,9 +115,8 @@ PROTECTIONS = (
         (
             Edit(
                 AGENT,
-                "            if tool is not None and tool.side_effect:\n"
-                "                if _is_set(cancel):",
-                "            if False:\n                if _is_set(cancel):",
+                "            if tool is not None and tool.side_effect and not waited:\n",
+                "            if False:\n",
             ),
         ),
     ),

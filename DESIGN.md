@@ -529,28 +529,28 @@ no side effect, uses no wrong key, and gives the right answer from a valid log".
 The suite above says that the whole holds. It does not say which part does the work. So
 `tests/chaos/ablation.py` switches off one protection at a time, in a copy of the source, and runs
 the crash points again on `JsonlJournal` and `SqliteJournal`. A run went wrong when the check above
-finds anything. Run on 2026-12-27 on a busy laptop (macOS, Python 3.14, 8 minutes) with
+finds anything. Run on 2026-12-27 on a busy laptop (macOS, Python 3.14, 5 minutes) with
 `python -m tests.chaos.ablation`; where two processes race, the counts differ a little each time:
 
 | Switched off | Runs that went wrong | What went wrong (runs) | A person was asked |
 |---|:-:|---|:-:|
-| nothing | 0 of 208 | nothing | 32 |
-| nothing, with two processes on one run | 0 of 208 | nothing | 32 |
-| a side effect's start is logged before it runs (`tool_started`) | 170 of 170 | a side effect the log does not know about (170); a side effect happened twice (16) | 0 |
-| a cut-off side effect waits for a person | 16 of 208 | a side effect happened twice (16) | 0 |
-| a call that starts again keeps its idempotency key | 48 of 208 | a run could not be finished (48) | 32 |
-| two copies of one idempotent call share a key | 210 of 210 | a charge went out under a wrong key, or two (210) | 32 |
-| a model call is logged before it is sent (`model_requested`) | 190 of 190 | a model call the log does not know about (190) | 32 |
-| the lease, with two processes on one run | 202 of 208 | a worker stopped with an error (202) | 32 |
-| the journal's rule of one event per place, with two processes on one run | 0 of 208 | nothing | 32 |
-| both: the lease and that rule, with two processes on one run | 202 of 208 | a worker stopped with an error (104); an acknowledged record was lost (89); a run could not be finished (80); a model call the log does not know about (78); a side effect the log does not know about (73); a side effect happened twice (68) | 38 |
-| nothing, with a check for each side effect (`verify=`) | 0 of 248 | nothing | 0 |
-| the check is asked before a person is | 0 of 248 | nothing | 48 |
+| nothing | 0 of 212 | nothing | 32 |
+| nothing, with two processes on one run | 0 of 212 | nothing | 32 |
+| a side effect's start is logged before it runs (`tool_started`) | 174 of 174 | a side effect the log does not know about (174); a side effect happened twice (16) | 0 |
+| a cut-off side effect waits for a person | 16 of 212 | a side effect happened twice (16) | 0 |
+| a call that starts again keeps its idempotency key | 48 of 212 | a run could not be finished (48) | 32 |
+| two copies of one idempotent call share a key | 214 of 214 | a charge went out under a wrong key, or two (214) | 32 |
+| a model call is logged before it is sent (`model_requested`) | 194 of 194 | a model call the log does not know about (194) | 32 |
+| the lease, with two processes on one run | 208 of 212 | a worker stopped with an error (208) | 32 |
+| the journal's rule of one event per place, with two processes on one run | 0 of 212 | nothing | 32 |
+| both: the lease and that rule, with two processes on one run | 208 of 212 | a worker stopped with an error (109); an acknowledged record was lost (87); a model call the log does not know about (84); a side effect the log does not know about (74); a side effect happened twice (73); a run could not be finished (35); a charge went out under a wrong key, or two (1) | 47 |
+| nothing, with a check for each side effect (`verify=`) | 0 of 252 | nothing | 0 |
+| the check is asked before a person is | 0 of 252 | nothing | 48 |
 | nothing, with a run that kills every scan | 0 of 8 | nothing | 0 |
 | a scan sets a run aside after 3 pickups | 2 of 8 | every scan was killed (2) | 0 |
 | a scan drives the runs that may be to blame last | 0 of 8 | nothing | 0 |
 | both: a scan drives the runs in order and sets none aside | 8 of 8 | a healthy run was never finished (6); every scan was killed (2) | 0 |
-| a record is synced to the disk before it counts (`fsync`) | 0 of 208 | nothing | 32 |
+| a record is synced to the disk before it counts (`fsync`) | 0 of 212 | nothing | 32 |
 
 How to read it:
 
