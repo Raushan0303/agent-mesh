@@ -10,13 +10,16 @@ A run is one question asked over and over: given the log so far, what happens ne
                       AwaitOutcome  a call that changes the outside world was cut off and
                                     nobody knows whether it took effect: a person must say
                       SendBack      the answer does not match output_type: ask once more
+                      Compact       the conversation nears its limit: ask for a summary of the
+                                    old turns, and send that from here on (ADR 0011)
                       Finish        record why the run stopped
 
 ``decide`` reads the state and the Agent's fixed settings, nothing else, so the same log
-always leads to the same next step. Only two steps touch the outside world, the model call
-and the tool calls, and each is written down before it acts and recorded after it: a model
-call is announced (``model_requested``, with its worst-case cost) before it is sent, and a
-side effect (``tool_started``) before it runs. That is why a resumed run continues where a
+always leads to the same next step. (One fact may come from outside: the provider's own count
+of a request that the log cannot show to fit.) Only two kinds of step touch the outside world,
+the model calls and the tool calls, and each is written down before it acts and recorded after
+it: a model call is announced (``model_requested``, with its worst-case cost) before it is sent,
+and a side effect (``tool_started``) before it runs. That is why a resumed run continues where a
 crashed one stopped, why a call lost in a crash still counts against the budget, and why a
 finished run, opened again, returns its result without calling anything.
 
@@ -45,6 +48,7 @@ from typing import Any, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ValidationError
 
+from ._compaction import WORTH, Compact, actions_done, next_compaction, why_unusable
 from ._controls import (
     STOP_WITHHELD,
     WITHHELD,
@@ -64,10 +68,15 @@ from ._offload import OFFLOAD_LEAST, ReadResult
 from ._redact import mask_known
 from .context import (
     _MARGIN_TOKENS,
+    _SUMMARY_LEAST,
+    COMPACTION_ATTEMPTS,
     READ_RESULT,
     READ_RESULT_SCHEMA,
+    Compaction,
     TokenEstimate,
+    _estimate,
     _last_call,
+    careful_tokens,
     estimate_tokens,
     handle_for,
     preview,
@@ -79,6 +88,9 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
     Event,
     LimitsRaised,
     ModelFailed,
@@ -107,7 +119,7 @@ from .prompt import (
     render,
     response_format_for,
 )
-from .providers import Provider, StreamingProvider, resolve
+from .providers import CountingProvider, Provider, StreamingProvider, resolve
 from .result import RunResult
 from .state import LIMIT_BEHIND, RunState, Turn
 from .tools import (
@@ -126,6 +138,7 @@ from .tools import (
 )
 from .types import (
     AssistantMessage,
+    Message,
     ModelCost,
     ModelRequest,
     ModelResponse,
@@ -142,6 +155,7 @@ from .types import (
     ToolCall,
     ToolChoice,
     Usage,
+    UserMessage,
     clean_text,
 )
 
@@ -178,6 +192,11 @@ RESERVATION_SLACK_TOKENS = _MARGIN_TOKENS
 # since Python refuses to parse it (CHAOS-13).
 _MAX_COUNT = 10**15
 _WINDOW = "context_window"  # the finish_reason of a reply that filled the model's window
+# What helps a run whose conversation no longer fits the model.
+_ROOM_ADVICE = (
+    "Set max_context_tokens to the size of the model's window, so a run stops, or compacts "
+    "(compaction=), before that; offload_over_chars keeps long tool results out of the prompt"
+)
 _TOOL_CHOICES = ("auto", "none", "required")
 _EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 # A cache write's price as a multiple of input, by the lifetime a provider's ``cache_ttl``
@@ -239,8 +258,9 @@ _DecisionStep = Literal[
     "run_tools",  # 10 calls wait for their results
     "max_turns",  # 11 max_turns model calls were made
     "breaker",  # 12 MODEL_ATTEMPTS requests of one turn got no reply
-    "context_full",  # 13 the next request could be too long
-    "call_model",  # 14 otherwise
+    "compact",  # 13 the next request is, or could soon be, too long, and a summary helps
+    "context_full",  # 14 the next request could be too long
+    "call_model",  # 15 otherwise
 ]
 _DECISION_ORDER: tuple[_DecisionStep, ...] = get_args(_DecisionStep)
 # Why a cut-off call that could run again (idempotent) waits for a person instead, by the
@@ -320,7 +340,19 @@ class Hooks:
 
 @dataclass(frozen=True, slots=True)
 class CallModel:
-    pass
+    """``count``: the log cannot show that the request fits, so ask the provider for its size
+    first and decide again. ``estimate``: nobody could count it, and it is sent on a careful
+    estimate of this many tokens."""
+
+    count: bool = False
+    estimate: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Counted:
+    """The provider was asked how many tokens the next request holds; None: it did not say."""
+
+    tokens: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,7 +393,14 @@ class SendBack:
     feedback: str
 
 
-Action = CallModel | RunTools | FinishStored | AskApproval | AwaitOutcome | SendBack | Finish
+Action = (
+    CallModel | RunTools | FinishStored | AskApproval | AwaitOutcome | SendBack | Compact | Finish
+)
+
+
+# What the size of a request is worked out from (``Agent._measured``): the request, the one the
+# last counted reply answered, and that reply's counts. The arguments of ``context._estimate``.
+_Measured = tuple[ModelRequest, ModelRequest | None, Usage | None]
 
 
 class Agent:
@@ -383,7 +422,8 @@ class Agent:
       ``arun(raise_limits=...)`` raises one, and the log says so.
     * Everything else comes from the Agent that continues the run: ``prices``,
       ``temperature``, ``max_output_tokens``, ``reasoning_effort``, ``metadata``,
-      ``approve``, hooks and callbacks.
+      ``approve``, ``compaction``, hooks and callbacks. A summary that the log holds is sent
+      by whichever Agent continues the run.
     """
 
     def __init__(
@@ -403,6 +443,7 @@ class Agent:
         loop_limit: int | None = 3,
         max_context_tokens: int | None = None,
         max_tool_calls: int | None = None,
+        compaction: Compaction | None = None,
         offload_over_chars: int | None = None,
         max_output_tokens: int | None = None,
         temperature: float | None = None,
@@ -459,12 +500,21 @@ class Agent:
                 last ``loop_limit`` of them got the same result. A repeat whose result
                 changed (run the tests after each edit) is progress, not a loop. ``None``
                 turns the check off; ``max_turns`` still ends a run that never stops.
-            max_context_tokens: the most tokens one request may hold. Before each model call
-                the agent works out the most the request can be, and a run whose next one
-                could pass this stops with ``context_full`` instead of sending it. The
-                estimate starts from the provider's own count of the last request and never
-                guesses low (one token per new byte), so a first request of plain English
-                counts at about four times its real size: leave room. None sends any size.
+            max_context_tokens: the most tokens one model call may hold, its request and the
+                room for its reply (``max_output_tokens``) together: the size of the model's
+                window, or less. Before each call the agent works out the request's size,
+                starting from the provider's own count of the last one, and a run whose next
+                request does not fit stops with ``context_full`` instead of sending it. What is
+                new counts one token per byte, which is never too low. When only that much is
+                over the limit, the provider is asked to count (``count_tokens``: Claude can),
+                or else a careful estimate decides, about twice what English really holds, and a
+                warning says so. None sends any size.
+            compaction: a ``meshloop.context.Compaction``: when the conversation nears
+                ``max_context_tokens``, the oldest turns are replaced in the prompt by a summary
+                the model writes, and the run goes on. The log keeps every turn. The summary is
+                one more model call, which counts for the budget but not for ``max_turns``. None
+                (the default) never does: a summary loses detail and costs money, so it is
+                yours to turn on. Needs ``max_context_tokens``.
             max_tool_calls: the most tool calls the model may ask for in one run, whatever
                 becomes of them. A reply that passes it ends the run with ``max_tool_calls``, and
                 none of its calls runs. None sets no limit; ``max_turns`` bounds the replies, not
@@ -592,6 +642,7 @@ class Agent:
             raise ConfigError(
                 f"max_turns and loop_limit must be whole numbers, budget_usd a number: {exc}"
             ) from None
+        _check_compaction(compaction, limits, max_output_tokens)
         self.model = model
         self.system = clean_text(system) if system is not None else None
         self.toolbox = tools if isinstance(tools, Toolbox) else Toolbox(tools)
@@ -629,6 +680,7 @@ class Agent:
         self.loop_limit = loop_limit
         self.max_context_tokens = max_context_tokens
         self.max_tool_calls = max_tool_calls
+        self.compaction = compaction
         self.limits = limits  # recorded in run_started; a resume can only tighten them
         self.prices: Mapping[str, Price] = MappingProxyType(dict(prices or {}))
         self.approve = approve
@@ -676,6 +728,12 @@ class Agent:
         self._check_budget()
         self._check_price_tiers()
         self._check_cache_prices()
+        weighs_money = compaction is not None and compaction.policy == "rent_or_buy"
+        if weighs_money and self._price(self._wire_model) is None:
+            raise ConfigError(
+                "Compaction(policy='rent_or_buy') weighs money, so it needs a price for "
+                f"model {model!r} (prices=)"
+            )
         self._frozen = True
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -968,6 +1026,10 @@ class Agent:
                 before = len(run.state.events)
                 cancelled = _is_set(cancel)
                 action = self._decide(run.state, cancelled=cancelled)
+                if isinstance(action, CallModel) and action.count:
+                    counted = await self._count(run.state)
+                    cancelled = _is_set(cancel)  # counting takes time: it may have come since
+                    action = self._decide(run.state, cancelled=cancelled, counted=counted)
                 match action:
                     case Finish():
                         await run.finish(action)
@@ -985,7 +1047,13 @@ class Agent:
                         await self._finish_stored(run, action)
                     case RunTools():
                         await self._run_tools(run, action, cancel)
+                    case Compact():
+                        run.warn_of(action)
+                        await self._compact(run, action)
+                        if _outage(run.state):
+                            return run.result()
                     case CallModel():
+                        run.warn_of(action)
                         await self._call_model(run)
                         if _outage(run.state):  # stays open: a later arun asks again
                             return run.result()
@@ -1044,12 +1112,17 @@ class Agent:
         log written before limits were recorded has none, so this Agent's apply."""
         return state.limits_under(self.limits)
 
-    def _decide(self, state: RunState, *, cancelled: bool) -> Action:
-        return self._decide_step(state, cancelled=cancelled)[1]
+    def _decide(
+        self, state: RunState, *, cancelled: bool, counted: _Counted | None = None
+    ) -> Action:
+        return self._decide_step(state, cancelled=cancelled, counted=counted)[1]
 
-    def _decide_step(self, state: RunState, *, cancelled: bool) -> tuple[_DecisionStep, Action]:
+    def _decide_step(
+        self, state: RunState, *, cancelled: bool, counted: _Counted | None = None
+    ) -> tuple[_DecisionStep, Action]:
         """What happens next, and the step of ``_DECISION_ORDER`` that decided it. Pure: it
-        reads only the state and the Agent's settings."""
+        reads only the state and the Agent's settings. ``counted``: what the provider said about
+        the size of the next request, once a first answer (``CallModel.count``) asked for it."""
         limits = self._limits(state)
         turn = state.last_turn
         if turn is not None:
@@ -1062,7 +1135,7 @@ class Agent:
                     return "send_back", again
                 return "final", self._final(turn)  # kept even when its cost is unknown
         failure = state.model_failure
-        if failure is not None and not failure.retryable:
+        if failure is not None and not failure.retryable and not failure.too_long:
             return "model_failed", Finish(StopReason.ERROR, error=_failure_text(failure))
         stored = state.unfinished_outputs()
         if stored:
@@ -1118,10 +1191,7 @@ class Agent:
             return "max_turns", Finish(StopReason.MAX_TURNS, error=used)
         if state.unanswered_requests >= MODEL_ATTEMPTS:  # the breaker (ADR 0007 A)
             return "breaker", Finish(StopReason.ERROR, error=_breaker_note(state))
-        full = self._context_full(state, limits)
-        if full is not None:
-            return "context_full", full
-        return "call_model", CallModel()
+        return self._next_call(state, limits, counted)
 
     def _stop(
         self, state: RunState, limits: RunLimits, *, cancelled: bool
@@ -1169,25 +1239,112 @@ class Agent:
         problem = feedback(self.output_type, answer)
         return SendBack(turn.number, problem) if problem is not None else None
 
-    def _context_full(self, state: RunState, limits: RunLimits) -> Finish | None:
-        """How a run ends whose next request is, or could be, too long, or None: found here,
-        so it is never sent (ADR 0009). A reply that filled the model's own window ends the
-        run too: the next request holds all of that reply, and more."""
-        if state.last_turn is not None and state.last_turn.response.finish_reason == _WINDOW:
-            return Finish(StopReason.CONTEXT_FULL, error=_window_note("the next request"))
-        if limits.max_context_tokens is None:
+    def _next_call(
+        self, state: RunState, limits: RunLimits, counted: _Counted | None
+    ) -> tuple[_DecisionStep, Action]:
+        """The last steps: the next request is sent when it fits, a summary makes room when it
+        does not or soon will not, and otherwise the run ends (ADR 0009, ADR 0011).
+
+        A summary that the policy asks for early is chosen from the log alone. One that is
+        bought because the request would not fit waits for the provider's count, when it can
+        count: a summary costs money and detail, and the count is free. The choice is
+        then on record (``compaction_requested``), so a resumed run builds on the same one."""
+        refused = _no_room(state)
+        limit = limits.max_context_tokens
+        if limit is None:
+            if refused is not None:
+                return "context_full", Finish(StopReason.CONTEXT_FULL, error=refused)
+            return "call_model", CallModel()
+        measured = self._measured(state, self._request(state), None)
+        fits, tokens = self._fits(measured, limit, room=self._reply_room)
+        exact = counted.tokens if counted is not None else None
+        if exact is not None:
+            tokens = exact + self._reply_room
+        ask = refused is None and not fits and counted is None and self._can_count
+        too_long = refused is not None or (not ask and tokens > limit)
+        summary = self._next_compaction(
+            state, measured, limit, too_long=too_long, refused=refused is not None
+        )
+        if isinstance(summary, Compact):
+            return "compact", summary
+        if ask:
+            return "call_model", CallModel(count=True)
+        if too_long:
+            full = refused or _over_limit(tokens, self._reply_room, limit)
+            if summary is not None:
+                full = f"{full}; no summary made room: {summary}"
+            return "context_full", Finish(StopReason.CONTEXT_FULL, error=full)
+        guessed = not fits and exact is None
+        return "call_model", CallModel(estimate=tokens if guessed else None)
+
+    @property
+    def _reply_room(self) -> int:
+        """The part of ``max_context_tokens`` kept for the reply: a server counts it with the
+        request (CTX-N2). Nothing without ``max_output_tokens``: how long a reply may be is
+        then not known here."""
+        return self.max_output_tokens or 0
+
+    def _fits(self, measured: _Measured, limit: int, *, room: int) -> tuple[bool, int]:
+        """Whether a request surely fits ``limit`` with ``room`` for its reply, at one token
+        per byte that nobody counted yet; and its size with that room, the careful estimate's
+        when it does not surely fit."""
+        request, previous, usage = measured
+        most = estimate_tokens(request, previous=previous, usage=usage).most + room
+        if most <= limit:
+            return True, most
+        return False, careful_tokens(request, previous=previous, usage=usage) + room
+
+    def _next_compaction(
+        self,
+        state: RunState,
+        measured: _Measured,
+        limit: int,
+        *,
+        too_long: bool,
+        refused: bool,
+    ) -> Compact | str | None:
+        """The summary to ask for instead of sending the next request (``measured``) now, or
+        why there is none to ask for. None for an agent that does not compact."""
+        settings = self.compaction
+        if settings is None:
             return None
-        most = self._size(state, self._request(state)).most
-        if most <= limits.max_context_tokens:
-            return None
-        return Finish(
-            StopReason.CONTEXT_FULL,
-            error=f"the next request could hold up to {most:,} tokens, which is over "
-            f"max_context_tokens={limits.max_context_tokens:,}, so it was not sent",
+        most = settings.summary_tokens(limit - self._reply_room)
+
+        def fires() -> bool:
+            return settings._fires(
+                state,
+                _estimate(*measured),
+                max_context_tokens=max(1, limit - self._reply_room),
+                summary_tokens=most,
+                price=self._price(self._wire_model),
+            )
+
+        def ask(through: int) -> Compact | None:
+            asked = self._summary_request(state, settings, through)
+            size = self._measured(state, asked, through + 1)
+            surely, tokens = self._fits(size, limit, room=most)
+            if tokens > limit:
+                return None
+            return Compact(through, estimate=None if surely else tokens)
+
+        return next_compaction(
+            settings,
+            state,
+            summary_tokens=most,
+            fires=fires,
+            ask=ask,
+            too_long=too_long,
+            refused=refused,
         )
 
     def _unknown_cost(self, state: RunState) -> str:
-        if any(t.response.cost_usd is None for t in state.turns):
+        replies = [
+            event
+            for event in state.events
+            if isinstance(event, ModelResponded | ContextCompacted)
+            or (isinstance(event, CompactionFailed) and event.replied)
+        ]
+        if any(reply.cost_usd is None for reply in replies):
             why = "the provider reported none for a reply and there is no price for it"
         else:
             why = (
@@ -1285,13 +1442,13 @@ class Agent:
 
     # ---- the steps that touch the outside world ---------------------------------------
 
-    def _request(self, state: RunState, *, last: bool = False) -> ModelRequest:
+    def _request(
+        self, state: RunState, *, last: bool = False, through: int | None = None
+    ) -> ModelRequest:
         """The run's next model call, built from its log; ``last``: the call the last reply
-        answered, built again."""
-        messages = state.messages_before_last_turn() if last else state.messages()
+        answered, built again; ``through``: with the turns up to this one only."""
+        messages = self._sent_messages(state, len(state.turns) if last else None, through)
         replies = state.turns[:-1] if last else state.turns
-        if self.guard is not None:  # in the request only: the log keeps each result as it was
-            messages = self.guard.mark_messages(messages, spoken=explained_by_a_person(state))
         return build_request(
             model=self._wire_model,
             system=self.system,
@@ -1304,6 +1461,134 @@ class Agent:
             response_format=self._response_format,
             reasoning_effort=self.reasoning_effort,
             metadata=self.metadata,
+        )
+
+    def _sent_messages(
+        self, state: RunState, turn: int | None = None, through: int | None = None
+    ) -> list[Message]:
+        """``RunState.request_messages`` as this agent sends them: the taint gate's marks are in
+        the request only, and the log keeps each result as it was."""
+        messages = state.request_messages(turn, through=through, shown=self._shown_summary(state))
+        if self.guard is not None:
+            messages = self.guard.mark_messages(
+                messages, spoken=explained_by_a_person(state), stored=state.stored_outputs
+            )
+        return messages
+
+    def _shown_summary(self, state: RunState) -> Callable[[str, ContextCompacted], str] | None:
+        """How a summary's text goes into the prompt: marked, when the taint gate marks text
+        from outside and the summarized turns had read some."""
+        guard = self.guard
+        if guard is None or not state.compactions:
+            return None
+        return lambda text, compacted: guard.mark_summary(state, compacted, text)
+
+    def _summary_request(self, state: RunState, settings: Compaction, through: int) -> ModelRequest:
+        """The call that asks for a summary of turns 1 to ``through``: the request that turn
+        ``through + 1`` answered or will, with the instruction behind it. Same system prompt,
+        tools and messages, so it reads the provider's cache; the turns that are kept anyway
+        are not sent. It asks for free text: no output schema, and no forced tool call."""
+        request = self._request(state, through=through)
+        limit = self._limits(state).max_context_tokens
+        assert limit is not None  # compaction= needs one, and a resume can only tighten it
+        choice = "auto" if self._forces_a_call() else request.tool_choice
+        return request.model_copy(
+            update={
+                "messages": (*request.messages, UserMessage(content=settings.instruction)),
+                "max_output_tokens": settings.summary_tokens(limit - self._reply_room),
+                "response_format": None,
+                "tool_choice": choice,
+            }
+        )
+
+    async def _count(self, state: RunState) -> _Counted:
+        """Ask the provider how many tokens the next request holds. It costs nothing and changes
+        nothing, so it is not in the log; a resumed run asks again. No answer is no reason to
+        stop: the careful estimate decides then."""
+        provider = self.provider
+        assert isinstance(provider, CountingProvider)  # _can_count
+        try:
+            tokens = await provider.count_tokens(self._request(state))
+        except Exception as exc:
+            _log_failure(
+                logging.WARNING,
+                "the provider could not count the next request, so its size is estimated: %s",
+                exc=exc,
+                log=logger,
+            )
+            return _Counted(None)
+        usable = type(tokens) is int and 0 < tokens <= _MAX_COUNT
+        return _Counted(tokens if usable else None)
+
+    @property
+    def _can_count(self) -> bool:
+        return isinstance(self.provider, CountingProvider)
+
+    async def _compact(self, run: _Run, action: Compact) -> None:
+        """Ask the model for a summary and store it. Written down first, like every model call,
+        so a crash can lose the reply but never the fact that one was paid for. The reply is
+        only read: a tool call in it never runs."""
+        state, settings = run.state, self.compaction
+        assert settings is not None  # nothing decides to compact without it
+        turn = len(state.turns) + 1
+        request = self._summary_request(state, settings, action.through)
+        await run.append(
+            CompactionRequested(
+                turn=turn,
+                through_turn=action.through,
+                reserved_usd=self._reservation(state, request, action.through + 1),
+                attempt_id=uuid.uuid4().hex,
+            )
+        )
+        started = time.perf_counter()
+        try:
+            response = await self.provider.complete(request)
+        except ProviderError as exc:
+            failed = _failed(turn, exc)
+            await run.append(
+                CompactionFailed(
+                    turn=turn,
+                    error=failed.error,
+                    status=failed.status,
+                    retryable=failed.retryable,
+                    lost_attempts=failed.lost_attempts,
+                    replied=False,
+                    usage=None,
+                    cost_usd=None,
+                    model=None,
+                )
+            )
+            return
+        usage = _plausible(response.usage)
+        cost = self._cost(response, usage)
+        why = why_unusable(response)
+        if why is not None:
+            await run.append(
+                CompactionFailed(
+                    turn=turn,
+                    error=f"the reply was not a usable summary: {why}",
+                    status=None,
+                    retryable=False,
+                    lost_attempts=min(response.lost_attempts, _MAX_COUNT),
+                    replied=True,  # it was paid for, whatever it is worth
+                    usage=usage,
+                    cost_usd=cost,
+                    model=_clean_or_none(response.model),
+                )
+            )
+            return
+        await run.append(
+            ContextCompacted(
+                turn=turn,
+                through_turn=action.through,
+                summary=(_clean_message(response.message).content or "").strip(),
+                actions=actions_done(state, action.through, self.toolbox),
+                usage=usage,
+                cost_usd=cost,
+                model=_clean_or_none(response.model),
+                latency_ms=(time.perf_counter() - started) * 1000,
+                lost_attempts=min(response.lost_attempts, _MAX_COUNT),
+            )
         )
 
     def _forces_a_call(self) -> bool:
@@ -1406,7 +1691,9 @@ class Agent:
             "end with the whole reply (see StreamingProvider)"
         )
 
-    def _reservation(self, state: RunState, request: ModelRequest) -> float | None:
+    def _reservation(
+        self, state: RunState, request: ModelRequest, turn: int | None = None
+    ) -> float | None:
         """The most this call can cost (ADR 0007 A, ADR 0009), or None when that cannot be
         bounded: no ``max_output_tokens``, or no price for a model that may serve the call.
 
@@ -1418,7 +1705,7 @@ class Agent:
         serving = self._serving_prices()
         if most_out is None or serving is None:
             return None
-        tokens_in = self._reserved_input(state, request, may_fall_back=len(serving) > 1)
+        tokens_in = self._reserved_input(state, request, turn, may_fall_back=len(serving) > 1)
         reserved = 0.0
         for before, prices in enumerate(serving):
             read = tokens_in + before * most_out
@@ -1426,33 +1713,46 @@ class Agent:
         return reserved if math.isfinite(reserved) else None
 
     def _reserved_input(
-        self, state: RunState, request: ModelRequest, *, may_fall_back: bool
+        self, state: RunState, request: ModelRequest, turn: int | None, *, may_fall_back: bool
     ) -> int:
         """The most prompt tokens ``request`` can hold (L-C16). When another model may read
         it, the last request's count bounds nothing, since tokenizers differ: every byte of
         the whole request then counts as a token."""
-        size = estimate_tokens(request) if may_fall_back else self._size(state, request)
+        size = estimate_tokens(request) if may_fall_back else self._size(state, request, turn)
         return size.most
 
-    def _size(self, state: RunState, request: ModelRequest) -> TokenEstimate:
-        """How many tokens ``request``, the next call of this run, can hold: what the
-        provider counted for the last one, when this one continues it, and what is new. When
-        another model answered the last one, or nothing continues, the whole request is
-        estimated from its bytes.
+    def _size(
+        self, state: RunState, request: ModelRequest, turn: int | None = None
+    ) -> TokenEstimate:
+        """How many tokens ``request`` can hold (see ``_measured``)."""
+        return _estimate(*self._measured(state, request, turn))[0]
+
+    def _measured(self, state: RunState, request: ModelRequest, turn: int | None) -> _Measured:
+        """What the size of ``request``, a call of this run, is worked out from: what the
+        provider counted for the last reply's call (or, for a summary, the call of ``turn``),
+        when this one continues it, and what is new. When another model answered that one, or
+        nothing continues, the whole request is estimated from its bytes.
 
         A forced tool choice that has just become "auto" changes the settings, not the
         conversation. The few tokens a server adds for one or the other are within the
-        margin, so the request is measured as if the choice had stayed."""
-        last = state.last_turn
-        counted_by = last.response.model if last is not None else None
+        margin, so the request is measured as if the choice had stayed. So is a summary call,
+        and as if it had the output schema it leaves out. The last call is built again as it was
+        sent, the taint gate's marks included, or this request would never seem to continue it."""
+        turns = state.turns[:turn]
+        if not turns:
+            return request, None, None
+        last = turns[-1]
+        counted_by = last.response.model
         if counted_by is not None and not _same_model(counted_by, self._wire_model):
-            return estimate_tokens(request)
-        sent = self._tool_choice_after(state, state.turns[:-1])
-        request = request.model_copy(update={"tool_choice": sent})
-        previous, usage = _last_call(state, request)
-        if usage is not None and usage.input_tokens == 0:  # no prompt is empty: not a count
-            usage = None
-        return estimate_tokens(request, previous=previous, usage=usage)
+            return request, None, None
+        sent = self._tool_choice_after(state, turns[:-1])
+        request = request.model_copy(
+            update={"tool_choice": sent, "response_format": self._response_format}
+        )
+        previous, usage = _last_call(
+            state, request, last.number, sent_for=lambda n: self._sent_messages(state, n)
+        )
+        return request, previous, usage
 
     def _serving_prices(self) -> list[list[Price]] | None:
         """The prices of the models one call may bill, in the order they would run: the
@@ -2082,11 +2382,27 @@ class _Run:
         # be cleaned either, and the caller should hear of the bug first.
         self.result_hook_failed = False
         self._first_copies: dict[int, dict[str, ToolCall]] = {}  # by turn: see key_of
+        self._warned_of_estimate = False
         self.previous_render: bytes | None = None
         self.previous_request: ModelRequest | None = None
         if self.state.turns:  # resuming: rebuild what the last model call was sent
             self.previous_request = agent._request(self.state, last=True)
             self.previous_render = render(self.previous_request)
+
+    def warn_of(self, action: CallModel | Compact) -> None:
+        """Say, once per ``arun``, that a request goes out on an estimate that could be low."""
+        if action.estimate is None or self._warned_of_estimate:
+            return
+        self._warned_of_estimate = True
+        logger.warning(
+            "run %r: %s is sent on an estimate of %s tokens with its reply "
+            "(max_context_tokens=%s): its bytes alone do not show that it fits, and the "
+            "provider did not count it. Unusual text can hold more",
+            self.run_id,
+            "the next request" if isinstance(action, CallModel) else "the call for a summary",
+            f"{action.estimate:,}",
+            f"{self.agent._limits(self.state).max_context_tokens:,}",
+        )
 
     @classmethod
     async def open(cls, agent: Agent, run_id: str) -> _Run:
@@ -2458,7 +2774,7 @@ def _run_result(agent: Agent, run_id: str, state: RunState) -> RunResult:
     else:
         pending = tuple(r.call for cid, r in state.requested.items() if cid not in state.decisions)
         asked = tuple(c for c in unknown if c.id in state.outcome_requests)
-        failure = state.model_failure
+        failure = state.compaction_failure or state.model_failure
         if asked:
             reason, unknown = StopReason.OUTCOME_UNKNOWN, asked
             error = _waiting_note(state, asked)
@@ -2542,8 +2858,11 @@ def _cut_by_limit(state: RunState) -> str | None:
 
 
 def _outage(state: RunState) -> bool:
-    """The last model call failed in a way that may pass, and the breaker allows another
-    try: the run stays open, and a later ``arun`` asks the model again (ADR 0007 C)."""
+    """The last model call, or summary call, failed in a way that may pass, and may be tried
+    again: the run stays open, and a later ``arun`` asks the model again (ADR 0007 C)."""
+    summary = state.compaction_failure
+    if summary is not None:
+        return summary.retryable and state.compaction_tries < COMPACTION_ATTEMPTS
     failure = state.model_failure
     return failure is not None and failure.retryable and state.unanswered_requests < MODEL_ATTEMPTS
 
@@ -2557,8 +2876,33 @@ def _window_note(lost: str) -> str:
     )
 
 
-def _failure_text(failure: ModelFailed) -> str:
-    return f"model call failed: {failure.error}"
+def _no_room(state: RunState) -> str | None:
+    """Why the model itself has no room for the next request, or None: its server refused that
+    request, or the last reply filled the window, and the next request holds all of that reply
+    and more. A summary made since then changes both."""
+    failure = state.model_failure
+    if failure is not None and failure.too_long:
+        return f"the provider refused the next request as too long: {failure.error}. {_ROOM_ADVICE}"
+    last = state.last_turn
+    if last is None or last.response.finish_reason != _WINDOW:
+        return None
+    if state.compactions and state.compactions[-1].turn > last.number:
+        return None
+    return _window_note("the next request")
+
+
+def _over_limit(tokens: int, room: int, limit: int) -> str:
+    """Why a request that was not sent does not fit."""
+    reply = f", {room:,} of them for its reply" if room else ""
+    return (
+        f"the next request could hold up to {tokens:,} tokens{reply}, which is over "
+        f"max_context_tokens={limit:,}, so it was not sent"
+    )
+
+
+def _failure_text(failure: ModelFailed | CompactionFailed) -> str:
+    what = "model call" if isinstance(failure, ModelFailed) else "the call for a summary"
+    return f"{what} failed: {failure.error}"
 
 
 def _breaker_note(state: RunState) -> str:
@@ -2584,12 +2928,15 @@ def _failed(turn: int, exc: ProviderError) -> ModelFailed:
     to read back from JSON (CHAOS-13)."""
     status = getattr(exc, "status", None)
     lost = getattr(exc, "lost_attempts", 0)
+    too_long = getattr(exc, "too_long", False) is True
     return ModelFailed(
         turn=turn,
         error=_describe(exc),
         status=status if type(status) is int and 100 <= status <= 999 else None,
-        retryable=getattr(exc, "retryable", False) is True,
+        # a request that does not fit will not fit later: the run goes on another way now
+        retryable=getattr(exc, "retryable", False) is True and not too_long,
         lost_attempts=min(max(lost, 0), _MAX_COUNT) if type(lost) is int else 0,
+        too_long=too_long,
     )
 
 
@@ -2699,6 +3046,45 @@ def _stopping(step: _DecisionStep, stop: Finish) -> str:
     if step == "stop_run":
         return f"not run again, because the run is stopping: {stop.error}"
     return _STOPPING[stop.reason]
+
+
+def _check_compaction(
+    compaction: Compaction | None, limits: RunLimits, max_output_tokens: int | None
+) -> None:
+    """Refuse settings under which no request, or no summary, could ever be sent."""
+    limit = limits.max_context_tokens
+    if limit is not None and max_output_tokens is not None and max_output_tokens >= limit:
+        raise ConfigError(
+            f"max_output_tokens={max_output_tokens:,} leaves no room for a request: it counts "
+            f"within max_context_tokens={limit:,}, and must be smaller"
+        )
+    if compaction is None:
+        return
+    if not isinstance(compaction, Compaction):
+        raise ConfigError(f"compaction must be a Compaction or None, not {compaction!r}")
+    if limit is None:
+        raise ConfigError(
+            "compaction= needs max_context_tokens=: the size it keeps the conversation under"
+        )
+    # A summary replaces at least WORTH times its size (or it is not asked for). Those turns
+    # have to fit twice: with the reply's room in the requests before it, and with the
+    # summary's own in the call for it. Settings that never allow that would end every run with
+    # context_full and no summary, as if compaction were off.
+    reply = max_output_tokens or 0
+    summary = compaction.summary_tokens(limit - reply)
+    turns = limit - _MARGIN_TOKENS
+    most = min((turns - reply) // WORTH, turns // (WORTH + 1))
+    if summary > most:
+        beside = f" and max_output_tokens={reply:,}" if reply else ""
+        raise ConfigError(
+            f"no summary of {summary:,} tokens could ever be made with max_context_tokens="
+            f"{limit:,}{beside}: there is no room for {WORTH} times as much to summarize. "
+            + (
+                f"Set Compaction(max_summary_tokens=) to {most:,} or less"
+                if most >= _SUMMARY_LEAST
+                else "Raise max_context_tokens" + (" or lower max_output_tokens" if reply else "")
+            )
+        )
 
 
 def _checked_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:

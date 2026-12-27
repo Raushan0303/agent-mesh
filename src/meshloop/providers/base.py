@@ -1,4 +1,4 @@
-"""The interface every model provider implements, and the optional streaming one."""
+"""The interface every model provider implements, and the optional ones: a stream, a count."""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ class Provider(Protocol):
       ``retryable=True`` only if trying the same request again could succeed (also when the
       provider itself must not try again, because the call may already be paid for), and
       ``lost_attempts`` to the attempts that sent the request and got no usable reply
-      (they may have been billed). The agent records a retryable failure as
+      (they may have been billed). Set ``too_long=True`` when the server says the request does
+      not fit the model's window: the agent then compacts, or stops with ``context_full``. The agent records a retryable failure as
       ``model_failed`` and leaves the run open (``stop_reason="provider_unavailable"``: no
       person is asked, and a later ``arun`` calls the model again); any other one ends the
       run with ``stop_reason="error"``. Anything that is not a ``ProviderError`` is a bug
@@ -70,3 +71,14 @@ class StreamingProvider(Provider, Protocol):
     """
 
     def stream(self, request: ModelRequest) -> AsyncIterator[StreamDelta | ModelResponse]: ...
+
+
+@runtime_checkable
+class CountingProvider(Provider, Protocol):
+    """A provider that can say how many tokens a request holds without running the model.
+
+    The agent asks only when ``max_context_tokens`` is set and the bytes of the next request do
+    not show that it fits. ``None``, or an exception, means "cannot say": the agent then goes by
+    a careful estimate. The call must be free, and must not start the model."""
+
+    async def count_tokens(self, request: ModelRequest) -> int | None: ...

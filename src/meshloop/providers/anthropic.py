@@ -74,6 +74,7 @@ from ..types import (
     UserMessage,
     clean_text,
 )
+from ._too_long import says_too_long
 
 if TYPE_CHECKING:
     import httpx2
@@ -158,6 +159,11 @@ _CACHE_MINIMUM = {
     **dict.fromkeys(("claude-opus-4-7", "claude-mythos-preview", "claude-3-5-haiku"), 2048),
     **dict.fromkeys(("claude-opus-4-6", "claude-opus-4-5", "claude-haiku-4-5"), 4096),
 }
+# The parts of a request that the token-counting endpoint takes, and how long it may think.
+_COUNTED = frozenset(
+    {"model", "messages", "system", "tools", "tool_choice", "thinking", "output_config"}
+)
+_COUNT_S = 30.0
 _DATED = re.compile(r"[-@]\d{8}$")  # claude-sonnet-4-5-20250929, claude-haiku-4-5@20251001
 
 logger = logging.getLogger(__name__)
@@ -368,6 +374,24 @@ class AnthropicProvider:
         """
         return self._run(request, show=True)
 
+    async def count_tokens(self, request: ModelRequest) -> int | None:
+        """How many tokens Claude counts in ``request`` (``CountingProvider``), from the API's
+        free token-counting endpoint, asked once. ``ProviderError`` when it does not answer."""
+        params = self._params(request)
+        counted = {name: value for name, value in params.items() if name in _COUNTED}
+        client = self._get_client()
+        failure: _Failure | None = None
+        try:
+            async with asyncio.timeout(min(_COUNT_S, self.timeout_s)):
+                count = await client.messages.count_tokens(**counted, timeout=self._timeout)
+        except TimeoutError:
+            failure = _Failure(ProviderError("the Anthropic API did not count in time"), lost=False)
+        except Exception as exc:  # every SDK failure becomes a ProviderError, as in _run
+            failure = self._failure(exc, _Reply(request.model), client)
+        if failure is not None:  # raised outside the except blocks: see _run
+            raise failure.error
+        return count.input_tokens
+
     async def _run(
         self, request: ModelRequest, *, show: bool
     ) -> AsyncGenerator[StreamDelta | ModelResponse, None]:
@@ -435,7 +459,11 @@ class AnthropicProvider:
                 # chained to it: a traceback cannot show the key either.
                 error = failure.error
                 raise ProviderError(
-                    str(error), status=error.status, retryable=error.retryable, lost_attempts=lost
+                    str(error),
+                    status=error.status,
+                    retryable=error.retryable,
+                    lost_attempts=lost,
+                    too_long=error.too_long,
                 )
             await self._sleep(wait)
             attempt += 1
@@ -495,7 +523,13 @@ class AnthropicProvider:
             should_retry = headers.get("x-should-retry")
             if should_retry in ("true", "false"):
                 retryable = should_retry == "true"
-            error = ProviderError(self._safe(text, sent), status=status, retryable=retryable)
+            too_long = says_too_long(status, text)
+            error = ProviderError(
+                self._safe(text, sent),
+                status=status,
+                retryable=retryable and not too_long,  # the same request never fits
+                too_long=too_long,
+            )
             return _Failure(error, lost, _retry_after(headers), refresh=refresh)
         if isinstance(exc, anthropic.APIConnectionError):  # APITimeoutError is one too
             retryable, lost = _by_cause(exc.__cause__)

@@ -60,6 +60,7 @@ from meshloop import (
     tool,
 )
 from meshloop.agent import MODEL_ATTEMPTS
+from meshloop.context import Compaction
 from meshloop.evals import (
     Case,
     CaseReport,
@@ -2526,9 +2527,15 @@ KEY_SAMPLES: dict[str, Any] = {
     "reset_tool_choice": False,
     "sequential_side_effects": False,
     "max_context_tokens": 100_000,
+    "compaction": Compaction(),
     "offload_over_chars": 10_000,
     "max_tool_calls": 5,
     "output_retries": 1,
+}
+# What a setting above needs beside it, so that the setting alone makes the difference.
+KEY_SAMPLE_NEEDS: dict[str, dict[str, Any]] = {
+    "compaction": {"max_context_tokens": 100_000},
+    "output_retries": {"output_type": Status},
 }
 # Made when a test asks, so no provider or journal outlives it. Each one gives the Agent a
 # provider that sends another request body (an OpenAI-compatible server's extra fields).
@@ -2578,7 +2585,7 @@ async def test_each_setting_in_the_fingerprint_or_the_key_changes_it_and_one_lef
         other = agent_with(**{name: value})
         assert other.fingerprint != base.fingerprint and agent_key(other) != key, name
     for name, value in KEY_SAMPLES.items():
-        needs = {"output_type": Status} if name == "output_retries" else {}  # refused without it
+        needs = KEY_SAMPLE_NEEDS.get(name, {})
         without = agent_with(**needs)
         other = agent_with(**needs, **{name: value})
         same_tools = name != "offload_over_chars"  # it adds the read_result tool
@@ -2730,6 +2737,7 @@ OPENAI_LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], Any]] = {
     "max_retry_after_s": lambda: 5.0,
     "max_response_bytes": lambda: 1024,
     "reports_cost": lambda: False,
+    "token_counter": lambda: lambda request: 1,
     "transport": lambda: httpx.MockTransport(lambda request: httpx.Response(500)),
     "sleep": lambda: nap,
     "clock": lambda: lambda: 0.0,
@@ -2891,6 +2899,7 @@ async def test_the_key_format_is_frozen():
                 "reset_tool_choice": True,
                 "sequential_side_effects": True,
                 "max_context_tokens": None,
+                "compaction": None,
                 "offload_over_chars": None,
                 "max_tool_calls": None,
                 "output_retries": 0,
@@ -3927,6 +3936,51 @@ async def golden_log(path: Path, tmp_path: Path) -> list[Record]:
         return await journal.load(path.stem)
     finally:
         journal.close()
+
+
+async def test_a_run_that_compacts_is_costed_timed_and_read_as_one_run(tmp_path):
+    """A summary is a paid call of the run (ADR 0011): its time is in the run's latency, its cost in the eval's spend, and an outage at the summary is an outage of the provider, which the next run of the eval continues, not a failure of the agent."""
+    from meshloop.evals import runner
+
+    path = next(p for p in GOLDEN_LOGS if p.stem == "golden-v1-shapes-compaction")
+    records = await golden_log(path, tmp_path)
+    events = [record.event for record in records]
+    summaries = [e for e in events if e.type == "context_compacted"]
+    without = [e for e in events if e.type != "context_compacted"]
+    slower = runner.latency_ms(events) - runner.latency_ms(without)
+    assert slower == pytest.approx(sum(e.latency_ms for e in summaries)) and slower > 0
+
+    outage = next(i for i, e in enumerate(events) if e.type == "compaction_failed")
+    left_open = events[: outage + 1]
+    assert runner._open_failure(left_open) is events[outage]
+    spend, tally = runner._Spend(None), runner._Tally()
+    journal = runner._TrialJournal(MemoryJournal(), spend, set(), world=False)
+    for record in records[: outage + 1]:
+        await journal.append(path.stem, record)
+    tally.add(records[: outage + 1], judge=False)
+    state = RunState.from_events(left_open)
+    assert spend.spent == pytest.approx(state.cost_usd) and tally.cost == state.cost_usd
+
+
+async def test_a_reply_that_was_no_summary_is_the_model_s_doing_and_part_of_the_bill(tmp_path):
+    """An unusable summary was answered and paid for. A run that ends with error right after it is the model's result, so it is graded, where a call that got no answer is the provider's failure. And its cost is one of the replies' costs: a budget that the replies spent was spent by the agent, not by an outage."""
+    from meshloop.evals import runner
+
+    path = next(p for p in GOLDEN_LOGS if p.stem == "golden-v1-shapes-compaction")
+    events: list[Any] = [record.event for record in await golden_log(path, tmp_path)]
+    at = next(i for i, e in enumerate(events) if e.type == "compaction_failed" and e.replied)
+    before, reply_came = events[:at], events[at]
+    unanswered = reply_came.model_copy(update={"replied": False, "usage": None, "cost_usd": None})
+    error = RunFinished(stop_reason=StopReason.ERROR, error="stopped")
+    assert runner._call_failed([*before, unanswered, error])
+    assert not runner._call_failed([*before, reply_came, error])
+
+    paid = sum(e.cost_usd for e in events[: at + 1] if getattr(e, "cost_usd", None) is not None)
+    assert RunState.from_events(events[: at + 1]).reserved_usd > 0  # an attempt was lost too
+    limits = events[0].limits.model_copy(update={"budget_usd": paid})
+    spent = RunFinished(stop_reason=StopReason.BUDGET, error="spent")
+    started = events[0].model_copy(update={"limits": limits})
+    assert not runner._spent_by_lost_attempts([started, *before[1:], reply_came, spent])
 
 
 def event_types() -> set[str]:

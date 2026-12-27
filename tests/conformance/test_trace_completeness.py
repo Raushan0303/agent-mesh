@@ -5,7 +5,8 @@ failure case of ``test_conformance.py`` again, on every journal, with the live h
 and counts. For each run it lists, from the log's records alone (never through
 ``meshloop.otel``'s own fold), everything a reader of the trace must find:
 
-* each model call: one per ``model_requested``, answered, failed or cut off;
+* each model call: one per ``model_requested`` and ``compaction_requested``, answered, failed or
+  cut off;
 * each tool call: one per result, and one per attempt that was cut off with none;
 * each pause for a person, one per call it asks about, and one for the segment it ends;
 * each stop: ``run_finished``, or a provider outage that leaves the run open.
@@ -60,7 +61,7 @@ from meshloop import (
     ToolStarted,
     Usage,
 )
-from meshloop.events import RunPaused
+from meshloop.events import CompactionFailed, CompactionRequested, ContextCompacted, RunPaused
 from meshloop.otel import OpenTelemetryHooks, export_run, run_trace_id
 from meshloop.testing import FakeLLM, reply
 from tests.conformance import test_conformance as suite
@@ -126,9 +127,9 @@ def items_in_log(records: Sequence[Record]) -> Items:
                 items["segment", stop.value] += 1
             asking = None
         match event:
-            case ModelRequested():
+            case ModelRequested() | CompactionRequested():
                 items["model call", at] += 1
-            case ModelFailed(retryable=True):
+            case ModelFailed(retryable=True) | CompactionFailed(retryable=True):
                 after = records[i + 1].event if i + 1 < len(records) else None
                 if not isinstance(after, RunFinished):  # the run waits for its provider
                     items["segment", StopReason.PROVIDER_UNAVAILABLE.value] += 1
@@ -180,7 +181,7 @@ def costs_in_log(records: Sequence[Record]) -> list[float | None]:
     """What each model call cost the run, in the order they ended: its reply's cost, and its
     reservation for each attempt that got no reply. None when the log cannot tell."""
     costs: list[float | None] = []
-    pending: ModelRequested | None = None
+    pending: ModelRequested | CompactionRequested | None = None
 
     def ended(reply_cost: float | None, lost: int) -> None:
         reserved = pending.reserved_usd if pending is not None else None
@@ -191,14 +192,17 @@ def costs_in_log(records: Sequence[Record]) -> list[float | None]:
 
     for record in records:
         match record.event:
-            case ModelRequested() as request:
+            case (ModelRequested() | CompactionRequested()) as request:
                 if pending is not None:
                     ended(0.0, 1)  # it was cut off
                 pending = request
-            case ModelResponded() as response:
+            case (ModelResponded() | ContextCompacted()) as response:
                 ended(response.cost_usd, response.lost_attempts)
                 pending = None
-            case ModelFailed() as failure:
+            case CompactionFailed(replied=True) as reply:  # paid for, and no summary
+                ended(reply.cost_usd, reply.lost_attempts)
+                pending = None
+            case (ModelFailed() | CompactionFailed()) as failure:
                 ended(0.0, failure.lost_attempts)
                 pending = None
             case RunFinished() if pending is not None:

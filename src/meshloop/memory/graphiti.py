@@ -78,6 +78,7 @@ from .base import (
     check_query,
     check_seconds,
     check_text,
+    current_first,
     finite_or_none,
 )
 
@@ -90,6 +91,7 @@ STATE = "meshloop_state"  # the episode_metadata key that records how far a writ
 DIGEST = "meshloop_digest"  # the episode_metadata key that identifies the episode's text
 PENDING, DONE = "pending", "done"
 WRITE_TIMEOUT_S = 600.0  # several model calls take tens of seconds; a stuck one, for ever
+POOL = 4  # facts searched for each one returned: old versions of a fact match as well as it does
 MARK_ATTEMPTS = 2  # marking an episode done is idempotent: a database blip gets one more try
 # Fixed forever: a new namespace would give every keyed episode a new uuid, so a retry after
 # an upgrade would store it a second time.
@@ -392,14 +394,18 @@ class GraphitiMemory:
         )
 
     async def recall(self, query: str, *, group: str, limit: int = 5) -> tuple[Fact, ...]:
-        """Graphiti's hybrid search over the facts of ``group``, best first. Facts that a
-        newer episode contradicted are included, with the date they stopped being true."""
+        """Graphiti's hybrid search over the facts of ``group``: those still true, best first,
+        then those that a newer episode contradicted, with the date they stopped being true.
+
+        It asks Graphiti for ``POOL`` times ``limit``, so a current fact that its own old
+        versions outrank is still found. That costs a longer database query and no model call.
+        One that more old versions than that outrank is not."""
         query, group, limit = check_query(query), check_group(group), check_limit(limit)
         if not query.strip():
             return ()
         results = await self._call(
             "search",
-            lambda: self.graphiti.search(clean_text(query), group_ids=[group], limit=limit),
+            lambda: self.graphiti.search(clean_text(query), group_ids=[group], limit=limit * POOL),
         )
         edges = _items(getattr(results, "edges", None))
         scores = _items(getattr(results, "edge_reranker_scores", None))
@@ -412,15 +418,13 @@ class GraphitiMemory:
             fact = _fact(edge, group, scores[index] if index < len(scores) else None)
             if fact is not None:
                 facts.append(fact)
-            if len(facts) == limit:
-                break
         if foreign:
             logger.warning(
                 "Graphiti search for group %r returned %d fact(s) of other groups; dropped",
                 group,
                 foreign,
             )
-        return tuple(facts)
+        return tuple(current_first(facts, datetime.now(UTC))[:limit])
 
     async def _find(self, episode_id: str, group: str) -> Any:
         """The stored episode with this uuid in this group, or None."""

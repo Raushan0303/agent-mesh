@@ -14,9 +14,9 @@ This file holds that promise in three parts:
    every stop, a budget whose cost is unknown before a cancel, a cancel before a spent budget,
    every stop before the calls of the last reply, a loop before an approval, the calls of the
    last reply before max_turns, and max_turns before the breaker.
-3. Every pair of steps (136, the last step "call the model" aside) is a row of one table: a log
-   where both steps hold, which the earlier one must decide (98 pairs), or the reason the two
-   cannot hold at once in a log a run writes (38). A pair left out fails the table test.
+3. Every pair of steps (153, the last step "call the model" aside) is a row of one table: a log
+   where both steps hold, which the earlier one must decide (110 pairs), or the reason the two
+   cannot hold at once in a log a run writes (43). A pair left out fails the table test.
 
 Swapping 5 and 6, 6 and 7, or 11 and 12 once passed every test. Later, a loop moved before the
 stops, a rejected key moved after them, and the stops moved before a final reply still passed
@@ -52,6 +52,7 @@ from meshloop import (
     Usage,
     tool,
 )
+from meshloop._compaction import Compact
 from meshloop.agent import (
     _DECISION_ORDER,
     _STOPPING,
@@ -66,7 +67,7 @@ from meshloop.agent import (
     _DecisionStep,
     _declined,
 )
-from meshloop.context import handle_for
+from meshloop.context import Compaction, handle_for
 from meshloop.events import AnswerRejected, Event, StopRequested, ToolOutputStored
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM
@@ -80,6 +81,10 @@ ORDER_CLAIM = (
 MODEL = "fake"
 PRICES = {MODEL: Price(input=1.0, output=1.0)}
 USAGE = Usage(input_tokens=100, output_tokens=10)
+# Asks for a summary as soon as one turn is finished: any request is over the trigger, and any
+# turn is worth replacing.
+EAGER = Compaction(trigger=1e-6, keep_turns=0, max_summary_tokens=1)
+COMPACTS: dict[str, Any] = {"max_context_tokens": 100_000, "compaction": EAGER}
 
 
 class Refunded(BaseModel):
@@ -210,6 +215,13 @@ class Log:
         )
         return self
 
+    def too_long(self, turn: int) -> "Log":
+        self.request(turn)
+        self.events.append(
+            ModelFailed(turn=turn, error="too long", status=400, retryable=False, too_long=True)
+        )
+        return self
+
     def turn(self, number: int, order: int = 7) -> "Log":
         """A whole tool turn: the model asks for a lookup, and the lookup answers."""
         call = lookup_call(number, order)
@@ -324,6 +336,11 @@ STEPS: dict[str, Case] = {
         lambda: Log().turn(1).turn(2), stops(StopReason.MAX_TURNS), settings={"max_turns": 2}
     ),
     "breaker": Case(breaker_log, stops(StopReason.ERROR)),
+    "compact": Case(
+        lambda: Log().turn(1).turn(2),
+        lambda action: action == Compact(through=2),
+        settings=COMPACTS,
+    ),
     "context_full": Case(
         lambda: Log().turn(1),
         stops(StopReason.CONTEXT_FULL),
@@ -543,6 +560,7 @@ SHAPE: dict[str, Callable[[Any], bool]] = {
     "run_tools": lambda action: isinstance(action, RunTools),
     "max_turns": stops(StopReason.MAX_TURNS),
     "breaker": stops(StopReason.ERROR),
+    "compact": lambda action: isinstance(action, Compact),
     "context_full": stops(StopReason.CONTEXT_FULL),
 }
 
@@ -625,6 +643,10 @@ CALLS_OPEN = (
     "the fold refuses a model request while a call of the last reply has no result, so a model "
     "failure or an unanswered request never meets a call that is pending or cut off"
 )
+CALLS_KEPT = (
+    "a summary replaces finished turns only, and the last reply's calls are not finished: a "
+    "request that would hold one is never built"
+)
 
 NO_CALL_LEFT = (
     "a wrong answer is sent back only when the run may ask the model again, which a stop or a "
@@ -653,6 +675,21 @@ def two_lookups_then_crashes() -> Log:
     log = two_lookups()
     for _ in range(MODEL_ATTEMPTS):
         log.request(2)
+    return log
+
+
+def stopped_by_a_tool() -> Log:
+    """A tool stopped the run: its turn is finished, unlike one that a hook stopped."""
+    log = Log().reply(1, lookup_call(1))
+    log.events.append(
+        ToolFinished(
+            turn=1,
+            call_id=lookup_call(1).id,
+            name=lookup_call(1).name,
+            output="desk closed",
+            stop=StopReason.CANCELLED,
+        )
+    )
     return log
 
 
@@ -717,6 +754,11 @@ CONTROL_PAIRS: dict[tuple[str, str], Meet | str] = {
     ("max_tool_calls", "run_tools"): Meet(STEPS["max_tool_calls"].log, settings=ONE_CALL),
     ("max_tool_calls", "max_turns"): Meet(two_lookups, settings={"max_turns": 1, **ONE_CALL}),
     ("max_tool_calls", "breaker"): Meet(two_lookups_then_crashes, settings=ONE_CALL),
+    ("send_back", "compact"): Meet(
+        lambda: Log().turn(1).reply(2, text="Refunded."), settings={**ONE_RETRY, **COMPACTS}
+    ),
+    ("stop_run", "compact"): Meet(stopped_by_a_tool, settings=COMPACTS),
+    ("max_tool_calls", "compact"): Meet(two_lookups, settings={**ONE_CALL, **COMPACTS}),
 }
 
 # Every pair of steps of the order, the earlier first: a log where both hold (the earlier one
@@ -862,14 +904,34 @@ PAIRS: dict[tuple[str, str], Meet | str] = {
     ("max_turns", "breaker"): Meet(
         lambda: crashes(limits=RunLimits(max_turns=10)), settings={"max_turns": 1}
     ),
-    # A context limit of 1 token is passed by every request, whatever else the log says.
+    # A summary is due after any finished turn (EAGER), unless a call of the last reply is open.
+    # A first reply that ends the run leaves nothing worth summarizing before it: turn 2 does.
+    ("refused", "compact"): Meet(lambda: refusal(2)(Log().turn(1)), settings=COMPACTS),
+    ("final", "compact"): Meet(lambda: Log().turn(1).reply(2, text="Done."), settings=COMPACTS),
+    **{
+        (step, "compact"): Meet(
+            STEPS[step].log, STEPS[step].cancelled, {**STEPS[step].settings, **COMPACTS}
+        )
+        for step in ("model_failed", *STOP_BY_STEP, "max_turns", "breaker")
+    },
+    **{
+        (step, "compact"): CALLS_KEPT
+        for step in ("finish_stored", "cut_off", "loop", "approval", "run_tools")
+    },
+    # A limit of 101 tokens (the budget rows keep 100 of them for the reply) is passed by every
+    # request, whatever else the log says.
     **{
         (step, "context_full"): Meet(
-            case.log, case.cancelled, {**case.settings, "max_context_tokens": 1}
+            case.log, case.cancelled, {**case.settings, "max_context_tokens": 101}
         )
         for step, case in STEPS.items()
-        if step not in ("context_full", "call_model")
+        if step not in ("compact", "context_full", "call_model")
     },
+    # The refused request does not fit, and a summary of the first turns makes one that does.
+    ("compact", "context_full"): Meet(
+        lambda: Log().turn(1).turn(2).too_long(3),
+        settings={**COMPACTS, "compaction": Compaction(keep_turns=1, max_summary_tokens=1)},
+    ),
 }
 MEETINGS = [pair for pair, row in PAIRS.items() if isinstance(row, Meet)]
 
@@ -894,6 +956,17 @@ def _asks(ag: Agent, state: RunState) -> bool:
     return turn is not None and any(
         ag._needs_approval(call) and call.id not in state.decisions for call in turn.pending
     )
+
+
+def _last_steps(ag: Agent, state: RunState, limits: RunLimits) -> str:
+    """What the steps after the breaker decide, asked without the steps before them."""
+    step, _ = ag._next_call(state, limits, None)
+    return step
+
+
+def _full_without_a_summary(ag: Agent, state: RunState, limits: RunLimits) -> bool:
+    plain = agent(max_context_tokens=limits.max_context_tokens)
+    return _last_steps(plain, state, limits) == "context_full"
 
 
 # When each step of the order wants to decide, whatever the other steps say.
@@ -937,9 +1010,8 @@ HOLDS: dict[str, Callable[[Agent, RunState, RunLimits, bool], bool]] = {
         limits.max_turns is not None and len(state.turns) >= limits.max_turns
     ),
     "breaker": lambda ag, state, limits, cancelled: state.unanswered_requests >= MODEL_ATTEMPTS,
-    "context_full": lambda ag, state, limits, cancelled: (
-        ag._context_full(state, limits) is not None
-    ),
+    "compact": lambda ag, state, limits, cancelled: _last_steps(ag, state, limits) == "compact",
+    "context_full": lambda ag, state, limits, cancelled: _full_without_a_summary(ag, state, limits),
 }
 
 

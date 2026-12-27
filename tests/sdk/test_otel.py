@@ -72,7 +72,13 @@ from meshloop import (
     tool,
 )
 from meshloop.agent import CANCELLED_INSIDE, MODEL_ATTEMPTS
-from meshloop.events import Event, RunPaused
+from meshloop.events import (
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
+    Event,
+    RunPaused,
+)
 from meshloop.otel import (
     DEFAULT_MAX_CONTENT_CHARS,
     DURATION_BUCKETS,
@@ -919,6 +925,118 @@ def test_a_request_the_log_shows_was_cut_off_is_a_zero_length_chat_span():
     assert in_the_air[-1].attributes["meshloop.usage.reserved_usd"] == pytest.approx(0.01)
 
 
+def summarized(turn: int, through: int, **fields: Any) -> ContextCompacted:
+    made: dict[str, Any] = {
+        "summary": "Order 7 arrived broken.",
+        "actions": ("- turn 1: refund({}) -> ok",),
+        "usage": TURN_2,
+        "cost_usd": 0.0002,
+        "model": "llama-3.3-70b",
+        "latency_ms": 100.0,
+        "lost_attempts": 0,
+    }
+    return ContextCompacted(turn=turn, through_turn=through, **{**made, **fields})
+
+
+def no_summary(turn: int, **fields: Any) -> CompactionFailed:
+    made: dict[str, Any] = {
+        "error": "the reply was not a usable summary: it has no text",
+        "status": None,
+        "retryable": False,
+        "lost_attempts": 0,
+        "replied": False,
+        "usage": None,
+        "cost_usd": None,
+        "model": None,
+    }
+    return CompactionFailed(turn=turn, **{**made, **fields})
+
+
+def test_the_call_for_a_summary_is_a_chat_span_of_its_own_and_the_next_one_shows_what_it_sent():
+    """Compaction (ADR 0011). A summary is a paid model call, so it is a chat span with its cost and tokens, marked with what it is, and it ends an outage's segment as any call does. With content on, each span shows what its call was sent: the summary's, the turns it covers; the next call's, the summary in their place."""
+    log = records(
+        started(),
+        requested(1, 0.002),
+        replied(1, C1),
+        tool_finished(C1, output="the first page"),
+        requested(2, 0.002),
+        replied(2, C2),
+        tool_finished(C2, turn=2, output="the second page"),
+        CompactionRequested(turn=3, through_turn=1, reserved_usd=0.001, attempt_id="s1"),
+        no_summary(3, error="down", status=503, retryable=True, lost_attempts=1),
+        CompactionRequested(turn=3, through_turn=1, reserved_usd=0.001, attempt_id="s2"),
+        summarized(3, 1),
+        requested(3, 0.002),
+        replied(3, text=ANSWER),
+        RunFinished(stop_reason=StopReason.ANSWER, answer=ANSWER),
+    )
+    ops = fold(log, CONTENT_ON)
+    outage, last = closes(ops)
+    assert outage.attributes["meshloop.run.stop_reason"] == "provider_unavailable"
+    asked = [c for c in chats(ops) if c.attributes.get("meshloop.compaction")]
+    down, made = asked
+    assert down.error == "503" and down.attributes["gen_ai.usage.cost"] == pytest.approx(0.001)
+    assert made.error is None and "meshloop.prompt.cache_safe" not in made.attributes
+    assert made.attributes["meshloop.compaction.through_turn"] == 1
+    assert made.attributes["gen_ai.usage.input_tokens"] == TURN_2.input_tokens
+    assert made.attributes["gen_ai.usage.cost"] == pytest.approx(0.0002)
+    sent = made.attributes["gen_ai.input.messages"]
+    assert "the first page" in sent and "the second page" not in sent
+    assert "Order 7 arrived broken." in made.attributes["gen_ai.output.messages"]
+    after = chats(ops)[-1].attributes["gen_ai.input.messages"]
+    assert "Order 7 arrived broken." in after and "- turn 1: refund({}) -> ok" in after
+    assert "the first page" not in after and "the second page" in after
+    spent = (
+        outage.attributes["meshloop.usage.cost_usd"] + last.attributes["meshloop.usage.cost_usd"]
+    )
+    assert spent == pytest.approx(3 * 0.0011 + 0.0002 + 0.001)
+
+
+def test_a_reply_that_was_no_usable_summary_shows_what_it_cost():
+    """The call failed, and it was answered and paid for: its span is in error and has the reply's model, tokens and cost, and the segment's totals hold them. Without a price its cost is unknown, not zero."""
+    paid: dict[str, Any] = {"replied": True, "usage": TURN_2, "model": "llama-3.3-70b"}
+
+    def spans(cost_usd: float | None) -> tuple[Any, Any]:
+        log = records(
+            started(),
+            requested(1, 0.002),
+            replied(1, C1),
+            tool_finished(C1),
+            CompactionRequested(turn=2, through_turn=1, reserved_usd=0.001, attempt_id="s1"),
+            no_summary(2, cost_usd=cost_usd, **paid),
+            requested(2, 0.002),
+            replied(2, text=ANSWER),
+            RunFinished(stop_reason=StopReason.ANSWER, answer=ANSWER),
+        )
+        ops = fold(log)
+        (summary,) = [c for c in chats(ops) if c.attributes.get("meshloop.compaction")]
+        (end,) = closes(ops)
+        return summary, end
+
+    summary, end = spans(0.0002)
+    assert summary.error == "provider_error"
+    assert summary.attributes["gen_ai.response.model"] == "llama-3.3-70b"
+    assert summary.attributes["gen_ai.usage.input_tokens"] == TURN_2.input_tokens
+    assert summary.attributes["gen_ai.usage.cost"] == pytest.approx(0.0002)
+    assert end.attributes["meshloop.usage.cost_usd"] == pytest.approx(2 * 0.0011 + 0.0002)
+    free, _ = spans(None)
+    assert "gen_ai.usage.cost" not in free.attributes
+
+
+def test_a_summary_request_that_a_crash_cut_off_is_a_zero_length_chat_span():
+    log = records(
+        started(),
+        replied(1, C1),
+        tool_finished(C1),
+        CompactionRequested(turn=2, through_turn=1, reserved_usd=0.001, attempt_id="s1"),
+        CompactionRequested(turn=2, through_turn=1, reserved_usd=0.001, attempt_id="s2"),
+        summarized(2, 1),
+    )
+    cut, made = [c for c in chats(fold(log)) if c.attributes.get("meshloop.compaction")]
+    assert cut.start_ns == cut.end_ns and cut.error == "cut_off"
+    assert made.error is None
+
+
 def test_a_cancel_that_must_wait_is_an_event_on_its_segment():
     """A cancel that cannot stop at once (a side effect was cut off, so its outcome is unknown) leaves a cancel_requested record. It is an event on the segment, at its time, before the outcome request it waits for."""
     log = records(
@@ -1104,6 +1222,9 @@ EVENT_SPANS = {
     "model_requested": "starts a chat span, and shows the request before it was cut off",
     "model_responded": "a chat span",
     "model_failed": "a chat span in error; one that may pass ends the segment",
+    "compaction_requested": "starts a chat span of its own, marked meshloop.compaction",
+    "context_compacted": "that chat span, with the turns the summary replaces in the prompt",
+    "compaction_failed": "that chat span in error; one that may pass ends the segment",
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
     "tool_finished": "an execute_tool span, or a reported outcome on the segment",
     "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
@@ -1185,15 +1306,16 @@ async def test_the_logs_this_file_reads_are_read_the_way_a_run_is_read(tmp_path)
 
 def model_calls(log: list[Record]) -> int:
     """How many model calls a finished log holds: each request (answered, failed or cut off),
-    and each reply written before requests existed, which has none."""
+    for a reply or for a summary, and each reply written before requests existed, which has
+    none."""
     count, pending = 0, False
     for record in log:
         match record.event:
-            case ModelRequested():
+            case ModelRequested() | CompactionRequested():
                 count, pending = count + 1, True
             case ModelResponded():
                 count, pending = count + (0 if pending else 1), False
-            case ModelFailed():
+            case ModelFailed() | ContextCompacted() | CompactionFailed():
                 pending = False
     return count
 
@@ -2471,6 +2593,8 @@ OWN_NAMES = {
     "meshloop.approval.decided",
     "meshloop.approval.requested",
     "meshloop.cancel.requested",
+    "meshloop.compaction",
+    "meshloop.compaction.through_turn",
     "meshloop.content.truncated",
     "meshloop.model.lost_attempts",
     "meshloop.model.retryable",

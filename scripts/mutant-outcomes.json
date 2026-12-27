@@ -37,7 +37,7 @@
   },
   "budget-forgets-a-lost-request": {
     "result": "killed",
-    "fingerprint": "bf28c9604d3b4385"
+    "fingerprint": "4f0a279be8328040"
   },
   "budget-forgets-lost-attempts": {
     "result": "killed",
@@ -111,6 +111,38 @@
     "result": "killed",
     "fingerprint": "053d268329297f24"
   },
+  "compaction-empties-the-results": {
+    "result": "killed",
+    "fingerprint": "a230990f73ae1c88"
+  },
+  "compaction-lost-summary-is-free": {
+    "result": "killed",
+    "fingerprint": "098ab2ac1e295c88"
+  },
+  "compaction-never-shortens-the-prompt": {
+    "result": "killed",
+    "fingerprint": "4f204a3b33bf96e3"
+  },
+  "compaction-prompt-differs-by-process": {
+    "result": "killed",
+    "fingerprint": "3f04cc641aafec02"
+  },
+  "compaction-result-shows-the-prompt": {
+    "result": "killed",
+    "fingerprint": "7654df8a8d76b3fd"
+  },
+  "compaction-resume-asks-todays-agent": {
+    "result": "killed",
+    "fingerprint": "a7963ae9d0123bb7"
+  },
+  "compaction-resume-chooses-again": {
+    "result": "killed",
+    "fingerprint": "922143ca9943c1bc"
+  },
+  "compaction-resume-cuts-the-summary": {
+    "result": "killed",
+    "fingerprint": "9cd9beb586b38a11"
+  },
   "config-fingerprint-not-checked": {
     "result": "killed",
     "fingerprint": "6fae889005f688a1"
@@ -119,13 +151,25 @@
     "result": "killed",
     "fingerprint": "331027d115a2047e"
   },
+  "context-limit-estimates-in-silence": {
+    "result": "killed",
+    "fingerprint": "cdd3ca4222b2f2f4"
+  },
+  "context-limit-forgets-the-reply": {
+    "result": "killed",
+    "fingerprint": "ff2a6296542d11a5"
+  },
+  "context-limit-ignores-the-count": {
+    "result": "killed",
+    "fingerprint": "b1787b9152900ff1"
+  },
   "context-limit-off-by-one": {
     "result": "killed",
-    "fingerprint": "979e4aac4a1b64bf"
+    "fingerprint": "e92f8566e71bceb8"
   },
   "context-limit-uses-the-guess": {
     "result": "killed",
-    "fingerprint": "176d2e35bf9fb216"
+    "fingerprint": "21236462aaf13bcc"
   },
   "context-new-part-at-the-typical-rate": {
     "result": "killed",
@@ -217,7 +261,7 @@
   },
   "eval-outage-graded": {
     "result": "killed",
-    "fingerprint": "b261b8dee38f12ed"
+    "fingerprint": "4c5b79f26268fadf"
   },
   "eval-resume-a-new-run-id": {
     "result": "killed",
@@ -450,6 +494,22 @@
   "live-export-history-emitted": {
     "result": "killed",
     "fingerprint": "d601385086350c82"
+  },
+  "loop-check-off-once-compacted": {
+    "result": "killed",
+    "fingerprint": "40d324db052c1387"
+  },
+  "loop-count-forgets-side-effects": {
+    "result": "killed",
+    "fingerprint": "c0361714ea02bc80"
+  },
+  "loop-count-reads-the-whole-log": {
+    "result": "killed",
+    "fingerprint": "4f55b84684e255da"
+  },
+  "loop-count-starts-at-the-summary": {
+    "result": "killed",
+    "fingerprint": "49576bd162915a71"
   },
   "mcp-announced-change-not-looked-at": {
     "result": "killed",
@@ -701,7 +761,7 @@
   },
   "root-killed-not-sent-after-an-outage": {
     "result": "killed",
-    "fingerprint": "02360361c0df17e7"
+    "fingerprint": "e6814d37d4d4a657"
   },
   "root-killed-not-sent-again": {
     "result": "killed",
@@ -897,7 +957,7 @@
   },
   "trace-complete-outage-ends-no-segment": {
     "result": "killed",
-    "fingerprint": "c8c129e8204a12b3"
+    "fingerprint": "3e6a85bfaf99f84c"
   },
   "url-secret-a-failure-is-cut-first": {
     "result": "killed",

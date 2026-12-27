@@ -154,6 +154,202 @@
    },
    "type": "object"
   },
+  "CompactionFailed": {
+   "additionalProperties": false,
+   "properties": {
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "error": {
+     "type": "string"
+    },
+    "lost_attempts": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "replied": {
+     "type": "boolean"
+    },
+    "retryable": {
+     "type": "boolean"
+    },
+    "status": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "type": {
+     "const": "compaction_failed",
+     "default": "compaction_failed",
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "turn",
+    "error",
+    "status",
+    "retryable",
+    "lost_attempts",
+    "replied",
+    "usage",
+    "cost_usd",
+    "model"
+   ],
+   "type": "object"
+  },
+  "CompactionRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reserved_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "through_turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "type": {
+     "const": "compaction_requested",
+     "default": "compaction_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "through_turn",
+    "reserved_usd",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "ContextCompacted": {
+   "additionalProperties": false,
+   "properties": {
+    "actions": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "latency_ms": {
+     "type": "number"
+    },
+    "lost_attempts": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "summary": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "through_turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "type": {
+     "const": "context_compacted",
+     "default": "context_compacted",
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "turn",
+    "through_turn",
+    "summary",
+    "actions",
+    "usage",
+    "cost_usd",
+    "model",
+    "latency_ms",
+    "lost_attempts"
+   ],
+   "type": "object"
+  },
   "LimitsRaised": {
    "additionalProperties": false,
    "properties": {
@@ -229,6 +425,10 @@
       }
      ],
      "default": null
+    },
+    "too_long": {
+     "default": false,
+     "type": "boolean"
     },
     "turn": {
      "type": "integer"
@@ -873,6 +1073,9 @@
      "approval_decided": "#/$defs/ApprovalDecided",
      "approval_requested": "#/$defs/ApprovalRequested",
      "cancel_requested": "#/$defs/CancelRequested",
+     "compaction_failed": "#/$defs/CompactionFailed",
+     "compaction_requested": "#/$defs/CompactionRequested",
+     "context_compacted": "#/$defs/ContextCompacted",
      "limits_raised": "#/$defs/LimitsRaised",
      "model_failed": "#/$defs/ModelFailed",
      "model_requested": "#/$defs/ModelRequested",
@@ -900,6 +1103,15 @@
     },
     {
      "$ref": "#/$defs/ModelFailed"
+    },
+    {
+     "$ref": "#/$defs/CompactionRequested"
+    },
+    {
+     "$ref": "#/$defs/ContextCompacted"
+    },
+    {
+     "$ref": "#/$defs/CompactionFailed"
     },
     {
      "$ref": "#/$defs/ToolStarted"

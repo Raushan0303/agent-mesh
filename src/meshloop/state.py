@@ -20,15 +20,19 @@ from __future__ import annotations
 import itertools
 import json
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .context import handle_for
+from .context import COMPACTION_ATTEMPTS, handle_for, with_summary
 from .errors import LogError
 from .events import (
     AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
     Event,
     LimitsRaised,
     ModelFailed,
@@ -94,6 +98,12 @@ def _keys_for(started: RunStarted, turn: Turn, call: ToolCall) -> set[str]:
     return {idempotency_key(started.run_id, c.id, started.nonce) for c in [call, *owners]}
 
 
+def _index_of_reply(messages: list[Message], number: int) -> int:
+    """Where reply ``number`` (from 1) stands in ``messages``; the end when it is not there."""
+    replies = (i for i, m in enumerate(messages) if isinstance(m, AssistantMessage))
+    return next(itertools.islice(replies, number - 1, None), len(messages))
+
+
 @dataclass
 class Turn:
     """One model reply and the results of the tool calls it asked for."""
@@ -144,11 +154,14 @@ class RunState:
     every model call that has no reply in the log: one still in flight, one cut off by a
     crash, and each attempt a provider reported as lost. A reply replaces its call's
     reservation, so nothing is counted twice. ``cost_known`` is False once any of those
-    amounts is unknown.
+    amounts is unknown. The call that writes a summary (ADR 0011) counts like any other, but
+    it is no turn.
 
     Loops (CORE-8, CORE-M3): ``signatures`` counts the replies that asked for each call
     signature (tool and arguments), once per reply however often the reply asks for it, and
-    ``signature_turns`` lists those replies' turn numbers. ``repeats`` uses both.
+    ``signature_turns`` lists those replies' turn numbers. ``repeats`` reads the turns, and
+    counts a request only when the model could still see the result of the one before it, or
+    when that one did something in the outside world.
     """
 
     started: RunStarted | None = None
@@ -174,13 +187,22 @@ class RunState:
     # The last model call's failure, until the next request or reply. A retryable one
     # leaves the run open ("provider_unavailable"); any other one finishes it.
     model_failure: ModelFailed | None = None
+    # Compaction (ADR 0011). The latest summary is the one requests are built from.
+    compactions: list[ContextCompacted] = field(default_factory=list)
+    pending_compaction: CompactionRequested | None = None  # as pending_request, for a summary
+    compaction_failure: CompactionFailed | None = None  # as model_failure, for a summary
+    # Summary calls asked for since the last reply. One that failed for good uses up the turn.
+    compaction_tries: int = 0
+    # Turns in a row that used up their tries without a summary, however each try ended.
+    failed_compactions: int = 0
     cancel_requested: bool = False  # a cancel that waits for cut-off calls to get a result
     # The pause the log ends with; None once anything follows it, and in a log written before
     # run_paused (its pause is in the requests).
     pause: RunPaused | None = None
     stop_request: StopRequested | None = None  # the first StopRun of a hook or a tool
     raised: RunLimits = field(default_factory=RunLimits)  # limits raised since (limits_raised)
-    prefix_breaks: int = 0
+    prefix_breaks: int = 0  # requests that did not repeat the one before, and should have
+    planned_breaks: int = 0  # the same, for the first request after a compaction
     finished: RunFinished | None = None
     events: list[Event] = field(default_factory=list)
     _reply_cost: float = field(default=0.0, repr=False)  # replies whose cost is known
@@ -204,16 +226,18 @@ class RunState:
     def reserved_usd(self) -> float:
         """The part of ``cost_usd`` that is reservations rather than reported or priced
         costs: model calls whose replies the log does not have."""
-        pending = self.pending_request.reserved_usd if self.pending_request is not None else None
-        return self._lost_cost + (pending or 0.0)
+        return self._lost_cost + sum(call.reserved_usd or 0.0 for call in self._pending_calls)
+
+    @property
+    def _pending_calls(self) -> list[ModelRequested | CompactionRequested]:
+        """The paid call that has no end in the log yet. The fold keeps at most one."""
+        return [c for c in (self.pending_request, self.pending_compaction) if c is not None]
 
     @property
     def cost_known(self) -> bool:
         """False once a reply had no reported or priced cost, or a call without a reply has
         no reservation (its worst case could not be bounded)."""
-        pending_unknown = (
-            self.pending_request is not None and self.pending_request.reserved_usd is None
-        )
+        pending_unknown = any(call.reserved_usd is None for call in self._pending_calls)
         return self._unknown_costs == 0 and not pending_unknown
 
     @property
@@ -237,27 +261,23 @@ class RunState:
             case RunStarted():
                 self.started = event
             case ModelRequested():
-                if self.pending_request is not None:  # the last request never got a reply
-                    self._charge_lost(1, self.pending_request)
+                self._give_up_pending()
                 self.pending_request = event
                 self.unanswered_requests += 1
                 self.model_failure = None
+                self.compaction_failure = None
             case ModelResponded():
                 self.turns.append(Turn(number=event.turn, response=event))
-                if event.usage is None:
-                    self.usage_known = False
-                else:
-                    self.usage = self.usage + event.usage
-                if event.cost_usd is None:
-                    self._unknown_costs += 1
-                else:
-                    self._reply_cost += event.cost_usd
-                self._charge_lost(event.lost_attempts, self.pending_request)
+                self._charge_reply(event, self.pending_request)
                 self.pending_request = None
                 self.unanswered_requests = 0
                 self.model_failure = None
+                self.compaction_tries = 0
                 if not event.cache_safe:
-                    self.prefix_breaks += 1
+                    if self.compactions and self.compactions[-1].turn == event.turn:
+                        self.planned_breaks += 1
+                    else:
+                        self.prefix_breaks += 1
                 for call in event.message.tool_calls:
                     self.call_ids.add(call.id)
                 # Once per reply: four dice rolled at once are one request, not a loop.
@@ -268,6 +288,27 @@ class RunState:
                 self._charge_lost(event.lost_attempts, self.pending_request)
                 self.pending_request = None
                 self.model_failure = event
+            case CompactionRequested():
+                self._give_up_pending()
+                self.pending_compaction = event
+                self.compaction_tries += 1
+                self.compaction_failure = None
+            case ContextCompacted():
+                self._charge_reply(event, self.pending_compaction)
+                self.pending_compaction = None
+                self.compactions.append(event)
+                self.failed_compactions = 0
+                self.model_failure = None  # the next request is not the one that failed
+            case CompactionFailed():
+                if event.replied:  # not usable, but paid for like any reply
+                    self._charge_reply(event, self.pending_compaction)
+                else:
+                    self._charge_lost(event.lost_attempts, self.pending_compaction)
+                self.pending_compaction = None
+                self.compaction_failure = event
+                if not event.retryable:
+                    self.compaction_tries = COMPACTION_ATTEMPTS
+                self._end_failed_try()
             case ToolStarted():
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
@@ -303,7 +344,42 @@ class RunState:
             case RunFinished():
                 self.finished = event
 
-    def _charge_lost(self, count: int, request: ModelRequested | None) -> None:
+    def _charge_reply(
+        self,
+        event: ModelResponded | ContextCompacted | CompactionFailed,
+        request: ModelRequested | CompactionRequested | None,
+    ) -> None:
+        """Count what a reply cost, the one to a summary call included, with the attempts lost
+        before it."""
+        if event.usage is None:
+            self.usage_known = False
+        else:
+            self.usage = self.usage + event.usage
+        if event.cost_usd is None:
+            self._unknown_costs += 1
+        else:
+            self._reply_cost += event.cost_usd
+        self._charge_lost(event.lost_attempts, request)
+
+    def _give_up_pending(self) -> None:
+        """Another call is asked for, so the one before it never gets its end (a crash cut it
+        off): it stays counted at its reservation."""
+        for call in self._pending_calls:
+            self._charge_lost(1, call)
+        if self.pending_compaction is not None:
+            self._end_failed_try()
+        self.pending_request = self.pending_compaction = None
+
+    def _end_failed_try(self) -> None:
+        """A summary call ended without a summary: with an error, an unusable reply, or a crash.
+        The last try a turn has makes it a turn that failed, so an outage of the summary call
+        alone is not paid for again on every turn of a long run."""
+        if self.compaction_tries >= COMPACTION_ATTEMPTS:
+            self.failed_compactions += 1
+
+    def _charge_lost(
+        self, count: int, request: ModelRequested | CompactionRequested | None
+    ) -> None:
         """Count ``count`` attempts that may have been billed and left no reply, each at
         ``request``'s reservation. Without a reservation (none was bounded, or the log
         predates them) their cost is unknown."""
@@ -345,6 +421,19 @@ class RunState:
                 if request is None or request.turn != event.turn:
                     raise LogError(
                         f"model_failed for turn {event.turn}, which has no model request open"
+                    )
+            case CompactionRequested():
+                self._check_compaction(event)
+            case ContextCompacted() | CompactionFailed():
+                asked = self.pending_compaction
+                if asked is None or asked.turn != event.turn:
+                    raise LogError(
+                        f"{event.type} for turn {event.turn}, which asked for no summary"
+                    )
+                if isinstance(event, ContextCompacted) and event.through_turn != asked.through_turn:
+                    raise LogError(
+                        f"context_compacted for turns 1-{event.through_turn}, but the summary "
+                        f"was asked for turns 1-{asked.through_turn}"
                     )
             case ToolStarted() | ToolFinished() | ToolOutputStored():
                 self._check_call(event.turn, event.call_id, event.type)
@@ -404,6 +493,22 @@ class RunState:
             raise LogError(
                 f"limits_raised after a run that ended with {self.finished.stop_reason}, which "
                 "it cannot open again"
+            )
+
+    def _check_compaction(self, event: CompactionRequested) -> None:
+        """A summary is asked for between two model calls, and covers more turns than the last
+        one did: one that covered fewer would bring turns back into the prompt."""
+        turn, count = self.last_turn, len(self.turns)
+        if event.turn != count + 1:
+            raise LogError(f"compaction_requested for turn {event.turn}, expected turn {count + 1}")
+        if turn is not None and turn.pending:
+            raise LogError(
+                f"compaction_requested while tool calls of turn {turn.number} have no result"
+            )
+        if not self.compacted_through < event.through_turn <= count:
+            raise LogError(
+                f"compaction_requested for turns 1-{event.through_turn}, but the run has {count} "
+                f"turns and a summary of {self.compacted_through} of them"
             )
 
     def _check_call(self, turn_number: int, call_id: str, kind: str) -> None:
@@ -477,15 +582,44 @@ class RunState:
         arguments), this one included, when the ``limit`` replies before this one that asked
         for it all got the same result. None when it was asked for fewer times, or when its
         result changed: then the model is making progress (run the tests, edit, run them
-        again), not going round in a circle (CORE-M3)."""
+        again), not going round in a circle (CORE-M3).
+
+        Only requests made with the earlier result in view count, and every one for a side
+        effect that was started (``_asked_in_view``)."""
         signature = call_signature(call)
-        asked = self.signature_turns.get(signature, [])
+        asked = self._asked_in_view(signature)
         current = self.last_turn.number if self.last_turn is not None else None
         earlier = [n for n in asked if n != current]
         if len(earlier) < limit:
             return None
         results = {self.turns[n - 1].outputs(signature) for n in earlier[-limit:]}
         return len(asked) if len(results) == 1 else None
+
+    def _asked_in_view(self, signature: str) -> list[int]:
+        """The turns that asked for ``signature``, from the last one that had to: its earlier
+        result had gone into a summary (ADR 0011), so the model could not see it any more. A
+        run that reads its rules again after each summary is not going round in a circle; one
+        that asks for what stands in its prompt is, whatever was summarized between.
+
+        A side effect that was started never leaves the prompt: the summary's list of actions
+        has it, from the log. So no summary starts its count again, or a run could make the
+        same payment once in every window without end."""
+        asked = self.signature_turns.get(signature, [])
+        start = 0
+        for i, (before, after) in enumerate(itertools.pairwise(asked), start=1):
+            compacted = self.compaction_for(after)
+            if compacted is None or compacted.through_turn < before:
+                continue
+            if not self._acted(self.turns[before - 1], signature):
+                start = i
+        return asked[start:]
+
+    def _acted(self, turn: Turn, signature: str) -> bool:
+        """Whether a call of ``turn`` with ``signature`` was started: ``tool_started`` is
+        written for side effects only."""
+        return any(
+            c.id in self.started_calls and call_signature(c) == signature for c in turn.calls
+        )
 
     def cut_off_calls(self) -> tuple[ToolCall, ...]:
         """Calls that were started but have no result: a crash or a timeout cut them off,
@@ -506,8 +640,9 @@ class RunState:
         return tuple(turn.stored[c.id] for c in turn.pending if c.id in turn.stored)
 
     def messages(self) -> list[Message]:
-        """The conversation so far, without the system prompt: the input, then each reply
-        followed by its tool results in the order the model asked for them."""
+        """The whole conversation, without the system prompt: the input, then each reply
+        followed by its tool results in the order the model asked for them. What is sent is
+        ``request_messages``: a compacted run sends a summary for its oldest turns."""
         if self.started is None:
             return []
         out: list[Message] = [UserMessage(content=self.started.input)]
@@ -525,14 +660,45 @@ class RunState:
         """What the last model call was sent (minus the system prompt)."""
         if self.started is None or not self.turns:
             return []
-        return self.messages()[: self._index_of_last_reply()]
+        return self.request_messages(len(self.turns))
 
-    def _index_of_last_reply(self) -> int:
-        count = 1  # the user message
-        for turn in self.turns[:-1]:
-            count += 1 + sum(1 for c in turn.calls if c.id in turn.results)
-            count += turn.feedback is not None
-        return count
+    def compaction_for(self, turn: int) -> ContextCompacted | None:
+        """The summary that the model call for ``turn`` is built from, or None."""
+        return next((c for c in reversed(self.compactions) if c.turn <= turn), None)
+
+    @property
+    def compacted_through(self) -> int:
+        """The last turn that has a summary in its place in the next request; 0 for none."""
+        return self.compactions[-1].through_turn if self.compactions else 0
+
+    def request_messages(
+        self,
+        turn: int | None = None,
+        *,
+        through: int | None = None,
+        shown: Callable[[str, ContextCompacted], str] | None = None,
+    ) -> list[Message]:
+        """What the model call for ``turn`` (the next one by default) is sent, without the
+        system prompt: the input, the summary the run was compacted to by then, if any, and the
+        turns after it. Read from the log alone, so a resumed run builds the same messages
+        whether or not its agent compacts.
+
+        ``through``: only the turns up to this one (what a summary is asked about). ``shown``
+        changes the summary's text on its way in (the taint gate marks it)."""
+        turn = len(self.turns) + 1 if turn is None else turn
+        messages = self.messages()
+        end = _index_of_reply(messages, (turn - 1 if through is None else through) + 1)
+        compacted = self.compaction_for(turn)
+        if compacted is None or self.started is None:
+            return messages[:end]
+        # One user message, not two in a row: the chat templates that want user and assistant
+        # to take turns (Mistral's, Gemma's) refuse a second one there.
+        content = with_summary(self.started.input, compacted, shown)
+        unanswered = self.turns[compacted.through_turn - 1].feedback
+        if unanswered is not None:  # what was wrong with that turn's answer, still to be put right
+            content = f"{content}\n\n{unanswered}"
+        first = UserMessage(content=content)
+        return [first, *messages[_index_of_reply(messages, compacted.through_turn + 1) : end]]
 
     @property
     def last_answer(self) -> AssistantMessage | None:

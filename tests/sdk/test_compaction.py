@@ -75,7 +75,15 @@ def test_the_defaults_are_the_adr_s():
         settings.policy,
         settings.max_summary_tokens,
         settings.instruction,
-    ) == (0.8, 2, "threshold", 2000, DEFAULT_INSTRUCTION)
+    ) == (0.8, 2, "threshold", None, DEFAULT_INSTRUCTION)
+
+
+def test_a_summary_is_an_eighth_of_the_conversation_s_room_unless_it_is_set():
+    """One fixed size was too large to pay for itself in a small window, where a run then never compacted and never said why. A thinking model needs room in a large one, up to a point. The room is the window less the reply's, and the 2,048 tokens every estimate adds come out of it too; under 256 tokens a summary would only be cut off."""
+    rooms = (-1, 2_048, 4_096, 6_144, 8_192, 16_384, 34_048, 200_000)
+    expected = [256, 256, 256, 512, 768, 1_792, 4_000, 4_000]
+    assert [Compaction().summary_tokens(room) for room in rooms] == expected
+    assert Compaction(max_summary_tokens=700).summary_tokens(200_000) == 700
 
 
 @pytest.mark.parametrize(

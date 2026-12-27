@@ -363,9 +363,14 @@ scripted, so this measures what the prompt holds, not answer quality.
 
 - **Words, not meaning, in the reference.** `InMemoryMemory` has no stemming ("ship" does not
   find "shipping") and an English stop-word list. Semantic recall is Graphiti's job.
-- **Stale facts take slots.** Recall returns facts that a newer episode invalidated, dated
-  ("[2026-01-10 to 2026-06-02]"). A "current facts only" filter through Graphiti's
-  `SearchFilters` is not built.
+- **Stale facts come last, and are still there.** A fact that a newer episode invalidated has
+  nearly the words of the one that replaced it, so a search can rank it first. Recall puts the
+  facts still true first and the old ones after them, dated ("[2026-01-10 to 2026-06-02]"), so
+  an old one takes a slot only when no current one wants it (2026-12-27). `GraphitiMemory` asks
+  Graphiti for four times `limit` to find them: a current fact that more than three times
+  `limit` old ones outrank is still missed. A filter in the search itself, through Graphiti's
+  `SearchFilters`, would close that and is not built. A backend of your own that returns only
+  its `limit` best gets its order corrected, and nothing it left out.
 - **Writes are slow and in the loop.** `memory_add` waits for Graphiti's extraction, several
   model calls, tens of seconds. A call waits for its write for at most three starts of
   `add_timeout_s` (default 120 s) in all, the agent's limit for idempotent retries, so N

@@ -63,6 +63,31 @@ change is listed under "Unreleased".
 - `Agent(hook_timeout_s=...)`, `Agent(max_parallel_tools=...)`: see "Changed".
 - DESIGN.md and README-meshloop.md have a "Non-goals" section: what the loop does not do, why, and
   what to do instead, with a test for each way round that leans on the loop (HL-6).
+- `Agent(compaction=Compaction(...))`: a run near `max_context_tokens` asks the model for a summary of its
+  old turns and goes on with it, instead of ending `context_full`. Only the prompt gets shorter: the log and
+  `result.messages` keep every turn, and `result.compactions` holds the summaries. The task stays word for
+  word, and the side effects already done are listed from the log. The summary call is reserved, counted in
+  the budget and traced; a resume sends the same bytes; a crash pays for one summary more at most. Works
+  with every provider; off by default (L-C12, CTX-3; [ADR 0011](adr/0011-compaction.md)). New events:
+  `compaction_requested`, `context_compacted`, `compaction_failed`, imported from `meshloop.events`. An
+  older meshloop refuses a log that holds one.
+- A run that compacts may read the same thing again after each summary without ending `loop_detected`: the loop
+  check counts a repeat only when the earlier result was still in the prompt. A side effect that was started is
+  counted over the whole run, since the summary's list of actions keeps it in the prompt: the same payment once
+  in each window ends `loop_detected`, as it does without compaction. Without compaction nothing changes.
+- Summaries that keep failing are bounded over the whole run: after 3 turns in a row that used up their tries
+  (errors, crashes and unusable replies alike) the run asks for one only when it would end otherwise. An
+  unusable reply is stored with its tokens and cost (`compaction_failed.replied`).
+- `benchmarks/long_run.py`: a scripted job 12 windows long, killed 100 times, that finishes and pays each of
+  its 400 orders once. Free, no network. It proves the mechanism, not the quality of a real model's
+  summaries. The committed result is in `benchmarks/results/`.
+- `CountingProvider` (`meshloop.providers`): a provider that can count a request's tokens before it is sent.
+  `AnthropicProvider.count_tokens` uses the API's free endpoint; `OpenAICompatible(token_counter=)` takes a
+  function of yours. The context limit asks it when a request's bytes alone would not fit (CTX-12).
+- `ProviderError(too_long=True)`, stored as `model_failed.too_long`: the server says that a request does not
+  fit the model.
+- `meshloop.otel`: a summary call is a `chat` span with `meshloop.compaction` and
+  `meshloop.compaction.through_turn`.
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the
@@ -296,8 +321,8 @@ change is listed under "Unreleased".
 - `meshloop.context`: `estimate_tokens` (a request's size before it is sent, exact where the
   last reply's counts reach and bounded beyond), the offload helpers (`preview`, `handle_for`,
   `page`, the `read_result` tool schema) and `Compaction` (when a run summarizes, and how
-  much) (ADR 0009, sections 2.11 to 2.13). The agent does not use them yet: the steps that do
-  come with the CORE train (L-C10 to L-C12).
+  much) (ADR 0009, sections 2.11 to 2.13). The agent's own steps use them (L-C10 to
+  L-C12).
 - `meshloop.net`: `guarded_client(EgressPolicy(...))`, an httpx client that reaches only the
   hosts, ports and public addresses its policy allows, redirect hops, streams and DNS answers
   included, and raises `EgressDenied` (in `meshloop.errors`) before anything is sent. See
@@ -360,6 +385,31 @@ change is listed under "Unreleased".
   runs again (RT-5). Once the hook has raised, no other call of the reply starts, also after a
   read-only call, where the next side effect used to run: the next `arun` runs the rest. When the
   tool returned `StopRun`, the stop is stored, and `result.error` names the tool, not the reason.
+- `max_context_tokens` now holds the request and its reply: `max_output_tokens`, when it is set, comes out of
+  the limit, as it does out of the model's window. A run can reach `context_full`, or compact, that much
+  sooner; before, the server refused such a request. `max_output_tokens` at or over the limit is a
+  `ConfigError` (CTX-N2, ADR 0011).
+- A request that has not been counted yet is no longer refused at one token per byte, about four times the
+  size of English. The provider's own count decides, or a careful estimate, about twice the real size, with one
+  WARNING per `arun` that names it. Requests go out that ended the run `context_full` before. A budget still
+  reserves by the bytes (CTX-12, ADR 0011).
+- A server that refuses a request as too long (HTTP 400, 413 or 422) ends the run `context_full`, or makes it
+  compact, instead of `error` (CTX-N1). Code that looks for `error` after it must look for `context_full`.
+- A page that `read_result` shows has the trust of the tool whose result it is. Before, storing a long result
+  of a trusted tool turned it into outside text, and the taint gate asked a person about it. An open run whose
+  prompt held such a page breaks its prompt cache once (CTX-N3).
+- Memory recall puts facts that are still true before those that ended, in `MemoryContext`, in `memory_search`
+  and in `GraphitiMemory`, which now searches four times as many facts as it returns. Before, old versions of
+  a fact could take every slot (CTX-6, ADR 0006).
+- `Compaction(max_summary_tokens=)` is by default an eighth of the room the conversation has
+  (`max_context_tokens` less `max_output_tokens` and the 2,048-token margin), from 256 to 4,000, not 2,000: a
+  model that thinks needs room for its reasoning, and in a small room a summary has to be small to be worth
+  its call. `Compaction.summary_tokens(room)` gives the number. A size that leaves no room for what it
+  summarizes, with the reply's room counted, is a `ConfigError`.
+- With `TaintGate(mark_untrusted=True)`, the default, a request's size starts from the provider's count of the
+  last one. Before, the marks hid that the one continues the other, so a guarded run was measured by its
+  bytes on every turn: it ended `context_full` at under half its window, and reserved its whole prompt again.
+- A cancel that arrives while the provider counts a request's tokens stops the run before the model call.
 - `JsonlJournal` on Windows: a write without the run's lease holds `<file>.lock` while it writes, so
   of two writers at one place one is refused with `LogError`. Before, only a size check stood between
   them, and both could be told that their record was stored while the log kept a pair that no reader

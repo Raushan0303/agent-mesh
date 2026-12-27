@@ -74,15 +74,19 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, assert_never
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, assert_never
 
 from .agent import CANCELLED_INSIDE, MODEL_ATTEMPTS, Hooks
+from .context import COMPACTION_ATTEMPTS, with_summary
 from .errors import ConfigError, LogError
 from .events import (
     AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
     Event,
     LimitsRaised,
     ModelFailed,
@@ -215,6 +219,10 @@ _RESERVED = "meshloop.usage.reserved_usd"
 _LOST = "meshloop.model.lost_attempts"  # model attempts that may be billed and left no reply
 _RETRYABLE = "meshloop.model.retryable"  # a failed model call that trying again may fix
 _CACHE_SAFE = "meshloop.prompt.cache_safe"
+# On the span of a call that asks for a summary (ADR 0011): that it does, and, once there is a
+# summary, the last turn it stands for.
+_COMPACTION = "meshloop.compaction"
+_COMPACTED_THROUGH = "meshloop.compaction.through_turn"
 _ATTEMPT = "meshloop.tool.attempt"
 _APPROVED = "meshloop.approval.approved"
 _TRUNCATED = "meshloop.content.truncated"
@@ -525,11 +533,23 @@ def _message(message: Message) -> dict[str, Any]:
             return {"role": "assistant", "parts": _assistant_parts(message)}
 
 
+# Reading a log, the call that writes a summary (ADR 0011) is a model call like any other: it is
+# asked for, and it ends in a reply or a failure.
+_Asked = ModelRequested | CompactionRequested
+_Answered = ModelResponded | ContextCompacted
+_Failure = ModelFailed | CompactionFailed
+
+
 def _sent_newest_first(state: RunState) -> Iterator[dict[str, Any]]:
-    """What the next model call is sent, as ``RunState.messages`` gives it (the input, then
-    each reply and its results in the order the model asked for them), newest first and in
-    the GenAI shape. Made one message at a time, as ``_json_newest`` reads them."""
-    for turn in reversed(state.turns):
+    """What the model call in the air was sent, as ``RunState.request_messages`` gives it (the
+    input, the summary a compacted run has, then each reply and its results in the order the
+    model asked for them), newest first and in the GenAI shape. Made one message at a time, as
+    ``_json_newest`` reads them. A summary call was sent one message more, its instruction,
+    which is a setting of the agent and not in the log."""
+    asked, compacted = state.pending_compaction, state.compaction_for(len(state.turns) + 1)
+    end = asked.through_turn if asked is not None else len(state.turns)
+    start = compacted.through_turn if compacted is not None else 0
+    for turn in reversed(state.turns[start:end]):
         if turn.feedback is not None:
             yield _user_message(turn.feedback)
         for call in reversed(turn.calls):
@@ -538,7 +558,8 @@ def _sent_newest_first(state: RunState) -> Iterator[dict[str, Any]]:
                 yield _tool_message(call.id, result.output)
         yield _message(turn.response.message)
     if state.started is not None:
-        yield _user_message(state.started.input)
+        task = state.started.input
+        yield _user_message(task if compacted is None else with_summary(task, compacted))
 
 
 def _assistant_parts(message: AssistantMessage) -> list[dict[str, Any]]:
@@ -680,9 +701,30 @@ class _Money:
         return cls(state.cost_usd, state.reserved_usd, state.cost_known)
 
 
-def _cost(event: ModelResponded) -> float | None:
+def _cost(event: _Answered | CompactionFailed) -> float | None:
     cost = event.cost_usd
     return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
+
+
+def _replied(event: _Failure) -> TypeGuard[CompactionFailed]:
+    """Whether a failed call had a reply all the same: one that was no usable summary."""
+    return isinstance(event, CompactionFailed) and event.replied
+
+
+def _reply_attributes(event: _Answered | CompactionFailed) -> dict[str, Any]:
+    """What a reply says it used and cost, and which model wrote it."""
+    attributes: dict[str, Any] = {}
+    usage, cost = event.usage, _cost(event)
+    if usage is not None:  # None: the provider reported no counts, which is not zero
+        attributes[_INPUT_TOKENS] = usage.input_tokens
+        attributes[_OUTPUT_TOKENS] = usage.output_tokens
+        attributes[_CACHE_READ_TOKENS] = usage.cache_read_tokens
+        attributes[_CACHE_WRITE_TOKENS] = usage.cache_write_tokens
+    if event.model:
+        attributes[_RESPONSE_MODEL] = _label(event.model)
+    if cost is not None:
+        attributes[_COST] = cost
+    return attributes
 
 
 def _backend_costs(cost: float | None) -> Attributes:
@@ -799,17 +841,18 @@ class _Trace:
         event = record.event
         if isinstance(event, RunStarted) and event.run_id != self.run_id:
             raise LogError(f"the log of run {self.run_id!r} starts run {event.run_id!r}")
-        pending = self.state.pending_request  # the model call in the air before this record
+        # The model call in the air before this record.
+        pending = self.state.pending_request or self.state.pending_compaction
         start = self._start_ns(event, at, record, timed=timed, pending=pending)
         sent: tuple[str | None, bool] | None = None  # what a model call was sent, encoded
-        model_call = isinstance(event, ModelResponded | ModelFailed)
+        model_call = isinstance(event, _Answered | _Failure)
         if emit and self.settings.capture_content and model_call:
             sent = _json_newest(_sent_newest_first(self.state), self.settings.max_content_chars)
         before = _Money.of(self.state)
         cut_off = emit and self._was_cut_off(event)  # another process may have died with it
         self.state.apply(event)
         cost = self._call_cost(event, pending, before)
-        if isinstance(event, ModelRequested):
+        if isinstance(event, _Asked):
             self.call_base = before.cost
         self.clock_ns = max(self.clock_ns, at)
         ops: list[_Op] = []
@@ -846,7 +889,7 @@ class _Trace:
         return self._close(self.pause if self.phase == "pausing" else None)
 
     def _start_ns(
-        self, event: Event, at: int, record: Record, *, timed: bool, pending: ModelRequested | None
+        self, event: Event, at: int, record: Record, *, timed: bool, pending: _Asked | None
     ) -> int:
         """When the work a record reports began. A model call began at its request, when the
         log holds one with a time. Without one (older logs have no requests, and a request
@@ -856,21 +899,19 @@ class _Trace:
         work a record without a time of its own reports. A duration no clock can hold is
         refused either way."""
         match event:
-            case ModelResponded():
+            case ModelResponded() | ContextCompacted():
                 latency = _span_ns(event.latency_ms, record, "latency_ms")
                 if pending is not None and self.request_timed:
                     return self.request_ns
                 return max(0, at - latency) if timed else at
-            case ModelFailed():
+            case ModelFailed() | CompactionFailed():
                 return self.request_ns if pending is not None and self.request_timed else at
             case ToolFinished(reported=False):
                 duration = _span_ns(event.duration_ms, record, "duration_ms")
                 return max(0, at - duration) if timed else at
         return at
 
-    def _call_cost(
-        self, event: Event, pending: ModelRequested | None, before: _Money
-    ) -> float | None:
+    def _call_cost(self, event: Event, pending: _Asked | None, before: _Money) -> float | None:
         """What the model call that ``event`` ends cost the run: its reply's cost, and the
         reservation of each attempt that got none. It is how far the fold's ``cost_usd`` moved
         over the call, so the calls of a run add up to it, whichever process sent each span.
@@ -879,12 +920,13 @@ class _Trace:
         None when ``event`` ends no model call, or when the log cannot tell the call's cost: a
         reply with no price, or an attempt lost with no reservation."""
         match event:
-            case ModelResponded() | ModelFailed():
+            case ModelResponded() | ModelFailed() | ContextCompacted() | CompactionFailed():
                 base = self.call_base if pending is not None else before.cost
                 spent, lost = self.state.cost_usd - base, event.lost_attempts
-                if isinstance(event, ModelResponded) and _cost(event) is None:
+                if (isinstance(event, _Answered) or _replied(event)) and _cost(event) is None:
                     return None
-            case ModelRequested() | RunFinished() if pending is not None:  # it was cut off
+            case ModelRequested() | CompactionRequested() | RunFinished() if pending is not None:
+                # It was cut off.
                 spent, lost = before.cost - self.call_base, 1
             case _:
                 return None
@@ -927,7 +969,7 @@ class _Trace:
         waits for a person in an open segment (a resume that decided only some calls, by a
         meshloop that did not write ``run_paused`` yet)."""
         if self.phase == "none":
-            return bool(self.state.events) and isinstance(self.state.events[-1], ModelFailed)
+            return bool(self.state.events) and isinstance(self.state.events[-1], _Failure)
         if self.phase == "pausing":  # one more request: that process never finished the pause
             return not self.emitting and self._continues_pause(event)
         if self._asks_what_a_pause_left_out(event):
@@ -1003,7 +1045,7 @@ class _Trace:
         stop: StopReason | None,
         *,
         finished: RunFinished | None = None,
-        failure: ModelFailed | None = None,
+        failure: _Failure | None = None,
         money: _Money | None = None,
     ) -> list[_Op]:
         """End the open segment. ``stop``: why (None when the log does not say, as at the end
@@ -1059,7 +1101,7 @@ class _Trace:
                 return self._close(
                     StopReason.NEEDS_APPROVAL if approval else StopReason.OUTCOME_UNKNOWN
                 )
-            case ModelFailed() if self._outage(event):
+            case ModelFailed() | CompactionFailed() if self._outage(event):
                 return self._close(StopReason.PROVIDER_UNAVAILABLE, failure=event)
             case ApprovalRequested():
                 if self._all_approvals_asked(event.call.id):
@@ -1071,11 +1113,14 @@ class _Trace:
                 self.phase, self.pause = "pausing", StopReason.OUTCOME_UNKNOWN
         return []
 
-    def _outage(self, event: ModelFailed) -> bool:
+    def _outage(self, event: _Failure) -> bool:
         """The agent's own rule (``agent._outage``): a failure that may pass, while the
-        breaker still allows another request for the turn (fewer than ``MODEL_ATTEMPTS``),
-        leaves the run open. The agent then writes nothing more until a later ``arun`` asks
-        the model again, so the segment ends here, as at a pause."""
+        breaker still allows another request for the turn (fewer than ``MODEL_ATTEMPTS``, or
+        ``COMPACTION_ATTEMPTS`` for its summary), leaves the run open. The agent then writes
+        nothing more until a later ``arun`` asks the model again, so the segment ends here, as
+        at a pause."""
+        if isinstance(event, CompactionFailed):
+            return event.retryable and self.state.compaction_tries < COMPACTION_ATTEMPTS
         return event.retryable and self.state.unanswered_requests < MODEL_ATTEMPTS
 
     def _continues_pause(self, event: Event) -> bool:
@@ -1120,7 +1165,7 @@ class _Trace:
         event: Event,
         at: int,
         start: int,
-        pending: ModelRequested | None,
+        pending: _Asked | None,
         *,
         emit: bool,
         sent: tuple[str | None, bool] | None,
@@ -1131,9 +1176,9 @@ class _Trace:
         ``pending``: the model request that was in the air before this record. ``cost``: what
         the model call this record ends cost (``_call_cost``)."""
         cut: list[str] = []  # calls whose last attempt this record shows was cut off
-        lost: ModelRequested | None = None  # a model request this record shows was cut off
+        lost: _Asked | None = None  # a model request this record shows was cut off
         match event:
-            case ModelRequested():
+            case ModelRequested() | CompactionRequested():
                 lost = pending  # asked again: the last request got no reply and no failure
             case ModelResponded():
                 self.starts.clear()  # attempts are per turn
@@ -1164,20 +1209,22 @@ class _Trace:
                     ops.append(self._cut_off_span(call_id, attempt))
         if isinstance(event, ToolStarted):
             self.starts.setdefault(event.call_id, []).append(at)
-        elif isinstance(event, ModelRequested):
+        elif isinstance(event, _Asked):
             self.request_ns, self.request_timed = at, timed
         if not emit:
             return ops
         match event:
             case RunStarted() | RunFinished():
                 pass  # a segment begins and ends in apply
-            case ModelRequested() | ToolStarted():
+            case ModelRequested() | CompactionRequested() | ToolStarted():
                 pass  # its span waits for the result, a failure, or proof of a cut-off
-            case ModelResponded():
+            case ModelResponded() | ContextCompacted():
                 self.totals.add(event.usage)
                 self.lost += event.lost_attempts
                 ops.append(self._chat(event, start, at, sent, timed=timed, cost=cost))
-            case ModelFailed():
+            case ModelFailed() | CompactionFailed():
+                if _replied(event):
+                    self.totals.add(event.usage)
                 self.lost += event.lost_attempts
                 # Its length runs from the request, so without the request's time it is
                 # unknown: a span, but no duration point (a 0 s point would be made up).
@@ -1227,7 +1274,7 @@ class _Trace:
 
     def _chat(
         self,
-        event: ModelResponded,
+        event: _Answered,
         start: int,
         at: int,
         sent: tuple[str | None, bool] | None,
@@ -1236,28 +1283,20 @@ class _Trace:
         cost: float | None,
     ) -> _Leaf:
         attributes = self._common("chat")
-        attributes.update(
-            {_REQUEST_MODEL: self.model, _TURN: event.turn, _CACHE_SAFE: event.cache_safe}
-        )
+        attributes.update({_REQUEST_MODEL: self.model, _TURN: event.turn})
+        finish_reason: str | None
+        if isinstance(event, ContextCompacted):  # the call that wrote a summary
+            attributes[_COMPACTION] = True
+            attributes[_COMPACTED_THROUGH] = event.through_turn
+            message, finish_reason = AssistantMessage(content=event.summary), "stop"
+        else:
+            attributes[_CACHE_SAFE] = event.cache_safe
+            message, finish_reason = event.message, event.finish_reason
         usage = event.usage
-        tokens: tuple[int, int] | None = None
-        if usage is not None:  # None: the provider reported no counts, which is not zero
-            attributes.update(
-                {
-                    _INPUT_TOKENS: usage.input_tokens,
-                    _OUTPUT_TOKENS: usage.output_tokens,
-                    _CACHE_READ_TOKENS: usage.cache_read_tokens,
-                    _CACHE_WRITE_TOKENS: usage.cache_write_tokens,
-                }
-            )
-            tokens = (usage.input_tokens, usage.output_tokens)
-        if event.model:
-            attributes[_RESPONSE_MODEL] = _label(event.model)
-        if event.finish_reason:
-            attributes[_FINISH_REASONS] = (_label(event.finish_reason),)
-        own_cost = _cost(event)
-        if own_cost is not None:
-            attributes[_COST] = own_cost
+        tokens = None if usage is None else (usage.input_tokens, usage.output_tokens)
+        attributes.update(_reply_attributes(event))
+        if finish_reason:
+            attributes[_FINISH_REASONS] = (_label(finish_reason),)
         attributes.update(_backend_costs(cost))
         if event.lost_attempts:
             attributes[_LOST] = event.lost_attempts
@@ -1267,8 +1306,8 @@ class _Trace:
             content.put(_INPUT_MESSAGES, *sent)
             output = {
                 "role": "assistant",
-                "parts": _assistant_parts(event.message),
-                "finish_reason": _label(event.finish_reason or "unknown"),
+                "parts": _assistant_parts(message),
+                "finish_reason": _label(finish_reason or "unknown"),
             }
             content.items(_OUTPUT_MESSAGES, [output])
             attributes.update(content.attributes)
@@ -1284,7 +1323,7 @@ class _Trace:
 
     def _failed(
         self,
-        event: ModelFailed,
+        event: _Failure,
         start: int,
         at: int,
         sent: tuple[str | None, bool] | None,
@@ -1294,7 +1333,8 @@ class _Trace:
     ) -> _Leaf:
         """A model call that failed after the provider's own retries: status ERROR, the HTTP
         status as error.type (``provider_error`` without one), whether trying again may help,
-        and how many attempts may have been billed. The error text is content."""
+        and how many attempts may have been billed. The error text is content. A reply that
+        was no usable summary fails the call too, and has the tokens and the cost of a reply."""
         status = event.status
         error = str(status) if status is not None and 100 <= status <= 999 else _PROVIDER_ERROR
         attributes = self._common("chat")
@@ -1308,6 +1348,10 @@ class _Trace:
                 **_backend_costs(cost),
             }
         )
+        if isinstance(event, CompactionFailed):
+            attributes[_COMPACTION] = True
+        if _replied(event):
+            attributes.update(_reply_attributes(event))
         description = None
         if sent is not None:  # content was asked for
             content = _Content(self.settings.max_content_chars)
@@ -1326,7 +1370,7 @@ class _Trace:
             measured=timed,
         )
 
-    def _lost_request(self, request: ModelRequested, cost: float | None) -> _Leaf:
+    def _lost_request(self, request: _Asked, cost: float | None) -> _Leaf:
         """A zero-length chat span at the time a model request was written, for a request
         that got neither a reply nor a failure: a crash cut it off (the call was asked for
         again), or the run ended while it was in the air. The log says when it was sent, not
@@ -1335,6 +1379,8 @@ class _Trace:
         attributes.update(
             {_REQUEST_MODEL: self.model, _TURN: request.turn, _LOST: 1, _ERROR_TYPE: _CUT_OFF}
         )
+        if isinstance(request, CompactionRequested):
+            attributes[_COMPACTION] = True
         attributes.update(_backend_costs(cost))
         at = self.request_ns
         return _Leaf(f"chat {self.model}", "client", at, at, attributes, error=_CUT_OFF)

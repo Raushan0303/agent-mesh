@@ -28,7 +28,8 @@ class ProviderError(MeshloopError):
     5xx from a gateway), the last attempt included. The agent charges each one at the
     call's reservation (ADR 0007). ``status`` is the HTTP status of the failed attempt,
     when it had one; the agent records None in the log for any value that is not a
-    three-digit status.
+    three-digit status. ``too_long``: the server refused the request because it does not fit
+    the model's window; the agent then compacts, or ends the run with ``context_full``.
     """
 
     def __init__(
@@ -38,6 +39,7 @@ class ProviderError(MeshloopError):
         status: int | None = None,
         retryable: bool = False,
         lost_attempts: int = 0,
+        too_long: bool = False,
     ):
         super().__init__(message)
         if lost_attempts < 0:
@@ -45,6 +47,7 @@ class ProviderError(MeshloopError):
         self.status = status
         self.retryable = retryable
         self.lost_attempts = lost_attempts
+        self.too_long = too_long
 
 
 class LogError(MeshloopError):

@@ -392,6 +392,40 @@ Anthropic's Messages API through the official SDK. It needs the `anthropic` extr
 its key from `ANTHROPIC_API_KEY` (or the SDK's other sign-in methods). To use any other
 server, pass your own provider with `provider=`.
 
+## Long runs
+
+An agent sends its whole conversation with every call, so a long run fills the model's window. These
+settings let it go on. They are off by default, since they cost money or change what the model sees:
+
+```python
+from meshloop import Agent, JsonlJournal
+from meshloop.context import Compaction
+
+agent = Agent(
+    "groq/llama-3.3-70b-versatile",
+    journal=JsonlJournal("runs"),
+    max_context_tokens=131_072,  # the model's window: no request that passes it is sent
+    max_output_tokens=4_000,  # its room comes out of the window
+    compaction=Compaction(),  # near the limit, a summary takes the place of old turns
+    offload_over_chars=10_000,  # a longer tool result stays in the log; the model reads pages
+    max_turns=200,  # the default is 10
+)
+```
+
+Compaction shortens the prompt and never the log: `result.messages` is the whole conversation, and
+`result.compactions` holds the summaries. The task and the side effects already done are kept beside each
+summary. The model reads again what it still needs and no longer sees, and that is no loop for `loop_limit`;
+a side effect asked for again counts, however many summaries lie between. A summary is a paid call, counted in `result.cost_usd` and in `budget_usd`. It can leave out
+something the model needs later, so try it on your own task before you rely on it.
+
+The conversation has the window less `max_output_tokens` and a margin of 2,048 tokens. A summary may be an
+eighth of that long, at most 4,000 tokens; `Compaction(max_summary_tokens=)` sets another size, such as a larger
+one for a model that thinks before it writes. The defaults work in windows from about 8,000 tokens up when
+`max_output_tokens` is at most half of the window. In less room, keep the reply and the tool results short. A
+setting that leaves no room for a summary is a `ConfigError`, and a run that still ends `context_full` says why
+no summary made room. See
+[Compaction in DESIGN.md](DESIGN.md#compaction).
+
 ## How a run ends
 
 Every run ends with one stop reason, never with an exception. There is one known limit, for
@@ -402,7 +436,7 @@ tools: see [Tools in DESIGN.md](DESIGN.md#tools). The stop reasons are:
 | `answer` | the model gave its final answer |
 | `max_tokens` | the final answer was cut off by the output-token limit |
 | `max_turns` | the run made `max_turns` model calls |
-| `context_full` | the conversation no longer fits: the next request could pass `max_context_tokens`, or the model's context window filled up |
+| `context_full` | the conversation no longer fits: the next request and its reply could pass `max_context_tokens`, the server called it too long, or the model's context window filled up |
 | `budget` | the spend reached `budget_usd` |
 | `max_tool_calls` | the model asked for more tool calls than `max_tool_calls`; none of that reply's calls ran |
 | `loop_detected` | the model kept asking for a call whose result had stopped changing |
