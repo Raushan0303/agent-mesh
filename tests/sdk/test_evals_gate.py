@@ -77,6 +77,15 @@ def test_the_script_fails_when_a_planted_regression_is_not_caught(
     assert f"planted quiet regression: FAIL: {says}" in capsys.readouterr().out
 
 
+def test_the_committed_baseline_says_which_model_it_measured_and_when(capsys):
+    """A comparison names both sides (E6). The project's own baseline was from before that, so its gate named the agent of today alone."""
+    baseline = Report.load(gate.BASELINE)
+    (agent,) = baseline.models
+    assert (agent.name, agent.model) == ("agent", shop.CURRENT.model) and agent.first_at
+    assert gate.main([]) == 0
+    assert f"baseline, agent: {shop.CURRENT.model}, settings " in capsys.readouterr().out
+
+
 def test_a_baseline_is_never_saved_from_an_agent_that_fails(tmp_path, monkeypatch):
     """--update writes what the current agent does; one that fails a case would make that failure the standard."""
     path = tmp_path / "baseline.json"

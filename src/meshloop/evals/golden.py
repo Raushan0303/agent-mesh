@@ -223,7 +223,9 @@ class Golden(Frozen):
         return tuple(where for where, text in _all_texts(self.log) if redact(text) != text)
 
     def to_json(self) -> str:
-        fields = self.model_dump(mode="json", exclude={"log"})
+        # Without agents below, the file is the one that a meshloop from before them reads.
+        unset = {"settings": {"agents"}} if self.settings.agents is None else {}
+        fields = self.model_dump(mode="json", exclude={"log": True, **unset})
         log = [json.loads(dump_record(record)) for record in self.log]
         return json.dumps({**fields, "log": log}, indent=1, ensure_ascii=False) + "\n"
 

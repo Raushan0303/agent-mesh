@@ -20,9 +20,10 @@ still does the same with the old replies. Whether the model now answers better o
 real run (``Suite.run``).
 
 Nor does it run what it stands in for: a tool's code, a hook, the ``approve`` function, a
-tool's check (``verify``), an agent run as a tool, and the provider (its translation of the
-request into its server's JSON, its retries). A tool's text comes from the log, as its hooks left
-it, cut at today's ``max_output_chars`` when that is less. Times, random ids, costs and the wording of a run's final error are not compared; a call that had a worst
+tool's check (``verify``), an agent run as a tool (it has a log of its own to replay), and the
+provider (its translation of the request into its server's JSON, its retries). A tool's text comes
+from the log, as its hooks left it, cut at today's ``max_output_chars`` when that is less. Times,
+random ids, costs and the wording of a run's final error are not compared; a call that had a worst
 case reserved for it, and now has none, is. Nor is what a person was told about a call that was
 cut off: its failure and its check's words are not all in the log.
 
@@ -72,6 +73,7 @@ from ..events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     CompactionFailed,
     CompactionRequested,
     ContextCompacted,
@@ -88,6 +90,7 @@ from ..events import (
     ToolOutputStored,
     ToolSpent,
     ToolStarted,
+    WaitingChild,
 )
 from ..guard import Outside, RunInput
 from ..journal import MemoryJournal
@@ -95,6 +98,7 @@ from ..prompt import prefix_hash
 from ..state import RunState, Turn
 from ..testing import recorded_answers, recorded_steps
 from ..tools import (
+    ChildWaits,
     Tool,
     Toolbox,
     ToolContext,
@@ -179,7 +183,7 @@ TOOL_KEPT: tuple[str, ...] = (
 )
 TOOL_REPLACED: tuple[str, ...] = ("verify",)
 # The events a replay can bring about again, and compares. A test checks that every event of the
-# log is in one of these three lists; a log with any other is refused.
+# log is in one of these two lists; a log with any other is refused.
 COMPARED: frozenset[str] = frozenset(
     {
         "run_started",
@@ -196,6 +200,7 @@ COMPARED: frozenset[str] = frozenset(
         "stop_requested",
         "answer_rejected",
         "limits_raised",
+        "children_waiting",
         "compaction_requested",
         "context_compacted",
         "compaction_failed",
@@ -206,9 +211,6 @@ COMPARED: frozenset[str] = frozenset(
 # from before one existed still replays.
 # (What a call spent beside its result is given back all the same: a budget counts it.)
 NOT_COMPARED: frozenset[str] = frozenset({"run_paused", "run_picked_up", "tool_spent"})
-# Events of a run that no replay can play: what an agent run as a tool did meanwhile is in that
-# agent's log, not in this one.
-REFUSED: frozenset[str] = frozenset({"children_waiting"})
 
 # What is never compared: times, random ids, what follows from today's prices, and texts of
 # another library (pydantic words an answer that does not fit its own way in each version).
@@ -240,6 +242,7 @@ _IGNORED: dict[str, frozenset[str]] = {
 # Results the loop itself writes for a call it did not run.
 _NEVER_RAN = frozenset({CUT_BY_LIMIT, CUT_BY_WINDOW, _OLD_COPY})
 _BLOCKED = "Error (blocked): "
+_SHOWN_RUNS = 3  # runs of an agent below, named in one line
 # How the loop begins a question to a person, or a part of one (``outcome_requested.note``).
 _OLD_KEY = "its idempotency key was first used"
 _DISPUTED = "the tool returned, but its check says"
@@ -469,6 +472,18 @@ class Played:
         keys = {firsts.get(c.id, c).id if agent._idempotent(c) else c.id for c in calls}
         return calls if len(keys) > 1 and len(in_turns._batches(calls)) > 1 else []
 
+    def _agents_that_ran(self) -> dict[str, list[str]]:
+        """The runs of other agents that the run started, by the name of today's tool."""
+        state, found = self.recorded.state, dict[str, list[str]]()
+        started = self.recorded.started
+        for turn in state.turns:
+            for call in turn.calls:
+                key = idempotency_key(started.run_id, call.id, started.nonce)
+                ran = key in state.child_costs  # stored before the run waits, and with a result
+                if ran and isinstance(self.agent.toolbox.get(call.name), AgentTool):
+                    found.setdefault(call.name, []).append(key)
+        return found
+
     def _first_step_of(self, calls: Sequence[ToolCall]) -> int:
         ids = {call.id for call in calls}
         return next(
@@ -564,6 +579,12 @@ class Played:
 
     def _not_checked(self) -> Iterator[str]:
         """What even a golden case cannot tell of this change."""
+        for name, runs in self._agents_that_ran().items():
+            more = f" and {len(runs) - _SHOWN_RUNS} more" if len(runs) > _SHOWN_RUNS else ""
+            yield (
+                f"what the agent behind {name!r} does today: its answers are the recorded ones. "
+                f"Replay its own runs too: {', '.join(runs[:_SHOWN_RUNS])}{more}"
+            )
         if self.counted:
             yield (
                 "whether each request still fits max_context_tokens: the provider counted its "
@@ -740,11 +761,6 @@ class _Recording:
 
 def _refuse_what_cannot_be_replayed(run_id: str, events: Sequence[Event]) -> None:
     for event in events:
-        if event.type in REFUSED:
-            raise ReplayError(
-                f"run {run_id!r} cannot be replayed: it waited for an agent that one of its calls "
-                "runs, and what that agent did meanwhile is in its own log"
-            )
         if event.type not in COMPARED | NOT_COMPARED:
             raise ReplayError(f"run {run_id!r} holds {event.type}, which a replay does not know")
     asked = {event.call.id for event in events if isinstance(event, OutcomeRequested)}
@@ -763,8 +779,10 @@ def _refuse_what_cannot_be_replayed(run_id: str, events: Sequence[Event]) -> Non
 def _new_drives(events: Sequence[Event]) -> list[int]:
     """The places in a log where a new step may be another process's: before a person decides
     what the run had paused for, before one, or the tool's check, says what a call did that was
-    cut off, and before a call starts again that started since the last such place. A hook is asked before anything of a step runs, so the
-    calls that are open when one ends the run were cut off too."""
+    cut off, before the limits are raised (only a new ``arun`` does that, and the run may have been
+    cut off in the middle of a step), and before a call starts again that started since the last
+    such place. A hook is asked before anything of a step runs, so the calls that are open when one
+    ends the run were cut off too."""
     places: list[int] = []
     started: set[str] = set()
     requested = {event.call.id for event in events if isinstance(event, ApprovalRequested)}
@@ -774,6 +792,7 @@ def _new_drives(events: Sequence[Event]) -> list[int]:
         told = (
             asked
             or _is_settled(event)
+            or isinstance(event, LimitsRaised)
             or (isinstance(event, ToolFinished) and event.reported)
             or (isinstance(event, ApprovalDecided) and event.call_id in requested)
         )
@@ -794,7 +813,15 @@ def _ended_by_itself(event: Event) -> bool:
 
 
 def _is_about(event: Event, call_id: str) -> bool:
+    if isinstance(event, ChildrenWaiting):
+        return _wait_of(event, call_id) is not None
     return isinstance(event, (*_OF_A_CALL, OutcomeRequested)) and _call_of(event) == call_id
+
+
+def _wait_of(event: Event | None, call_id: str) -> WaitingChild | None:
+    """The agent that ``call_id`` waits for, when that is what the event says."""
+    children = event.children if isinstance(event, ChildrenWaiting) else ()
+    return next((child for child in children if child.call_id == call_id), None)
 
 
 def _call_of(event: Any) -> str:
@@ -887,7 +914,10 @@ class _Tape(MemoryJournal):
         cancelled = bool(after) and _is_a_cancel(after[0])
         if isinstance(event, ToolStarted):
             self._begun.add(event.call_id)
-        if cancelled or self._only_ends_come_before_a_cancel(after):
+        # A run that begins to wait for its agents is left alone: its calls run no more, and the
+        # cancel is one that a later drive was given.
+        waits = isinstance(event, ChildrenWaiting)
+        if cancelled or (not waits and self._only_ends_come_before_a_cancel(after)):
             self._cancel.set()
         if isinstance(event, ModelRequested | CompactionRequested):
             return  # let through: what it holds is worth comparing even if no reply came
@@ -1146,6 +1176,11 @@ class _Player(Hooks):
         if _is_disputed(self._recorded.next_of(call.id, self.tape.events)):
             spent = self._spent_before_the_result(call)
             return _Logged(output="", error=None, duration_ms=0.0, spent_before=spent)
+        waits = _wait_of(self._recorded.next_of(call.id, self.tape.events), call.id)
+        if waits is not None:
+            ours = waits.model_copy(update={"run_id": ctx.idempotency_key})
+            spent = self._spent_before_the_result(call)
+            return dataclasses.replace(_CUT_OFF, waiting=ChildWaits(ours), spent_before=spent)
         if self._recorded.cut_off(call, ctx.attempt, len(self.tape.events)):
             return _CUT_OFF
         result = self._recorded.result(call)
@@ -1421,6 +1456,8 @@ def _shape(event: Event, events: Sequence[Event]) -> dict[str, Any]:
         shape["worst case"] = "unknown" if event.reserved_usd is None else "reserved"
     if isinstance(event, ToolStarted):
         shape["key of"] = _key_owner(event, events)
+    if isinstance(event, ChildrenWaiting):  # a run's id is the key of its call
+        shape["children"] = [child.model_dump(exclude={"run_id"}) for child in event.children]
     return shape
 
 
@@ -1462,6 +1499,12 @@ def _words(event: Event | None) -> str:
             return f"a person {'approves' if event.approved else 'declines'} {event.call_id}"
         case OutcomeRequested():
             return f"asks a person what {_name(event.call)} did"
+        case ChildrenWaiting():
+            waits = ", ".join(
+                f"{child.call_id} ({child.stop_reason or 'unknown why'})"
+                for child in event.children
+            )
+            return f"waits for the agents of {waits}"
         case CompactionRequested():
             return f"asks for a summary of turns 1 to {event.through_turn}"
         case ContextCompacted():

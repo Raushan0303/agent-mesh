@@ -1897,7 +1897,7 @@ async def test_a_lost_attempt_counts_against_the_suite_budget_at_its_reservation
 
 
 @pytest.mark.proof(
-    "a suite without a world overruns its budget by at most one model call per trial running at once"
+    "a suite without a world overruns its budget by at most one model call per agent running at once"
 )
 @pytest.mark.parametrize(
     "lost", [0, 1], ids=["each reply its first attempt", "a lost attempt each"]
@@ -4084,13 +4084,19 @@ async def golden_log(path: Path, tmp_path: Path) -> list[Record]:
 async def test_a_run_that_compacts_is_costed_timed_and_read_as_one_run(tmp_path):
     """A summary is a paid call of the run (ADR 0011): its time is in the run's latency, its cost in the eval's spend, and an outage at the summary is an outage of the provider, which the next run of the eval continues, not a failure of the agent."""
     from meshloop.evals import runner
+    from meshloop.evals._family import Member, active_ms, family
 
     path = next(p for p in GOLDEN_LOGS if p.stem == "golden-v1-shapes-compaction")
     records = await golden_log(path, tmp_path)
     events = [record.event for record in records]
     summaries = [e for e in events if e.type == "context_compacted"]
     without = [e for e in events if e.type != "context_compacted"]
-    slower = runner.latency_ms(events) - runner.latency_ms(without)
+
+    def active(log: list[Any]) -> float:
+        stored = [Record(seq=i, event=event) for i, event in enumerate(log)]
+        return active_ms([Member("r", "agent", None, records=stored)])
+
+    slower = active(events) - active(without)
     assert slower == pytest.approx(sum(e.latency_ms for e in summaries)) and slower > 0
 
     outage = next(i for i, e in enumerate(events) if e.type == "compaction_failed")
@@ -4100,7 +4106,8 @@ async def test_a_run_that_compacts_is_costed_timed_and_read_as_one_run(tmp_path)
     journal = runner._TrialJournal(MemoryJournal(), spend, set(), world=False)
     for record in records[: outage + 1]:
         await journal.append(path.stem, record)
-    tally.add(records[: outage + 1], judge=False)
+    for member in await family(journal, path.stem, "agent"):
+        tally.add(member, judge=False)
     state = RunState.from_events(left_open)
     assert spend.spent == pytest.approx(state.cost_usd) and tally.cost == state.cost_usd
 
@@ -4179,6 +4186,7 @@ async def test_a_run_that_the_agents_own_tool_or_hook_stopped_is_graded(stop_rea
 async def test_every_golden_log_is_read_by_every_eval_reader(path, tmp_path):
     """E13: each golden log goes through everything in meshloop.evals that reads a log: the runner's reading of how it ended (which must be the one EVAL_READS gives its stop reason), every built-in grader and a judge, the latency, the cost and token tally, the suite budget's live fold, and a report. None may raise, and the tally and the live spend must equal the SDK's own fold."""
     from meshloop.evals import runner
+    from meshloop.evals._family import active_ms, family
 
     judge_module = importlib.import_module("meshloop.evals.judge")  # the name is a function too
 
@@ -4222,14 +4230,17 @@ async def test_every_golden_log_is_read_by_every_eval_reader(path, tmp_path):
     assert all(isinstance(grade, Grade) for grade in grades)
     assert grades[graders.index(any_ending)].passed  # the log's own ending is one of them
 
-    assert runner.latency_ms(events) >= 0
+    runs = await family(journal, path.stem, "agent")
+    assert active_ms(runs) >= 0
     judge_module._call_failed(records)
     judge_module._failure(tuple(events))
     state = RunState.from_events(events)
     tally = runner._Tally()
-    tally.add(records, judge=False)
-    assert tally.usage_known is state.usage_known
-    assert tally.cost == (state.cost_usd if state.cost_known else None)
+    for member in runs:
+        tally.add(member, judge=False)
+    # The tokens of an agent it ran are in that agent's log, which is not here.
+    assert tally.usage_known is (state.usage_known and not state.child_costs)
+    assert tally.cost == (pytest.approx(state.cost_usd) if state.cost_known else None)
     spend = runner._Spend(None)
     live = runner._TrialJournal(MemoryJournal(), spend, set(), world=False)
     for record in records:
@@ -4248,7 +4259,7 @@ async def test_every_golden_log_is_read_by_every_eval_reader(path, tmp_path):
         cost_usd=tally.cost,
         usage=tally.usage,
         usage_known=tally.usage_known,
-        latency_ms=runner.latency_ms(events),
+        latency_ms=active_ms(runs),
         case_key="k",
         grading_key="g",
     )

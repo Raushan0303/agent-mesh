@@ -29,7 +29,8 @@ _SHOWN = 3  # models or settings named in one line
 
 
 class ModelUsed(Frozen):
-    """One part's model over some runs. ``name`` is "agent", or the judge's name."""
+    """One part's model over some runs. ``name`` is "agent", or the judge's name, or
+    "agent/helper" for the agent behind the agent's tool ``helper``."""
 
     role: Literal["agent", "judge"]
     name: Text
@@ -48,9 +49,10 @@ class ModelUsed(Frozen):
 
 
 def used(
-    records: Sequence[Record], *, role: Literal["agent", "judge"], name: str, settings: str
+    records: Sequence[Record], *, role: Literal["agent", "judge"], name: str, settings: str | None
 ) -> ModelUsed | None:
-    """What one run's log says. None for a run that never started."""
+    """What one run's log says. None for a run that never started. ``settings``: None for an
+    agent that nobody has the settings of, since a tool made it. Its fingerprint stands in."""
     started = records[0].event if records else None
     if not isinstance(started, RunStarted):
         return None
@@ -61,7 +63,7 @@ def used(
         role=role,
         name=name,
         model=started.model,
-        settings=settings,
+        settings=started.fingerprint if settings is None else settings,
         answered_by=tuple(sorted(name for name in names if name)),
         first_at=min(times, default=None),
         last_at=max(times, default=None),

@@ -16,6 +16,7 @@ from meshloop.evals import Case, Comparison, Report, Setup, Suite, contains, jud
 from meshloop.evals.__main__ import main as cli
 from meshloop.testing import FakeLLM, reply
 from meshloop.types import Usage
+from tests.sdk.test_evals import report_of
 
 PRICES = {"m": Price(input=1.0, output=1.0)}
 COST_GATE = (
@@ -236,3 +237,37 @@ def test_the_command_takes_the_limit_and_the_file_of_failing_cases(tmp_path, cap
     assert cli([*command, "--max-cost-rise", "1"]) == 0
     capsys.readouterr()
     assert cli([*command, "--max-cost-rise", "nan"]) == 2
+
+
+# ---- 4. A case that fell and failed nothing (EV-N3) ---------------------------------------------
+
+
+def test_a_case_that_fell_and_passed_the_gate_is_named_with_what_to_run():
+    """One case of 40 falls from 5 of 5 to 2 of 5. Luck does that to one unchanged case in 12, so among 40 it proves nothing, and the gate said "OK" with a row in a table. It still says OK, since a gate that fails on such a fall is red most days, and it says how to find out."""
+    steady = {f"c{i}": [True] * 5 for i in range(39)}
+    before = report_of({**steady, "fell": [True] * 5})
+    comparison = report_of({**steady, "fell": [True] * 2 + [False] * 3}).compare(before)
+    assert comparison.ok
+    assert [(s.case, s.trials) for s in comparison.suspects] == [("fell", 10)]
+    assert (
+        "look again: 'fell' fell from 5 of 5 to 2 of 5, and does not fail the gate, since luck "
+        "does that to 8% of unchanged cases. To know, run this case alone in new stores, before "
+        "the change and after: with 10 trials each, a fall this large fails 4 times in 5"
+    ) in comparison.table()
+
+
+def test_only_a_fall_that_fails_nothing_is_a_suspect():
+    """A case that fails the gate by itself is a problem already, one that fell a little is luck, a fall that is allowed is allowed, and for a scripted agent every fall is real."""
+    before = report_of({"a": [True] * 10, "b": [True] * 10, "c": [True] * 10})
+    now = report_of(
+        {
+            "a": [True] * 1 + [False] * 9,  # fails
+            "b": [True] * 9 + [False],  # luck
+            "c": [True] * 6 + [False] * 4,  # between the two
+        }
+    )
+    comparison = now.compare(before)
+    assert not comparison.ok and "'a'" in " ".join(comparison.problems)
+    assert [s.case for s in comparison.suspects] == ["c"]
+    assert now.compare(before, max_drop=0.5).suspects == ()
+    assert now.compare(before, exact=True).suspects == ()

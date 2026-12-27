@@ -431,17 +431,45 @@
     "result": "killed",
     "fingerprint": "64e9e4844780fd02"
   },
+  "eval-budget-a-caller-asks-once-more": {
+    "result": "killed",
+    "fingerprint": "f491aa12f7a342bc"
+  },
+  "eval-budget-a-cut-off-call-is-in-flight-for-ever": {
+    "result": "killed",
+    "fingerprint": "4517e1a4983d7dcb"
+  },
   "eval-budget-a-reply-with-calls-goes-on": {
     "result": "killed",
-    "fingerprint": "de5a79ebcec24bba"
+    "fingerprint": "ae30799a4f6dc839"
   },
   "eval-budget-checked-at-twice-the-limit": {
     "result": "killed",
-    "fingerprint": "2efa3e47c2fbaa32"
+    "fingerprint": "8ec5a5183a2baaf8"
+  },
+  "eval-family-an-agent-costs-what-it-started-too": {
+    "result": "killed",
+    "fingerprint": "56390b48fa34472b"
+  },
+  "eval-family-an-id-of-its-own-is-forgotten": {
+    "result": "killed",
+    "fingerprint": "49fd4a411d0224bc"
+  },
+  "eval-family-only-the-runs-a-caller-heard-of": {
+    "result": "killed",
+    "fingerprint": "787f2ca260fd2aec"
+  },
+  "eval-family-the-caller-is-believed-over-the-log": {
+    "result": "killed",
+    "fingerprint": "76fb10f092e3eb30"
+  },
+  "eval-family-the-next-eval-counts-callers-only": {
+    "result": "killed",
+    "fingerprint": "2e31da4138d64336"
   },
   "eval-missing-tokens-read-as-zero": {
     "result": "killed",
-    "fingerprint": "2b6ebe9a9a1a10d7"
+    "fingerprint": "a278bc5c895a9232"
   },
   "eval-outage-graded": {
     "result": "killed",

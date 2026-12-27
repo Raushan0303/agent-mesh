@@ -4,8 +4,9 @@ The conformance table replays the ways a run can go that somebody thought of. He
 the agent (its limits, hooks, approve function, summaries, tools and their checks, another agent
 as a tool) and how its world behaves (outages, tools that fail, stop the run or do not know,
 people who answer late, in part or not at all). Each run is replayed whole, cut off after each
-record, as a crash there would have left it, and after a new process went on with it. All of them
-must come out as recorded, or be refused by name.
+record, as a crash there would have left it, and after a new process went on with it; so is each
+run of an agent it used as a tool, on its own. All of them must come out as recorded, or be
+refused by name.
 
 The seeds are fixed, so a failure is the same on every machine, and names its seed. The last
 check is that the runs were worth replaying: every event a log can hold was in one of them.
@@ -42,6 +43,7 @@ from meshloop import (
     Usage,
     tool,
 )
+from meshloop._subagent import AgentTool
 from meshloop.context import Compaction
 from meshloop.evals import Golden, areplay
 from meshloop.events import Event
@@ -271,6 +273,7 @@ class Tally:
     def __init__(self) -> None:
         self.replayed, self.refused, self.changed = 0, Counter[str](), list[str]()
         self.types: set[str] = set()
+        self.waited, self.below = 0, 0  # replays of a run that waited, and of an agent's below
 
     async def replay(self, world: World, agent: Agent, log: list[Record], what: str) -> None:
         self.types |= {record.event.type for record in log}
@@ -287,6 +290,8 @@ class Tally:
         finally:
             world.closed = False
         self.replayed += 1
+        self.waited += any(record.event.type == "children_waiting" for record in log)
+        self.below += log[0].event.run_id != "r"
         if not found.ok:
             self.changed.append(f"{what}: {found.text()}")
 
@@ -304,10 +309,21 @@ async def _one(seed: int, tally: Tally) -> None:
             later = MemoryJournal()
             for record in log[:cut]:
                 await later.append("r", record)
+            if dice.random() < 0.5:  # the runs of the agent below survived, as they do on a disk
+                for run_id in journal.run_ids()[1:]:
+                    for record in await journal.load(run_id):
+                        await later.append(run_id, record)
             heir = make(later, dice)
             await _drive(heir, dice, begins=False, cancelled=dice.random() < 0.3)
             went_on = await later.load("r")
             await tally.replay(world, heir, went_on, f"seed {seed}, taken over after {cut}")
+    helper = agent.toolbox.get("helper")
+    for run_id in journal.run_ids():
+        if run_id != "r" and isinstance(helper, AgentTool):
+            log = await journal.load(run_id)
+            for cut in range(1, len(log) + 1):
+                what = f"seed {seed}, the helper's, cut off after {cut}"
+                await tally.replay(world, helper.agent, log[:cut], what)
 
 
 @pytest.fixture(scope="module")
@@ -341,3 +357,5 @@ def test_the_random_runs_held_every_event_a_log_can_hold(seen):
     made = set[str]().union(*(tally.types for tally in seen.values()))
     # Only a queue's worker picks a run up, and there is none here.
     assert every - made <= {"run_picked_up"}, every - made
+    assert sum(tally.waited for tally in seen.values()) > 50
+    assert sum(tally.below for tally in seen.values()) > 100

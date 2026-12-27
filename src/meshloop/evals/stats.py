@@ -9,6 +9,7 @@ looks at 40 cases, each at its own 5% error rate, then fails most runs of an unc
   naming even one unchanged case held to one bound over all of them.
 * ``detectable_mean_drop`` and ``detectable_case_drop``: what the gate can see at this size,
   so that "OK" is read for what it is worth.
+* ``trials_to_tell``: how many trials would settle one case whose fall looks bad and is not proof.
 * ``too_small_to_judge`` and ``lost_most``: when a fall fails untested, since too few trials
   or passes are no reason to say "OK".
 * ``wilson``: the 95% interval of a pass rate.
@@ -34,6 +35,11 @@ from statistics import NormalDist
 FALSE_ALARM_RATE = 0.05
 # A drop counts as detectable when the gate catches it this often.
 POWER = 0.80
+# A case that fell this far by chance less often than this, and passed the gate, is worth a second
+# look.
+SUSPICIOUS = 0.10
+# The numbers of trials that ``trials_to_tell`` picks from: nobody runs 37.
+_ROUND_TRIALS = (5, 10, 15, 20, 30, 50, 75, 100)
 # Float noise must not decide a gate: a p-value equal to its bound is significant.
 _EPSILON = 1e-12
 # Tail probabilities below this are dropped from the distribution of a suite's passes: they
@@ -315,3 +321,35 @@ def detectable_case_drop(
         if fallen.collapsed or len(pairs) in significant_drops([*pairs, fallen], rate):
             return passed, trials
     return None
+
+
+def trials_to_tell(before: float, now: float, rate: float, max_drop: float) -> int | None:
+    """How many trials in each report make the gate catch a case ``POWER`` of the time, when it is
+    compared alone and its true pass rate fell from ``before`` to ``now``. The power is exact: the
+    chance of every pair of counts that would fail. None: more than 100.
+
+    For new trials. The ones that made a case look bad were picked for looking bad, so counting
+    them again would find a fall in cases that did not change."""
+    return next(
+        (n for n in _ROUND_TRIALS if _power_alone(n, before, now, rate, max_drop) >= POWER), None
+    )
+
+
+def _power_alone(trials: int, before: float, now: float, rate: float, max_drop: float) -> float:
+    had, has = _binomial(trials, before), _binomial(trials, now)
+    return math.fsum(
+        p * q
+        for a, p in enumerate(had)
+        for b, q in enumerate(has)
+        if p * q > _NEGLIGIBLE and _fails_alone(Pair(trials, a, trials, b), rate, max_drop)
+    )
+
+
+def _fails_alone(pair: Pair, rate: float, max_drop: float) -> bool:
+    if pair.drop <= max_drop + _EPSILON:
+        return False
+    return pair.collapsed or drop_p_value(pair) <= mean_test_rate([pair], rate) + _EPSILON
+
+
+def _binomial(trials: int, rate: float) -> list[float]:
+    return [math.comb(trials, k) * rate**k * (1 - rate) ** (trials - k) for k in range(trials + 1)]

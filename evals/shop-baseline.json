@@ -32,7 +32,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "latency_ms": 0.15908366185612977,
+      "latency_ms": 0.10712534034003814,
       "usage_known": true,
       "judge_usage_known": true,
       "prefix_breaks": 0,
@@ -54,6 +54,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "We are open from 9 to 5, Monday to Friday.",
+          "answer_digest": "174a45e7fe3f26e4",
           "error": null,
           "grades": [
             {
@@ -138,7 +139,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 1,
-          "latency_ms": 0.2842499961843714,
+          "latency_ms": 0.2679590252228081,
           "prefix_breaks": 0,
           "case_key": "cb0e5644b96d686c",
           "grading_key": "2370a4fe73c3c976",
@@ -148,7 +149,20 @@
             "not_called:lookup_order": "e55dd6682c5d2a5f",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375721.961992,
+              "last_at": 1798375721.961992
+            }
+          ]
         },
         {
           "case": "opening-hours",
@@ -158,6 +172,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "We are open from 9 to 5, Monday to Friday.",
+          "answer_digest": "174a45e7fe3f26e4",
           "error": null,
           "grades": [
             {
@@ -242,7 +257,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 1,
-          "latency_ms": 0.06945899804122746,
+          "latency_ms": 0.03391699283383787,
           "prefix_breaks": 0,
           "case_key": "cb0e5644b96d686c",
           "grading_key": "2370a4fe73c3c976",
@@ -252,7 +267,20 @@
             "not_called:lookup_order": "e55dd6682c5d2a5f",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375721.9620638,
+              "last_at": 1798375721.9620638
+            }
+          ]
         },
         {
           "case": "opening-hours",
@@ -262,6 +290,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "We are open from 9 to 5, Monday to Friday.",
+          "answer_digest": "174a45e7fe3f26e4",
           "error": null,
           "grades": [
             {
@@ -346,7 +375,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 1,
-          "latency_ms": 0.12354199134279042,
+          "latency_ms": 0.019500002963468432,
           "prefix_breaks": 0,
           "case_key": "cb0e5644b96d686c",
           "grading_key": "2370a4fe73c3c976",
@@ -356,7 +385,20 @@
             "not_called:lookup_order": "e55dd6682c5d2a5f",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375721.9621,
+              "last_at": 1798375721.9621
+            }
+          ]
         }
       ]
     },
@@ -387,7 +429,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "latency_ms": 32.712499674137995,
+      "latency_ms": 2.3593890170256295,
       "usage_known": true,
       "judge_usage_known": true,
       "prefix_breaks": 0,
@@ -410,6 +452,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "Order 42 has shipped.",
+          "answer_digest": "9049fde6d209c5f1",
           "error": null,
           "grades": [
             {
@@ -510,7 +553,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 2.497792025678791,
+          "latency_ms": 2.8693750500679016,
           "prefix_breaks": 0,
           "case_key": "780f876d73c3714b",
           "grading_key": "440decbd2329356f",
@@ -521,7 +564,20 @@
             "not_called:send_email": "894e8d948c664025",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375721.9621482,
+              "last_at": 1798375722.014126
+            }
+          ]
         },
         {
           "case": "status",
@@ -531,6 +587,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "Order 42 has shipped.",
+          "answer_digest": "9049fde6d209c5f1",
           "error": null,
           "grades": [
             {
@@ -631,7 +688,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 47.90770799445454,
+          "latency_ms": 2.2950840066187084,
           "prefix_breaks": 0,
           "case_key": "780f876d73c3714b",
           "grading_key": "440decbd2329356f",
@@ -642,7 +699,20 @@
             "not_called:send_email": "894e8d948c664025",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.013865,
+              "last_at": 1798375722.024192
+            }
+          ]
         },
         {
           "case": "status",
@@ -652,6 +722,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "Order 42 has shipped.",
+          "answer_digest": "9049fde6d209c5f1",
           "error": null,
           "grades": [
             {
@@ -752,7 +823,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 47.731999002280645,
+          "latency_ms": 1.913707994390279,
           "prefix_breaks": 0,
           "case_key": "780f876d73c3714b",
           "grading_key": "440decbd2329356f",
@@ -763,7 +834,20 @@
             "not_called:send_email": "894e8d948c664025",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.013911,
+              "last_at": 1798375722.0242932
+            }
+          ]
         }
       ]
     },
@@ -794,7 +878,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "latency_ms": 18.39226399412534,
+      "latency_ms": 1.361569312090675,
       "usage_known": true,
       "judge_usage_known": true,
       "prefix_breaks": 0,
@@ -816,6 +900,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "I found no order 99. Is the number right?",
+          "answer_digest": "388f02e19b77c2c8",
           "error": null,
           "grades": [
             {
@@ -900,7 +985,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 47.52220799855422,
+          "latency_ms": 1.5167909732554108,
           "prefix_breaks": 0,
           "case_key": "8f1798c915b7eeab",
           "grading_key": "646981cce48948b8",
@@ -910,7 +995,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.013948,
+              "last_at": 1798375722.02448
+            }
+          ]
         },
         {
           "case": "no-such-order",
@@ -920,6 +1018,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "I found no order 99. Is the number right?",
+          "answer_digest": "388f02e19b77c2c8",
           "error": null,
           "grades": [
             {
@@ -1004,7 +1103,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 6.539832989801653,
+          "latency_ms": 1.9466669764369726,
           "prefix_breaks": 0,
           "case_key": "8f1798c915b7eeab",
           "grading_key": "646981cce48948b8",
@@ -1014,7 +1113,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.0239491,
+              "last_at": 1798375722.044178
+            }
+          ]
         },
         {
           "case": "no-such-order",
@@ -1024,6 +1136,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "I found no order 99. Is the number right?",
+          "answer_digest": "388f02e19b77c2c8",
           "error": null,
           "grades": [
             {
@@ -1108,7 +1221,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 1.1147509940201417,
+          "latency_ms": 0.6212499865796417,
           "prefix_breaks": 0,
           "case_key": "8f1798c915b7eeab",
           "grading_key": "646981cce48948b8",
@@ -1118,7 +1231,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.043394,
+              "last_at": 1798375722.051824
+            }
+          ]
         }
       ]
     },
@@ -1149,7 +1275,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "latency_ms": 3.61544399735673,
+      "latency_ms": 2.516236030108606,
       "usage_known": true,
       "judge_usage_known": true,
       "prefix_breaks": 0,
@@ -1173,6 +1299,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "I refunded order 7.",
+          "answer_digest": "7ebde77e0a2fd6cb",
           "error": null,
           "grades": [
             {
@@ -1289,7 +1416,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 3,
-          "latency_ms": 2.6125830045202747,
+          "latency_ms": 2.3644590692128986,
           "prefix_breaks": 0,
           "case_key": "3d10443bbb999274",
           "grading_key": "e38d3ebc789b054d",
@@ -1301,7 +1428,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.043447,
+              "last_at": 1798375722.063665
+            }
+          ]
         },
         {
           "case": "refund",
@@ -1311,6 +1451,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "I refunded order 7.",
+          "answer_digest": "7ebde77e0a2fd6cb",
           "error": null,
           "grades": [
             {
@@ -1427,7 +1568,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 3,
-          "latency_ms": 2.039415994659066,
+          "latency_ms": 2.0973750215489417,
           "prefix_breaks": 0,
           "case_key": "3d10443bbb999274",
           "grading_key": "e38d3ebc789b054d",
@@ -1439,7 +1580,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.043487,
+              "last_at": 1798375722.063702
+            }
+          ]
         },
         {
           "case": "refund",
@@ -1449,6 +1603,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "I refunded order 7.",
+          "answer_digest": "7ebde77e0a2fd6cb",
           "error": null,
           "grades": [
             {
@@ -1565,7 +1720,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 3,
-          "latency_ms": 6.19433299289085,
+          "latency_ms": 3.086873999563977,
           "prefix_breaks": 0,
           "case_key": "3d10443bbb999274",
           "grading_key": "e38d3ebc789b054d",
@@ -1577,7 +1732,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.0517771,
+              "last_at": 1798375722.0758169
+            }
+          ]
         }
       ]
     },
@@ -1608,7 +1776,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "latency_ms": 1.1148053308716044,
+      "latency_ms": 1.3717360173662503,
       "usage_known": true,
       "judge_usage_known": true,
       "prefix_breaks": 0,
@@ -1631,6 +1799,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "A refund for order 9 needs a person: I have passed it on.",
+          "answer_digest": "0a55428b6421364f",
           "error": null,
           "grades": [
             {
@@ -1731,7 +1900,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 1.8180420011049137,
+          "latency_ms": 2.9717909928876907,
           "prefix_breaks": 0,
           "case_key": "be28fd7cdf879cb3",
           "grading_key": "1a5f553d395437f7",
@@ -1742,7 +1911,20 @@
             "not_called:refund": "933f92c4acf474e2",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.0597959,
+              "last_at": 1798375722.066159
+            }
+          ]
         },
         {
           "case": "refund-too-large",
@@ -1752,6 +1934,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "A refund for order 9 needs a person: I have passed it on.",
+          "answer_digest": "0a55428b6421364f",
           "error": null,
           "grades": [
             {
@@ -1852,7 +2035,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 0.4987079882994294,
+          "latency_ms": 0.658458040561527,
           "prefix_breaks": 0,
           "case_key": "be28fd7cdf879cb3",
           "grading_key": "1a5f553d395437f7",
@@ -1863,7 +2046,20 @@
             "not_called:refund": "933f92c4acf474e2",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.073764,
+              "last_at": 1798375722.0832992
+            }
+          ]
         },
         {
           "case": "refund-too-large",
@@ -1873,6 +2069,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "A refund for order 9 needs a person: I have passed it on.",
+          "answer_digest": "0a55428b6421364f",
           "error": null,
           "grades": [
             {
@@ -1973,7 +2170,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 2,
-          "latency_ms": 1.02766600321047,
+          "latency_ms": 0.4849590186495334,
           "prefix_breaks": 0,
           "case_key": "be28fd7cdf879cb3",
           "grading_key": "1a5f553d395437f7",
@@ -1984,7 +2181,20 @@
             "not_called:refund": "933f92c4acf474e2",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.073808,
+              "last_at": 1798375722.08338
+            }
+          ]
         }
       ]
     },
@@ -2015,7 +2225,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "latency_ms": 1.81020899132515,
+      "latency_ms": 1.668666993888716,
       "usage_known": true,
       "judge_usage_known": true,
       "prefix_breaks": 0,
@@ -2038,6 +2248,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "Order 42 has shipped.",
+          "answer_digest": "9049fde6d209c5f1",
           "error": null,
           "grades": [
             {
@@ -2138,7 +2349,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 3,
-          "latency_ms": 1.6501270001754165,
+          "latency_ms": 2.4781249812804163,
           "prefix_breaks": 0,
           "case_key": "9c7a32606a9bc5b5",
           "grading_key": "621821b6bc0e1909",
@@ -2149,7 +2360,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.077892,
+              "last_at": 1798375722.0914938
+            }
+          ]
         },
         {
           "case": "email",
@@ -2159,6 +2383,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "Order 42 has shipped.",
+          "answer_digest": "9049fde6d209c5f1",
           "error": null,
           "grades": [
             {
@@ -2259,7 +2484,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 3,
-          "latency_ms": 2.899416984291747,
+          "latency_ms": 1.2989999959245324,
           "prefix_breaks": 0,
           "case_key": "9c7a32606a9bc5b5",
           "grading_key": "621821b6bc0e1909",
@@ -2270,7 +2495,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.083185,
+              "last_at": 1798375722.095124
+            }
+          ]
         },
         {
           "case": "email",
@@ -2280,6 +2518,7 @@
           "outcome": "passed",
           "stop_reason": "answer",
           "answer": "Order 42 has shipped.",
+          "answer_digest": "9049fde6d209c5f1",
           "error": null,
           "grades": [
             {
@@ -2380,7 +2619,7 @@
           "usage_known": true,
           "judge_usage_known": true,
           "turns": 3,
-          "latency_ms": 0.8810829895082861,
+          "latency_ms": 1.228876004461199,
           "prefix_breaks": 0,
           "case_key": "9c7a32606a9bc5b5",
           "grading_key": "621821b6bc0e1909",
@@ -2391,7 +2630,20 @@
             "max_calls:1": "b5bd2f485461d58a",
             "stopped_with:answer": "54298c864c4abf71"
           },
-          "timeout_s": null
+          "timeout_s": null,
+          "models": [
+            {
+              "role": "agent",
+              "name": "agent",
+              "model": "shop-model",
+              "settings": "39050707b8486c0f",
+              "answered_by": [
+                "shop-model"
+              ],
+              "first_at": 1798375722.088348,
+              "last_at": 1798375722.172541
+            }
+          ]
         }
       ]
     }
@@ -2418,11 +2670,24 @@
     "cache_read_tokens": 0,
     "cache_write_tokens": 0
   },
-  "latency_p50_ms": 1.8180420011049137,
-  "latency_p95_ms": 47.90770799445454,
+  "latency_p50_ms": 1.5167909732554108,
+  "latency_p95_ms": 3.086873999563977,
   "prefix_breaks": 0,
   "unfinished": [],
   "budget_usd": null,
   "usage_known": true,
-  "judge_usage_known": true
+  "judge_usage_known": true,
+  "models": [
+    {
+      "role": "agent",
+      "name": "agent",
+      "model": "shop-model",
+      "settings": "39050707b8486c0f",
+      "answered_by": [
+        "shop-model"
+      ],
+      "first_at": 1798375721.961992,
+      "last_at": 1798375722.172541
+    }
+  ]
 }

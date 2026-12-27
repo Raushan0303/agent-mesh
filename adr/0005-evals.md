@@ -92,6 +92,7 @@ or was cut off:
     tests. One of those changes which calls fail, never what the model is asked, and a
     failed call is never graded as the agent's. A third test walks each shipped
     provider's signature, so a provider setting added later is placed on purpose too;
+  - in the key by its own key: each agent that it runs as a tool (EV-X2);
   - left out (`NOT_IN_KEY`): the server's address and key (how the provider the Agent makes
     reaches the model, whose name is in the fingerprint), the metadata (it only tags
     requests), the journal (the eval's own), and the hooks and callbacks (code, see
@@ -163,8 +164,8 @@ each attempt a reply says was lost at its call's reservation, exactly as the run
 `cost_usd` does. The money spent by earlier invocations is read from the store first, the
 same way, so the budget covers the suite across invocations. Calls that are already in
 flight finish. Without a world, the suite can therefore overrun its budget by at most one
-model call for each trial running at the time (a trial's model calls happen one after
-another): its cost, plus its lost attempts at its reservation. With a world, the overrun is
+model call for each agent running at the time (a trial has one, unless its agent runs others side
+by side, EV-X1): its cost, plus its lost attempts at its reservation. With a world, the overrun is
 at most the rest of each trial running at the time.
 
 If a call's cost is unknown while a budget is set, the eval stops with `ConfigError`,
@@ -623,6 +624,97 @@ report from before 2026-12-27 the key of an answer longer than 1,000 characters 
 A report or a trial record written from now on names its models, so a meshloop from before this
 refuses both (they refuse unknown fields). Old reports, baselines and stores are read as before.
 
+### EV-X1 (2026-12-27): what the agents below spent
+
+An agent used as a tool (`Agent.as_tool`) has a run and a log of its own. Its caller's log learns
+what it cost when the call ends or waits. The harness read the caller's log alone, so a trial cut off
+in between was nearly free on paper. Measured: five invocations with a budget of $0.30 each on one
+store spent $1.50 and reported $0.0001, and after a SIGKILL the next eval did not know of $0.30.
+
+| Option | Cost |
+|---|---|
+| A. Make the caller log each reply of the agents below | An event per reply in every caller's log, for every user of `as_tool`, and still nothing for a kill between the two writes |
+| B. Keep a list of every started run in the trial's record | A second source of truth, written before each run, which a crash can leave behind |
+| C. Work out the runs from the caller's log | Reads the journal once for each tool call of a trial |
+
+**Taken: C.** The id of a run below is the idempotency key of the call that runs it, and that follows
+from the caller's log: run id, call id and nonce. So `_family.py` asks the journal for the run of
+every call, and of every call of those. Most have none, and that answer is cheap. Each run is counted
+from its own log, less the runs it started, so once; a run whose log is in another journal counts at
+what its caller last heard. A tool of the user's may give the run it starts an id of its own
+(`arun(run_id=..., parent=ctx)`), and no other log need name that one. Only for those runs the trial's
+record keeps the id (B, `named_runs`), written before the run starts: a crash in between leaves an id
+without a log, which counts nothing. The suite's spend, the trial's cost, its tokens, a timeout's cost and the
+judges' runs are all counted this way.
+
+Three things follow. With a budget, an agent below needs a price and the eval's own journal, or the
+eval refuses to start: a run in another journal cannot be stopped. Agents that run side by side in a
+trial can each find the budget spent, so the overrun is one call for each agent running, not for each
+trial; the two halts came as an exception group and crashed the whole eval, which is fixed. The
+caller of an agent whose last reply spent the budget sends no call of its own after that. What decides
+whether the budget is spent leaves out the reservations of calls in flight. Counting them, three agents
+side by side that cost $0.011 in all ended at a budget of $0.045: the third found it "spent" by what
+the first two could cost at most, and ending the trial cut those two off, so they stayed counted at
+that for good and the trial could never finish. The bound does not change: when the money that is
+settled reaches the limit, each running agent has at most one call in flight. A call is in flight
+while its run is driven, so one that a tool's timeout cut off counts at its reservation at once. And a
+trial with a world starts over when the log of an agent below shows that it acted on that world,
+also when its caller's log says nothing.
+
+The time limit follows the same runs. `timeout_s` and a report's latency take, for a call that runs an
+agent, the longer of the call's own time and the time in that agent's log. The caller's log alone has
+nothing of a call that was cut off, and after a crash only the last part of it, so a crash could turn a
+timeout into a pass. An outage follows them too, but only as far as the caller was charged: a lost call
+of an agent whose cost the caller never heard of is no part of what the caller spent.
+
+> EV-X1: with `budget_usd`, an agent below that has no price or a journal of its own is a
+> `ConfigError` before any model call: default taken 2026-12-27, owner to confirm.
+
+### EV-X2 (2026-12-27): a changed agent below is a changed agent
+
+`agent_key` covered the tool that runs an agent (its name, its description) and not the agent. A new
+model or prompt below was read as the same agent: old passes were served from the store, and the
+report named one model. The key now holds the key of each agent below, however deep. An agent without
+any keeps the key it had. **A store of a suite whose agent runs others has to be a new one.** The
+report has one entry for each agent (`agent`, `agent/helper`, `agent/chief/clerk`), and its tokens
+are those of all of them, as its cost was meant to be. An agent that a tool makes by itself is named
+with the fingerprint in its log, since nobody can ask for its settings.
+
+A golden case keeps the keys too, and a replay says that the agent behind a tool changed. It is a
+note and no failure: the caller's run would have been the same with the same answer, and the replay
+gives the recorded one. The agent's own runs are listed, to be replayed by themselves.
+
+> EV-X2: a changed agent below refuses the store, and is a note in a replay of its caller: default
+> taken 2026-12-27, owner to confirm.
+
+### EV-X3 (2026-12-27): a run that waited for an agent replays
+
+A run that waits for an agent below (a person must approve something there) writes
+`children_waiting`, and E3 refused such a log. Nothing in it is missing: it says which call waited,
+why, and later what came back. So it is replayed from the caller's log alone, and the wait is
+compared like any other step. The log of the agent below is not needed for that, and is a run to
+replay by itself. The random replays now make such runs, cut off at every record.
+
+### EV-N3 (2026-12-27): a fall that is not proof
+
+One case of 40 that falls from 100% to 40% at 5 trials turns the gate red in about 3 runs of 10. A
+test that sees more would be red for unchanged agents too (N1), so the gate stays as it is. The
+report now names the case: *look again*, with the number of trials that would catch such a fall 4
+times in 5 when that case is compared alone (an exact count, not a guess). Caught or named together
+is 2 runs in 3. The price is a name now and then for nothing: over 40 unchanged cases there are 0.2
+names in a run when they pass 90% of the time, and 0.7 when they pass 80%. The trials that settle it
+must be new ones: those that made the case look bad were picked for that.
+
+> EV-N3: a case is named when luck does as much to at most one unchanged case in 10. It never changes
+> the verdict, and nothing is run again by itself, since that costs money: default taken 2026-12-27,
+> owner to confirm.
+
+### EV-X4 (2026-12-27): the committed baseline names its models
+
+The baseline of the suite CI gates was from before E6, so its comparison could not say which model
+it was of. It is made again, with the same suite and the same results, and a test keeps it from going
+back.
+
 ## Decision (owner)
 
 > (to be filled in by the owner)
@@ -675,10 +767,28 @@ refuses both (they refuse unknown fields). Old reports, baselines and stores are
 - **A log without its record is checked less.** A journal that lost its records (a new
   `MemoryStore` over an old journal) still has each log's input and fingerprint checked,
   but not the case settings or the agent's other settings.
-- **The budget can overrun** by one model call per trial running at once (with its lost
+- **The budget can overrun** by one model call per agent running at once (with its lost
   attempts at its reservation), or with a world by the rest of each trial running at once,
   as above. A custom grader that calls a model by itself, not through
   `GradeContext.journal`, is not counted at all.
+- **An agent started without `parent=` is not found**, unless the tool reports its cost with
+  `child_run_id`: nothing in any log says whose run it is (EV-X1). A run of `Agent.as_tool` or of
+  `arun(parent=ctx)` is always found, with a `run_id=` of its own too, if it began in an eval of
+  2026-12-27 or later.
+- **A tool that reports what its agent cost, without `child_run_id`, is counted twice**: as a fee of
+  the tool and as the run (EV-X1). The two cannot be told apart, and the sum is too high rather than
+  too low, so the budget ends early and never late. A WARNING names the tool.
+- **The time of a call in flight when the process died is not known**, so `timeout_s` cannot count it.
+- **A change of an agent that a tool makes by itself is not noticed** by the store: such an agent is
+  the tool's code, and no key covers code. The report names its model and its fingerprint (EV-X2).
+- **An outage below can still be graded.** When the breaker gives up on an agent below, or that
+  agent's own budget is spent, its caller reads an error as the tool's result and goes on. The
+  trial is then graded on what the caller made of it. Lost attempts below that spend the *caller's*
+  budget are an outage, as above.
+- **A timeout stored before 2026-12-27 keeps its cost**, without what an agent below had spent when
+  it was cut off. When the agent runs others with `as_tool`, its key changed that day, so a new eval
+  refuses that store. When a tool of your own runs them (`arun(parent=ctx)`), it is read, and that
+  result keeps its cost, too low, in the report and in the budget.
 - **The budget covers only the trials asked for now.** Runs still in the store for trials
   no longer asked for (fewer trials, a removed case, an old judge key) are not counted.
 - **A call lost in a crash is counted at its reservation, if it has one.** The provider may

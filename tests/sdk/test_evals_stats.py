@@ -18,7 +18,7 @@ import pytest
 from evals import power
 from evals.power import MAX_DROP, fails
 from meshloop.evals import wilson
-from meshloop.evals.report import _TEST_RATE
+from meshloop.evals.report import _TEST_RATE, _suspects
 from meshloop.evals.stats import (
     FALSE_ALARM_RATE,
     Pair,
@@ -30,6 +30,7 @@ from meshloop.evals.stats import (
     mean_test_rate,
     significant_drops,
     too_small_to_judge,
+    trials_to_tell,
 )
 
 RUNS = 1000  # simulated comparisons per row: a measured rate is good to about 1.5 points
@@ -141,6 +142,35 @@ def test_how_often_one_broken_case_of_forty_is_caught(trials, now, caught):
     """The mean over 40 cases hardly moves when one case breaks, so the tests of single cases must see it. What they see depends on the trials: at 5, only a case that all but stops passing."""
     suites = simulated([(0.95, now), *[(0.95, 0.95)] * 39], trials, runs=500)
     assert fails(suites) == pytest.approx(caught, abs=0.05)
+
+
+def suspects(suite: list[Pair]) -> set[str]:
+    changes = [power.change(f"c{i}", pair) for i, pair in enumerate(suite)]
+    return {suspect.case for suspect in _suspects(changes, max_drop=MAX_DROP)}
+
+
+def test_a_partial_fall_that_the_gate_misses_is_mostly_named():
+    """One case of 40 falls from 100% to 40% at 5 trials: the gate alone sees it in about one run in three (EV-N3), and a test that saw more would cry wolf over the other 39. So the case is named, with what to run to know. Caught or named is two runs in three, and an agent that did not change gets a name in one run in five."""
+    fallen = simulated([(1.0, 0.4), *[(0.9, 0.9)] * 39], 5)
+    caught = fails(fallen)
+    seen = fmean(fails([suite]) or "c0" in suspects(suite) for suite in fallen)
+    assert caught < 0.36 and seen > 0.62
+    unchanged = simulated([(0.9, 0.9)] * 40, 5)
+    assert fmean(len(suspects(suite)) for suite in unchanged) < 0.3
+
+
+@pytest.mark.parametrize("before, now", [(1.0, 0.4), (1.0, 0.6), (0.9, 0.5), (1.0, 0.8)])
+def test_the_trials_it_asks_for_catch_the_fall(before, now):
+    """The number is worked out exactly, and the gate itself, on that case alone, catches such a fall that often."""
+    trials = trials_to_tell(before, now, _TEST_RATE, MAX_DROP)
+    assert trials is not None and trials > 5
+    assert fails(simulated([(before, now)], trials)) > 0.77
+    assert fails(simulated([(before, now)], trials // 2)) < 0.8
+
+
+def test_a_small_fall_takes_more_trials_than_anybody_runs():
+    assert trials_to_tell(0.8, 0.75, _TEST_RATE, 0.0) is None
+    assert trials_to_tell(1.0, 0.6, _TEST_RATE, 0.5) is None  # the fall itself is allowed
 
 
 def test_a_collapse_costs_false_alarms_only_with_two_or_three_trials_and_the_gate_says_so():

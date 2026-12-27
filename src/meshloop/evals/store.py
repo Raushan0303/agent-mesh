@@ -57,7 +57,10 @@ class TrialRecord(Frozen):
     attempt the trial is on (``eval/<suite>/<case>/<trial>/restart-<attempt>``, the first
     without the suffix), and ``inconclusive`` the attempts that ended without a result (a
     failed model call, a side effect whose outcome is unknown, or an error whose world was
-    lost). ``result`` is the current attempt's result, None until it has one.
+    lost). ``result`` is the current attempt's result, None until it has one. ``named_runs`` are
+    the runs that tools of the trial's agents started under an id of their choice
+    (``arun(run_id=..., parent=ctx)``), of every attempt: no other log need name them, and they
+    are part of what the trial costs.
     """
 
     case: str
@@ -66,6 +69,7 @@ class TrialRecord(Frozen):
     agent_key: str
     attempt: Count = 0
     inconclusive: tuple[Count, ...] = ()
+    named_runs: tuple[str, ...] = ()
     result: TrialResult | None = None
 
     @model_validator(mode="after")
@@ -182,7 +186,10 @@ class DirectoryStore:
 
     async def put(self, suite: str, record: TrialRecord) -> None:
         path = self.path(suite, record.case, record.trial)
-        data = _Record(suite=suite, record=record).model_dump_json(indent=1).encode()
+        # Without runs to name, the file is the one that a meshloop from before them reads.
+        unset = None if record.named_runs else {"record": {"named_runs"}}
+        file = _Record(suite=suite, record=record)
+        data = file.model_dump_json(indent=1, exclude=unset).encode()
         await self._worker.call(self._put, path, data)
 
     @contextlib.asynccontextmanager

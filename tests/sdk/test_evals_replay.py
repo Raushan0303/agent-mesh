@@ -39,6 +39,7 @@ from meshloop import (
     ProviderError,
     Record,
     ReplayError,
+    RunLimits,
     StopReason,
     Tool,
     Usage,
@@ -52,10 +53,11 @@ from meshloop.evals.replay import (
     COMPARED,
     KEPT,
     NOT_COMPARED,
-    REFUSED,
     REPLACED,
     TOOL_KEPT,
     TOOL_REPLACED,
+    _Player,
+    _Recording,
     play,
 )
 from meshloop.events import Event, RunPaused, RunStarted
@@ -992,17 +994,188 @@ def test_a_run_whose_end_only_its_process_knew_is_refused():
 
 
 @pytest.mark.proof(SAME)
-def test_a_run_that_waited_for_another_agent_is_refused():
-    """What an agent used as a tool did while its caller waited is in that agent's own log. The replay reads one log, and says so by name."""
-    down = FakeLLM(ProviderError("down", status=503, retryable=True))  # it may go on later
+def test_a_run_that_waited_for_other_agents_replays():
+    """Two agents side by side wait: one for its provider, then for a person, and one for a person. What they did meanwhile is in their own logs, but all that their caller saw is in its own: why each waits, what it has cost, and how it ended. So the replay needs no other log, and no journal is read. It says which runs hold the rest."""
+
+    @tool(requires_approval=True)
+    def pay(n: int) -> str:
+        """Pay."""
+        return "paid"
+
+    pays = [calls(call("pay", {"n": n}, id=f"p{n}"), cost_usd=0.01) for n in (1, 2)]
+    down = ProviderError("down", status=503, retryable=True)
     journal = MemoryJournal()
-    helper = Agent("fake", provider=down, journal=journal).as_tool("helper", "Helps.")
-    asks = FakeLLM(calls(call("helper", {"input": "help"}, id="c1")))
-    agent = Agent("fake", provider=asks, tools=[helper], journal=journal)
+    first = Agent("fake", provider=FakeLLM(down, pays[0], "paid 1"), tools=[pay], journal=journal)
+    second = Agent("fake", provider=FakeLLM(pays[1], "paid 2"), tools=[pay], journal=journal)
+    asks = [call("first", {"input": "pay 1"}, id="a"), call("second", {"input": "pay 2"}, id="b")]
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(*asks), "done"),
+        tools=[first.as_tool("first", "Pays."), second.as_tool("second", "Pays.")],
+        journal=journal,
+        sequential_side_effects=False,
+    )
+    waits = agent.run("go", run_id="r")
+    children = dict(zip((first, second), (c.run_id for c in waits.waiting_children), strict=True))
+    agent.run(run_id="r")  # the first one's provider is back, and it waits for a person now
+    for child, run_id in reversed(children.items()):
+        paused = child.get(run_id)
+        assert paused is not None
+        child.run(run_id=run_id, approvals={c.id: True for c in paused.pending_approvals})
+        agent.run(run_id="r")
+    log = asyncio.run(journal.load("r"))
+    waited = [r.event for r in log if r.event.type == "children_waiting"]
+    assert len(waited) == 2 and log[-1].event.type == "run_finished"
+
+    for end in range(2, len(log) + 1):  # whole, and cut off after each record
+        found = replay(agent, log[:end])
+        assert found.ok, f"after {end}: {found.text()}"
+    assert [line.partition(":")[0] for line in found.not_checked[1:]] == [
+        "what the agent behind 'first' does today",
+        "what the agent behind 'second' does today",
+    ]
+    assert children[first] in found.text() and children[second] in found.text()
+
+    other = copy.deepcopy(log)
+    at = other.index(next(r for r in other if r.event.type == "children_waiting"))
+    kids = [c.model_copy(update={"note": "another"}) for c in other[at].event.children]
+    asked = other[at].event.model_copy(update={"children": tuple(reversed(kids))})
+    other[at] = other[at].model_copy(update={"event": asked})
+    assert not replay(agent, other).ok  # the control: what they wait for is compared
+
+
+def test_what_a_waiting_agent_has_cost_counts_before_the_next_call_starts():
+    """One call at a time: the first runs an agent that waits for a person, and the second starts when what that agent has cost is in the log. The replay writes it there too, so that whatever looks at the budget next sees the same money."""
+
+    @tool(requires_approval=True)
+    def pay() -> str:
+        """Pay."""
+        return "paid"
+
+    @tool
+    def look() -> str:
+        """Look."""
+        return "seen"
+
+    journal = MemoryJournal()
+    kid = Agent("fake", provider=FakeLLM(calls(call("pay"), cost_usd=0.01)), tools=[pay])
+    asks = calls(call("kid", {"input": "pay"}, id="a"), call("look", id="b"))
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(asks),
+        tools=[kid.as_tool("kid", "Pays."), look],
+        journal=journal,
+        sequential_side_effects=False,
+        max_parallel_tools=1,
+    )
     agent.run("go", run_id="r")
-    assert "children_waiting" in [r.event.type for r in asyncio.run(journal.load("r"))]
-    with pytest.raises(ReplayError, match=r"cannot be replayed.*waited for an agent"):
-        replay(agent, "r")
+    log = asyncio.run(journal.load("r"))
+    kinds = [r.event.type for r in log]
+    assert kinds.index("tool_spent") < kinds.index("tool_finished")  # the case this is about
+
+    player = _Player(agent, _Recording(log), None)
+    asyncio.run(player.run())
+    replayed = [r.event.type for r in asyncio.run(player.tape.load("r"))]
+    assert replayed == kinds[: len(replayed)] and "children_waiting" in replayed
+
+
+@pytest.mark.proof(SAME)
+def test_limits_raised_twice_while_an_agent_waits_replay():
+    """The budget is raised to $0.01 and then to $0.05 while the agent below waits for a person. Neither ``arun`` found anything new to write about the wait. Then that agent spends $0.02 and waits once more. The replay must not go past the wait at the first raise."""
+
+    @tool(requires_approval=True)
+    def pay(n: int) -> str:
+        """Pay."""
+        return "paid"
+
+    journal = MemoryJournal()
+    pays = [
+        calls(call("pay", {"n": n}, id=f"p{n}"), cost_usd=c) for n, c in ((1, 0.001), (2, 0.02))
+    ]
+    helper = Agent("fake", provider=FakeLLM(*pays, "ok"), tools=[pay], journal=journal)
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(call("helper", {"input": "x"}, id="h"), cost_usd=0.001), "done"),
+        tools=[helper.as_tool("helper", "Pays.")],
+        journal=journal,
+        budget_usd=0.005,
+    )
+    (waits,) = agent.run("go", run_id="r").waiting_children
+    for budget in (0.01, 0.05):
+        assert agent.run(run_id="r", raise_limits=RunLimits(budget_usd=budget)).waiting_children
+    for n in (1, 2):
+        raised = {"raise_limits": RunLimits(budget_usd=1.0)} if n == 1 else {}
+        helper.run(run_id=waits.run_id, approvals={f"p{n}": True}, **raised)
+        agent.run(run_id="r")
+    log = asyncio.run(journal.load("r"))
+    seen = [r.event.type for r in log if r.event.type in ("limits_raised", "tool_spent")]
+    assert seen == ["tool_spent", "limits_raised", "limits_raised", "tool_spent"]
+    assert log[-1].event.type == "run_finished"
+    for end in range(2, len(log) + 1):
+        found = replay(agent, log[:end])
+        assert found.ok, f"after {end}: {found.text()}"
+
+
+@pytest.mark.proof(SAME)
+def test_a_cancel_after_a_waiting_agent_has_ended_comes_there_in_the_replay_too():
+    """The run waits for an agent, goes on when that one has ended, and is cancelled right then. Given to the run while it still waited, the cancel would be announced first (``cancel_requested``), and the replay would call the same agent a changed one."""
+    journal = MemoryJournal()
+    down = ProviderError("down", status=503, retryable=True)
+    helper = Agent("fake", provider=FakeLLM(down, "helped"), journal=journal)
+    cancel = asyncio.Event()
+
+    class CancelsAfterTheCall(Hooks):
+        def on_event(self, run_id: str, record: Record) -> None:
+            if run_id == "r" and record.event.type == "tool_finished":
+                cancel.set()
+
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(call("helper", {"input": "help"}, id="c1"))),
+        tools=[helper.as_tool("helper", "Helps.")],
+        journal=journal,
+        hooks=[CancelsAfterTheCall()],
+    )
+    agent.run("go", run_id="r")
+    result = asyncio.run(agent.arun(run_id="r", cancel=cancel))
+    assert result.stop_reason is StopReason.CANCELLED
+    log = asyncio.run(journal.load("r"))
+    assert [r.event.type for r in log][-3:] == ["children_waiting", "tool_finished", "run_finished"]
+    found = replay(agent, "r")
+    assert found.ok, found.text()
+
+
+def test_a_changed_agent_behind_a_tool_is_named_and_its_run_is_not_checked():
+    """The caller sends and does the same whatever the agent behind its tool became, so its golden case holds. It said "OK" and nothing else. Now it says that the other agent changed, and always which run of that one to replay."""
+    journal = MemoryJournal()
+
+    def office(**clerk: Any) -> Agent:
+        deepest = Agent("fake", provider=FakeLLM("filed"), journal=journal, **clerk)
+        tools = [deepest.as_tool("intern", "Files.")]
+        middle = Agent("fake", provider=FakeLLM("typed"), tools=tools, journal=journal)
+        asks = calls(call("clerk", {"input": "type"}, id="c1"))
+        tools = [middle.as_tool("clerk", "Types.")]
+        return Agent("fake", provider=FakeLLM(asks, "done"), tools=tools, journal=journal)
+
+    agent = office()
+    agent.run("go", run_id="r")
+    case = Golden.from_json(Golden.record(agent, "r", name="office").to_json())
+    (child,) = {r.event.child_run_id for r in case.log if r.event.type == "tool_finished"}
+    same = case.replay(office())
+    assert same.ok and not same.notes
+    assert same.not_checked == (
+        "what the agent behind 'clerk' does today: its answers are the recorded ones. Replay its "
+        f"own runs too: {child}",
+    )
+    changed = case.replay(office(system="Be brief."))
+    assert changed.ok and changed.not_checked == same.not_checked
+    assert [note.partition(" changed")[0] for note in changed.notes] == ["the agent behind 'clerk'"]
+
+    older = json.loads(case.to_json())
+    del older["settings"]["agents"]  # as one was written before the agents were kept
+    before = Golden.from_json(json.dumps(older)).replay(office(system="Be brief."))
+    assert before.ok and not before.notes and before.not_checked == same.not_checked
+    assert "agents" not in json.loads(golden().to_json())["settings"]
 
 
 def test_an_empty_log_is_refused():
@@ -1052,8 +1225,8 @@ def test_every_event_of_the_log_is_compared_or_left_out_on_purpose():
     """An event a replay does not know may hold an answer from outside that it must give back."""
     union, *_ = get_args(Event)
     types = {event.model_fields["type"].default for event in get_args(union)}
-    assert types == COMPARED | NOT_COMPARED | REFUSED
-    assert len(types) == len(COMPARED) + len(NOT_COMPARED) + len(REFUSED)
+    assert types == COMPARED | NOT_COMPARED
+    assert len(types) == len(COMPARED) + len(NOT_COMPARED)
 
 
 # ---- 7. The golden file -------------------------------------------------------------------------
