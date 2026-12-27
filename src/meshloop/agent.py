@@ -1995,7 +1995,8 @@ class Agent:
 
     def _paid_for_nothing(self, state: RunState, action: Compact) -> bool:
         """Whether the call for this summary is, to the letter, the one whose reply was paid for
-        and not usable. One that got no reply cost nothing, and its server may be put right."""
+        and not usable. One that got no reply is tried again, since its server may be put right:
+        if it was sent, it counts at its worst case, so the budget bounds such raises."""
         failure, settings = state.failed_summary, self.compaction
         if failure is None or not failure.replied or settings is None:
             return False

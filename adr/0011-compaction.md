@@ -94,8 +94,10 @@ server said "too long", or a reply filled the window, the whole conversation is 
 summarized, since it was just shown not to fit: then a shorter prefix is. When that does not do, because
 signed reasoning needs the whole conversation or one long result is all that is too much, the last results
 are cut in the summary call to their first 1,500 and last 500 characters. Nothing signed comes after them, the
-cut says what it left out, and the log keeps them whole. A reply that filled the window by itself leaves
-nothing to cut, so that run ends.
+cut says what it left out, and the log keeps them whole. When that does not fit either (many results, each
+too short to cut), all turns but the newest are summarized: that call holds no more than the request the newest
+turn answered. The newest turn is then kept as it is, so this is not done when it carries signed reasoning. A
+reply that filled the window by itself leaves nothing to cut, so that run ends.
 
 **10. Off by default.** `Agent(compaction=Compaction())` turns it on, and needs `max_context_tokens`. It
 changes what the model knows and adds paid calls, and nobody should get either by upgrading. Compaction is

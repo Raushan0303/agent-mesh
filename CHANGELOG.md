@@ -27,7 +27,8 @@ change is listed under "Unreleased".
   its tries for a summary back, so a run whose summaries were cut off or refused goes on with a larger
   `max_summary_tokens`, or once the server is put right (CTX-R2). A refused request is sent once more for an agent
   that compacts too, when no summary can be asked for (CTX-R4). `compaction_failed` has a new field, `request_hash`:
-  the same raise sent twice does not pay twice for a summary that was no use.
+  the same raise sent twice does not pay twice for a summary that was no use. When one turn with many
+  results fills the window, the turns before it are summarized and it is kept as it is.
 - A run that compacts no longer ends because one tool result is longer than the window, or because its reasoning is
   signed and its server refused a request: the call for the summary shows the last results cut to their two ends
   (CTX-N5).

@@ -463,6 +463,30 @@ async def test_a_full_run_names_the_last_error_when_a_crash_took_the_last_try():
     assert why == failed.error
 
 
+async def test_an_old_failure_of_a_summary_is_forgotten():
+    """What ``next_compaction`` and a full run name as the reason must be of this turn: a raise that made room, a summary that came and a reply each end what failed before."""
+    desk, server = Desk(), Summaries(needs=1_000)
+    full = await desk.run(server, "Mail ann, then read.", **compacts(300))
+    raised = [*full.events, LimitsRaised(limits=ROOM)]
+    assert RunState.from_events(full.events).compaction_failure is not None
+    assert RunState.from_events(raised).compaction_failure is None
+    await desk.run(server, raise_limits=ROOM, **compacts(1_000))
+    events = [record.event for record in await desk.log()]
+    came = next(i for i, e in enumerate(events) if isinstance(e, ContextCompacted))
+    assert RunState.from_events(events[: came - 1]).failed_summary is not None
+    assert RunState.from_events(events[: came + 1]).failed_summary is None
+
+    broken = Summaries(broken=True)
+    early = Compaction(trigger=0.3, max_summary_tokens=300)
+    late = await Desk().run(broken, "Read.", max_context_tokens=WINDOW, compaction=early)
+    failed = next(i for i, e in enumerate(late.events) if isinstance(e, CompactionFailed))
+    answered = next(
+        i for i, e in enumerate(late.events) if i > failed and isinstance(e, ModelResponded)
+    )
+    assert RunState.from_events(late.events[: failed + 1]).failed_summary is not None
+    assert RunState.from_events(late.events[: answered + 1]).failed_summary is None
+
+
 # ---- 2. One long result is what does not fit ----------------------------------------------------
 
 
@@ -551,6 +575,46 @@ async def test_only_the_last_results_are_cut_and_the_marks_around_them_stay():
 
 
 # ---- 3. The provider's count --------------------------------------------------------------------
+
+
+class Shelf(Server):
+    """Asks for ten pages in every reply: many results, each too short to be cut."""
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        response = await super().complete(request)
+        asked = [c for c in response.message.tool_calls if c.name == "read"]
+        if not asked:
+            return response
+        ten = [
+            call("read", {"page": self.turn * 100 + n}, id=f"p{self.turn}-{n}") for n in range(10)
+        ]
+        message = response.message.model_copy(update={"tool_calls": ten})
+        return response.model_copy(update={"message": message})
+
+
+@pytest.mark.parametrize("keep_turns", [0, 3])
+@pytest.mark.parametrize("window", [20_000, 30_000, 40_000])
+async def test_a_newest_turn_too_long_to_summarize_is_kept_and_the_rest_summarized(
+    window: int, keep_turns: int
+):
+    """CTX-S1: ten results of 2,900 characters filled the window in one turn. The whole conversation did not fit into a summary call, no result was long enough to cut, and the run ended full, though a summary of the turns before that one had room."""
+    desk = Desk(page=2_900)
+    settings = Compaction(max_summary_tokens=1_000, keep_turns=keep_turns)
+    limits = {"max_context_tokens": window, "max_output_tokens": 1_000}
+    server = Shelf(pages=10, window=window)
+    result = await desk.run(server, "Mail ann, then read.", compaction=settings, **limits)
+    assert result.answer == "All read." and len(desk.mails) == 1
+    assert result.compactions and not server.refused
+
+
+async def test_a_signed_newest_turn_never_follows_a_summary():
+    """The way out of CTX-S1 is not open to it: its reasoning is bound to the turns before it."""
+    desk, server = Desk(page=2_900), Shelf(pages=10, window=20_000, signs=True)
+    settings = Compaction(max_summary_tokens=1_000)
+    limits = {"max_context_tokens": 20_000, "max_output_tokens": 1_000}
+    result = await desk.run(server, "Mail ann, then read.", compaction=settings, **limits)
+    assert result.stop_reason is StopReason.CONTEXT_FULL
+    assert all(c.through_turn == c.turn - 1 for c in result.compactions)
 
 
 class Counts(FakeLLM):

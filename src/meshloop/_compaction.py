@@ -133,12 +133,20 @@ def call_hash(request: ModelRequest) -> str:
 
 def _choices(settings: Compaction, state: RunState, *, too_long: bool) -> Iterator[int]:
     """How far a summary could reach, the policy's own choice first. When the run cannot go on
-    otherwise, the turns the policy would keep may go too."""
+    otherwise, the turns the policy would keep may go too, and last, all turns but the newest:
+    that call holds no more than the request the newest turn answered, which did fit."""
+    turns = len(state.turns)
     chosen = settings.through_turn(state)
     if chosen > state.compacted_through:
         yield chosen
-    if too_long and max(chosen, state.compacted_through) < len(state.turns):
-        yield len(state.turns)
+    if not too_long:
+        return
+    if max(chosen, state.compacted_through) < turns:
+        yield turns
+    if state.compacted_through < turns - 1 != chosen:
+        newest = state.turns[-1].response.message
+        if newest.provider_state is None:  # else it may not follow a summary (through_turn)
+            yield turns - 1
 
 
 def _worth_it(state: RunState, through: int, summary_tokens: int) -> bool:

@@ -293,8 +293,9 @@ await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=2.0))
 - Otherwise `ValueError`, and nothing written, for a lower value, for a limit the run does not have, for a run
   that ended another way (`answer`, `cancelled`, a `StopRun`), and when the run would stop again at
   once: the agent decides once on the log as it would be, so a budget still under what was spent is
-  refused. The same raise sent twice pays for nothing twice, and writes nothing unless there is
-  something new to try.
+  refused. The same raise sent twice does not pay twice for a summary that came and was no use, and
+  writes nothing unless there is something new to try. A summary call that got no reply is tried again
+  by each raise; one that was sent counts at its worst case, so `budget_usd` bounds them.
 - `loop_limit` cannot be raised: the same call with the same result, once more, is not progress.
 
 Proof: "a run that a limit ended goes on only when the caller raises that limit, and repeats
