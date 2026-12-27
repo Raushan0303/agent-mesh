@@ -131,9 +131,11 @@ state by construction: there is no separate replay mode.
      it any more ([Compaction](#compaction)). A side effect that was started always is one: the summary's
      list of actions still shows it.
 9. A call needs approval: ask the `approve` callback, or pause with `needs_approval`.
-   - With `Agent(guard=TaintGate(...))`, a side effect whose argument was copied from outside text
-     needs it too. The gate reads only the turns before the call's own, so a resume decides the
-     same. Without a guard nothing changes, the fingerprint included (ADR 0010, J).
+   - With `Agent(guard=TaintGate(...))`, a side effect that outside text may have steered needs it
+     too: an argument was copied from such text, or, after such text, it names an address, a URL or an
+     account that no trusted text spells out, or has nothing to check. The gate reads the turns before the call's own, its
+     settings and the descriptions of an untrusted MCP server's tools. The fingerprint holds the
+     last two still, so a resume decides the same. Without a guard nothing changes, the fingerprint included (ADR 0010, J).
    - Besides tools marked `requires_approval`, a reply that repeats one call (same tool, same
      arguments) to a side effect that is not idempotent needs a decision for each copy after the
      first. One reply asking twice is more likely a glitch than a plan. It asks rather than
@@ -1954,7 +1956,7 @@ and a model change, which must turn it red.
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); `tool(verify=...)`, a check of a side effect against the outside system (`meshloop.verify`) |
 | 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); `Agent(compaction=...)` replaces old turns by a summary in the prompt (ADR 0011); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
-| 6 Security | `Hooks.before_tool` (a text blocks a call, `StopRun` ends the run); `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
+| 6 Security | `Hooks.before_tool` (a text blocks a call, `StopRun` ends the run); `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.net.guarded_transport` does so for an MCP client and any library that makes its own client; `meshloop.guard.TaintGate` asks for a person when outside text (an MCP server's descriptions included) may have steered a side effect, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
 | 7 Cost + caching | `Price` and its `tiers`, provider-reported cost, `cost_by_model`, `Usage.cache_read_tokens` and `cache_write_tokens`, `cache_hit_rate`, `prefix_breaks` and `prefix_break_causes`; a provider's `cache_ttl` and `cache_minimum` |
 | 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from; every span's id comes from the log, so the process that goes on with a run sends the run span and the segments again, and an export repairs a trace that a kill cut short; a child run links to the call that started it; tracing that hangs costs a run one `timeout_s` for its exporter and one for its journal, not one for each hang; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
 
@@ -1972,8 +1974,10 @@ OpenTelemetry SDK, which the `otel-test` group installs, so the CI step that run
 both groups and the `otel` extra. A proof test that needs a service only one CI job has is in that
 job's environment: the one its marker names (`proof(claim, env="postgres")`), or else the service
 its `integration("postgres")` mark names. The postgres job proves those with
-`proofs.py --check --env postgres`. PROOFS.md does not list them yet, since it lists the default
-environment's claims only.
+`proofs.py --check --env postgres`. The `security` workflow's sandbox job proves the one claim that
+needs Docker, that a real container holds, with `--env docker`. A skipped test proves nothing there,
+so that job cannot pass without a container. PROOFS.md does not list these claims yet, since it lists
+the default environment's claims only.
 
 A proof that passes whatever the code does proves nothing, so the headline claims are checked
 against planted bugs. The headline claims are the rows of the table below: the guarantees this
@@ -2036,6 +2040,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | Secrets in a verifier's error are redacted from its verdict and the process log ([Tools](#tools)) | a secret in a verifier's error reaches neither its verdict nor the log |
 | A registered secret is masked in results, errors and meshloop's log lines ([Tools](#tools); ADR 0010, I) | a registered secret that a tool returns or raises never reaches the model, the run's log or meshloop's own log lines |
 | `TaintGate`, value mode: a value copied from outside text needs a person (ADR 0010, J), with `Agent(guard=)` | the taint gate asks for a person when a value copied from outside text (4 characters or more, or any number or enum value) is in a side effect's argument, on a resume too |
+| `TaintGate`, value mode: an address or account no trusted text spells out, or a call with nothing to check, needs a person after outside text (ADR 0010, J) | after outside text, the taint gate's value mode asks for a person about an address, a URL, an IBAN or a number of 9 digits or more that no trusted text spells out, and about a call with nothing to check |
+| `TaintGate`: what an untrusted MCP server says of its tools is outside text (ADR 0010, J) | the taint gate counts the descriptions and schemas of an untrusted MCP server's tools as outside text from the first turn on, save for one plain word, an enum choice or a short number |
+| What each mode of `TaintGate` stops, and what it holds up, is counted ([the table](tests/injection/RESULTS.md); it measures the gate, not a model) | the scripted injection suite gives the committed table: how many attacks each mode of the taint gate stops, and how much honest work it holds up |
 | `TaintGate`: a page cannot clear its own value by having a trusted tool repeat it (ADR 0010, J) | a trusted tool that repeats what the model asked it, or fails, vouches for no copied value |
 | `TaintGate`, run mode: after outside text, every side effect needs a person (ADR 0010, J) | in run mode, the taint gate asks for a person about every side effect asked for after the run read outside text |
 | Marked outside text cannot end its own mark (ADR 0010, K) | outside text cannot end its own mark |

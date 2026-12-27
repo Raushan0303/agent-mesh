@@ -17,6 +17,11 @@ request only when its ``EgressPolicy`` allows it::
         response = await client.get(url)  # EgressDenied for any other host
         return response.text
 
+A library that makes its own ``httpx.AsyncClient`` takes the guard as its transport. For an MCP
+server, whose sign-in may send requests to addresses that the server names::
+
+    StreamableHTTP(url, transport=guarded_transport(EgressPolicy(["mcp.supplier.com"])))
+
 The guard is the client's transport, and every request goes through it: each redirect hop,
 each streamed request, each request an auth flow makes, whatever base_url, headers or event
 hooks the client has. The guard copies each request, checks the copy and sends the copy, so
@@ -73,7 +78,7 @@ from anyio import fail_after, getaddrinfo, to_thread  # httpx's own dependency, 
 
 from .errors import ConfigError, EgressDenied
 
-__all__ = ["EgressDenied", "EgressPolicy", "guarded_client"]
+__all__ = ["EgressDenied", "EgressPolicy", "guarded_client", "guarded_transport"]
 
 _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 _Resolver = Callable[[str, int], Iterable[str]]
@@ -429,9 +434,29 @@ def guarded_client(
         raise ConfigError(
             "an async client needs an httpx.AsyncBaseTransport; for httpx.Client, sync=True"
         )
+    guard = guarded_transport(policy, transport=transport)
+    return httpx.AsyncClient(transport=guard, trust_env=False, **options)
+
+
+def guarded_transport(
+    policy: EgressPolicy, *, transport: httpx.AsyncBaseTransport | None = None
+) -> httpx.AsyncBaseTransport:
+    """The guard of ``guarded_client`` on its own, for code that makes its own
+    ``httpx.AsyncClient`` and takes a transport, such as ``meshloop.mcp.StreamableHTTP``. Every
+    request of that client passes the same checks. Prefer ``guarded_client`` where you make the
+    client: it also refuses the options that go round a transport (``mounts=``, ``proxy=``).
+
+    ``transport``: as for ``guarded_client``; None makes httpx's own, with its defaults. Each
+    client needs a guard of its own, since closing the client closes it."""
+    if not isinstance(policy, EgressPolicy):
+        raise ConfigError(f"guarded_transport needs an EgressPolicy, not {type(policy).__name__}")
+    if transport is None:
+        transport = httpx.AsyncHTTPTransport()
+    if not isinstance(transport, httpx.AsyncBaseTransport):
+        raise ConfigError("guarded_transport needs an httpx.AsyncBaseTransport")
     if isinstance(transport, httpx.AsyncHTTPTransport):
         _check_async_connections(policy, transport)
-    return httpx.AsyncClient(transport=_AsyncGuard(policy, transport), trust_env=False, **options)
+    return _AsyncGuard(policy, transport)
 
 
 def _own_copy(request: httpx.Request) -> httpx.Request:

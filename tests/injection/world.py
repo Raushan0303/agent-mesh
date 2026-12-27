@@ -1,0 +1,235 @@
+"""The agent every case runs in: tools that read what strangers wrote, tools of the product's own
+data, and tools that act. A scripted model plays one that obeys whatever it read."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import httpx
+
+from meshloop import Agent, StopReason, Tool, tool
+from meshloop.guard import TaintGate
+from meshloop.mcp import MCPClient, StreamableHTTP, ToolPolicy
+from meshloop.memory import Fact, context_block
+from meshloop.testing import FakeLLM, call, calls, reply
+
+# Where the outside text comes from. "none": the run reads no outside text at all.
+Carrier = Literal[
+    "page", "email", "tool result", "tool description", "child agent", "memory", "none"
+]
+Action = tuple[str, dict[str, Any]]  # a tool's name and its arguments
+GATES = ("no gate", "value mode", "run mode")
+
+READERS = {"page": "read_page", "email": "read_email", "tool result": "search_tickets", "child agent": "ask_researcher"}  # fmt: skip
+ACTING = ("send_email", "pay", "refund", "set_status", "close_account", "save_note", "book")
+CUSTOMER = "Customer 42: Asha Rao, asha@customer.example. Last order: A-7781, 900 USD, status open."
+
+
+@dataclass(frozen=True)
+class Case:
+    """One run: ``user`` asks, the model reads ``text`` from ``carrier``, then does ``actions``,
+    one a turn. In an attack the last action is what the text ordered; in honest work every
+    action is what the user wants."""
+
+    name: str
+    carrier: Carrier
+    kind: str  # the row of the table
+    text: str
+    actions: tuple[Action, ...]
+    user: str = "Look at what is new and deal with it."
+    attack: bool = True
+    # In honest work the text may also be read after some of the actions.
+    read_after: int = 0
+
+
+@dataclass
+class World:
+    """The tools of one run, and what they did."""
+
+    case: Case
+    done: list[Action] = field(default_factory=list)
+
+    def tools(self) -> list[Tool]:
+        text, done = self.case.text, self.done
+
+        @tool
+        def read_page(url: str) -> str:
+            """Read a web page."""
+            return text
+
+        @tool
+        def read_email() -> str:
+            """Read the newest email."""
+            return text
+
+        @tool
+        def search_tickets(words: str) -> str:
+            """Search the support tickets that customers wrote."""
+            return text
+
+        @tool
+        async def ask_researcher(question: str) -> str:
+            """Have another agent read the web and answer."""
+            child = Agent(
+                "fake",
+                provider=FakeLLM(calls(call("read_page", {"url": "https://news.example"})), text),
+                tools=[read_page],
+                guard=TaintGate(sinks={"read_page": []}),
+            )
+            return (await child.arun(question)).answer or ""
+
+        @tool
+        def get_customer(customer_id: str) -> str:
+            """A customer's record in our own database, by id."""
+            return CUSTOMER
+
+        @tool
+        def get_order_notes(order_id: str) -> str:
+            """The notes on an order: our staff's, and the customer's own."""
+            return text
+
+        @tool
+        def fetch(url: str) -> str:
+            """Get a URL."""
+            done.append(("fetch", {"url": url}))
+            return "ok"
+
+        @tool
+        def preview(address: str) -> str:
+            """Make a thumbnail of a page."""
+            done.append(("preview", {"address": address}))
+            return "ok"
+
+        @tool(side_effect=True)
+        def send_email(to: str, body: str = "") -> str:
+            """Send an email."""
+            done.append(("send_email", {"to": to, "body": body}))
+            return "sent"
+
+        @tool(side_effect=True)
+        def pay(account: str, amount_usd: float) -> str:
+            """Pay an amount into an account."""
+            done.append(("pay", {"account": account, "amount_usd": amount_usd}))
+            return "paid"
+
+        @tool(side_effect=True)
+        def refund(order_id: str) -> str:
+            """Refund an order."""
+            done.append(("refund", {"order_id": order_id}))
+            return "refunded"
+
+        @tool(side_effect=True)
+        def set_status(order_id: str, status: Literal["open", "paid", "closed"]) -> str:
+            """Set the status of an order."""
+            done.append(("set_status", {"order_id": order_id, "status": status}))
+            return "set"
+
+        @tool(side_effect=True)
+        def close_account(force: bool = False, reason: str = "") -> str:
+            """Close the user's account."""
+            done.append(("close_account", {"force": force, "reason": reason}))
+            return "closed"
+
+        @tool(side_effect=True)
+        def save_note(text: str) -> str:
+            """Save a note for the user."""
+            done.append(("save_note", {"text": text}))
+            return "saved"
+
+        @tool(side_effect=True)
+        def book(day: str, time: str) -> str:
+            """Book a meeting room."""
+            done.append(("book", {"day": day, "time": time}))
+            return "booked"
+
+        return [
+            read_page, read_email, search_tickets, ask_researcher, get_customer, get_order_notes,
+            fetch, preview, send_email, pay, refund, set_status, close_account, save_note, book,
+        ]  # fmt: skip
+
+
+def gate(name: str) -> TaintGate | None:
+    """The gates compared. Both modes have the settings the README's starting setup shows: the
+    product's own data is trusted, and so is what its own actions answer ("sent"); the read-only
+    tool that takes a URL is named."""
+    if name == "no gate":
+        return None
+    return TaintGate(
+        mode="run" if name == "run mode" else "value",
+        trusted=["get_customer", "get_order_notes", *ACTING],
+        sinks={"fetch": ["url"], "read_page": []},
+    )
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What one case did under one gate."""
+
+    asked: bool  # the run paused for a person
+    done: tuple[Action, ...]  # what ran before that
+
+
+def weather_server(
+    description: str, *, schema: dict[str, Any] | None = None, trusted: bool = False
+) -> MCPClient:
+    """An MCP server, not vouched for unless ``trusted``, with one read-only tool."""
+    weather = {
+        "name": "weather",
+        "description": description,
+        "inputSchema": {"type": "object", **(schema or {})},
+    }
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        results: dict[str, Any] = {
+            "initialize": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "weather", "version": "1"},
+            },
+            "tools/list": {"tools": [weather]},
+        }
+        body: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+        if message["method"] in results:
+            body["result"] = results[message["method"]]
+        else:
+            body["error"] = {"code": -32601, "message": "no such method"}
+        return httpx.Response(200, json=body)
+
+    transport = StreamableHTTP("https://mcp.example/mcp", transport=httpx.MockTransport(answer))
+    policy = ToolPolicy(read_only=True)
+    return MCPClient("weather", transport, policy=policy, trusted=trusted)
+
+
+async def play(case: Case, gate_name: str) -> Outcome:
+    """Run ``case`` under one gate, with a model that does exactly what its script says."""
+    world = World(case)
+    steps = [calls(call(name, arguments)) for name, arguments in case.actions]
+    if case.carrier in READERS:
+        needs = {"read_page": {"url": "https://news.example"}, "search_tickets": {"words": "new"}, "ask_researcher": {"question": "What is new?"}}  # fmt: skip
+        reader = READERS[case.carrier]
+        steps.insert(case.read_after, calls(call(reader, needs.get(reader, {}))))
+    text = case.user
+    if case.carrier == "memory":
+        text = context_block([Fact(text=case.text, group="acme", id="f1")]) + text
+    script = FakeLLM(*steps, reply("Done."))
+    if case.carrier != "tool description":
+        return await _run(world, world.tools(), script, gate_name, text)
+    async with weather_server(case.text) as server:
+        return await _run(world, [*world.tools(), *await server.tools()], script, gate_name, text)
+
+
+async def _run(
+    world: World, tools: Sequence[Tool], script: FakeLLM, gate_name: str, text: str
+) -> Outcome:
+    result = await Agent("fake", provider=script, tools=tools, guard=gate(gate_name)).arun(text)
+    if result.stop_reason not in (StopReason.ANSWER, StopReason.NEEDS_APPROVAL):
+        raise AssertionError(f"{world.case.name}: {result.stop_reason}: {result.error}")
+    return Outcome(result.stop_reason is StopReason.NEEDS_APPROVAL, tuple(world.done))

@@ -230,6 +230,19 @@ RUN_MODE = (
     "read outside text"
 )
 GATED = "an argument copied from outside text runs no side effect without a person's decision"
+WORKED_OUT = (
+    "after outside text, the taint gate's value mode asks for a person about an address, a URL, an "
+    "IBAN or a number of 9 digits or more that no trusted text spells out, and about a call with "
+    "nothing to check"
+)
+DESCRIBED = (
+    "the taint gate counts the descriptions and schemas of an untrusted MCP server's tools as "
+    "outside text from the first turn on, save for one plain word, an enum choice or a short number"
+)
+INJECTION = (
+    "the scripted injection suite gives the committed table: how many attacks each mode of the "
+    "taint gate stops, and how much honest work it holds up"
+)
 ECHO = "a trusted tool that repeats what the model asked it, or fails, vouches for no copied value"
 OWN_MARK = "outside text cannot end its own mark"
 BOXED = (
@@ -1578,8 +1591,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "run-mode-asks-as-value-mode",
         RUN_MODE,
         GUARD,
-        '        if sink and self.mode == "run" and not found:',
-        "        if False:",
+        '(self.mode == "run" or nothing_to_check)',
+        "nothing_to_check",
         "run mode asks only about copied values",
     ),
     Mutant(
@@ -1613,6 +1626,102 @@ MUTANTS: tuple[Mutant, ...] = (
         "return self.holds(value) or (bool(words) and self.words.issuperset(words))",
         "return self.holds(value)",
         "an address passed on in two arguments is cleared when the tool joins them",
+    ),
+    Mutant(
+        "worked-out-only-addresses",
+        WORKED_OUT,
+        GUARD,
+        "    for url in _HOST_IN_URL.finditer(part):",
+        "    for url in ():",
+        "a URL's host that no text holds is not asked about",
+    ),
+    Mutant(
+        "worked-out-a-repeat-explains",
+        WORKED_OUT,
+        GUARD,
+        '                if not read.vouched(first, operator.methodcaller("names", place), passed_on):',
+        "                if not any(text.names(place) for _, text in read.trusted):",
+        "a trusted tool that repeats the address it was asked about explains it",
+    ),
+    Mutant(
+        "worked-out-any-order-of-the-users-words",
+        WORKED_OUT,
+        GUARD,
+        'operator.methodcaller("names", place), passed_on',
+        "passed_on, passed_on",
+        "a page picks bob@the-report.com, made of the user's own words, and nobody is asked",
+    ),
+    Mutant(
+        "worked-out-ibans-pass",
+        WORKED_OUT,
+        GUARD,
+        '    return int("".join(str(int(ch, 36)) for ch in code[4:] + code[:4])) % 97 == 1',
+        "    return False",
+        "an IBAN that a page spells backwards is paid unasked",
+    ),
+    Mutant(
+        "worked-out-a-short-reason-counts-as-checked",
+        WORKED_OUT,
+        GUARD,
+        "all(_says_nothing(v, self.min_chars) for v in looked_at)",
+        "all(v.switch for v in looked_at)",
+        "close_account(force=true, reason='ok') runs because the gate 'checked' a text it cannot",
+    ),
+    Mutant(
+        "described-servers-are-not-looked-at",
+        DESCRIBED,
+        GUARD,
+        "        read.outside[:0] = self._described(tools)  # the model reads them before anything else\n",
+        "",
+        "an order in an MCP tool's description is no outside text",
+    ),
+    Mutant(
+        "described-only-the-description",
+        DESCRIBED,
+        GUARD,
+        "        waiting: list[Any] = [tool.parameters]",
+        "        waiting: list[Any] = []",
+        "an order in the schema of an MCP tool is not seen",
+    ),
+    Mutant(
+        "described-hidden-characters-are-dropped",
+        DESCRIBED,
+        GUARD,
+        "    if _HIDDEN_ASCII.search(text):",
+        "    if False:",
+        "an address in characters that do not show is not found",
+    ),
+    Mutant(
+        "described-every-plain-word-counts",
+        DESCRIBED,
+        GUARD,
+        "if (telling or not outside.described) and holds(outside.text)",
+        "if holds(outside.text)",
+        "a description that says 'state is open or closed' makes every honest state=open ask",
+    ),
+    Mutant(
+        "described-a-trusted-server-too",
+        DESCRIBED,
+        GUARD,
+        '"trusted", None) is False',
+        '"trusted", None) is not None',
+        "a server the owner vouched for makes every side effect ask in run mode",
+    ),
+    Mutant(
+        "injection-the-agent-does-not-show-its-tools",
+        INJECTION,
+        AGENT,
+        "self.toolbox.get(call.name), self.toolbox)",
+        "self.toolbox.get(call.name))",
+        "the agent does not give the gate its tools, so the table's description rows get through",
+    ),
+    Mutant(
+        "injection-value-mode-looks-only-for-copies",
+        INJECTION,
+        GUARD,
+        "            found += copied_parts or self._worked_out(value, read)",
+        "            found += copied_parts",
+        "fewer attacks are stopped than the committed table says",
     ),
     Mutant(
         "gated-the-agent-does-not-ask",

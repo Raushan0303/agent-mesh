@@ -37,8 +37,10 @@ import httpx
 import pytest
 
 from meshloop import ConfigError, MeshloopError, Toolbox, ToolContext, ToolFailure, errors, tool
-from meshloop.net import EgressDenied, EgressPolicy, guarded_client
+from meshloop.mcp import MCPClient, StreamableHTTP
+from meshloop.net import EgressDenied, EgressPolicy, guarded_client, guarded_transport
 from meshloop.types import ToolCall
+from tests.injection.world import weather_server
 
 ALLOWED = "api.supplier.com"
 PUBLIC = "93.184.215.14"  # an address on the public internet; no packet is ever sent to it
@@ -717,6 +719,55 @@ def test_proxies_from_the_environment_are_never_used(
     assert run(client, "GET", url).text == "target"
     assert target.seen == [("GET / HTTP/1.1", host)]
     assert len(proxy.seen) == 1
+
+
+@pytest.mark.proof(EGRESS)
+def test_a_guarded_transport_checks_every_request_of_a_client_it_is_given_to(
+    servers: tuple[Server, Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-6: for code that makes its own httpx.AsyncClient. The URL rules, the addresses and the environment's proxies are as with guarded_client."""
+    target, proxy = servers
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
+    url = f"http://api.supplier.test:{target.port}/"
+
+    def client(**options: Any) -> httpx.AsyncClient:
+        policy = loopback_policy(target.port, **options)
+        return httpx.AsyncClient(transport=guarded_transport(policy))
+
+    assert run(client(allow_private=True), "GET", url).text == "target"
+    assert refused(client(), "GET", url) == "address"  # the name resolves to this machine
+    assert refused(client(allow_private=True), "GET", "http://attacker.test/") == "host"
+    assert len(target.seen) == 1 and proxy.seen == []
+
+
+@pytest.mark.proof(EGRESS)
+def test_an_mcp_client_reaches_only_the_hosts_its_guarded_transport_allows() -> None:
+    """SEC-6: the one line that puts the guard under an MCP server. The sign-in's own request, to an address the server may have named, is checked too."""
+    server = weather_server("The weather today.").transport
+    assert isinstance(server, StreamableHTTP) and server.transport is not None
+    sent: list[str] = []
+
+    class Keeping(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sent.append(request.url.host)
+            assert server.transport is not None
+            return await server.transport.handle_async_request(request)
+
+    async def list_tools(host: str, auth: httpx.Auth | None = None) -> list[str]:
+        guard = guarded_transport(EgressPolicy(["mcp.example"]), transport=Keeping())
+        over_http = StreamableHTTP(f"https://{host}/mcp", transport=guard, auth=auth)
+        async with asyncio.timeout(5), MCPClient("s", over_http) as client:
+            return [tool.name for tool in await client.tools()]
+
+    assert asyncio.run(list_tools("mcp.example")) == ["s__weather"]
+    assert set(sent) == {"mcp.example"}
+    sent.clear()
+    with pytest.raises(EgressDenied, match="attacker"):
+        asyncio.run(list_tools("attacker.test"))
+    with pytest.raises(MeshloopError, match="EgressDenied"):
+        asyncio.run(list_tools("mcp.example", Detour()))
+    assert sent == []
 
 
 def rewrite_on_the_wire(sync: bool) -> Any:
@@ -1711,6 +1762,12 @@ def test_guarded_client_refuses_what_it_cannot_guard() -> None:
         guarded_client(policy, sync=True, transport=httpx.AsyncHTTPTransport())
     with pytest.raises(ConfigError, match="AsyncBaseTransport"):
         guarded_client(policy, transport=httpx.HTTPTransport())
+    with pytest.raises(ConfigError, match="EgressPolicy"):
+        guarded_transport([ALLOWED])  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="AsyncBaseTransport"):
+        guarded_transport(policy, transport=httpx.HTTPTransport())  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="proxy"):
+        guarded_transport(policy, transport=httpx.AsyncHTTPTransport(proxy="http://127.0.0.1:9"))
 
 
 def test_egress_denied_is_a_meshloop_error_and_neither_a_tool_failure_nor_an_http_error() -> None:

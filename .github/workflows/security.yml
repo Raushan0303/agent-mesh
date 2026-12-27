@@ -1,0 +1,76 @@
+# The checks that need more than Python: known vulnerabilities in the packages meshloop is used
+# with (SEC-9), an install that takes only the files the lock names, and the sandbox in real
+# containers (SEC-5). On every push and pull request, and once a week, because a vulnerability
+# is published without anybody pushing. Every action is pinned to a full commit SHA, as in ci.yml.
+#
+# The injection suite needs none of this: tests/sdk/test_injection_suite.py runs in every test
+# job of ci.yml, and fails when tests/injection/RESULTS.md is not what the taint gate does.
+name: security
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "41 4 * * 1"  # Mondays, 04:41 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fails when a package that the newest allowed versions resolve to has a known vulnerability.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python scripts/ci_lock.py > /tmp/ci-lock.txt
+      - run: cat /tmp/ci-lock.txt  # to update the lock, copy this to .github/ci-lock.txt
+      - run: python -m pip install pip-audit
+      - run: python -m pip_audit --disable-pip --require-hashes -r /tmp/ci-lock.txt
+
+  # The same tests as ci.yml's, on exactly the files .github/ci-lock.txt names. ci.yml goes on
+  # installing the newest allowed versions, so that a release that breaks meshloop is noticed.
+  locked:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LOCK: .github/ci-lock.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - if: hashFiles('.github/ci-lock.txt') == ''
+        run: echo "::warning::there is no $LOCK yet, so nothing was checked. Copy it from the audit job's log."
+      - if: hashFiles('.github/ci-lock.txt') != ''
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r "$LOCK"
+          python -m pytest tests/sdk tests/conformance -q -rs
+
+  # The sandbox in real containers: what ci.yml checks with a stand-in for Docker. --check fails
+  # when the test skips, so this job cannot pass without having run a container.
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MESHLOOP_DOCKER_TESTS: "1"
+      MESHLOOP_DOCKER_IMAGE: python:3.13-slim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install . --group dev
+      - run: docker pull --quiet "$MESHLOOP_DOCKER_IMAGE"  # the sandbox never pulls an image itself
+      - run: python scripts/proofs.py --check --env docker

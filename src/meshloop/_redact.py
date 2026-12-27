@@ -245,7 +245,7 @@ _NAMED = re.compile(
     r"(?=[acejpst])"  # the names' first letters, which skips most of a text at once
     r"((?:password|passwd|passphrase|secret|token|credentials?|signature(?!\s*[:=]\s*\w*\()|sessionid"
     r"|(?:api|access|secret|private|signing|encryption|subscription|account|auth|session)"
-    r"[_ -]?key(?:[_-]?id)?|session[_-]id|(?<![A-Za-z])(?:pwd|pass|sig|jwt))"
+    r"[_ -]?key(?:[_-]?id|[ ]provided)?|session[_-]id|(?<![A-Za-z])(?:pwd|pass|sig|jwt))"
     r"[\"'\\]{0,3}[ \t]{0,4})(=>|[:=])"
     r"(?!(?<=\w=)[ \t]{1,4}\w{1,64}=[^\s=])"  # "password= host=db": there is no value
     r"([ \t]{0,4}(?:b(?=[\"']))?)"
@@ -271,9 +271,19 @@ _PRIVATE_KEY = re.compile(
 _TOKEN = re.compile(
     r"(?<![\w-])(?:"
     r"sk-[\w-]{16,}|[rs]k_(?:live|test)_\w{8,}|whsec_\w{16,}"  # OpenAI, Anthropic, Stripe
-    r"|gh[a-z]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|npm_\w{20,}|hf_\w{20,}"
+    r"|(?:gsk_|xai-|pplx-|r8_)[A-Za-z0-9]{20,}"  # Groq, xAI, Perplexity, Replicate
+    r"|sk_[0-9a-f]{32,}|pcsk_\w{20,}|tvly-[\w-]{16,}"  # ElevenLabs, Pinecone, Tavily
+    r"|lsv2_[a-z]{2}_\w{20,}|dapi[0-9a-f]{32}"  # LangSmith, Databricks
+    r"|gh[a-z]_\w{20,}|github_pat_\w{20,}|gl(?:pat|dt|rt|ptt|cbt)-[\w-]{16,}"  # GitHub, GitLab
+    r"|npm_\w{20,}|pypi-[\w-]{50,}|dckr_pat_[\w-]{16,}|hf_\w{20,}"
     r"|xox[a-z]-[\w-]{10,}|xapp-[\w-]{10,}"  # Slack
-    r"|A(?:KI|SI)A[0-9A-Z]{16}|AIza[\w-]{30,}"  # AWS, Google
+    r"|A(?:KI|SI)A[0-9A-Z]{16}|AIza[\w-]{30,}|ya29\.[\w-]{20,}|GOCSPX-[\w-]{20,}"  # AWS, Google
+    r"|do[opr]_v1_[0-9a-f]{32,}|hvs\.[\w-]{20,}|sbp_[0-9a-f]{32,}"  # DigitalOcean, Vault, Supabase
+    r"|SG\.[\w-]{16,}\.[\w-]{16,}|key-[0-9a-f]{32}|[0-9a-f]{32}-us\d{1,2}\b"  # SendGrid, Mailgun, Mailchimp
+    r"|re_(?=[A-Za-z]{0,30}\d)[A-Za-z0-9]{8}_[A-Za-z0-9]{16,}"  # Resend
+    r"|shp(?:at|ca|pa|ss)_[0-9a-f]{32}|sq0(?:atp|csp)-[\w-]{20,}"  # Shopify, Square
+    r"|lin_api_\w{20,}|ntn_[A-Za-z0-9]{20,}|figd_[\w-]{20,}"  # Linear, Notion, Figma
+    r"|glsa_\w{32,}|NRAK-[0-9A-Z]{20,}|PMAK-[0-9a-f-]{32,}|sntry[su]_[\w=+/-]{32,}"  # Grafana, New Relic, Postman, Sentry
     r"|eyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?"  # a JSON Web Token
     r")"
     # A Telegram bot's token, also right after the "bot" of a path without its host.

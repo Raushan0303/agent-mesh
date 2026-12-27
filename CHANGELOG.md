@@ -228,6 +228,24 @@ change is listed under "Unreleased".
 - `Agent(guard=TaintGate(...))`: a call the gate asks about waits for a person, as one of a tool marked
   `requires_approval` does, and outside text reaches the model between marks. The gate's settings are part
   of the fingerprint. Without a guard nothing changes (L-C14, L-C15; ADR 0010, J and K).
+- `tests/injection/`: 66 scripted attacks and 27 honest tasks, played against no gate, value mode and
+  run mode. Value mode stops 57 of the attacks and holds up 8 of the tasks, run mode 64 and 24
+  (before this round's changes: 20 and 3, 57 and 20). A test fails when the committed table is not
+  what the gate does. It measures the gate, not a model (SEC-8, L-B9; ADR 0010, J).
+- An agent whose tools read outside text and act without asking, and that has no gate, logs one
+  warning from `meshloop.guard`. With a gate, a read-only tool with a URL argument that `sinks=` does
+  not name gets one, and so does an MCP tool whose description holds characters that do not show.
+  `sinks={"fetch_page": []}` says that there is nothing to check, and silences it (SEC-21).
+- The README has a Security section with a starting setup: secrets, a guarded client, the taint gate,
+  and what each mode stops (SEC-21).
+- `meshloop.guard.visible(text)`: a call's arguments with the characters that do not show written as
+  their codes, for the person who approves. A `Taint` shows its values the same way (SEC-19).
+- `meshloop.net.guarded_transport(policy)`: the egress guard for a library that makes its own
+  `httpx.AsyncClient`: `StreamableHTTP(url, transport=guarded_transport(policy))` keeps an MCP client,
+  its sign-in included, on the hosts you list (SEC-6; ADR 0010, F).
+- The `security` workflow: a dependency audit that fails on a known vulnerability, an install from a
+  lock with hashes once `.github/ci-lock.txt` is there (`scripts/ci_lock.py` prints it), and the
+  sandbox's escape tests in real containers. On each push and once a week (SEC-9, SEC-5, L-R7).
 - `meshloop.sandbox`: `sandbox_tool(DockerSandbox("python:3.13-slim@sha256:<digest>"))` is a tool
   that runs the code the model writes in a new Docker container: no network, a read-only root, no
   capabilities, no new privileges, not root, and limits on memory, processes, CPU, time and output.
@@ -468,6 +486,26 @@ change is listed under "Unreleased".
   last one. Before, the marks hid that the one continues the other, so a guarded run was measured by its
   bytes on every turn: it ended `context_full` at under half its window, and reserved its whole prompt again.
 - A cancel that arrives while the provider counts a request's tokens stops the run before the model call.
+- `TaintGate`, value mode, asks more. After outside text it asks about an address, a URL, an IP
+  address, an IBAN, a number of 9 digits or more or a wallet address that no trusted text spells out:
+  a page can write one backwards, in words or in any code, and the model works it out. The words must
+  stand together and in order, so a page cannot choose a domain made of the user's own words. It also
+  asks about a side effect with nothing to check: no arguments, or only switches (`true`, `1`, `"yes"`,
+  null), blank texts and texts shorter than `min_chars` (SEC-20; ADR 0010, J).
+- `TaintGate`: the descriptions and schemas of an MCP server's tools are outside text from the first
+  turn on, so in run mode such an agent asks about every side effect. Once you have read them, pin
+  them and pass `trusted_sources=["descriptions"]`, or make the client with `trusted=True`. Give
+  `check` and `explain` the agent's tools (`gate.explain(records, call_id, agent.toolbox)`) to have
+  these reasons named. A single plain word, a choice of an enum or a short number that a description
+  also has does not ask, so an ordinary description ("state is open or closed") holds up no honest
+  `state="open"` (SEC-19).
+- `TaintGate` reads text written in Unicode tag characters, which no screen shows (SEC-19).
+- `always_ask=` asks about `true`, `false`, null and empty values too. Before, it never asked about a
+  boolean argument.
+- More vendors' keys become `***` in errors, in what a verifier says and in meshloop's log lines:
+  Groq, xAI, Perplexity, Replicate, ElevenLabs, Pinecone, Tavily, LangSmith, Databricks, Google OAuth,
+  Vault, Supabase, SendGrid, Mailgun, Shopify, Notion and others, and the value after "API key
+  provided:" (SEC-22; ADR 0010, H).
 - `JsonlJournal` on Windows: a write without the run's lease holds `<file>.lock` while it writes, so
   of two writers at one place one is refused with `LogError`. Before, only a size check stood between
   them, and both could be told that their record was stored while the log kept a pair that no reader

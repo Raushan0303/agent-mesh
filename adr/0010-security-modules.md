@@ -179,8 +179,12 @@ refused. A tool that wants `blocked` catches the error and raises
 
 ## F. Names
 
-**Choice.** `EgressPolicy`, `guarded_client` and `EgressDenied` live in `meshloop.net`, and
-`import meshloop` does not import it. `meshloop.__all__` does not change.
+**Choice.** `EgressPolicy`, `guarded_client`, `guarded_transport` and `EgressDenied` live in
+`meshloop.net`, and `import meshloop` does not import it. `guarded_transport(policy)` (2026-12-27) is
+the async client's transport on its own, for a library that makes its own `httpx.AsyncClient` and
+takes a transport: `StreamableHTTP(url, transport=guarded_transport(policy))`. What the client does
+around the transport stays the library's: whether it follows redirects, for one. Each hop still
+passes through the transport, so each is checked. `meshloop.__all__` does not change.
 
 **Why.** A feature module keeps its names in its submodule, so the top-level API stays the
 core.
@@ -229,7 +233,11 @@ or a verifier raises, before the text is cut, stored, sent or logged. Two kinds 
 - *Shapes*: in a URL, the user and password, every query value, the fragment, and each path segment
   that looks generated or follows a word such as `webhook`; `Authorization` and `Cookie` headers;
   `Bearer` and `Basic` values; `password=` and names like it; private keys; and tokens whose prefix
-  names their vendor.
+  names their vendor. The prefixes of some thirty more vendors were added on 2026-12-27, each only where
+the vendor's own format has a fixed prefix and a length, and `api key provided: <value>`, the words
+several of them answer with. Over 22,005 files of ordinary code and prose (200 million characters)
+the new rules hit nothing but this repository's own test fixtures. A key without a prefix of its own
+is still found only after a name, or when it is registered.
 
 Shapes are only for errors, for what a verifier says, and for log lines, never for the output of a
 tool that succeeded: a shape can be wrong, and that output is data the model needs exactly. A
@@ -316,6 +324,28 @@ in no trusted text, a person decides. Outside text is every tool result except t
   long number, and each whole line or sentence. Case, spacing, look-alike and invisible characters,
   and HTML and percent encoding make no difference.
 - `mode="run"` asks about every call to a sink once the run has read outside text.
+- Two more questions in value mode, after outside text (2026-12-27). A destination that no trusted
+  text spells out was worked out by the model, so it asks. A destination is an email address, a URL's
+  host, an IP address, a host with a port, an IBAN (its check digits must fit), a number of 9 digits
+  or more that is no date, or a wallet address. A host alone ("evil.example") counts only in an
+  argument whose name says it takes one (`url`, `host`, `domain`), since elsewhere it reads as a file.
+  "Spells out" means in one place and in order, with "at" and "dot" read as signs. The first version
+  asked only that each word stood somewhere in trusted text, and then a page could choose
+  `bob@the-report.com` for a user who wrote "Send bob@example.com the report".
+- The second question: a call to a side effect with nothing to check. No arguments, or only values
+  the comparison cannot look at: true, false, null, 0, 1, a word such as "yes", a blank, or a text
+  shorter than `min_chars` that is no choice of an enum.
+- What an MCP server says of its tools is outside text from the first turn on, unless its client is
+  `trusted=True` or the gate has `trusted_sources=["descriptions"]` (2026-12-27). An ordinary
+  description lists the words of honest calls ("state is open or closed"). So an argument that is one
+  plain word, a choice of its own tool's enum or a short number is not taken for a copy of a
+  description, and of a schema only the texts with an address, a host, a code, a long number or a
+  sentence are looked at. What a server hides in characters that do not show counts in full.
+- With such a server a call with nothing to check asks from the first turn, also when nothing else was
+  read. A description can order `close_account()`, and few tools take no argument. Reading and pinning
+  the descriptions (`trusted_sources=["descriptions"]`) ends it.
+- Unicode tag characters, which no screen shows and a model reads, are decoded before the comparison,
+  and shown as their codes in a reason. `visible(text)` does the same for a call's arguments.
 - `always_ask=` names arguments that need a person after any outside text, whatever their value.
 
 The gate is judged from the run's log and its own settings alone, so a resume decides the same. A
@@ -332,14 +362,36 @@ request builder marks the messages. The log keeps each result as it was.
   costs a call, and answers differently on a resume.
 - Tracking taint through values in memory: it is lost in a crash, and the model's own rewriting
   breaks it anyway.
+- Run mode as the default. It is the mode with a guarantee, so this was measured
+  (`tests/injection/`): 66 attacks and 27 honest tasks, with a scripted model that always obeys, and
+  a gate with `trusted=` and `sinks=` set as in the README.
+
+  | | attacks stopped | honest tasks held up |
+  |---|---|---|
+  | value mode before 2026-12-27 | 20 of 66 | 3 of 27 |
+  | value mode now | 57 of 66 | 8 of 27 |
+  | run mode before | 57 of 66 | 20 of 27 |
+  | run mode now | 64 of 66 | 24 of 27 |
+
+  Run mode asks about nearly every honest task that acts, and a person who is asked each time stops
+  reading. So value mode stays the default, tools that pay, refund or delete are marked
+  `requires_approval=True`, and the README says when to choose run mode.
+- Turning the gate on for every agent. It would pause runs that never paused before, and it cannot
+  know which tools return the product's own data. So it stays opt-in for an existing agent, the
+  README's starting setup turns it on, and an agent that reads outside text and acts without asking
+  logs one warning. The warning reads the tools' URL arguments and the MCP clients' trust: it is a
+  hint, and it misses a tool that reads strangers' text by an id.
 - Asking about every side effect, always: `requires_approval` does that today, and people stop
   reading what they approve.
 
 **Why.** The question "does this value stand in a stranger's text" has an exact answer, the same
 each time, and one that can be shown to the person who decides.
 
-**Cost.** Value mode does not find a value the model worked out or rewrote (an address spelled in
-words, cents for dollars, a translation): run mode does, and asks more. It errs towards asking: a
+**Cost.** Value mode does not find a name or an amount the model worked out or rewrote (cents for
+dollars, a translation), nor an action a page chose and trusted values fill in: run mode does, and
+asks more. An honest address the model knows by itself (a public site it was not told of), or makes
+by a rule the user gave ("first name at acme.example"), now asks too, after outside text. Nor does it
+find a payee of one plain word that only an MCP description names. It errs towards asking: a
 common enum word or a number that is also on the page asks too, and so does an address the model
 looked up by the address itself, even when your database knows it: look it up by an id, or trust the
 tool that gave it. A trusted tool that changes a value before it repeats it, or that gives back what
@@ -349,6 +401,10 @@ A check reads the run's text again, on the event loop. On a laptop, with 100 res
 characters, it takes about 0.1 s for an argument of up to 7,000 characters, and 0.2 to 0.7 s for one
 of 40,000 (twice that when the machine is busy). A run with long pages and long arguments can narrow the checked ones with `sinks=`.
 Keeping the prepared texts between the calls of one run would save most of it (open item 9).
+
+`sinks={"fetch_page": []}` says that a read-only tool has nothing to check, and silences the warning
+about it. For a tool with `side_effect` it means the same as before: no argument is compared, and
+`mode="run"` still asks.
 
 ## K. Marking outside text
 
@@ -392,9 +448,10 @@ or to open the network.
 
 **Cost.** A container shares the host's kernel, so a kernel bug can still let code out, and whoever
 may use Docker's socket is root on the machine. If the process is killed in the middle, or Docker
-stops answering, a container can stay; each has the label `meshloop.sandbox`. CI checks the exact
-command line and the clean-up with a stand-in for Docker. One test runs a real container, only when
-`MESHLOOP_DOCKER_TESTS=1` asks for it.
+stops answering, a container can stay; each has the label `meshloop.sandbox`. Every test
+run checks the exact command line and the clean-up with a stand-in for Docker. One test runs real
+containers, only when `MESHLOOP_DOCKER_TESTS=1` asks for it. The `security` workflow asks
+(2026-12-27), through `proofs.py --check --env docker`, which fails when the test skips.
 
 ## Open items
 
@@ -404,7 +461,9 @@ command line and the clean-up with a stand-in for Docker. One test runs a real c
    the provider lane.
 2. The Anthropic provider sends through the Anthropic SDK on httpx2, which `meshloop.net`
    does not wrap.
-3. The MCP client's HTTP transport (L-W4, ADR 0002) should take the guard.
+3. Done on 2026-12-27: the MCP client's HTTP transport takes `guarded_transport(policy)`. Still open
+   there: a refusal in the middle of a side effect's `tools/call` ends as `outcome_unknown`, although
+   nothing was sent. That is safe, and pauses the run for nothing.
 4. Redirects and side effects. With `follow_redirects=True`, the hops before a refused hop
    were sent, so a side-effecting tool keeps httpx's default, `follow_redirects=False`. The
    guard cannot tell the runner that an earlier hop of the same call was sent; doing that
@@ -421,7 +480,10 @@ command line and the clean-up with a stand-in for Docker. One test runs a real c
    before it is cut. Keep it for other toolboxes, or drop it before 1.0?
 9. The run could keep each result's prepared text, so that a
    check costs only what is new.
-10. A CI job with Docker for the sandbox's real test.
+10. Done on 2026-12-27, but not run yet: a CI job with Docker for the sandbox's real test. It uses the
+    image by its tag, not its digest.
+11. `.github/ci-lock.txt`, the hash lock that the `locked` job installs from, is not committed: making
+    it needs the network. `scripts/ci_lock.py` prints it, and the `audit` job shows it in its log.
 
 ## Decision (owner)
 
@@ -436,9 +498,19 @@ command line and the clean-up with a stand-in for Docker. One test runs a real c
 > I: the choice above (the secret registry): default taken 2026-12-26, owner to confirm.
 > J: the choice above (the taint gate; judged from the log only, and absent it changes nothing):
 > default taken 2026-12-26, owner to confirm.
+> J, value mode stays the default, with the two new questions, and the gate stays opt-in for an
+> existing agent while the README's starting setup turns it on: default taken 2026-12-27, owner to
+> confirm.
+> J, an untrusted MCP server's descriptions are outside text from the first turn, one plain word in
+> them is no sign of a copy, and a call with nothing to check asks because of them alone: default
+> taken 2026-12-27, owner to confirm.
+> J, an agent that reads outside text and acts without asking logs one warning: default taken
+> 2026-12-27, owner to confirm.
 > K: the choice above (marking outside text): default taken 2026-12-26, owner to confirm.
 > L: the choice above (the sandbox: Docker, opt-in, the caller's image): default taken 2026-12-26,
 > owner to confirm.
+> The `security` workflow (a dependency audit that fails the build, an install by hashes, the sandbox
+> in real containers) runs on each push and once a week: default taken 2026-12-27, owner to confirm.
 
 ## Consequences
 
@@ -453,5 +525,10 @@ command line and the clean-up with a stand-in for Docker. One test runs a real c
 - New on 2026-12-26: `src/meshloop/_redact.py`, `secrets.py`, `guard.py` and `sandbox.py`, each with
   its tests. Their names stay in their modules, and `import meshloop` loads none of the last three.
   More kinds of secret than before become `***` in a tool's error.
+- New on 2026-12-27: `tests/injection/` and its table, `.github/workflows/security.yml`,
+  `scripts/ci_lock.py`, `meshloop.net.guarded_transport`, `meshloop.guard.visible`. An agent that has
+  a gate asks more often: about addresses nobody wrote, calls with nothing to check, and values from
+  an untrusted MCP server's descriptions. No event, field or fingerprint changes, and no name in
+  `meshloop.__all__`.
 - A product registers its secrets before the first run, and gives code from strangers a stronger
   runtime than Docker's default.

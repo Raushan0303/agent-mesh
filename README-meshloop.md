@@ -307,6 +307,112 @@ A token that expires goes in as `StreamableHTTP(url, auth=...)`, an `httpx.Auth`
 and a search over many tools are not part of meshloop:
 [ADR 0002](adr/0002-mcp-client.md#non-goals) says why, and what to do instead.
 
+## Security
+
+A web page, an email or a tool's description can carry an order, and a model may follow it. No
+filter tells such an order from honest text reliably, so meshloop bounds what the order can do.
+None of this is on by itself. If your agent reads what strangers write and has tools that act,
+start with this setup:
+
+```python
+import asyncio
+import os
+
+from meshloop import Agent, JsonlJournal, tool
+from meshloop.guard import TaintGate, visible
+from meshloop.net import EgressPolicy, guarded_client
+from meshloop.secrets import SecretRegistry
+
+# 1. Register each secret before the first run: its value is masked in results, errors and logs.
+secrets = SecretRegistry()
+secrets.add("mail", os.environ.get("MAIL_API_KEY", "only-for-this-example"))
+
+# 2. A URL that the model wrote goes through a client that reaches only the hosts you list.
+web = guarded_client(EgressPolicy(["docs.supplier.example"]))
+
+
+@tool
+async def fetch_page(url: str) -> str:
+    """Read a page of the supplier's site."""
+    return (await web.get(url)).text
+
+
+@tool
+def get_customer(customer_id: str) -> str:
+    """A customer's record in our own database."""
+    return "Asha Rao, asha@customer.example"
+
+
+# 3. A tool that acts says so. One that pays or deletes always asks a person.
+@tool(side_effect=True)
+def send_email(to: str, body: str) -> str:
+    """Send an email."""
+    return "sent"
+
+
+@tool(requires_approval=True)
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return "refunded"
+
+
+# 4. The taint gate asks a person when outside text may have steered a tool that acts.
+gate = TaintGate(
+    trusted=["get_customer", "send_email", "refund"],  # their results are your own words
+    sinks={"fetch_page": []},  # nothing to check: its client reaches only the supplier
+)
+journal = JsonlJournal("runs")
+agent = Agent(
+    "groq/llama-3.3-70b-versatile",
+    tools=[fetch_page, get_customer, send_email, refund],
+    guard=gate,
+    journal=journal,
+)
+result = agent.run("Send bob@example.com the delivery times on the supplier's page.", run_id="s-1")
+for waiting in result.pending_approvals:
+    print("Approve?", waiting.name, visible(waiting.arguments))  # hidden characters are shown
+    for reason in gate.explain(asyncio.run(journal.load("s-1")), waiting.id, agent.toolbox):
+        print("  because", reason)
+journal.close()
+```
+
+After the run has read outside text, the gate asks about a call that copies something from it, that
+goes to an address, a URL or an account that nobody you trust wrote out, or that has nothing to
+check (`close_account()`, or only `true`, `1`, `"yes"` and texts under four characters). What you
+typed, and what the tools in `trusted=` returned, does not ask, as long as it stands there in one
+piece: your own words in another order can be a domain that a page chose. Trust only tools whose
+results no stranger can write.
+
+| | attacks stopped | honest work held up |
+|---|---|---|
+| no gate | 0 of 66 | 0 of 27 |
+| value mode, set up as above | 57 of 66 | 8 of 27 |
+| `mode="run"`, set up as above | 64 of 66 | 24 of 27 |
+
+These are [scripted cases](tests/injection/RESULTS.md) with a model that always obeys, so they
+measure the gate and not a model. "Set up as above" counts: with neither `trusted=` nor `sinks=`,
+both modes stop fewer of them, and value mode holds up more. What value mode misses is an action
+that a page chose and that your own data fills in ("refund the last order"), and a name or an amount
+in other words. So mark such tools `requires_approval=True`, or use `mode="run"`, which asks about
+every action after outside text. What both miss is a wrong setting: a tool in `trusted=` that returns a stranger's
+words, and a read-only tool that sends data out and is not in `sinks=`.
+
+- **An agent without a gate** works as before. meshloop logs one warning when its tools show that
+  it reads outside text (a URL argument, an MCP server you did not mark `trusted=True`) and that it
+  acts without asking. With a gate, it warns about a read-only tool with a URL argument that
+  `sinks=` does not name; `[]` says that you looked. A search tool's `query` can carry data out too,
+  and gets no warning. `logging.getLogger("meshloop.guard")` is the place to silence them.
+- **An MCP server** describes its own tools, and the model reads that first. So the gate counts the
+  descriptions as outside text, and in run mode every action asks. In value mode a plain word that
+  is also in one ("open") does not ask, but a call with nothing to check does. Once you have read
+  them, pin them (`pins=`) and pass `trusted_sources=["descriptions"]`. To keep the client itself, its sign-in
+  included, on the hosts you list: `StreamableHTTP(url, transport=guarded_transport(policy))`, with
+  `guarded_transport` from `meshloop.net`.
+- **Code that a model wrote** belongs in `meshloop.sandbox`: a Docker container with no network.
+
+[THREAT_MODEL.md](THREAT_MODEL.md) lists each threat, the defence, its tests, and what is left to
+you. [SECURITY.md](SECURITY.md) says how to report a vulnerability.
+
 ## Budgets
 
 With `budget_usd=`, the run stops with `stop_reason="budget"` once its spend reaches the
@@ -608,8 +714,8 @@ These are left out on purpose. [DESIGN.md](DESIGN.md#non-goals) says why, and sh
 python -m pip install --upgrade pip           # --group needs pip 25.1 or later
 python -m pip install -e ".[anthropic,otel]" --group dev --group interop --group otel-test
 python -m pytest -q tests/sdk tests/conformance tests/chaos
-ruff check src tests/sdk tests/conformance tests/chaos tests/nonet.py examples scripts/proofs.py
-ruff format --check src tests/sdk tests/conformance tests/chaos tests/nonet.py examples scripts/proofs.py
+ruff check src tests/sdk tests/conformance tests/chaos tests/injection tests/nonet.py examples scripts/proofs.py
+ruff format --check src tests/sdk tests/conformance tests/chaos tests/injection tests/nonet.py examples scripts/proofs.py
 mypy
 python scripts/proofs.py --check              # fails when PROOFS.md is out of date
 ```
@@ -628,6 +734,9 @@ because the MCP interop and OpenTelemetry claims then have no passing test.
 `tests/chaos` kills a real process with `SIGKILL` at random moments and resumes its run, in
 about a minute. `MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q` kills more often;
 DESIGN.md has the numbers.
+
+`python -m tests.injection --write` plays the scripted injection attacks and writes
+`tests/injection/RESULTS.md`. A test fails while that file is not what the taint gate does.
 
 The tests in `tests/sdk`, `tests/conformance` and `tests/chaos` never use the network: `tests/nonet.py`
 fails a test at once when it tries to reach another machine through Python's sockets. A test

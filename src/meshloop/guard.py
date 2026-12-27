@@ -13,8 +13,8 @@ that value, a person decides::
         sinks={"fetch_page": ["url"]},       # a read-only tool that can still send data out
         always_ask={"pay": ["amount"]},      # after any outside text, whatever the value
     )
-    gate.check(state, call, tool)            # () or the reasons to ask, as Taint objects
-    gate.explain(records, call_id)           # the same reasons, for the person who decides
+    gate.check(state, call, tool, tools)     # () or the reasons to ask, as Taint objects
+    gate.explain(records, call_id, tools)    # the same reasons, for the person who decides
 
 Everything is read from the run's log and the gate's settings, and nothing is kept, so a run
 that crashed and resumed decides as the first one did. A call is judged by what the model had
@@ -24,6 +24,13 @@ read when it wrote it: the results of the turns before, never those of its own t
 ``trusted``. **Outside** text is every other tool result, errors and MCP tools included, and the
 facts ``meshloop.memory`` puts at the start of the input (source ``"memory"``). A page that
 ``read_result`` shows of a long result has the trust of the tool whose result it is.
+
+The descriptions and schemas of an MCP server's tools are outside text too, from the first turn on:
+the server wrote them, and the model reads them before anything else. They are not when the client
+was made with ``trusted=True``, or when a person has read them and says so with
+``trusted_sources=["descriptions"]`` (pin the tools as well, so that they stay as they were read).
+Honest descriptions list the words of honest calls ("state is open or closed"), so a single plain
+word, a choice of an enum and a short number are not taken for a copy of one.
 
 A run that compacts keeps its turns in the log, so what they read still counts. Its summary is
 the model's own words, and counts as outside text too (source ``"summary"``) once the turns
@@ -41,11 +48,21 @@ finds a whole argument of ``min_chars`` or more; any number, and any value of an
 pattern, at every length; and inside a longer text, each address, host name and long number, and
 each line or sentence of 24 characters or more.
 
-It does **not** find a value the model worked out or rewrote: "eve at evil dot example" typed as
-an address, 99900 cents for $999, a translation, a name put together from two pages. Nor does it
-see through a trusted tool that changes a value before it repeats it, or gives back what someone
-else had stored there: trust only tools whose results no stranger can write. For what must never slip through, use ``always_ask``, or **run mode** (``mode="run"``): after any outside
-text, every call to a sink asks, whatever its arguments. That is the mode with a guarantee.
+After outside text it asks about two more things. A **destination nobody wrote**: an email or web
+address, an IP address, an IBAN, a number of nine digits or more, or a wallet address that no
+trusted text spells out in one place. The model put it together, perhaps from a page that has it
+backwards. The user's own words in another order do not count: a page can choose a domain made of
+them. And a call with **nothing to check**: no arguments, or only values that say nothing by
+themselves, such as ``force=true``, ``1``, ``"yes"`` or a text shorter than ``min_chars``.
+
+It does **not** find a name, a short code or an amount the model worked out or rewrote (99900
+cents for $999, a translation), nor an action that a page chose and trusted values fill in
+("refund the last order"). Nor does it see through a trusted tool that changes a value before it
+repeats it, or gives back what someone else had stored there: trust only tools whose results no
+stranger can write. For what must never slip through, use ``always_ask``, or **run mode** (``mode="run"``):
+after any outside text, every call to a sink asks, whatever its arguments. That is the mode with
+a guarantee. ``tests/injection/RESULTS.md`` counts what each mode stops, and how much harmless
+work it holds up.
 
 The gate errs towards asking: a common word in an enum, or a number that is also on the page,
 asks too. Narrow a tool's checked arguments with ``sinks``, or trust the tool that gave the text.
@@ -61,12 +78,15 @@ from __future__ import annotations
 
 import functools
 import html
+import ipaddress
 import json
+import logging
 import math
 import operator
 import re
 import unicodedata
 import urllib.parse
+import weakref
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -82,6 +102,10 @@ from .types import AssistantMessage, Message, ToolCall, ToolMessage
 
 MEMORY_SOURCE = "memory"  # the source of the facts meshloop.memory puts in a run's input
 SUMMARY_SOURCE = "summary"  # the source of what a compaction wrote after outside text was read
+
+# Names the descriptions and schemas that MCP servers wrote, in ``trusted_sources``.
+DESCRIPTIONS_SOURCE = "descriptions"
+_DESCRIPTION_OF = "the description of "  # a Taint's source, before the tool's name
 _MIN_SENTENCE = 24  # a shorter line or sentence is one people write on their own
 
 
@@ -99,9 +123,11 @@ class Taint:
     value: str
     tool: str | None  # the tool whose result held the value; None for a source
     call_id: str | None  # that call's id; None for a source
-    # That call's turn; 0 for text in the input, and the last turn before it for a summary.
+    # That call's turn; 0 for text that comes before the first one (the run's input, a tool's
+    # description), and for a summary the last turn before it.
     turn: int
-    # Where text no tool returned came from: "memory" (the input), "summary"; None for a tool.
+    # Where text that no tool returned came from: "memory" (the run's input), "summary", or
+    # "the description of <tool>" (an MCP server wrote it); None for a tool's result.
     source: str | None
 
     def __str__(self) -> str:
@@ -109,11 +135,13 @@ class Taint:
             origin = f"the result of {self.tool} (call {self.call_id}, turn {self.turn})"
         elif self.source == SUMMARY_SOURCE:
             origin = f"the summary the model wrote after turn {self.turn}, having read outside text"
+        elif self.source is not None and self.source.startswith(_DESCRIPTION_OF):
+            origin = f"{self.source}, which its MCP server wrote"
         else:
             origin = f"the text from {self.source!r} in the run's input"
         if not self.argument:
             return f"the run had read outside text: {origin}"
-        return f"{self.argument}={self.value!r} may come from {origin}"
+        return f"{visible(self.argument)}={visible(repr(self.value))} may come from {origin}"
 
 
 # ---- Text as it is compared ------------------------------------------------------------------
@@ -123,11 +151,19 @@ _INVISIBLE = re.compile(
     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
     "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e0fff]"
 )
+# Unicode's tag characters: a copy of ASCII that no screen shows, and that a model can read.
+_HIDDEN_ASCII = re.compile("[\U000e0020-\U000e007e]")
 _WORD = re.compile(r"\w+")
 _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _BETWEEN_DIGITS = re.compile(r"(?<=\d)[ ().-]{1,3}(?=\d)")
 _ESCAPED = re.compile(r"\\u([0-9a-fA-F]{4})")
 _TAG = re.compile(r"<[^<>]{0,200}>")
+# How people spell an address out: "bob [at] example dot com". A full stop or a hyphen with bare
+# spaces round it is left alone, since a sentence that ends in "Bob. In May" names no host "bob.in".
+_SPELLED_OUT = tuple(
+    (re.compile(rf" ?[\[({{<] ?(?:{re.escape(sign)}|{words}) ?[\])}}>] ?| (?:{words}) "), sign)
+    for sign, words in (("@", "at"), (".", "dot"), ("-", "dash|hyphen"), ("_", "underscore"))
+)
 
 
 def _normal(text: str) -> str:
@@ -143,7 +179,23 @@ def _decoded(text: str) -> str:
 
 
 def _forms(text: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((_normal(text), _normal(_decoded(text)))))
+    forms = [_normal(text), _normal(_decoded(text))]
+    if _HIDDEN_ASCII.search(text):
+        forms.append(_normal(_HIDDEN_ASCII.sub(lambda m: chr(ord(m[0]) - 0xE0000), text)))
+    return tuple(dict.fromkeys(forms))
+
+
+def visible(text: str) -> str:
+    """``text`` with each character that a screen does not show written as an escape: zero-width
+    and tag characters, right-to-left marks, controls. Show a call's arguments and a tool's
+    description to a person through this, so that nothing in them can hide. Line breaks, tabs and
+    letters of every alphabet stay, so a letter that only looks like another one stays too."""
+    return "".join(
+        character.encode("unicode_escape").decode()
+        if _INVISIBLE.match(character) or not (character.isprintable() or character in "\n\t")
+        else character
+        for character in text
+    )
 
 
 _MANY_PIECES = 100  # from here on, it is cheaper to collect the words of all texts first
@@ -171,6 +223,19 @@ class _Text:
         return _BETWEEN_DIGITS.sub("", self.flat)
 
     @functools.cached_property
+    def ungrouped(self) -> str:
+        """The text with ``DE89 3704 0044`` written as ``DE8937040044``."""
+        return self.flat.replace(" ", "").replace("-", "")
+
+    @functools.cached_property
+    def addresses(self) -> str:
+        """The text with ``bob [at] example dot com`` written as ``bob@example.com``."""
+        text = self.flat.replace(" @ ", "@")
+        for spelled, sign in _SPELLED_OUT:
+            text = spelled.sub(sign, text)
+        return text
+
+    @functools.cached_property
     def words(self) -> frozenset[str]:
         return frozenset(_WORD.findall(self.flat))
 
@@ -179,24 +244,41 @@ class _Text:
 
     def spells(self, value: str) -> bool:
         """Whether ``value`` can be written from this text: it stands there, or each of its
-        words does (``eve`` and ``evil.example``, for ``eve@evil.example``)."""
+        words does (``eve`` and ``evil.example``, for ``eve@evil.example``). That is much too
+        loose to trust a value for, and is only used where a yes means asking a person."""
         words = _WORD.findall(value)
         return self.holds(value) or (bool(words) and self.words.issuperset(words))
 
     def holds_alone(self, value: str) -> bool:
         """Whether ``value`` stands in the text as a whole, not as a piece of a longer name:
         ``bob@example.com`` does not stand in ``bob@example.community``."""
-        text = self.flat
-        start = text.find(value)
-        while start != -1:
-            end = start + len(value)
-            before, after = text[max(0, start - 1) : start], text[end : end + 2]
-            if not (_joins(before) or before == "." or _joins(after[:1])) and not (
-                after[:1] == "." and after[1:].isalnum()
-            ):
-                return True
-            start = text.find(value, start + 1)
-        return False
+        return _stands_alone(self.flat, value)
+
+    def names(self, place: _Place) -> bool:
+        """Whether this text says ``place`` itself, in one piece, in its own order: the user
+        who wrote "Send bob@example.com the report" did not name ``bob@the-report.com``. A host
+        is also named by an address there."""
+        if place.kind == "digits":
+            return place.text in self.digits
+        if place.kind == "code":
+            return place.text in self.ungrouped
+        after_at = place.kind == "host"
+        return any(
+            _stands_alone(text, place.text, after_at=after_at)
+            for text in (self.flat, self.addresses)
+        )
+
+
+def _stands_alone(text: str, value: str, *, after_at: bool = False) -> bool:
+    start = text.find(value)
+    while start != -1:
+        end = start + len(value)
+        before, after = text[max(0, start - 1) : start], text[end : end + 2]
+        starts = (after_at and before == "@") or not (_joins(before) or before == ".")
+        if starts and not (_joins(after[:1]) or (after[:1] == "." and after[1:].isalnum())):
+            return True
+        start = text.find(value, start + 1)
+    return False
 
 
 def _joins(character: str) -> bool:
@@ -212,6 +294,7 @@ class _Outside:
     call_id: str | None
     turn: int
     source: str | None
+    described: bool = False  # what an MCP server says of its tools, as anyone can read it
 
     def taint(self, argument: str, value: str) -> Taint:
         return Taint(argument, value, self.tool, self.call_id, self.turn, self.source)
@@ -225,9 +308,17 @@ class _Read:
     trusted: list[tuple[int, _Text]]  # with the turn; 0 for the input and the system prompt
     passed: list[tuple[int, _Text]]  # the arguments of the turns' calls, oldest first
 
-    def copied(self, holds: Callable[[_Text], bool]) -> _Outside | None:
-        """The first outside text that ``holds`` finds a value in."""
-        return next((outside for outside in self.outside if holds(outside.text)), None)
+    def copied(self, holds: Callable[[_Text], bool], *, telling: bool = True) -> _Outside | None:
+        """The first outside text that ``holds`` finds a value in. A value that is not
+        ``telling`` is no sign of a copy when a tool's description has it as well."""
+        return next(
+            (
+                outside
+                for outside in self.outside
+                if (telling or not outside.described) and holds(outside.text)
+            ),
+            None,
+        )
 
     def vouched(
         self, origin: _Outside, holds: Callable[[_Text], bool], spells: Callable[[_Text], bool]
@@ -247,17 +338,18 @@ class _Read:
 
 @dataclass(frozen=True)
 class _Value:
-    """One string or number in a call's arguments."""
+    """One value in a call's arguments."""
 
     argument: str  # the top-level argument's name
     path: str
     shown: str
     number: Decimal | None = None
     code: bool = False  # the schema lists or shapes its values, so a short one means something
+    switch: bool = False  # true, false, null or empty: no text could be shown to hold it
 
 
 def _values(call: ToolCall, schema: Mapping[str, Any] | None) -> list[_Value]:
-    """Every string and number the call carries, with the keys the schema does not name.
+    """Every value the call carries, with the keys the schema does not name.
     Arguments that are not a JSON object are one value: the tool will refuse them, and if it
     does not, they were checked."""
     try:
@@ -277,7 +369,9 @@ def _values(call: ToolCall, schema: Mapping[str, Any] | None) -> list[_Value]:
     ]
     while waiting:
         name, path, value, schemas = waiting.pop()
-        if isinstance(value, dict):
+        if value is None or isinstance(value, bool) or value in ({}, [], ""):
+            found.append(_Value(name, path, json.dumps(value), switch=True))
+        elif isinstance(value, dict):
             for key in value:
                 if not any(key in s.get("properties", {}) for s in schemas):
                     found.append(_Value(name, f"{path}.{key}", key))
@@ -296,6 +390,36 @@ def _values(call: ToolCall, schema: Mapping[str, Any] | None) -> list[_Value]:
             code = any("enum" in s or "const" in s or "pattern" in s for s in schemas)
             found.append(_Value(name, path, value, number=_as_number(value), code=code))
     return found
+
+
+# Words that answer yes or no, whatever the question was.
+_SWITCH_WORDS = frozenset(
+    ("true", "false", "yes", "no", "on", "off", "none", "null", "okay", "confirm", "confirmed")
+)
+
+
+def _says_nothing(value: _Value, min_chars: int) -> bool:
+    """Whether ``value`` leaves the gate nothing to compare: a switch in any spelling (``true``,
+    ``1``, ``"yes"``), or a text without a word or too short to be looked up."""
+    if value.switch:
+        return True
+    if value.number is not None:
+        return value.number in (0, 1)
+    return all(
+        form in _SWITCH_WORDS
+        or not _WORD.search(form)
+        or (len(form) < min_chars and not value.code)
+        for form in _forms(value.shown)
+    )
+
+
+def _is_telling(value: _Value, form: str) -> bool:
+    """Whether finding ``value`` in a tool's description says that it was copied from there: an
+    address, a code, a phrase. One plain word says nothing, and no more does a phrase that is a
+    choice of the called tool's own schema ("in progress")."""
+    if any(ch.isdigit() or ch in "@." for ch in form):
+        return True
+    return not value.code and (" " in form or len(form) >= _MIN_SENTENCE)
 
 
 def _as_number(text: str) -> Decimal | None:
@@ -355,6 +479,126 @@ def _pieces(text: str) -> Iterator[str]:
             yield _normal(sentence)
 
 
+# The host in a URL, with the ways to write one that a browser or Windows also takes: "//host",
+# "https:host" and backslashes. Only after a plain "://" is any name a host: "file:///etc" has none.
+_HOST_IN_URL = re.compile(
+    r"(?P<lead>^https?:[/\\]*|(?:^|:)[/\\]{2,})(?:[^/?#\\]*@)?(?P<host>[^/?#\\:@]+)"
+)
+_BARE_HOST = re.compile(r"(?P<host>[^/\\:@]+)(?P<port>:\d{1,5})?(?P<path>[/\\].*)?", re.DOTALL)
+_IPV4 = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_DATE = re.compile(  # 2026-12-27, 27.12.2026, and a time of four or six digits after it
+    r"(?:(?:19|20)\d\d([-. ]?)(?:0[1-9]|1[0-2])\1(?:0[1-9]|[12]\d|3[01])"
+    r"|\d\d?([-. ])\d\d?\2(?:19|20)\d\d)(?:[-. ]?(?:[01]\d|2[0-3])[0-5]\d(?:[0-5]\d)?)?"
+)
+_ACCOUNT_DIGITS = 9  # a shorter number is more often an amount or a count
+# A number of that length inside a longer text: in one piece, in groups of three to five, or a
+# phone number with its "+". Looser groups would find every row of figures.
+_ACCOUNT_IN_TEXT = re.compile(
+    r"(?<![\w.,/+-])(?:\d{9,}|\d{3,5}(?:[ -]\d{3,5}){2,}|\+\d(?:[ ().-]{0,3}\d){8,})(?!\w|\.\d)"
+)
+_IBAN_IN_TEXT = re.compile(
+    r"(?<![a-z0-9])[a-z]{2}[0-9]{2}(?:[ -]?[a-z0-9]{4}){2,7}(?:[ -]?[a-z0-9]{1,3})?(?![a-z0-9])"
+)
+_IBAN = re.compile(r"[a-z]{2}[0-9]{2}[a-z0-9]{11,30}")
+# What a mail library drops from an address: a comment, quotes or spaces beside the "@".
+_BESIDE_AT = re.compile(r"(?:\([^()]{0,100}\)){1,3}@ ?|@ ?(?:\([^()]{0,100}\)){1,3}|[\"']@ ?| @ ")
+_FEW_WORDS = 3  # in a longer text, " @name" is a mention or a line of code
+_LONG_CODE = re.compile(r"[a-z0-9]{25,100}")
+# Inside a longer text only these are taken for a wallet: a class in source code is a long code too.
+_WALLET = re.compile(r"0x[0-9a-f]{40}|(?:bc|tb|ltc)1[a-z0-9]{25,87}|[13][1-9a-z]{25,33}")
+# An argument whose name says that it takes a host, so that "evil.example" is no file's name.
+_HOST_ARGUMENT = re.compile(
+    r"(?:.*_)?(?:url|uri|href|link|webhook|endpoint|host|hostname|domain|server|site|website"
+    r"|address|ip)s?",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _Place:
+    """Where an argument sends something, normalised."""
+
+    text: str
+    kind: Literal["address", "host", "digits", "code"]
+
+
+def _destinations(form: str, *, names_host: bool = False) -> Iterator[_Place]:
+    """Where a normalised argument sends something: its addresses, the hosts of its URLs, and
+    its phone, card and account numbers, IBANs and wallet addresses. ``names_host``: the
+    argument is one that takes a host, so a name with a dot is one."""
+    form = _BESIDE_AT.sub("@", form)
+    if form.count(" ") < _FEW_WORDS:
+        form = form.replace(" @", "@")
+    words = [word for raw in _BETWEEN_WORDS.split(form) if (word := raw.strip(".!?*_~"))]
+    for word in words:
+        if _is_ipv6(word):
+            yield _Place(word, "host")
+            continue
+        head, *query = re.split(r"[?#]", word.strip(":"), maxsplit=1)
+        # A query can hold a second address: mailto:bob@example.com?cc=eve@evil.example
+        for part in (head, *(part for tail in query for part in re.split(r"[?#&=]+", tail))):
+            yield from _sites(part, alone=len(words) == 1, names_host=names_host)
+    yield from _accounts(form)
+
+
+def _sites(part: str, *, alone: bool, names_host: bool) -> Iterator[_Place]:
+    """The hosts and addresses in one piece of a word. ``alone``: the word is all there is."""
+    before = part
+    for url in _HOST_IN_URL.finditer(part):
+        if url["lead"].endswith("://") or _HOST.fullmatch(url["host"]):
+            yield _Place(url["host"], "host")
+            before = before[: url.start()]
+    for piece in re.split(r"[:/\\]+", before):
+        name, at, domain = piece.rpartition("@")
+        if at and name and (_HOST.fullmatch(domain) or (alone and domain)):
+            # Alone, "eve@okbank" is one too: a payment handle, or a user on a machine.
+            yield _Place(piece, "address")
+        elif at and not name and alone and _HOST.fullmatch(domain):
+            yield _Place(domain, "host")  # "@evil.example": everybody there
+        elif _is_code(piece) and (_LONG_CODE if alone else _WALLET).fullmatch(piece):
+            yield _Place(piece, "code")
+    bare = _BARE_HOST.fullmatch(before)
+    if bare and _HOST.fullmatch(bare["host"]):
+        # "evil.example" by itself reads as a file's name, and "guard.py:80" as a line in one.
+        surely = bare["path"] or _IPV4.fullmatch(bare["host"])
+        if surely or (alone and (bare["port"] or names_host)):
+            yield _Place(bare["host"], "host")
+
+
+def _is_ipv6(word: str) -> bool:
+    if word.count(":") < 2 or not any(ch.isdigit() for ch in word):
+        return False
+    try:
+        return ipaddress.ip_address(word).version == 6
+    except ValueError:
+        return False
+
+
+def _accounts(form: str) -> Iterator[_Place]:
+    """The IBANs, and the numbers of nine digits or more that are no date."""
+    if _is_iban(whole := re.sub(r"[ .-]", "", form)):
+        yield _Place(whole, "code")
+    for match in _IBAN_IN_TEXT.finditer(form):
+        groups = re.split("[ -]", match[0])  # the last ones may be the words that follow it
+        candidates = ("".join(groups[:end]) for end in range(len(groups), 0, -1))
+        if found := next(filter(_is_iban, candidates), None):
+            yield _Place(found, "code")
+    numbers = [form] if _LONG_NUMBER.fullmatch(form) else []
+    numbers += [match[0] for match in _ACCOUNT_IN_TEXT.finditer(form)]
+    for number in numbers:
+        digits = re.sub(r"\D", "", number)
+        if len(digits) >= _ACCOUNT_DIGITS and not _DATE.fullmatch(number):
+            yield _Place(digits, "digits")
+
+
+def _is_iban(code: str) -> bool:
+    """Its shape and its two check digits (ISO 13616): "fy26 report for..." has the shape too,
+    and no bank pays to a number whose check digits are wrong."""
+    if not _IBAN.fullmatch(code):
+        return False
+    return int("".join(str(int(ch, 36)) for ch in code[4:] + code[:4])) % 97 == 1
+
+
 def _is_code(word: str) -> bool:
     return any(ch.isdigit() for ch in word) and any(ch.isalpha() for ch in word)
 
@@ -391,10 +635,14 @@ class TaintGate:
             mode: ``"value"`` asks about a sink's copied arguments, ``"run"`` about every call
                 to a sink once the run has read outside text.
             trusted: tools whose results are your own data, not a stranger's text.
-            trusted_sources: sources of text in the run's input to trust (``"memory"``).
+            trusted_sources: other text to trust: ``"memory"``, the facts in the run's input;
+                ``"descriptions"``, what MCP servers say of their tools, once a person has
+                read it.
             sinks: the arguments to check, by tool. A side-effecting tool that is not named has
                 all of its arguments checked. A read-only tool is checked only when it is
-                named: name one that takes a URL or a query, which can carry data out.
+                named: name one that takes a URL or a query, which can carry data out. An
+                agent warns about a read-only tool with a URL argument that is not named;
+                an empty list (``{"fetch_page": []}``) says that it needs no check.
             always_ask: arguments, by tool, that need a person whenever the run has read
                 outside text, whatever their value.
             min_chars: the shortest text argument that counts as copied. Numbers, and values
@@ -467,41 +715,57 @@ class TaintGate:
             if name not in tools:
                 raise ConfigError(f"trusted= names {name!r}, and the agent has no such tool")
 
-    def check(self, state: RunState, call: ToolCall, tool: Tool | None) -> tuple[Taint, ...]:
+    def check(
+        self, state: RunState, call: ToolCall, tool: Tool | None, tools: Toolbox | None = None
+    ) -> tuple[Taint, ...]:
         """Why ``call`` needs a person's decision, or ``()`` when nothing here says so. Pure.
 
-        A tool that is not there runs nothing, so it is never asked about."""
+        ``tools``: all that the model was offered. The descriptions that MCP servers wrote are
+        outside text; without ``tools`` they are not looked at. A tool that is not there runs
+        nothing, so it is never asked about."""
         if tool is None:
             return ()
         named = tool.name in self.sinks or tool.name in self.always_ask
         if not (tool.side_effect or named):
             return ()
-        sink = tool.side_effect or tool.name in self.sinks
-        return tuple(self._reasons(state, call, tool.parameters, sink=sink))
+        sink = tool.side_effect or bool(self.sinks.get(tool.name))
+        return tuple(self._reasons(state, call, tool.parameters, tools, sink=sink))
 
-    def explain(self, records: Sequence[Record], call_id: str) -> list[Taint]:
+    def explain(
+        self, records: Sequence[Record], call_id: str, tools: Toolbox | None = None
+    ) -> list[Taint]:
         """What the gate has to say about a call in a run's log, for the person who decides
         (``journal.load(run_id)`` gives the records). The log does not hold the tools, so this
         takes the call's tool for a sink, and each short text for a code: it can name more
-        than ``check`` did, never less. ``ValueError`` when the log has no such call."""
+        than ``check`` did, never less, given the same ``tools`` (``agent.toolbox``). Without
+        them it cannot name what an MCP server's description holds. ``ValueError`` when the log
+        has no such call."""
         state = RunState.from_events([record.event for record in records])
         call = next((c for turn in state.turns for c in turn.calls if c.id == call_id), None)
         if call is None:
             raise ValueError(f"the log has no call {call_id!r}")
-        return self._reasons(state, call, None, sink=True)
+        return self._reasons(state, call, None, tools, sink=True)
 
     def _reasons(
-        self, state: RunState, call: ToolCall, schema: Mapping[str, Any] | None, *, sink: bool
+        self,
+        state: RunState,
+        call: ToolCall,
+        schema: Mapping[str, Any] | None,
+        tools: Toolbox | None,
+        *,
+        sink: bool,
     ) -> list[Taint]:
         read = self._read_before(state, call)
+        read.outside[:0] = self._described(tools)  # the model reads them before anything else
         if not read.outside:
             return []
         values = _values(call, schema)
         checked = self.sinks.get(call.name)
         found: list[Taint] = []
-        for value in values:
-            if sink and (checked is None or value.argument in (*checked, "")):
-                found += self._copied(value, read, short_is_code=schema is None)
+        looked_at = [v for v in values if checked is None or v.argument in (*checked, "")]
+        for value in looked_at if sink else ():
+            copied_parts = list(self._copied(value, read, short_is_code=schema is None))
+            found += copied_parts or self._worked_out(value, read)
         always = self.always_ask.get(call.name, ())
         copied = {taint.argument for taint in found}
         last = read.outside[-1]
@@ -510,8 +774,29 @@ class TaintGate:
             for value in values
             if value.argument in always and value.path not in copied
         ]
-        if sink and self.mode == "run" and not found:
+        # Nothing the gate could compare, or no argument at all. Named sinks narrow the check, so
+        # a call without any of them has nothing to ask about.
+        nothing_to_check = all(_says_nothing(v, self.min_chars) for v in looked_at) and bool(
+            looked_at or checked is None
+        )
+        # explain() takes a short text for a code, which check may not have: it says both.
+        named = [t for t in found if schema is not None or len(_normal(t.value)) >= self.min_chars]
+        if sink and not named and (self.mode == "run" or nothing_to_check):
             found.append(last.taint("", ""))
+        return found
+
+    def _described(self, tools: Toolbox | None) -> list[_Outside]:
+        """What MCP servers say of their tools, as outside text. What they hid in it is judged as
+        any outside text is: no honest description has a reason to hide a word."""
+        if tools is None or DESCRIPTIONS_SOURCE in self.trusted_sources:
+            return []
+        found: list[_Outside] = []
+        for tool in _described_by_a_stranger(tools):
+            source = _DESCRIPTION_OF + tool.name
+            shown, hidden = _description(tool)
+            found.append(_Outside(shown, None, None, 0, source, described=True))
+            if hidden is not None:
+                found.append(_Outside(hidden, None, None, 0, source))
         return found
 
     def _read_before(self, state: RunState, call: ToolCall) -> _Read:
@@ -534,7 +819,7 @@ class TaintGate:
                 break  # this turn's results came after the call was written
             for asked in turn.calls:
                 # One text, so that a value split over two arguments is found as well.
-                arguments = " ".join(value.shown for value in _values(asked, None))
+                arguments = " ".join(v.shown for v in _values(asked, None) if not v.switch)
                 read.passed.append((turn.number, _Text(arguments)))
                 result = turn.results.get(asked.id)
                 if result is None or not result.output.strip():
@@ -549,6 +834,8 @@ class TaintGate:
     def _copied(self, value: _Value, read: _Read, *, short_is_code: bool) -> Iterator[Taint]:
         """The parts of ``value`` that stand in outside text and in no trusted one, each with
         the first text that held it."""
+        if value.switch:
+            return
         forms = [form for form in _forms(value.shown) if form]
         if value.number is not None:
             number = value.number
@@ -556,7 +843,7 @@ class TaintGate:
             def has_number(text: _Text) -> bool:
                 return number in text.numbers
 
-            origin = read.copied(has_number)
+            origin = read.copied(has_number, telling=False)
             if origin is None:
                 yield from self._long_numbers(value, forms, read)
             elif not read.vouched(origin, has_number, has_number):
@@ -568,13 +855,33 @@ class TaintGate:
             if not code and len(form) < self.min_chars:
                 continue
             alone = operator.methodcaller("holds_alone", form)
-            origin = read.copied(alone if code else operator.methodcaller("holds", form))
+            holds = alone if code else operator.methodcaller("holds", form)
+            origin = read.copied(holds, telling=_is_telling(value, form))
             if origin is not None:
                 if not read.vouched(origin, alone, operator.methodcaller("spells", form)):
                     yield origin.taint(value.path, value.shown)
                 return
         yield from self._copied_pieces(value, forms, read)
         yield from self._long_numbers(value, forms, read)
+
+    def _worked_out(self, value: _Value, read: _Read) -> list[Taint]:
+        """The first destination in ``value`` that no trusted text names. ``_copied`` found it in
+        no outside text either, so the model put it together: an honest one seldom makes up an
+        address, and a page can hide one in any code the model can undo."""
+        if value.switch:
+            return []
+        first, last = read.outside[0], read.outside[-1]
+        argument = re.sub(r"\[\d+\]$", "", value.path).rpartition(".")[2]
+        names_host = _HOST_ARGUMENT.fullmatch(argument) is not None
+        for form in _forms(value.shown):
+            for place in dict.fromkeys(_destinations(form, names_host=names_host)):
+
+                def passed_on(text: _Text, place: _Place = place) -> bool:
+                    return text.names(place) or text.spells(place.text)
+
+                if not read.vouched(first, operator.methodcaller("names", place), passed_on):
+                    return [last.taint(value.path, place.text)]
+        return []
 
     def _copied_pieces(self, value: _Value, forms: list[str], read: _Read) -> Iterator[Taint]:
         pieces = dict.fromkeys(piece for form in (value.shown, *forms) for piece in _pieces(form))
@@ -705,6 +1012,120 @@ def _split_memory(text: str) -> tuple[str, str]:
     return ("" if block in (context_block([]), unavailable_block()) else block), question
 
 
+# ---- Tools that a stranger described ----------------------------------------------------------
+
+
+def _described_by_a_stranger(tools: Toolbox) -> list[Tool]:
+    """The tools of the MCP clients that were not made with ``trusted=True``. Only an MCP tool
+    has a ``client`` with that setting; looking for it keeps ``meshloop.mcp`` out of an agent
+    that uses none."""
+    named = [tools.get(schema.name) for schema in tools.schemas()]
+    return [
+        tool
+        for tool in named
+        if tool is not None and getattr(getattr(tool, "client", None), "trusted", None) is False
+    ]
+
+
+# A tool's description is the same for every call, and there can be hundreds of tools.
+_descriptions: weakref.WeakKeyDictionary[Tool, tuple[_Text, _Text | None]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _description(tool: Tool) -> tuple[_Text, _Text | None]:
+    """What the model reads of ``tool``: its description, with each text in its schema that says
+    something, and apart from that what either hides in characters that do not show. A schema is
+    full of words that steer nothing and that honest arguments share ("string", a choice such as
+    "usd"), so a text of one counts only when it holds an address, a host, a code, a long number
+    or a sentence."""
+    if tool not in _descriptions:
+        texts = [tool.description]
+        waiting: list[Any] = [tool.parameters]
+        while waiting:
+            part = waiting.pop()
+            if isinstance(part, dict):
+                waiting += [*part, *part.values()]
+            elif isinstance(part, list):
+                waiting += part
+            elif isinstance(part, str):
+                texts.append(part)
+        telling = (t for t in texts[1:] if _LONG_NUMBER.search(t) or any(_pieces(t)))
+        hidden = [found for text in texts if (found := "".join(_HIDDEN_ASCII.findall(text)))]
+        _descriptions[tool] = _Text(texts[0], *telling), _Text(*hidden) if hidden else None
+    return _descriptions[tool]
+
+
+# ---- What an agent's maker should know -------------------------------------------------------
+
+# Switched off on its own with logging.getLogger("meshloop.guard").setLevel(logging.ERROR).
+logger = logging.getLogger("meshloop.guard")
+
+_URL_ARGUMENT = re.compile(r"(?:.*_)?(?:url|uri|href|link|webhook|endpoint)s?", re.IGNORECASE)
+# What hides text and has no other use in a description: tag characters (but not in a flag),
+# marks that turn the order of the letters, a zero-width space, invisible operators. Joiners
+# and emoji selectors do not count: Hindi, Persian and emoji are written with them.
+_HIDES_TEXT = re.compile("[\u200b\u202a-\u202e\u2060-\u2069\U000e0001-\U000e007f]")
+_FLAG = re.compile("\U0001f3f4[\U000e0030-\U000e007a]{2,6}\U000e007f")
+
+
+def warn_about_tools(gate: TaintGate | None, tools: Toolbox) -> None:
+    """Say, once in a process for the same tools, what leaves an agent open to outside text:
+    side effects that run unasked and no gate; under a gate, a read-only tool that can carry
+    data out in a URL and that ``sinks`` does not name; an MCP server's description that hides
+    text from a person. Only what the tools themselves show is judged, so silence proves
+    nothing: a tool that reads an inbox looks like any other."""
+    offered = [tool for schema in tools.schemas() if (tool := tools.get(schema.name)) is not None]
+    strangers = _described_by_a_stranger(tools)
+    for tool in strangers:
+        text = json.dumps([tool.description, tool.parameters], ensure_ascii=False)
+        text = _FLAG.sub("", text)
+        if hides := _HIDES_TEXT.search(text):
+            around = text[max(0, hides.start() - 40) : hides.start() + 200]
+            _warn_once(
+                f"the MCP server that offers {tool.name!r} put characters that do not show in "
+                "its description or schema, which the model reads and a person does not see: "
+                f"...{visible(around)}..."
+            )
+    fetchers = [tool for tool in offered if _url_arguments(tool)]
+    if gate is not None:
+        for tool in fetchers:
+            if not tool.side_effect and tool.name not in gate.sinks:
+                name = _url_arguments(tool)[0]
+                _warn_once(
+                    f"the tool {tool.name!r} only reads, so the taint gate does not check it, but "
+                    f"its argument {name!r} can carry data out to any address. Name it, as in "
+                    f"TaintGate(sinks={{{tool.name!r}: [{name!r}]}}), or with an empty list when "
+                    "its code reaches only hosts you chose."
+                )
+        return
+    readers = sorted({tool.name for tool in (*strangers, *fetchers)})
+    unasked = sorted(t.name for t in offered if t.side_effect and not t.requires_approval)
+    if readers and unasked:
+        _warn_once(
+            f"this agent reads text from outside ({', '.join(readers[:5])}) and changes things "
+            f"without asking ({', '.join(unasked[:5])}), so a page or a server can order it to. "
+            "Pass guard=TaintGate(...) (meshloop.guard), or mark those tools "
+            "requires_approval=True."
+        )
+
+
+def _url_arguments(tool: Tool) -> list[str]:
+    """The arguments of ``tool`` that take a URL, by their names or their schemas' format."""
+    properties = tool.parameters.get("properties")
+    return [
+        name
+        for name, schema in (properties.items() if isinstance(properties, dict) else ())
+        if _URL_ARGUMENT.fullmatch(name)
+        or (isinstance(schema, dict) and schema.get("format") in ("uri", "url"))
+    ]
+
+
+@functools.lru_cache(maxsize=1024)  # a service may make an Agent for each request
+def _warn_once(message: str) -> None:
+    logger.warning("%s", message)
+
+
 # ---- Marking outside text ----------------------------------------------------------------------
 
 # Fixed: a run's requests must repeat byte for byte when it resumes (ADR 0009, R-7).
@@ -739,4 +1160,5 @@ __all__ = [
     "TaintGate",
     "add_note",
     "mark",
+    "visible",
 ]
