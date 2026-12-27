@@ -185,6 +185,19 @@ def export(receiver: Receiver, log: list[Record], **settings: Any) -> str:
     return trace_id
 
 
+def exporter_sends_schema_urls(receiver: Receiver) -> bool:
+    """Whether the installed exporter sends a tracer's schema URL: the oldest one allowed (1.30)
+    leaves it out for every tracer. That ours has it is checked in test_otel.py."""
+    receiver.scopes.clear()
+    provider = TracerProvider()
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(receiver.url)))
+    tracer = provider.get_tracer("another library", schema_url="https://example.com/schema")
+    tracer.start_span("anything").end()
+    provider.shutdown()
+    [(_, schema_url)] = receiver.scopes
+    return bool(schema_url)
+
+
 def stored_by_id(spans: list[Span]) -> dict[bytes, Span]:
     """What a backend that keeps one span for each id holds. Every copy says the same, so it does
     not matter which one it keeps."""
@@ -262,8 +275,9 @@ async def test_a_backend_gets_one_whole_trace_with_the_cost_once(receiver, tmp_p
     assert_is_one_whole_tree(kept)
     assert cost(kept.values()) == pytest.approx(spent, rel=1e-12)
 
-    assert receiver.scopes == {("meshloop", SCHEMA_URL)}
     assert receiver.services == {SERVICE}
+    scopes = set(receiver.scopes)
+    assert scopes == {("meshloop", SCHEMA_URL if exporter_sends_schema_urls(receiver) else "")}
     kinds = {span.name.split()[0]: span.kind for span in kept.values()}
     internal, client = Span.SPAN_KIND_INTERNAL, Span.SPAN_KIND_CLIENT
     assert kinds == {
