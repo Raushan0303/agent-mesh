@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import typing
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -80,6 +81,7 @@ from meshloop.events import (
     CompactionRequested,
     ContextCompacted,
     Event,
+    LimitsRaised,
     RunPaused,
     ToolSpent,
     WaitingChild,
@@ -108,13 +110,14 @@ from meshloop.otel import (
     _split_model,
     _Trace,
     export_run,
+    export_with_children,
     run_trace_id,
 )
 from meshloop.providers import PRESETS, resolve
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
-from meshloop.tools import idempotency_key
-from meshloop.types import AssistantMessage
+from meshloop.tools import ToolContext, ToolResult, idempotency_key
+from meshloop.types import AssistantMessage, ModelCost, RunLimits
 
 TIMEOUT_S = 5.0  # every test takes well under a second; this only turns a hang into a failure
 HEADLINE = (
@@ -1329,6 +1332,107 @@ EVENT_SPANS = {
 }
 
 
+# Every field of every event is on one of these two lists, by the event that has it: a name that is
+# traced for one event says nothing about another. So a field that somebody adds to the log fails
+# the test below until it is placed.
+TRACED = {
+    "run_started": "input model nonce parent_call_id parent_run_id run_id system",
+    "model_requested": "reserved_usd turn",
+    "model_responded": "cache_safe cost_by_model cost_usd finish_reason latency_ms lost_attempts "
+    "message model prefix_break turn usage",
+    "model_failed": "error lost_attempts retryable status turn",
+    "compaction_requested": "reserved_usd through_turn turn",
+    "context_compacted": "cost_usd latency_ms lost_attempts model summary through_turn turn usage",
+    "compaction_failed": "cost_usd error lost_attempts model replied retryable status turn usage",
+    "tool_started": "call_id turn",
+    "tool_finished": "call_id child_run_id cost_usd duration_ms error name output partly_done "
+    "reported turn verdict verdict_note verified",
+    "tool_output_stored": "call_id child_run_id cost_usd",
+    "tool_spent": "call_id child_run_id cost_usd",
+    "children_waiting": "children",
+    "approval_requested": "call turn",
+    "approval_decided": "approved by call_id note retry",
+    "outcome_requested": "call turn",
+    "cancel_requested": "",
+    "run_paused": "kind",
+    "stop_requested": "",
+    "answer_rejected": "",
+    "limits_raised": "",
+    "run_picked_up": "",
+    "run_finished": "answer error stop_reason",
+}
+THE_RESULT_HAS_IT = "the tool_finished that follows holds it"
+BETWEEN = "the spans on both sides of it say which turn it is"
+UNTRACED = {
+    "run_started.fingerprint": "a hash of the agent's settings: it says nothing to a person",
+    "run_started.limits": "the stop reason names the limit that ended a run",
+    "run_started.reset_tool_choice": "a setting",
+    "run_started.outside": "which parts of the input came from outside: an audit reads the log",
+    "run_started.outside_tools": "the definitions of an MCP server's tools",
+    "model_requested.attempt_id": "random, to keep two writers apart",
+    "model_responded.prefix_hash": "cache_safe and prefix_break say what it is for",
+    "model_failed.too_long": "the stop reason, or the summary call that follows, says it",
+    "compaction_requested.attempt_id": "random, to keep two writers apart",
+    "context_compacted.actions": "what a summary adds from the log itself: those calls have spans",
+    "tool_started.attempt_id": "random, to keep two writers apart",
+    "tool_started.name": "the model's call, and the result, have the same",
+    "tool_started.idempotency_key": "whoever has it could repeat the call",
+    "tool_finished.stop": "the stop reason of the segment it ends",
+    "tool_output_stored.duration_ms": THE_RESULT_HAS_IT,
+    "tool_output_stored.handle": "names a stored output, which the log holds",
+    "tool_output_stored.name": THE_RESULT_HAS_IT,
+    "tool_output_stored.text": "the log holds it; the tool span has its preview",
+    "tool_output_stored.turn": THE_RESULT_HAS_IT,
+    "tool_output_stored.verdict": THE_RESULT_HAS_IT,
+    "tool_output_stored.verdict_note": THE_RESULT_HAS_IT,
+    "tool_output_stored.verified": THE_RESULT_HAS_IT,
+    "tool_spent.turn": "the span of the call has it",
+    "children_waiting.turn": BETWEEN,
+    "outcome_requested.note": "for the person who is asked: RunResult.unknown_outcomes has it",
+    "run_paused.turn": BETWEEN,
+    "run_paused.call_ids": "the events of the requests name the calls",
+    "stop_requested.reason": "the run_finished that follows holds it as its error",
+    "stop_requested.stop_reason": "the run_finished that follows has the same",
+    "stop_requested.turn": BETWEEN,
+    "answer_rejected.turn": BETWEEN,
+    "answer_rejected.feedback": "the next chat span shows it as a message, with content",
+    "limits_raised.limits": "the stop reason names the limit that ended a run",
+    "run_picked_up.attempt_id": "random, to keep two writers apart",
+    "run_picked_up.pickups": "how often a recovery scan tried: recovery.set_aside reads it",
+    "run_picked_up.child_records": "as pickups",
+}
+
+
+def test_every_field_of_the_log_is_in_the_trace_or_left_out_for_a_reason():
+    """Fields that others added to the log once stayed out of the trace unnoticed (cost_by_model, prefix_break, verdict). So each field of each event is on one of the two lists above, and nothing listed is a field that is gone. The names on the first list are read in otel.py, as an attribute, in a pattern or by name; that each is read for that very event is what the tests of the spans check."""
+    union, _ = typing.get_args(Event)
+    fields = {
+        f"{member.model_fields['type'].default}.{name}"
+        for member in typing.get_args(union)
+        for name in set(member.model_fields) - {"type"}
+    }
+    traced = {f"{event}.{name}" for event, names in TRACED.items() for name in names.split()}
+    assert fields - traced - set(UNTRACED) == set()  # new: place it on a span, or say why not
+    assert (traced | set(UNTRACED)) - fields == set()
+    assert traced & set(UNTRACED) == set()
+
+    nodes = list(ast.walk(ast.parse(Path(otel.__file__).read_text(encoding="utf-8"))))
+    # A method, or a field of the module's own classes, may share an event field's name.
+    called = {id(node.func) for node in nodes if isinstance(node, ast.Call)}
+    read: set[Any] = set()
+    for node in nodes:
+        match node:
+            case ast.Attribute(value=ast.Name(id="self")):
+                pass
+            case ast.Attribute() if id(node) in called:
+                pass
+            case ast.Attribute(attr=name) | ast.Constant(value=str(name)):
+                read.add(name)
+            case ast.MatchClass(kwd_attrs=names):
+                read.update(names)
+    assert {name for name in traced if name.split(".")[1] not in read} == set()
+
+
 def event_types() -> set[str]:
     """The type of every event a log can hold, read from the Event union itself."""
     union, _ = typing.get_args(Event)
@@ -2397,7 +2501,11 @@ async def test_every_log_the_fix_round_can_write_exports_without_error(sinks, tm
 
 ROOT_CLAIM = (
     "every exported trace has exactly one root, the run span, and every other span hangs "
-    "from it; the backend cost keys add up to the run's cost"
+    "from it; the backend cost keys add up to what the run's model calls cost"
+)
+TOOL_COST_CLAIM = (
+    "what a tool reports that it spent before its call ended is on the span of that call, and with "
+    "the backend cost keys it adds up to the run's cost; what it spends later is on the segment alone"
 )
 # The W3C Trace Context level 2 flag that says the trace id's right 7 bytes are random
 # (TraceFlags.RANDOM_TRACE_ID from SDK 1.37; older SDKs never set it).
@@ -2417,7 +2525,7 @@ def ancestors(span: Any, by_id: dict[int, Any]) -> list[Any]:
 @pytest.mark.proof(ROOT_CLAIM)
 @pytest.mark.parametrize("path", GOLDENS, ids=lambda path: path.stem)
 async def test_every_trace_has_one_root_that_every_span_hangs_from(sinks, tmp_path, path):
-    """Langfuse builds a trace from its root span, and LangSmith drops a span whose parent never arrives. So each frozen golden log exports with exactly one span that has no parent: the run span, zero-length at the run's start, with the run context's ids and langsmith.is_root, named for the run. Every other span reaches it through sent parents. The cost goes out under gen_ai.usage.cost and operation.cost on the generations (the chat spans) only, the spans Langfuse documents a cost for, each with its call's cost, reservations included. So either key summed over the trace is RunResult.cost_usd, less what tools reported that they spent (ADR 0004), and a call whose cost the log cannot tell has neither."""
+    """Langfuse builds a trace from its root span, and LangSmith drops a span whose parent never arrives. So each frozen golden log exports with exactly one span that has no parent: the run span, zero-length at the run's start, with the run context's ids and langsmith.is_root, named for the run. Every other span reaches it through sent parents. The cost goes out under gen_ai.usage.cost and operation.cost on the generations (the chat spans) only, the spans Langfuse documents a cost for, each with its call's cost, reservations included. So either key summed over the trace is what the run's model calls cost, and a call whose cost the log cannot tell has neither. What tools reported that they spent is on their own spans, under meshloop's name: the two together are RunResult.cost_usd (ADR 0004)."""
     log = await stored(path, tmp_path)
     state = RunState.from_events([record.event for record in log])
     result = await reported(path.stem, tmp_path)
@@ -2449,6 +2557,157 @@ async def test_every_trace_has_one_root_that_every_span_hangs_from(sinks, tmp_pa
             total = sum(s.attributes[key] for s in costed)
             models = state.cost_usd - state.tool_cost_usd
             assert total == pytest.approx(models, rel=1e-12, abs=1e-15)
+    assert spent_by_tools(spans) == pytest.approx(state.tool_cost_usd, rel=1e-12, abs=1e-15)
+
+
+def spent_by_tools(spans: list[Any]) -> float:
+    """What the tool spans, and the outcomes on the segments, say that tools spent."""
+    tools = [s for s in spans if s.name.startswith("execute_tool")]
+    outcomes = [e for s in roots(spans) for e in s.events]
+    return sum(item.attributes.get("meshloop.usage.cost_usd", 0.0) for item in [*tools, *outcomes])
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(TOOL_COST_CLAIM)
+async def test_the_span_of_a_tool_says_what_it_spent_and_no_backend_key_does(sinks):
+    """A run whose tools spend money: one pays for a search twice within a call, one runs another agent, one cannot say what it spent, one is free. Each amount is on the span of its call, under meshloop.usage.cost_usd, so a trace says which tool spent the money. The backends' keys stay on the model calls: their sum is what those cost, not the run's cost. The two together are the run's cost as far as it is known. The agent's own calls are in its own trace, where a backend counts them once."""
+
+    @tool
+    async def search(ctx: ToolContext) -> str:
+        """Search twice."""
+        ctx.report_cost(0.5)
+        ctx.report_cost(1.5)
+        return "found"
+
+    @tool
+    async def guess(ctx: ToolContext) -> str:
+        """Spend something."""
+        ctx.report_cost(None)
+        return "maybe"
+
+    @tool
+    def free() -> str:
+        """Cost nothing."""
+        return "ok"
+
+    live, journal = sinks(), MemoryJournal()
+    options: dict[str, Any] = {
+        "journal": journal, "hooks": [live.hook(journal=journal)], "max_output_tokens": 100,
+        "prices": {"m": Price(input=100.0, output=200.0)},
+    }  # fmt: skip
+    child = Agent("m", provider=FakeLLM(reply("checked", usage=USED)), **options)
+    asks = [call("search", id="c1"), call("ask", {"input": "x"}, id="c2"), call("free", id="c3")]
+    script = FakeLLM(
+        calls(*asks, usage=USED), calls(call("guess", id="c4"), usage=USED), reply("ok", usage=USED)
+    )
+    tools = [search, guess, free, child.as_tool("ask", "Ask.")]
+    async with asyncio.timeout(TIMEOUT_S):
+        assert (await Agent("m", provider=script, tools=tools, **options).arun("x", run_id="r1")).ok
+    per_call = options["prices"]["m"].cost(USED)
+    spans = of_run(live.spans(), "r1")
+    spent = {
+        s.attributes["gen_ai.tool.name"]: s.attributes.get("meshloop.usage.cost_usd")
+        for s in spans
+        if s.name.startswith("execute_tool")
+    }
+    assert spent == {"search": 2.0, "ask": pytest.approx(per_call), "free": None, "guess": None}
+    unknown = [s.name for s in spans if "meshloop.tool.cost_unknown" in s.attributes]
+    assert unknown == ["execute_tool guess"]
+    state = RunState.from_events([record.event for record in await journal.load("r1")])
+    for key in ("gen_ai.usage.cost", "operation.cost"):
+        assert {s.name for s in live.spans() if key in s.attributes} == {"chat m"}
+        models = sum(s.attributes.get(key, 0.0) for s in spans)
+        assert models == pytest.approx(3 * per_call)
+        assert models + spent_by_tools(spans) == pytest.approx(state.cost_usd)
+        everything = sum(s.attributes.get(key, 0.0) for s in live.spans())
+        assert everything == pytest.approx(4 * per_call)  # both traces: each call once
+
+
+@pytest.mark.proof(TOOL_COST_CLAIM)
+def test_what_a_cut_off_attempt_spent_is_on_the_span_of_that_attempt():
+    """A paid call is cut off after it had spent $1, and made again for $2; the run it started reports a total that grows. Each span has what was spent since the call's last one, so the spans add up to what the run counts, and a total that is replaced is not counted twice. What comes after the call's last span is on the segment alone."""
+
+    def spent(call: ToolCall, cost: float | None, child: str | None = None) -> ToolSpent:
+        return ToolSpent(turn=1, call_id=call.id, cost_usd=cost, child_run_id=child)
+
+    log = records(
+        started(), replied(1, C1, C3),
+        tool_started(C3), spent(C3, 1.0), tool_started(C3), tool_finished(C3, cost_usd=2.0),
+        spent(C1, None, "kid"), spent(C1, 0.25, "kid"),
+        tool_finished(C1, cost_usd=0.75, child_run_id="kid"),
+        replied(2), spent(C1, 4.0), RunFinished(stop_reason=StopReason.ANSWER, answer="ok"),
+    )  # fmt: skip
+    for emit_from in (0, 5, 8):  # a process that takes the run over counts what came before
+        trace = _Trace("r1", SETTINGS)
+        ops = [op for r in log for op in trace.apply(r, emit=r.seq >= emit_from)]
+        found = [o for o in ops if isinstance(o, _Leaf) and o.name.startswith("execute_tool")]
+        assert [o.attributes["meshloop.usage.cost_usd"] for o in found] == {
+            0: [1.0, 2.0, 0.75], 5: [2.0, 0.75], 8: [0.75],
+        }[emit_from]  # fmt: skip
+        assert all("meshloop.tool.cost_unknown" not in o.attributes for o in found)
+        (segment,) = closes(ops)
+        state = RunState.from_events([record.event for record in log])
+        assert state.tool_cost_usd == 7.75
+        assert segment.attributes["meshloop.usage.cost_usd"] == pytest.approx(state.cost_usd)
+
+
+@pytest.mark.proof(TOOL_COST_CLAIM)
+@pytest.mark.parametrize("error", [None, "exception"])
+def test_a_call_asked_about_and_then_found_in_its_runs_log_has_one_span(sinks, error):
+    """A call to another agent is cut off, a person is asked, and then that agent's run ends by itself. The call had its span, as cut off. Its result came as a second one with the same id, and a backend that keeps one span for each id showed $0.25 of the $0.77 that the tool had spent."""
+    outcome = {"cost_usd": 0.75, "child_run_id": "kid", "error": error}
+    log = records(
+        started(), replied(1, C1), tool_started(C1),
+        ToolSpent(turn=1, call_id=C1.id, cost_usd=0.5, child_run_id="kid"),
+        OutcomeRequested(turn=1, call=C1), tool_finished(C1, **outcome),
+        RunFinished(stop_reason=StopReason.ANSWER, answer="ok"),
+    )  # fmt: skip
+    after = sinks()
+    export_run(log, tracer_provider=after.provider)
+    spans = after.spans()
+    assert len({span.context.span_id for span in spans}) == len(spans)
+    (span,) = [s for s in spans if s.name.startswith("execute_tool")]
+    assert span.attributes["meshloop.usage.cost_usd"] == 0.5
+    (found,) = [e for s in spans for e in s.events if e.name == "meshloop.outcome.found"]
+    assert found.attributes["meshloop.usage.cost_usd"] == 0.25
+    assert found.attributes.get("error.type") == error
+
+
+def test_the_newer_fields_of_the_log_are_on_the_spans():
+    """OB-X4: which part of the request broke the prompt cache, what each of two models that served a call used and cost, and what a tool's check said, its note only with content; and that a failed call had already changed the outside world."""
+    parts = (
+        ModelCost(model="opus", usage=Usage(input_tokens=5, output_tokens=1), cost_usd=0.5),
+        ModelCost(model="sonnet", usage=None, cost_usd=None),
+    )
+    two = replied(1, C1, C3).model_copy(
+        update={"cache_safe": False, "prefix_break": "tools", "cost_by_model": parts}
+    )
+    checked = {"verdict": "still_unknown", "verdict_note": "the ledger is down"}
+    log = records(
+        started(), two, tool_started(C3), tool_finished(C3, **checked),
+        tool_finished(C1, error="exception", partly_done=True),
+    )  # fmt: skip
+    for settings in (SETTINGS, CONTENT_ON):
+        (chat,) = chats(fold(log, settings))
+        assert chat.attributes["meshloop.prompt.break"] == "tools"
+        first, second = json.loads(str(chat.attributes["meshloop.usage.by_model"]))
+        assert first == {
+            "gen_ai.response.model": "opus",
+            "gen_ai.usage.input_tokens": 5,
+            "gen_ai.usage.output_tokens": 1,
+            "gen_ai.usage.cache_read.input_tokens": 0,
+            "gen_ai.usage.cache_creation.input_tokens": 0,
+            "meshloop.usage.cost_usd": 0.5,
+        }
+        assert second == {"gen_ai.response.model": "sonnet"}  # unknown is left out, never 0
+        charge, lookup = [
+            o for o in fold(log, settings) if isinstance(o, _Leaf) and "tool" in o.name
+        ]
+        assert charge.attributes["meshloop.tool.verdict"] == "still_unknown"
+        note = charge.attributes.get("meshloop.tool.verdict_note")
+        assert note == ("the ledger is down" if settings.capture_content else None)
+        assert lookup.attributes["meshloop.tool.partly_done"] is True
+        assert "meshloop.tool.partly_done" not in charge.attributes
 
 
 @pytest.mark.proof(ROOT_CLAIM)
@@ -2706,9 +2965,11 @@ OWN_NAMES = {
     "meshloop.content.truncated",
     "meshloop.model.lost_attempts",
     "meshloop.model.retryable",
+    "meshloop.outcome.found",
     "meshloop.outcome.reported",
     "meshloop.outcome.requested",
     "meshloop.outcome.verified",
+    "meshloop.prompt.break",
     "meshloop.prompt.cache_safe",
     "meshloop.run.id",
     "meshloop.run.in_progress",
@@ -2718,7 +2979,12 @@ OWN_NAMES = {
     "meshloop.run.stop_reason",
     "meshloop.tool.attempt",
     "meshloop.tool.child_run_id",
+    "meshloop.tool.cost_unknown",
+    "meshloop.tool.partly_done",
+    "meshloop.tool.verdict",
+    "meshloop.tool.verdict_note",
     "meshloop.turn",
+    "meshloop.usage.by_model",
     "meshloop.usage.cost_usd",
     "meshloop.usage.reserved_usd",
 }
@@ -2934,7 +3200,7 @@ async def test_a_refused_reply_is_a_chat_span_that_worked_and_a_segment_in_error
 
 @pytest.mark.asyncio
 async def test_a_reply_two_models_served_is_one_chat_span_with_the_tokens_of_both(sinks):
-    """Anthropic's server-side fallback: the model asked for began the reply and another finished it, and the provider reports each one's tokens (usage_by_model). The log keeps their sum and the agent's cost, each part priced at its own model's price, so the call is one chat span with the answering model, the summed tokens and that cost. The split between the models is not on the span: the log does not hold it (a known limit, ADR 0004)."""
+    """Anthropic's server-side fallback: the model asked for began the reply and another finished it, and the provider reports each one's tokens (usage_by_model). The log keeps their sum and the agent's cost, each part priced at its own model's price, so the call is one chat span with the answering model, the summed tokens and that cost. What each of the two used and cost is on the span as well (meshloop.usage.by_model)."""
     opus = Usage(input_tokens=1500, output_tokens=10)
     sonnet = Usage(input_tokens=500, output_tokens=40)
     both = ModelResponse(
@@ -2971,6 +3237,9 @@ async def test_a_reply_two_models_served_is_one_chat_span_with_the_tokens_of_bot
         chat.attributes["gen_ai.usage.output_tokens"],
     ) == (2000, 50)
     assert chat.attributes["meshloop.usage.cost_usd"] == pytest.approx(expected)
+    split = json.loads(chat.attributes["meshloop.usage.by_model"])
+    assert [part["gen_ai.response.model"] for part in split] == list(prices)
+    assert sum(part["meshloop.usage.cost_usd"] for part in split) == pytest.approx(expected)
     (root,) = roots(live.spans())
     assert root.attributes["meshloop.usage.cost_usd"] == pytest.approx(result.cost_usd)
 
@@ -3596,6 +3865,604 @@ async def test_a_hook_sends_again_only_what_another_process_may_have_lost(sinks,
         "chat llama-3.3-70b-versatile",
         "execute_tool refund",
     ]
+
+
+KILLED_CHILDREN_CLAIM = (
+    "whenever a process is killed, the one that goes on with a run also leaves the traces of the "
+    "agents it ran as tools with one root and no orphan, whether it had met them before or not, and "
+    "export_with_children brings back every call and the run's whole cost"
+)
+OWN_SETTINGS_CLAIM = (
+    "a run is traced only as its own agent would trace it: a takeover and an export send each run "
+    "through its agent's hook, refuse a run of another agent, and leave out a child run whose agent "
+    "has changed"
+)
+# A run whose agent runs another agent as a tool, which runs a third: each with a tracing hook of
+# its own, and only the first one's hook records content.
+
+
+class Killed(BaseException):
+    """The process is gone: no code of it runs any more."""
+
+
+class DiesAt(Hooks):
+    """Placed after each tracing hook, one for the whole process: it dies at its nth record.
+    With another ``how`` than ``Killed``, only the task that drives the run ends there."""
+
+    def __init__(self, dies: int | None = None) -> None:
+        self.left, self.seen = dies, 0
+        self.how: type[BaseException] = Killed
+
+    def on_event(self, run_id, record):
+        self.seen += 1
+        if self.seen == self.left:
+            raise self.how
+
+
+class Office:
+    """The world that the processes of these tests share: the journal. ``open`` is a new
+    process: its first agent, and what it sends its spans to."""
+
+    names = ("boss", "clerk", "scout")
+
+    def __init__(self, make_sink: Any) -> None:
+        self.make_sink = make_sink
+        self.journal = MemoryJournal()
+        self.sent: list[Any] = []  # what reached the backend
+        self.asks_a_person = False  # before the scout looks
+
+    def open(self, dies: int | None = None, **settings: Any) -> tuple[Agent, Any, DiesAt]:
+        sink, death = self.make_sink(), DiesAt(dies)
+
+        @tool(requires_approval=self.asks_a_person)
+        def look(place: str) -> ToolResult:
+            """Look somewhere, for a cent."""
+            return ToolResult(f"nothing in {place}", cost_usd=0.01)
+
+        @tool(idempotent=True)
+        def write_down(what: str) -> str:
+            """Write something down. It changes the world, so each start of the agent that has
+            this tool is in the log of the run that asks it, before that agent goes on."""
+            return "written"
+
+        def make(name: str, tools: list[Any], calls_first: list[ToolCall]) -> Agent:
+            def model(request):
+                turn = sum(message.role == "assistant" for message in request.messages)
+                asks = calls_first[turn : turn + 1]
+                return calls(*asks, usage=USED) if asks else reply(f"{name} is done", usage=USED)
+
+            journal = self.journal
+            content = {"capture_content": name == "boss"}
+            hook = sink.hook(journal=journal, agent_name=name, **content, **settings)
+            return Agent(
+                name, provider=FakeLLM(*[model] * 9), tools=tools, journal=journal,
+                hooks=[hook, death], max_output_tokens=100,
+                prices={name: Price(input=1.0, output=2.0)},
+            )  # fmt: skip
+
+        scout = make("scout", [look], [call("look", {"place": "attic"}, id="s1")])
+        clerk = make(
+            "clerk", [scout.as_tool("send_scout", "Send a scout."), write_down],
+            [call("send_scout", {"input": "secret place"}, id="k1"),
+             call("write_down", {"what": "nothing"}, id="k2")],
+        )  # fmt: skip
+        boss = make(
+            "boss", [clerk.as_tool("ask_clerk", "Ask the clerk.")],
+            [call("ask_clerk", {"input": "secret task"}, id="b1"),
+             call("ask_clerk", {"input": "secret again"}, id="b2")],
+        )  # fmt: skip
+        return boss, sink, death
+
+    async def die(self, dies: int, arrives: Any, **settings: Any) -> None:
+        """A process begins the run and is killed at its record number ``dies``. Of its spans only
+        those ``arrives`` says true of had been sent."""
+        boss, sink, _ = self.open(dies, **settings)
+        try:
+            await boss.arun("Find it.", run_id="r1")
+        except BaseException as gone:
+            if not isinstance(gone, Killed | BaseExceptionGroup):
+                raise
+        self.sent += [span for span in sink.spans() if arrives(span)]
+
+    async def finish(self, **settings: Any) -> tuple[RunResult, Any]:
+        """Another process goes on with the run and ends it."""
+        boss, sink, _ = self.open(**settings)
+        result = await boss.arun(run_id="r1")
+        self.sent += sink.spans()
+        return result, sink
+
+    async def go_on(self, boss: Agent) -> str | None:
+        """Drive the run that was started last of those still open, in the process of ``boss``,
+        until it ends or waits: the answer of a person included. Its id, or None at the end."""
+        logs = self.journal._runs
+        still_open = [i for i, log in logs.items() if not isinstance(log[-1].event, RunFinished)]
+        if not still_open:
+            return None
+        run_id = still_open[-1]
+        agent = {a.model: a for a in agents_of(boss)}[logs[run_id][0].event.model]
+        events = [record.event for record in logs[run_id]]
+        waits = [e.call.id for e in events if isinstance(e, ApprovalRequested)]
+        unsure = [e.call.id for e in events if isinstance(e, OutcomeRequested)]
+        answers = {"approvals": dict.fromkeys(waits, True), "outcomes": dict.fromkeys(unsure, "ok")}
+        await agent.arun(run_id=run_id, **answers)
+        return run_id
+
+    def make_older(self, seconds: float) -> None:
+        """What the logs hold happened that much earlier."""
+        for log in self.journal._runs.values():
+            log[:] = [r.model_copy(update={"at": r.at - seconds}) for r in log]
+
+    def replies(self) -> int:
+        """How many model replies the logs hold."""
+        logs = self.journal._runs.values()
+        return sum(isinstance(record.event, ModelResponded) for log in logs for record in log)
+
+    async def exported(self) -> list[Any]:
+        """The whole of every trace, as an export of the logs has it."""
+        boss, sink, _ = self.open()
+        await export_with_children(boss, "r1")
+        return list(sink.spans())
+
+
+USED = Usage(input_tokens=1000, output_tokens=50)
+
+
+def agents_of(boss: Agent) -> list[Agent]:
+    """The three agents of a process, the first one first."""
+    clerk = boss.toolbox.get("ask_clerk").agent
+    return [boss, clerk, clerk.toolbox.get("send_scout").agent]
+
+
+async def assert_whole(office: Office, note: object) -> None:
+    """What reached the backend: five traces, each with one root and no loose span, every copy
+    equal to the export's, and no call twice. Only the first agent's hook recorded texts."""
+    exported = {span["id"]: span | {"parent": None} for span in shape(await office.exported())}
+    kept = received(office.sent)
+    assert orphans(kept) == [], note
+    assert len(run_spans(kept)) == len(trace_ids(kept)) == 5, note
+    for span in shape(kept):
+        assert exported[span["id"]] == span | {"parent": None}, (note, span["name"])
+    assert {s.attributes["gen_ai.agent.name"] for s in roots(kept)} == set(office.names)
+    for span in roots(kept):
+        if span.attributes["gen_ai.agent.name"] != "boss":
+            assert "secret" not in span.to_json(), note
+
+
+def without_parent(span: Any) -> bool:
+    """Whether this span hangs from nothing by itself: a model or a tool call."""
+    return span.name.startswith(("chat", "execute_tool"))
+
+
+def orphans(spans: list[Any]) -> list[str]:
+    ids = {span.context.span_id for span in spans}
+    return [s.name for s in spans if s.parent is not None and s.parent.span_id not in ids]
+
+
+async def records_of_a_whole_run(sinks: Any) -> int:
+    """How many records the three agents write when nobody is killed. All spans are sent once."""
+    office = Office(sinks)
+    boss, sink, death = office.open()
+    assert (await boss.arun("Find it.", run_id="r1")).ok
+    ids = [span.context.span_id for span in sink.spans()]
+    assert len(set(ids)) == len(ids)
+    return death.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(KILLED_CHILDREN_CLAIM)
+async def test_a_kill_at_any_record_orphans_no_span_of_an_agent_run_as_a_tool(sinks):
+    """An agent asks another twice, and that one asks a third each time. The process is killed after each record of the five runs in turn, but the very last, and of all its spans only the model and tool calls had arrived. So every run that ended before the kill has lost its root and its segments, and no record of it will ever come again. The process that goes on with the first run sends them all the same: no span of any of the five traces hangs from nothing, each trace has one root, every copy equals the export's, and no call is sent twice. Each run is sent by its own agent's hook: under that agent's name, and without the texts that only the first one may record."""
+    async with asyncio.timeout(20 * TIMEOUT_S):
+        whole = await records_of_a_whole_run(sinks)
+        for dies in range(1, whole):
+            office = Office(sinks)
+            await office.die(dies, without_parent)
+            result, _ = await office.finish()
+            assert result.ok
+            await assert_whole(office, dies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(KILLED_CHILDREN_CLAIM)
+async def test_a_process_that_lives_repairs_what_a_killed_one_did_with_its_agents(sinks):
+    """The process that began the runs is alive all the time. The third agent waits for a person, and so do the two above it. Another worker takes the answer, goes on with the third agent's run and then with the second's, and is killed after each of its records in turn, with only its model and tool calls sent. The first process has met every one of these runs, up to its pause, and goes on with whatever is still open. It sends what ended behind its back: all five traces are whole."""
+    async with asyncio.timeout(20 * TIMEOUT_S):
+        for dies in range(1, 100):
+            office = Office(sinks)
+            office.asks_a_person = True
+            boss, sink, _ = office.open()
+            assert (await boss.arun("Find it.", run_id="r1")).waiting_children
+            other, lost, death = office.open(dies)
+            with contextlib.suppress(Killed):
+                for _ in ("scout", "clerk"):
+                    await office.go_on(other)
+            office.sent += filter(without_parent, lost.spans())
+            for _ in range(20):
+                if await office.go_on(boss) is None:
+                    break
+            office.sent += sink.spans()
+            await assert_whole(office, dies)
+            if death.seen < dies:
+                break  # the other worker did all of its part
+        assert 10 < dies < 99
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(KILLED_CHILDREN_CLAIM)
+async def test_a_run_lost_from_sight_in_the_middle_is_repaired_as_well(sinks):
+    """As above, but the first process loses its runs while they work: the task that drives them fails after each record in turn, so its hooks still have every open run open. Another worker ends the innermost of these and is killed. The first process goes on with the first run, which only gets the result of that one. No record of it will come here again, and still its segments arrive, whole."""
+    async with asyncio.timeout(20 * TIMEOUT_S):
+        whole = await records_of_a_whole_run(sinks)
+        for fails in range(2, whole - 1):
+            office = Office(sinks)
+            boss, sink, trouble = office.open(fails)
+            trouble.how = RuntimeError
+            with contextlib.suppress(RuntimeError, ExceptionGroup):
+                await boss.arun("Find it.", run_id="r1")
+            other, lost, _ = office.open()
+            if not isinstance(list(office.journal._runs.values())[-1][-1].event, RunFinished):
+                await office.go_on(other)
+            office.sent += filter(without_parent, lost.spans())
+            if not isinstance(office.journal._runs["r1"][-1].event, RunFinished):
+                assert (await boss.arun(run_id="r1")).ok
+                office.sent += sink.spans()
+                await assert_whole(office, fails)
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_is_only_behind_loses_nothing_when_it_is_sent_again(sinks):
+    """A tool's run is driven in this process by itself, while the first run asks for what is missing of it. Its last records are stored and have not reached the hook. The hook sends the segments that ended, and when the records arrive it handles them as ever: each call is sent and measured once."""
+    agent = Agent(MODEL, provider=FakeLLM())
+    log = records(
+        started().model_copy(update={"fingerprint": agent.fingerprint}),
+        requested(1), replied(1, C1), ApprovalRequested(turn=1, call=C1),
+        RunPaused(turn=1, call_ids=("c1",), kind="approval"),
+        ApprovalDecided(call_id="c1", approved=True), tool_finished(C1), requested(2),
+        replied(2), RunFinished(stop_reason=StopReason.ANSWER, answer="ok"),
+    )  # fmt: skip
+    later = time.monotonic() + 1000
+    for seen in range(1, len(log)):
+        live, journal = sinks(), MemoryJournal()
+        hook = live.hook(journal=journal)
+        for record in log:
+            await journal.append("r1", record)
+        for record in log[:seen]:
+            await hook.on_event("r1", record)
+        for _ in range(2):  # the second time there is nothing left to send
+            before = len(live.spans())
+            await hook._send_run_again("r1", agent, None, later)
+        assert len(live.spans()) == before
+        for record in log[seen:]:
+            await hook.on_event("r1", record)
+        assert sum(s.name.startswith("chat") for s in live.spans()) == 2, seen
+        kept = received(live.spans())
+        whole = sinks()
+        export_run(log, tracer_provider=whole.provider)
+        assert shape(kept) == shape(whole.spans()), seen
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_was_opened_again_after_its_end_is_sent_again_too(sinks):
+    """This process saw an agent's run end at its limit of turns. Another one raised the limit, went on with the run to its answer, and was killed with only its calls sent. So the end seen here was not the last one: the hook reads the log once more, and no call hangs from nothing. A run that ended with an answer cannot be opened again, and its log is not read."""
+    agent = Agent(MODEL, provider=FakeLLM())
+    log = records(
+        started().model_copy(update={"fingerprint": agent.fingerprint}),
+        requested(1), replied(1, C1), tool_finished(C1),
+        RunFinished(stop_reason=StopReason.MAX_TURNS), LimitsRaised(limits=RunLimits(max_turns=20)),
+        requested(2), replied(2), RunFinished(stop_reason=StopReason.ANSWER, answer="ok"),
+    )  # fmt: skip
+    reads: list[str] = []
+
+    class Counts(MemoryJournal):
+        async def load(self, run_id):
+            reads.append(run_id)
+            return await super().load(run_id)
+
+    live, other, journal = sinks(), sinks(), Counts()
+    hook = live.hook(journal=journal)
+    for record in log:
+        await journal.append("r1", record)
+        if record.seq < 5:
+            await hook.on_event("r1", record)
+    export_run(log, tracer_provider=other.provider)
+    calls_of_other = [s for s in other.spans() if s.name.startswith("chat")][1:]
+    assert orphans(live.spans() + calls_of_other) != []
+    await hook._send_run_again("r1", agent, None, time.monotonic() + 1000)
+    assert orphans(live.spans() + calls_of_other) == []
+    assert reads == ["r1"]
+
+    answered = [records(started("r2"))[0], *log[1:4], log[-1].model_copy(update={"seq": 4})]
+    for record in answered:
+        await journal.append("r2", record)
+        await hook.on_event("r2", record)
+    await hook._send_run_again("r2", agent, None, time.monotonic() + 1000)
+    assert reads == ["r1"]
+
+
+@pytest.mark.asyncio
+async def test_the_first_run_waits_for_all_its_agents_runs_together_one_timeout(
+    sinks, monkeypatch, caplog
+):
+    """Eight runs of the agent behind a tool ended in the process that was killed. The first run's hook has 50 s to have them sent, and that agent's exporter takes 20 s for each (on a clock of this test). Three begin within the time. The other five do not, and one warning names the function that sends them. That agent's own hook would have given each of them 1,000 s."""
+    clock = [0.0]
+    monkeypatch.setattr(otel, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def slow(span):
+        if span.name.startswith("run"):
+            clock[0] += 20.0
+
+    result, child, _, _ = await run_with_ended_children(sinks, 8, slow, first=50.0, own=1000.0)
+    assert result.ok
+    assert len(run_spans(child.spans())) == 3 + 1  # and the one that began here
+    (warning,) = warnings_from_otel(caplog)
+    assert "export_with_children" in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "own"), [(0.2, 1000.0), (1000.0, 0.2)])
+async def test_an_exporter_that_hangs_on_an_agents_run_costs_the_first_run_little(
+    sinks, caplog, first, own
+):
+    """The exporter of the agent behind the tool hangs for good while the first run, which was taken over, has its runs sent. The first run ends all the same: after its own timeout when that is the shorter one, whatever the other hook would wait. When the other hook has waited its own whole timeout, it gets no more work: neither for the runs still to send nor for the one that starts now."""
+    free = threading.Event()
+    try:
+        result, _, hook, worked = await run_with_ended_children(
+            sinks, 2, lambda span: free.wait(), first=first, own=own, asks_again=own < first
+        )
+        assert result.ok
+    finally:
+        free.set()
+    assert len([w for w in warnings_from_otel(caplog) if "export_with_children" in w]) == 1
+    if own < first:  # did it see that run end, and then its past, which hangs
+        assert len(worked) <= 2
+    else:  # the time that ran out was not that hook's: it skips no record of other runs for it
+        assert hook._held is None
+
+
+async def run_with_ended_children(
+    sinks: Any, count: int, on_end: Any, *, first: float, own: float, asks_again: bool = True
+) -> tuple[RunResult, Any, OpenTelemetryHooks, list[Any]]:
+    """A run asks another agent ``count`` times at once, and (``asks_again``) once more later. Its
+    process is killed between the two, and another one ends the run. ``on_end`` is called there with each
+    span of the other agent. ``first`` and ``own``: the ``timeout_s`` of the first run's hook and
+    of that agent's. Returns the result, where that agent's spans went, its hook, and each piece
+    of work that hook was given."""
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    journal = MemoryJournal()
+
+    def process(dies: int | None, first_hooks: list[Any], own_hooks: list[Any]) -> Agent:
+        death = DiesAt(dies)
+        options: dict[str, Any] = {"journal": journal, "max_output_tokens": 100}
+        script = FakeLLM(*[reply("ok")] * (count + 1))
+        child = Agent("child", provider=script, hooks=[*own_hooks, death], **options)
+
+        def model(request):
+            turn = sum(message.role == "assistant" for message in request.messages)
+            asks = [call("ask", {"input": f"{turn} {i}"}, id=f"c{turn}-{i}") for i in range(count)]
+            later = [calls(asks[0]), reply("done")] if asks_again else [reply("done")]
+            return [calls(*asks), *later][turn]
+
+        return Agent(
+            "first", provider=FakeLLM(*[model] * 3), tools=[child.as_tool("ask", "Ask.")],
+            hooks=[*first_hooks, death], **options,
+        )  # fmt: skip
+
+    with contextlib.suppress(Killed):  # after the first reply, each child's four records and
+        await process(3 + count * 5, [], []).arun("go", run_id="r1")  # its result
+    ended = [log for log in journal._runs.values() if isinstance(log[-1].event, RunFinished)]
+    assert len(ended) == count
+
+    processor = SpanProcessor()
+    processor.on_end = on_end
+    child_sink, first_sink = sinks(), sinks()
+    child_sink.provider.add_span_processor(processor)
+    hook = child_sink.hook(journal=journal, timeout_s=own)
+    worked: list[Any] = []
+    submit = hook._worker.submit
+    hook._worker.submit = lambda work: (worked.append(work), submit(work))[1]
+    agent = process(None, [first_sink.hook(journal=journal, timeout_s=first)], [hook])
+    async with asyncio.timeout(6 * TIMEOUT_S):
+        return await agent.arun(run_id="r1"), child_sink, hook, worked
+
+
+@pytest.mark.asyncio
+async def test_a_childs_log_that_never_loads_costs_the_first_run_its_own_timeout(sinks):
+    """The other hook would wait 1,000 s for its journal. The first run's hook has 0.2 s."""
+    free = asyncio.Event()
+
+    class Stuck(MemoryJournal):
+        async def load(self, run_id):
+            await free.wait()
+            return []
+
+    agent = Agent(MODEL, provider=FakeLLM())
+    hook = sinks().hook(journal=Stuck(), timeout_s=1000.0)
+    async with asyncio.timeout(TIMEOUT_S):
+        with contextlib.suppress(Exception):
+            await hook._send_run_again("k1", agent, None, time.monotonic() + 0.2)
+    free.set()
+
+
+@pytest.mark.asyncio
+async def test_two_agents_alike_that_trace_differently_are_refused(sinks):
+    """One agent for each tenant, with the same model, prompt and tools, and only the first one's hook records texts. The log cannot say whose run it is, and the first one's backend was sent the second one's texts."""
+    journal, first, second = MemoryJournal(), sinks(), sinks()
+
+    def tenant(sink: Any, content: bool) -> Agent:
+        hook = sink.hook(journal=journal, capture_content=content)
+        return Agent(MODEL, provider=FakeLLM(reply("ok")), journal=journal, hooks=[hook])
+
+    loud, quiet = tenant(first, True), tenant(second, False)
+    assert (await quiet.arun("secret", run_id="k1")).ok
+    with pytest.raises(ConfigError, match="pass the run's own agent alone"):
+        await export_with_children([loud, quiet], "k1")
+    assert first.spans() == []
+    assert list(await export_with_children(quiet, "k1")) == ["k1"]
+    assert list(await export_with_children([quiet, tenant(second, False)], "k1")) == ["k1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(OWN_SETTINGS_CLAIM)
+async def test_a_run_is_sent_only_under_the_settings_of_its_own_agent(sinks, caplog):
+    """Two agents on one journal, and only the first one's hook records texts. A run of the second is refused under the first one's settings, and nothing of it is sent. Given both, as to a scan, the export takes the run's own agent. A process that takes over a run of the first agent, which asked the second one, sends each of the two runs through its own agent's hook. The agent behind a tool is checked too: when it is another one by now, the runs of the old one are left out, with a warning, by the export and by the process that takes the first run over."""
+    journal = MemoryJournal()
+
+    def make(
+        name: str, sink: Any, content: bool, *tools: Any, script: Any = (), dies: int | None = None
+    ) -> Agent:
+        hook = sink.hook(journal=journal, agent_name=name, capture_content=content)
+        hooks = [hook, DiesAt(dies)]
+        return Agent(name, provider=FakeLLM(*script), tools=tools, journal=journal, hooks=hooks)
+
+    open_sink, private_sink = sinks(), sinks()
+    private = make("private", private_sink, False, script=[reply("ok")] * 3)
+    asks = calls(call("ask", {"input": "secret"}, id="c1"))
+    ask_private = private.as_tool("ask", "Ask.")
+    async with asyncio.timeout(TIMEOUT_S):
+        assert (await private.arun("secret", run_id="k1")).ok
+        for run_id in ("r0", "r1"):  # each dies at the tool's result: the private run has ended
+            with contextlib.suppress(Killed):
+                boss = make("boss", sinks(), True, ask_private, script=[asks], dies=4)
+                await boss.arun("go", run_id=run_id)
+        already = len(private_sink.spans())
+        nosy = make("nosy", open_sink, True, script=[reply("ok")])
+        with pytest.raises(ConfigError, match=r"no agent given .* configuration that run 'k1'"):
+            await export_with_children(nosy, "k1")
+        assert open_sink.spans() == [] and len(private_sink.spans()) == already
+        assert list(await export_with_children([nosy, private], "k1")) == ["k1"]
+        assert open_sink.spans() == [] and len(private_sink.spans()) == already + 3
+        with pytest.raises(ConfigError, match="share one journal"):
+            other = Agent("other", provider=FakeLLM(), hooks=[sinks().hook()])
+            await export_with_children([private, other], "k1")
+        same_sink, already = sinks(), len(private_sink.spans())
+        asks_again = make("private", private_sink, False).as_tool("ask", "Ask.")  # a new process
+        same = make("boss", same_sink, True, asks_again, script=[reply("done")])
+        assert (await same.arun(run_id="r0")).ok
+        assert {s.attributes["meshloop.run.id"] for s in same_sink.spans()} == {"r0"}
+        assert len(private_sink.spans()) == already + 2  # the run span and the segment
+        assert "secret" not in "".join(s.to_json() for s in private_sink.spans())
+        assert warnings_from_otel(caplog) == []
+        # The same tool runs the nosy agent now.
+        after = make("boss", sinks(), True, nosy.as_tool("ask", "Ask."), script=[reply("done")])
+        assert (await after.arun(run_id="r1")).ok
+        assert list(await export_with_children(after, "r1")) == ["r1"]
+    assert open_sink.spans() == []
+    taken_over, exported = warnings_from_otel(caplog)
+    assert "has other settings now" in taken_over and "has other settings now" in exported
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(KILLED_CHILDREN_CLAIM)
+async def test_an_export_with_children_brings_back_every_call_a_kill_lost(sinks):
+    """The kill lands after any record, the last one too, and nothing the process did had arrived. export_with_children sends the run and the four that its tools and theirs started, each whole and linked to its call. Then the cost keys of the five traces, with what the tools say that they spent themselves, are the cost of the first run, which holds the others' cost."""
+    async with asyncio.timeout(20 * TIMEOUT_S):
+        whole = await records_of_a_whole_run(sinks)
+        for dies in range(2, whole + 1, 5):
+            office = Office(sinks)
+            await office.die(dies, lambda span: False)
+            result, _ = await office.finish()
+            kept = {span.context.span_id: span for span in office.sent + await office.exported()}
+            spans = list(kept.values())
+            assert orphans(spans) == [] and len(run_spans(spans)) == len(trace_ids(spans)) == 5
+            linked = [
+                link.context.span_id in kept for run in run_spans(spans) for link in run.links
+            ]
+            assert linked == [True] * 4
+            models = sum(s.attributes.get("gen_ai.usage.cost", 0) for s in spans)
+            looks = sum(s.attributes["meshloop.usage.cost_usd"] for s in spans if "look" in s.name)
+            assert models + looks == pytest.approx(result.cost_usd, rel=1e-12)
+
+
+@pytest.mark.asyncio
+async def test_with_resend_calls_a_trace_repairs_itself_when_its_run_goes_on(sinks):
+    """For a backend that keeps one span for each id. Whatever the killed process had sent, the process that goes on sends the calls of the past too, those of the children included, so the trace is the export's, call for call, with no export. The metrics hold only the calls this process made and the time it took."""
+    async with asyncio.timeout(20 * TIMEOUT_S):
+        whole = await records_of_a_whole_run(sinks)
+        for dies in range(1, whole, 3):
+            office = Office(sinks)
+            await office.die(dies, lambda span: False, resend_calls=True)
+            office.make_older(1000.0)  # so what the killed process took cannot be missed below
+            before = office.replies()
+            result, sink = await office.finish(resend_calls=True)
+            assert result.ok
+            sent = {s["id"]: s | {"parent": None} for s in shape(office.sent)}
+            assert sent == {s["id"]: s | {"parent": None} for s in shape(await office.exported())}
+            measured = sum(
+                point.count
+                for point in sink.points("gen_ai.client.token.usage")
+                if point.attributes["gen_ai.token.type"] == "input"
+            )
+            assert measured == office.replies() - before
+            took = sum(p.sum for p in sink.points("gen_ai.client.operation.duration"))
+            assert took < 500, dies
+
+
+@pytest.mark.asyncio
+async def test_a_childs_log_that_cannot_be_read_costs_the_run_nothing(sinks, caplog):
+    """The process that goes on with a run cannot read the log of an agent its tool ran: the disk fails, or does not answer. The run ends all the same, its own trace is whole, the other child's structure is sent, and one warning names the function that sends the rest."""
+
+    async def fails(run_id):
+        raise LogError("disk on fire")
+
+    async def hangs(run_id):
+        await asyncio.Event().wait()
+
+    for broken in (fails, hangs):
+        caplog.clear()
+        office = Office(sinks)
+        async with asyncio.timeout(4 * TIMEOUT_S):
+            whole = await records_of_a_whole_run(sinks)
+            await office.die(whole - 2, without_parent)  # both children have ended
+            boss, sink, _ = office.open(timeout_s=1.0 if broken is hangs else TIMEOUT_S)
+            behind = boss.toolbox.get("ask_clerk").agent
+            journal = behind.hooks[0]._journal
+            first = list(journal._runs)[1]  # after r1: the first run of the clerk
+            real = journal.load
+
+            class Partly(MemoryJournal):
+                async def load(self, run_id, broken=broken, first=first, real=real):
+                    return await (broken if run_id == first else real)(run_id)
+
+            behind.hooks[0]._journal = Partly()
+            with caplog.at_level(logging.WARNING, logger="meshloop.otel"):
+                assert (await boss.arun(run_id="r1")).ok
+        (warning,) = warnings_from_otel(caplog)
+        assert "export_with_children" in warning
+        spans = received(sink.spans())
+        assert orphans(spans) == []
+        clerks = [s for s in run_spans(spans) if s.attributes["gen_ai.agent.name"] == "clerk"]
+        assert len(clerks) == (1 if broken is fails else 0)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_is_not_traced_is_not_traced_by_the_one_that_runs_it(sinks):
+    """The agent behind a tool has no tracing hook, or one with no journal=. A process that takes the first run over sends nothing of the other's run, and an export leaves it out. An export for an agent with no hook at all, or of a run nobody knows, says so."""
+    journal = MemoryJournal()
+    for hooks in ([], [sinks().hook()]):
+        child = Agent("m", provider=FakeLLM(*[reply("ok")] * 2), journal=journal, hooks=hooks)
+        tools = [child.as_tool("ask", "Ask.")]
+        script = [calls(call("ask", {"input": "x"}, id="c1")), reply("done")]
+        run_id = f"r{len(hooks)}"
+        async with asyncio.timeout(TIMEOUT_S):
+            with contextlib.suppress(Killed):
+                dying = Agent(
+                    "m", provider=FakeLLM(*script), tools=tools, journal=journal, hooks=[DiesAt(5)]
+                )
+                await dying.arun("go", run_id=run_id)
+            live = sinks()
+            agent = Agent(
+                "m", provider=FakeLLM(script[-1]), tools=tools, journal=journal,
+                hooks=[live.hook(journal=journal)],
+            )  # fmt: skip
+            assert (await agent.arun(run_id=run_id)).ok
+        assert len(trace_ids(live.spans())) == 1
+        if not hooks:
+            assert list(await export_with_children(agent, run_id)) == [run_id]
+            with pytest.raises(ConfigError, match="no agent here has one"):
+                await export_with_children(child, run_id)
+        with pytest.raises(ValueError, match="no run 'nobody'"):
+            await export_with_children(agent, "nobody")
 
 
 @pytest.mark.asyncio
@@ -4956,6 +5823,7 @@ def test_settings_that_cannot_work_are_refused_up_front(setting: str, value: obj
         ("max_runs", True),
         ("timeout_s", 0),
         ("timeout_s", True),
+        ("resend_calls", 1),
         ("timeout_s", float("inf")),
         ("tracer_provider", object()),
         ("meter_provider", object()),

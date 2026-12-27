@@ -22,7 +22,8 @@ without a reply ends a run by design (``MODEL_ATTEMPTS``).
 prints two lines per journal, the second with the 95% upper bound on the share of runs that go
 wrong, and exits 1 when any did. ``--checks`` gives each side effect a check of its own
 (``tool(verify=...)``), and ``--rivals`` starts two processes after each kill, which then drive
-the run at the same time. ``--scans`` is another kind of trial: open runs, of which one kills
+the run at the same time. ``--family`` kills another agent, one that runs a second agent as a tool,
+summarizes its old turns and has its limit raised (``family.py``). ``--scans`` is another kind of trial: open runs, of which one kills
 every recovery scan that drives it (``scans.py``). The tests in ``test_kill.py`` run it, and so does CI. The kill moments
 come from ``--seed``; where a kill lands still depends on the machine.
 
@@ -58,7 +59,7 @@ from meshloop.journal import JsonlJournal, LeasingJournal
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
 from meshloop.tools import idempotency_key
-from tests.chaos import scans
+from tests.chaos import family, scans
 from tests.chaos.world import (
     ORDERS,
     REFUND,
@@ -166,19 +167,23 @@ class Trial:
     cut_off: int = 0  # starts of a side effect that a kill left without a result
     broken: int = 0  # storage failures the run was continued after
     asked: int = 0  # how often a person had to say what a cut-off call did
+    seen: dict[str, int] = field(default_factory=dict)  # what else the run went through
 
     def _drive(self, stop_at: int) -> Child:
         def work(pipe: int) -> None:
-            world = World(self.folder)
             points = Points(stop_at=stop_at, pipe=pipe)
-            journal = open_journal(self.kind, self.folder)
-            agent = self.agent(world, journal, points)
-            retries = STORAGE_RETRIES if self.kind == "postgres" else 0
-            asyncio.run(
-                drive(agent, world, self.run_id, storage_retries=retries, rival=self.rivals)
-            )
+            asyncio.run(self.play(World(self.folder), points))
 
         return start(work, self.folder / "stderr")
+
+    async def play(self, world: World, points: Points) -> None:
+        """What a process that drives the run does."""
+        agent = self.agent(world, open_journal(self.kind, self.folder), points)
+        retries = STORAGE_RETRIES if self.kind == "postgres" else 0
+        await drive(agent, world, self.run_id, storage_retries=retries, rival=self.rivals)
+
+    async def check(self) -> dict[str, Any]:
+        return await check(self)
 
     def agent(self, world: World, journal: LeasingJournal, points: Points) -> Agent:
         return make_agent(world, journal, points, blind_email=self.blind_email, checks=self.checks)
@@ -217,12 +222,13 @@ class Trial:
         verdict = self.folder / "verdict"
 
         def work(pipe: int) -> None:
-            verdict.write_text(json.dumps(asyncio.run(check(self))))
+            verdict.write_text(json.dumps(asyncio.run(self.check())))
 
         if start(work, self.folder / "stderr").reap() != 0:
             return [f"the run could not be checked: {self._last_words()}"]
         found = json.loads(verdict.read_text())
         self.cut_off = found["cut_off"]
+        self.seen = found.get("seen", {})
         self.broken = len(World(self.folder).read("storage"))
         self.asked = sum(len(calls) for calls in World(self.folder).read("person"))
         return wrong + list(found["wrong"])
@@ -233,10 +239,29 @@ class Trial:
         return " | ".join(lines[-3:]) or "it hung"
 
 
+class FamilyTrial(Trial):
+    """One run of the agent of ``family.py``, with the runs of the agent it runs as a tool."""
+
+    async def play(self, world: World, points: Points) -> None:
+        shop = self.shop(world, open_journal(self.kind, self.folder), points)
+        retries = STORAGE_RETRIES if self.kind == "postgres" else 0
+        await family.drive(shop, world, self.run_id, storage_retries=retries)
+
+    async def check(self) -> dict[str, Any]:
+        world, journal = World(self.folder), open_journal(self.kind, self.folder)
+        shop = self.shop(world, journal, Points())
+        return await family.check(world, journal, self.run_id, shop)
+
+    def shop(self, world: World, journal: LeasingJournal, points: Points) -> family.Shop:
+        return family.open_shop(
+            world, journal, points, blind_email=self.blind_email, checks=self.checks
+        )
+
+
 # ---- the check --------------------------------------------------------------------------------
 
 
-async def check(trial: Trial) -> dict[str, object]:
+async def check(trial: Trial) -> dict[str, Any]:
     """``wrong``: everything that is wrong with a run that has ended (see the module's list).
     ``cut_off``: how many starts of a side effect its log holds without a result of their own,
     which shows that the kills landed where they matter."""
@@ -345,6 +370,7 @@ class Report:
     cut_off: int = 0
     broken: int = 0
     asked: int = 0
+    seen: dict[str, int] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)  # one line per run that went wrong
     seconds: float = 0.0
 
@@ -356,6 +382,8 @@ class Report:
         self.cut_off += trial.cut_off
         self.broken += trial.broken
         self.asked += trial.asked
+        for what, count in trial.seen.items():
+            self.seen[what] = self.seen.get(what, 0) + count
         if wrong:
             self.failures.append(f"{self.kind}, {name}: " + "; ".join(wrong))
 
@@ -374,8 +402,9 @@ class Report:
                 f"upper bound on the share that does: {bound:.2%}"
             )
         broken = f"{self.broken} broken connections retried; " if self.broken else ""
+        seen = "".join(f"{count} {what}; " for what, count in self.seen.items())
         return (
-            f"chaos: {self.kind}: {text} (the kills cut {self.cut_off} side effects off, and a "
+            f"chaos: {self.kind}: {text} ({seen}the kills cut {self.cut_off} side effects off, and a "
             f"person was asked about {self.asked}; {broken}{self.seconds:.0f} s)"
         )
 
@@ -409,13 +438,14 @@ class Setup:
     blind_email: bool = False
     checks: bool = False
     rivals: bool = False
+    family: bool = False
 
 
 def one_trial(
     report: Report, base: Path, name: str, kills: Callable[[Trial], None], setup: Setup
 ) -> None:
     folder = Path(tempfile.mkdtemp(prefix=f"{report.kind}-", dir=base))
-    trial = Trial(
+    trial = (FamilyTrial if setup.family else Trial)(
         report.kind,
         folder,
         f"chaos-{folder.name}",
@@ -430,7 +460,7 @@ def one_trial(
         shutil.rmtree(folder)
 
 
-def whole_run_s(kind: str, base: Path) -> float:
+def whole_run_s(kind: str, base: Path, setup: Setup) -> float:
     """How long a run takes when nobody kills it, for choosing kill moments inside it. The
     fastest of five: timed once, on a machine that was busy for that second, a run seems so long
     that most kills come after its end and say nothing."""
@@ -442,7 +472,7 @@ def whole_run_s(kind: str, base: Path) -> float:
         took.append(time.monotonic() - begun)
 
     for _ in range(5):
-        one_trial(report, base, "a run nobody kills", nobody, Setup())
+        one_trial(report, base, "a run nobody kills", nobody, Setup(family=setup.family))
     if report.failures:
         raise SystemExit(f"a run that nobody kills already goes wrong: {report.failures[0]}")
     return min(took)
@@ -452,7 +482,7 @@ def random_kills(report: Report, base: Path, runs: int, seed: int, setup: Setup)
     """``runs`` runs, each killed 1 to 4 times: the first time somewhere in a whole run, then
     somewhere in the first half of one, since what is left to do gets shorter. A run that ended
     before its first kill says nothing, so another takes its place."""
-    whole = whole_run_s(report.kind, base)
+    whole = whole_run_s(report.kind, base, setup)
     number = 0
     while report.runs < runs:
         number += 1
@@ -530,9 +560,14 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument(
         "--scans", action="store_true", help="an open run that kills every scan driving it"
     )
+    parser.add_argument(
+        "--family", action="store_true", help="an agent that runs another one (family.py)"
+    )
     parser.add_argument("--json", type=Path, help="write the reports to this file too")
     options = parser.parse_args(arguments)
-    setup = Setup(options.blind_email, options.checks, options.rivals)
+    if options.family and options.rivals:
+        parser.error("--family has no --rivals: its driver answers alone")
+    setup = Setup(options.blind_email, options.checks, options.rivals, options.family)
     reports: list[Report] = []
     base = Path(tempfile.mkdtemp(prefix="meshloop-chaos-", dir=options.dir))
     failed = False
