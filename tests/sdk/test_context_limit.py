@@ -530,14 +530,21 @@ async def test_a_run_that_compacts_goes_on_after_a_reply_filled_the_window():
     assert isinstance(result.events[at + 1], ModelRequested)
 
 
-async def test_reasoning_that_filled_the_window_ends_the_run_since_no_summary_can_be_asked():
-    """With signed reasoning a summary must cover every turn, so the call that asks for it holds the whole conversation, which has just been shown not to fit."""
+@pytest.mark.parametrize("long", [True, False], ids=["the last result is long", "it is short"])
+async def test_reasoning_that_filled_the_window_leaves_one_summary_to_ask_for(long: bool):
+    """With signed reasoning a summary must cover every turn, so the call that asks for it holds the whole conversation, which has just been shown not to fit. What can be left out of that call is the middle of the last results, since nothing signed comes after them. When they are short, the run ends."""
     from meshloop.types import ProviderState
+
+    @tool
+    def read(page: int) -> str:
+        """Read a page."""
+        return f"page {page}: " + "some words of text " * (250 if long or page < 3 else 50)
 
     state = ProviderState(dialect="anthropic-messages", data="{}")
     llm = FakeLLM(
         *(calls(call("read", {"page": n}, id=f"c{n}"), provider_state=state) for n in (1, 2, 3)),
         ProviderError("prompt is too long", status=400, too_long=True),
+        *([reply("Three pages say little."), reply("done")] if long else []),
     )
     agent = Agent(
         "fake",
@@ -547,5 +554,12 @@ async def test_reasoning_that_filled_the_window_ends_the_run_since_no_summary_ca
         compaction=Compaction(max_summary_tokens=100),
     )
     result = await bounded(agent.arun("Read."))
+    if long:
+        assert result.answer == "done" and [c.through_turn for c in result.compactions] == [3]
+        refused, asked = llm.requests[3], llm.requests[4]
+        assert asked.messages[: len(refused.messages) - 1] == refused.messages[:-1]
+        assert len(render(asked)) < len(render(refused))
+        return
     assert result.stop_reason is StopReason.CONTEXT_FULL and not result.compactions
     assert re.search("refused the next request as too long", result.error or "")
+    assert (result.error or "").endswith("which was just shown not to fit")

@@ -83,11 +83,15 @@ class RunResult(Frozen):
     def prefix_break_causes(self) -> dict[int, PrefixPart | None]:
         """For each call ``prefix_breaks`` counts, by its number (from 1): the first part of
         its request that changed. None: a log written before the cause was kept, or a cause
-        that a resumed run cannot tell."""
+        that a resumed run cannot tell. The first call after a compaction is not here, as it is
+        not in the count."""
+        planned = {compacted.turn for compacted in self.compactions}
         return {
             event.turn: event.prefix_break
             for event in self.events
-            if isinstance(event, ModelResponded) and not event.cache_safe
+            if isinstance(event, ModelResponded)
+            and not event.cache_safe
+            and event.turn not in planned
         }
 
     @property

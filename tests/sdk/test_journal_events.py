@@ -3932,6 +3932,8 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-compaction": StopReason.ANSWER,
     "golden-v1-shapes-defaults-compaction": StopReason.ANSWER,
     "golden-v1-shapes-too-long": StopReason.CONTEXT_FULL,
+    # A repeat held back, and a limit the run never had: golden_held_back.py.
+    "golden-v1-shapes-held-back": StopReason.ANSWER,
     # Written by tests/sdk/data/golden_recovery_shapes.py.
     "golden-v1-shapes-verified": StopReason.ANSWER,
     "golden-v1-shapes-picked-up": StopReason.ANSWER,
@@ -4109,6 +4111,8 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     covers("context_compacted", "lost_attempts", values=[0, 1])
     actions = values_at(records, "context_compacted", "actions")
     assert {bool(lines) for lines in actions} == {True, False}
+    covers("tool_finished", "repeats", values=["m1"])  # None is never stored
+    assert values_at(records, "compaction_failed", "request_hash")  # and so is this one's
     # A tool's check, and a recovery scan's pickups.
     covers("tool_finished", "verdict", values=[None, *typing.get_args(VerdictKind)])
     covers("tool_finished", "verified", values=[True, False])

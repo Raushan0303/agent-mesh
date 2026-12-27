@@ -247,6 +247,16 @@ class CompactionFailed(Frozen):
     usage: Usage | None
     cost_usd: float | None
     model: str | None
+    # A hash of the whole call that failed, so that the same ``raise_limits=`` sent twice does not
+    # pay twice for a reply that was no use (ADR 0011, 14). None (a log from before it) is not stored.
+    request_hash: str | None = Field(default=None, min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _store_hash_only_when_set(self, stored: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        fields: dict[str, Any] = stored(self)
+        if self.request_hash is None:
+            fields.pop("request_hash", None)
+        return fields
 
 
 class CancelRequested(Frozen):
@@ -308,6 +318,17 @@ class ToolFinished(Frozen):
     # True: the call failed after it had changed the outside world (an agent that paid, then
     # ran out of budget), so asking for it again could do that twice.
     partly_done: bool = False
+    # The call was not run: a summary had taken the same action out of the conversation, and
+    # ``output`` repeats the result of the call with this id (ADR 0011). None is not stored, so a
+    # log without such a call is one that an older meshloop reads.
+    repeats: str | None = Field(default=None, min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _store_repeats_only_when_set(self, stored: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        fields: dict[str, Any] = stored(self)
+        if self.repeats is None:
+            fields.pop("repeats", None)
+        return fields
 
 
 class ToolOutputStored(Frozen):

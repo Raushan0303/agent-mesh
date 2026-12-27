@@ -273,7 +273,7 @@
   },
   "context-limit-uses-the-guess": {
     "result": "killed",
-    "fingerprint": "21236462aaf13bcc"
+    "fingerprint": "1c02b4a465244de0"
   },
   "context-new-part-at-the-typical-rate": {
     "result": "killed",
@@ -977,7 +977,7 @@
   },
   "raise-a-lower-value-is-taken": {
     "result": "killed",
-    "fingerprint": "1577be20e136e065"
+    "fingerprint": "44f6fed18cc7753e"
   },
   "raise-an-ended-run-stays-ended": {
     "result": "killed",
@@ -1003,6 +1003,26 @@
     "result": "killed",
     "fingerprint": "1eada3fbe591f229"
   },
+  "repeat-asks-a-person": {
+    "result": "killed",
+    "fingerprint": "cf40eeb00a4e0356"
+  },
+  "repeat-asks-todays-agent": {
+    "result": "killed",
+    "fingerprint": "86a6784bf852be9d"
+  },
+  "repeat-found-only-as-written": {
+    "result": "killed",
+    "fingerprint": "fd2a847988f2f1f4"
+  },
+  "repeat-in-view-for-ever": {
+    "result": "killed",
+    "fingerprint": "60b6f3024507f4f3"
+  },
+  "repeat-is-never-held": {
+    "result": "killed",
+    "fingerprint": "3915c4aa3598d4b3"
+  },
   "replay-calls-the-model": {
     "result": "killed",
     "fingerprint": "8deef3155077b4e4"
@@ -1026,6 +1046,26 @@
   "resume-reruns-finished-calls": {
     "result": "killed",
     "fingerprint": "115251de3c96ef77"
+  },
+  "room-needs-a-larger-number": {
+    "result": "killed",
+    "fingerprint": "e289617f727bbd34"
+  },
+  "room-needs-an-old-limit": {
+    "result": "killed",
+    "fingerprint": "61eaf6da860c60e8"
+  },
+  "room-one-long-result-is-the-end": {
+    "result": "killed",
+    "fingerprint": "cf335beff4b04c82"
+  },
+  "room-refusal-is-for-ever": {
+    "result": "killed",
+    "fingerprint": "8f24dbc04acb3d20"
+  },
+  "room-tries-are-used-up-for-ever": {
+    "result": "killed",
+    "fingerprint": "a9ca8e38f790dad3"
   },
   "root-cost-keys-on-segments-too": {
     "result": "killed",

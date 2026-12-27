@@ -638,6 +638,7 @@ class _Recording:
             call.id in self.blocked
             or self.state.decisions.get(call.id) is False
             or result.output in _NEVER_RAN
+            or result.repeats is not None  # held back after a summary (_repeats.py)
         )
 
     def cut_off(self, call: ToolCall, attempt: int, done: int) -> bool:
@@ -828,7 +829,7 @@ def _blocked_by_a_hook(events: Sequence[Event]) -> set[str]:
         elif isinstance(event, ToolStarted | ToolOutputStored):
             ran = True
         elif isinstance(event, ToolFinished):
-            if event.error == "denied" or event.output in _NEVER_RAN:
+            if event.error == "denied" or event.output in _NEVER_RAN or event.repeats is not None:
                 continue
             if event.error == "blocked" and event.output.startswith(_BLOCKED) and not ran:
                 blocked.add(event.call_id)

@@ -52,10 +52,8 @@ from .context import COMPACTION_ATTEMPTS
 from .errors import ConfigError, LogError, RunBusyError
 from .events import (
     CompactionFailed,
-    CompactionRequested,
     Event,
     ModelFailed,
-    ModelRequested,
     Record,
     RunPickedUp,
     RunStarted,
@@ -518,12 +516,10 @@ def _outage_left(records: Sequence[Record], outage_wait: float) -> float:
         return 0.0
     if not failed.retryable:
         return 0.0
-    # A summary (ADR 0011) is asked for a number of times of its own.
-    summary = isinstance(failed, CompactionFailed)
-    asked, attempts = (
-        (CompactionRequested, COMPACTION_ATTEMPTS) if summary else (ModelRequested, MODEL_ATTEMPTS)
-    )
-    requests = sum(isinstance(r.event, asked) and r.event.turn == failed.turn for r in records)
+    state = _state(records)
+    requests, attempts = state.unanswered_requests, MODEL_ATTEMPTS
+    if isinstance(failed, CompactionFailed):  # asked for a number of times of its own (ADR 0011)
+        requests, attempts = state.compaction_tries, COMPACTION_ATTEMPTS
     if requests >= attempts:
         return 0.0  # no request is left to save: going on only writes how the run ended
     # abs: the failure may have been written by a machine whose clock is ahead. A little ahead,

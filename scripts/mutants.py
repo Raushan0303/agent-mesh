@@ -379,6 +379,15 @@ LOOP_COUNT = (
     "after a summary, the same side effect asked for again still counts as a loop, and a result "
     "that is read again because the summary took it out does not"
 )
+HELD = (
+    "a side effect that a summary took out of the conversation is not done again before the model "
+    "has read its earlier result, also when the new call leaves out, adds or spells out an "
+    "argument, and wherever the run crashed"
+)
+GOES_ON = (
+    "a run that ended context_full goes on with compaction or a larger limit, also when it never "
+    "had a limit and its server refused the request, and it repeats nothing"
+)
 STORED = (
     "a tool result stored whole in the log is read back exactly, and a crash after it is "
     "stored never runs the tool again"
@@ -418,6 +427,7 @@ VERIFY = "src/meshloop/verify.py"
 SECRETS = "src/meshloop/secrets.py"
 GUARD = "src/meshloop/guard.py"
 COMPACTION = "src/meshloop/_compaction.py"
+REPEATS = "src/meshloop/_repeats.py"
 CONTEXT_PY = "src/meshloop/context.py"
 SANDBOX = "src/meshloop/sandbox.py"
 MCP_CLIENT = "src/meshloop/mcp/_client.py"
@@ -740,9 +750,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "context-limit-uses-the-guess",
         CONTEXT_LIMIT,
         AGENT,
-        "        return False, careful_tokens(request, previous=previous, usage=usage) + room",
-        "        return False, "
-        "estimate_tokens(request, previous=previous, usage=usage).typical + room",
+        "        careful = careful_tokens(request, previous=previous, usage=usage)\n",
+        "        careful = estimate_tokens(request, previous=previous, usage=usage).typical\n",
         "the limit is compared with a guess that can be low, not with the careful estimate",
     ),
     Mutant(
@@ -871,6 +880,90 @@ MUTANTS: tuple[Mutant, ...] = (
         "            if not self._acted(self.turns[before - 1], signature):",
         "            if False:",
         "reading the rules again after each summary ends a run that is going well",
+    ),
+    # Layer 4: a side effect that a summary hid is not done again in ignorance (ADR 0011, 13).
+    Mutant(
+        "repeat-is-never-held",
+        HELD,
+        AGENT,
+        "            if earlier is not None:  # a summary hid that it was done",
+        "            if False:  # a summary hid that it was done",
+        "after a summary the model asks for the same refunds again, and all of them are paid",
+    ),
+    Mutant(
+        "repeat-found-only-as-written",
+        HELD,
+        REPEATS,
+        "        if acted and one.result.call_id not in told and _same_ask(asks, one.asks):",
+        "        if acted and one.result.call_id not in told and asks == one.asks:",
+        'the model writes "note": null this time, and nine refunds are paid twice',
+    ),
+    Mutant(
+        "repeat-in-view-for-ever",
+        HELD,
+        REPEATS,
+        "    in_view = list(takewhile(lambda one: one.turn > state.compacted_through, "
+        "reversed(actions)))",
+        "    in_view = list(takewhile(lambda one: one.turn > state.compactions[0].through_turn, "
+        "reversed(actions)))",
+        "the next summary hides the receipt again, and the refund goes out",
+    ),
+    Mutant(
+        "repeat-asks-todays-agent",
+        HELD,
+        AGENT,
+        "            earlier = out_of_view(run.state, call, self.toolbox)\n",
+        "            earlier = self.compaction and out_of_view(run.state, call, self.toolbox)\n",
+        "a run that another worker resumes without compaction pays again what a summary hid",
+    ),
+    Mutant(
+        "repeat-asks-a-person",
+        HELD,
+        AGENT,
+        "            and out_of_view(state, c, self.toolbox) is None  # nor does this one\n",
+        "",
+        "a person is asked about a call that will not run",
+    ),
+    # Layer 4: a run whose conversation did not fit goes on once there is room.
+    Mutant(
+        "room-needs-an-old-limit",
+        GOES_ON,
+        CONTROLS,
+        "        if current is None and not makes_room:",
+        "        if current is None:",
+        "a run whose server said that the prompt is too long can never go on: it had no limit",
+    ),
+    Mutant(
+        "room-needs-a-larger-number",
+        GOES_ON,
+        CONTROLS,
+        "        if value == current and not (makes_room and compacts):",
+        "        if value == current:",
+        "an agent that compacts now cannot open the run under the window its model has",
+    ),
+    Mutant(
+        "room-refusal-is-for-ever",
+        GOES_ON,
+        AGENT,
+        '        if step[0] == "context_full" and refused is not None and _given_more_room(state):',
+        "        if False:",
+        "the server has a larger window now, and the run still ends on what it said before",
+    ),
+    Mutant(
+        "room-tries-are-used-up-for-ever",
+        GOES_ON,
+        STATE,
+        "                    self.unanswered_requests = self.compaction_tries = 0",
+        "                    pass",
+        "summaries that were cut off or refused end the run for good, also with better settings",
+    ),
+    Mutant(
+        "room-one-long-result-is-the-end",
+        GOES_ON,
+        COMPACTION,
+        "            or (ask(through, True) if too_long and everything else None)",
+        "            or None",
+        "a run with signed reasoning cannot be summarized once its server refused a request",
     ),
     Mutant(
         "stored-output-counts-as-cut-off",
@@ -3166,7 +3259,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "raise-a-lower-value-is-taken",
         RAISED,
         CONTROLS,
-        "        if value < current:\n",
+        "        if current is not None and value < current:\n",
         "        if False:\n",
         "raise_limits with a lower value is not told so",
     ),

@@ -24,7 +24,6 @@ import random
 import shutil
 import sys
 import textwrap
-import time
 import typing
 from pathlib import Path
 from types import ModuleType
@@ -2064,6 +2063,19 @@ async def test_a_world_trial_stopped_before_its_first_tool_continues_later(tmp_p
 # ---------------------------------------------------------------------------------------------
 
 
+LIMIT = 4.0  # room for a slow machine to reach what hangs; the tests below never wait for it
+
+
+async def hang() -> None:
+    """Never answers, and moves the event loop's clock to the end of ``LIMIT``. So a timeout comes
+    right away, and only once the hanging part was reached. A real wait of 0.2 s also cut off
+    a run that a busy machine had not started yet."""
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    vars(loop)["time"] = lambda: clock() + LIMIT  # each test has a loop of its own
+    await asyncio.sleep(3600)
+
+
 def slow_lookup(hanging: set[str]) -> Any:
     @tool
     async def lookup(order: str) -> str:
@@ -2073,7 +2085,7 @@ def slow_lookup(hanging: set[str]) -> Any:
             order: the order number.
         """
         if order in hanging:
-            await asyncio.sleep(60)
+            await hang()
         return f"order {order}: shipped"
 
     return lookup
@@ -2083,12 +2095,10 @@ async def test_a_run_that_hangs_times_out_and_the_rest_of_the_suite_carries_on()
     script = Script(lookup_order_in_task, "Order shipped.")
     cases = [a_case("hangs"), Case("fine", "Where is order 2?", expect=contains("shipped"))]
     suite = Suite("s", cases, agent=agent_from(script, tools=[slow_lookup({"1"})]))
-    started = time.monotonic()
-    report = await run(suite, timeout_s=0.3)
+    report = await run(suite, timeout_s=LIMIT, concurrency=1)
     hung, fine = (c.results[0] for c in report.cases)
-    assert hung.outcome is Outcome.TIMEOUT and "within 0.3 seconds" in (hung.error or "")
+    assert hung.outcome is Outcome.TIMEOUT and "within 4 seconds" in (hung.error or "")
     assert fine.outcome is Outcome.PASSED and report.timeouts == 1
-    assert time.monotonic() - started < 5
 
 
 async def test_a_model_call_that_hangs_times_out():
@@ -2105,11 +2115,11 @@ async def test_a_timed_out_trial_is_kept_until_a_longer_timeout_continues_it(tmp
     hanging = {"1"}
     script = Script(lookup_order_in_task, "Order 1 shipped.")
     suite = Suite("s", [a_case()], agent=agent_from(script, tools=[slow_lookup(hanging)]))
-    first = await run(suite, timeout_s=0.2, store=tmp_path)
-    again = await run(suite, timeout_s=0.2, store=tmp_path)
+    first = await run(suite, timeout_s=LIMIT, store=tmp_path)
+    again = await run(suite, timeout_s=LIMIT, store=tmp_path)
     assert first.timeouts == again.timeouts == 1 and script.calls == 1
     hanging.clear()
-    longer = await run(suite, timeout_s=5, store=tmp_path)
+    longer = await run(suite, timeout_s=2 * LIMIT, store=tmp_path)
     assert longer.passed == 1 and script.calls == 2
 
 
@@ -2128,13 +2138,13 @@ async def test_a_factory_that_hangs_is_an_error_not_a_hang():
 async def test_a_grader_that_hangs_is_an_error_not_a_hang():
     @grader
     async def stuck(ctx: GradeContext) -> bool:
-        await asyncio.sleep(60)
+        await hang()
         return True
 
     suite = Suite("s", [Case("c", "x", expect=stuck)], agent=agent_from(Script("hi")))
-    result = (await run(suite, timeout_s=0.2)).cases[0].results[0]
+    result = (await run(suite, timeout_s=LIMIT)).cases[0].results[0]
     assert result.outcome is Outcome.ERROR
-    assert "grading did not finish within 0.2 seconds" in (result.grades[0].error or "")
+    assert "grading did not finish within 4 seconds" in (result.grades[0].error or "")
 
 
 def crashing_after_a_reply(script: Script, armed: dict[str, bool]) -> Suite:
@@ -2181,9 +2191,10 @@ async def test_a_stored_timeout_stands_when_only_the_graders_changed(tmp_path):
         tools = [slow_lookup(hanging)]
         return Suite("s", [order_case(expect)], agent=agent_from(script, tools=tools))
 
-    first = await run(suite(contains("shipped")), timeout_s=0.2, store=tmp_path)
+    first = await run(suite(contains("shipped")), timeout_s=LIMIT, store=tmp_path)
     hanging.clear()
-    regraded = await run(suite([contains("shipped"), max_calls(5)]), timeout_s=0.2, store=tmp_path)
+    graders = [contains("shipped"), max_calls(5)]
+    regraded = await run(suite(graders), timeout_s=LIMIT, store=tmp_path)
     assert first.timeouts == regraded.timeouts == 1 and script.calls == 1
     case = regraded.cases[0]
     assert case.results[0].grading_key == case.grading_key  # stamped with the new graders

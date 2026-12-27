@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -47,7 +48,7 @@ from meshloop.context import (
 )
 from meshloop.events import CompactionFailed, CompactionRequested, ContextCompacted
 from meshloop.guard import MARK_CLOSE, TaintGate, mark
-from meshloop.prompt import render
+from meshloop.prompt import prefix_hash, render
 from meshloop.recovery import _outage_left
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
@@ -87,7 +88,8 @@ PRICES = {"fake": Price(input=1.0, output=2.0)}
 SETTINGS = Compaction(max_summary_tokens=300)
 
 
-async def bounded(awaitable: Awaitable[T], seconds: float = 20.0) -> T:
+async def bounded(awaitable: Awaitable[T], seconds: float = 60.0) -> T:
+    """Only turns a hang into a failure, on the slowest machine too."""
     async with asyncio.timeout(seconds):
         return await awaitable
 
@@ -280,13 +282,24 @@ async def test_the_side_effects_already_done_are_listed_whatever_the_summary_say
 
 
 async def test_the_list_of_side_effects_stays_short():
-    """A run can send a thousand emails. The latest twenty are listed whole; the rest are counted by tool, so the model still knows that they went out."""
+    """A run can send a thousand emails. The latest twenty are listed with what came back, and older ones with what was asked, as long as the list stays under half of a summary's largest size. The oldest are counted by tool, so the model still knows that they went out (CTX-N4: they were all only counted, and nine refunds could not be told from any other)."""
     clerk = Clerk(40)
     result = await bounded(clerk.agent().arun(TASK))
     state = RunState.from_events(list(result.events))
-    lines = actions_done(state, len(state.turns), Toolbox(clerk.tools()))
-    assert lines[0] == "- earlier: ship, 20 times"
-    assert len(lines) == 21 and lines[-1].endswith("-> parcel 40 is shipped")
+
+    def listed(summary_tokens: int) -> tuple[str, ...]:
+        tools = Toolbox(clerk.tools())
+        return actions_done(state, len(state.turns), tools, summary_tokens=summary_tokens)
+
+    whole = listed(4_000)
+    assert len(whole) == 40 and whole[0] == '- turn 2: ship({"parcel": 1})'
+    assert whole[19] == '- turn 40: ship({"parcel": 20})'
+    assert whole[20] == '- turn 42: ship({"parcel": 21}) -> parcel 21 is shipped'
+    some = listed(850)
+    assert some[0] == f"- earlier: ship, {41 - len(some)} times" and 21 < len(some) < 40
+    assert some[1:] == whole[-len(some) + 1 :]
+    assert len("\n".join(some[1:])) < 850 * 4 // 2
+    assert listed(300) == ("- earlier: ship, 20 times", *whole[20:])  # the latest always are
 
 
 async def test_a_call_that_never_ran_is_not_listed_as_done():
@@ -301,7 +314,7 @@ async def test_a_call_that_never_ran_is_not_listed_as_done():
     agent = Agent("fake", provider=llm, tools=[pay], approve=lambda c, ctx: False)
     result = await bounded(agent.arun("Pay eve."))
     state = RunState.from_events(list(result.events))
-    assert actions_done(state, 1, agent.toolbox) == ()
+    assert actions_done(state, 1, agent.toolbox, summary_tokens=4_000) == ()
 
 
 # ---- 2. A resume sends the same bytes ------------------------------------------------------------
@@ -774,6 +787,38 @@ async def test_the_summary_call_asks_for_free_text(settings):
     assert all(r.tools == others[0].tools for r in asked)  # the cached prefix starts with them
 
 
+async def test_the_summary_call_begins_with_the_bytes_of_the_call_before_it():
+    """COST-N7: the conversation a summary call sends is the longest there is, so it has to be read from the provider's cache. Its fixed part has the same hash, and up to the summary's last turn it holds the same messages. An agent with an output schema is the exception: that call leaves the schema out, and a provider that writes it into the prompt starts afresh (ADR 0011, 7)."""
+    for settings in ({}, {"output_type": Report}):
+        clerk = Clerk(8)
+        await bounded(clerk.agent(**settings, max_turns=16).arun(TASK))
+        at = next(n for n, r in enumerate(clerk.requests) if asks_for_summary(r))
+        before, asked = clerk.requests[at - 1], clerk.requests[at]
+        assert before.messages[: len(asked.messages) - 1] == asked.messages[:-1]
+        assert (prefix_hash(asked) == prefix_hash(before)) is (settings == {})
+
+
+@pytest.mark.parametrize("edits", [False, True], ids=["the summary only", "a tool changed as well"])
+async def test_a_planned_break_is_no_news_and_an_accident_beside_it_is(edits: bool, caplog):
+    """COST-N6: each summary logged a warning that "an earlier message changed", and prefix_break_causes named a call that prefix_breaks did not count. The first call after a summary is meant to differ. When something else changed with it, the log still says so."""
+    clerk = Clerk(20)
+
+    async def answer(request: ModelRequest) -> ModelResponse:
+        if edits and asks_for_summary(request):
+            request.tools[0].parameters.pop("additionalProperties", None)
+        return await clerk.answer(request)
+
+    with caplog.at_level(logging.WARNING, logger="meshloop.agent"):
+        result = await bounded(clerk.agent(provider=Brain(answer)).arun(TASK))
+    assert result.ok and len(result.compactions) >= 2
+    assert result.prefix_breaks == 0 and result.prefix_break_causes == {}
+    warned = [m for m in caplog.messages if "does not repeat the call before it" in m]
+    assert len(warned) == (1 if edits else 0)
+    assert all(
+        f"call {result.compactions[0].turn} of" in m and "tools changed" in m for m in warned
+    )
+
+
 async def test_a_run_that_waits_for_a_person_is_not_compacted():
     """A call that waits for a decision is never summarized away: the run pauses, however full it is, and compacts only once the call has its result."""
 
@@ -937,9 +982,10 @@ async def test_a_summary_in_the_middle_of_a_loop_does_not_hide_it():
     assert [c.through_turn for c in result.compactions] == [1]
 
 
-def pays_ann(times: int, answer: str) -> tuple[Brain, list[Tool], list[str]]:
+def pays_ann(times: int, answer: str, *, insists: bool) -> tuple[Brain, list[Tool], list[str]]:
     """A model that pays ann again every 8th turn, up to ``times`` times, and looks around in
-    between, long enough for a summary; its tools; and the payments that were made."""
+    between, long enough for a summary; its tools; and the payments that were made.
+    ``insists``: told that the payment was made before, it asks for it once more."""
     paid: list[str] = []
     turn = 0
 
@@ -960,22 +1006,26 @@ def pays_ann(times: int, answer: str) -> tuple[Brain, list[Tool], list[str]]:
         if asks_for_summary(request):
             return reply("Looked around.", usage=usage)
         turn += 1
+        last = request.messages[-1]
+        held = isinstance(last, ToolMessage) and "this call was not run" in last.content
         if turn > 8 * times:
             return reply("Done.", usage=usage)
-        if turn % 8 == 1:
+        if turn % 8 == 1 or (insists and held):
             return calls(call("pay", {"to": "ann"}, id=f"pay{turn}"), usage=usage)
         return calls(call("look", {"page": turn}, id=f"look{turn}"), usage=usage)
 
     return Brain(model), [pay, look], paid
 
 
-async def paid_once_in_each_window(times: int, answer: str) -> tuple[RunResult, list[str]]:
-    brain, tools, paid = pays_ann(times, answer)
+async def paid_once_in_each_window(
+    times: int, answer: str, *, insists: bool
+) -> tuple[RunResult, list[str]]:
+    brain, tools, paid = pays_ann(times, answer, insists=insists)
     result = await bounded(Clerk().agent(provider=brain, tools=tools).arun("Pay ann once."))
     asked = [
         t.number
         for t in RunState.from_events(list(result.events)).turns
-        if t.call(f"pay{t.number}")
+        if t.number % 8 == 1 and t.call(f"pay{t.number}")
     ]
     for before, after in itertools.pairwise(asked):  # a summary took each payment out of the prompt
         assert any(before <= c.through_turn and c.turn <= after for c in result.compactions)
@@ -984,8 +1034,8 @@ async def paid_once_in_each_window(times: int, answer: str) -> tuple[RunResult, 
 
 @pytest.mark.proof(LOOP_COUNT)
 async def test_the_same_payment_once_in_each_window_is_a_loop():
-    """A side effect stays in the prompt's list of what was done, so asking for it again after a summary is a repeat, unlike reading a file again. Counted from the last summary only, the same payment went out once in every window, for as long as the run lasted."""
-    result, paid = await paid_once_in_each_window(8, "paid {to}")
+    """A model that insists, though it reads each time that the payment was made, goes round in a circle: each payment counts, whatever was summarized since. Counted from the last summary only, the same payment went out once in every window, for as long as the run lasted."""
+    result, paid = await paid_once_in_each_window(8, "paid {to}", insists=True)
     assert result.stop_reason is StopReason.LOOP_DETECTED
     assert "asked for pay with the same arguments 4 times" in (result.error or "")
     assert paid == ["ann"] * 3  # loop_limit, as in a run that never compacts
@@ -993,8 +1043,17 @@ async def test_the_same_payment_once_in_each_window_is_a_loop():
 
 async def test_a_payment_whose_answer_changes_is_no_loop_in_any_window():
     """The rule across summaries is the one within a window: a result that changes is progress. This one is left to max_turns and the budget, as it is without compaction."""
-    result, paid = await paid_once_in_each_window(5, "payment {n} to {to}")
+    result, paid = await paid_once_in_each_window(5, "payment {n} to {to}", insists=True)
     assert result.ok and len(paid) == 5
+
+
+@pytest.mark.parametrize("answer", ["paid {to}", "payment {n} to {to}"])
+async def test_a_model_that_forgets_a_payment_in_every_window_makes_it_once(answer: str):
+    """CTX-N4: it asks once in each window, reads that the payment was made, and goes on with its work. One payment went out in each window. Now one is made, and the asks that were held back are no loop: they did nothing, and the model could not know."""
+    result, paid = await paid_once_in_each_window(6, answer, insists=False)
+    assert result.ok and paid == ["ann"]
+    held = [e for e in result.steps if isinstance(e, ToolFinished) and e.repeats == "pay1"]
+    assert len(held) == 5
 
 
 # ---- 8. Text from outside stays outside -----------------------------------------------------------
@@ -1328,6 +1387,33 @@ async def test_the_money_rule_starts_again_after_each_summary():
     assert len(turns) >= 2
     gaps = [b - a for a, b in itertools.pairwise(turns)]
     assert min(gaps) >= turns[0] // 2, turns
+
+
+async def test_the_money_rule_waits_longer_when_the_summary_call_misses_the_cache():
+    """COST-N7: an agent with an output schema pays for the whole conversation again in its summary call, since that call leaves the schema out. The rule priced it as a read from the cache, a tenth of that, and so bought a summary before it had paid for itself."""
+
+    async def first_summary(**settings: Any) -> int:
+        clerk = Clerk(40)
+
+        async def cached(request: ModelRequest) -> ModelResponse:
+            response = await clerk.answer(request)
+            used = usage_of(request)
+            reads = used.model_copy(update={"cache_read_tokens": used.input_tokens * 9 // 10})
+            return response.model_copy(update={"usage": reads})
+
+        agent = clerk.agent(
+            provider=Brain(cached),
+            max_context_tokens=1_000_000,
+            compaction=Compaction(policy="rent_or_buy", max_summary_tokens=300),
+            prices={"fake": Price(input=5.0, output=25.0, cache_read=0.5, cache_write=6.25)},
+            **settings,
+        )
+        return (await bounded(agent.arun(TASK))).compactions[0].turn
+
+    plain = await first_summary()
+    assert await first_summary(output_type=Report) > plain
+    assert await first_summary(tool_choice="required", reset_tool_choice=False) > plain
+    assert await first_summary(tool_choice="required") == plain  # it had let go long before
 
 
 async def test_careful_is_between_the_guess_and_the_bound():

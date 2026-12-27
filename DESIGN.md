@@ -133,8 +133,8 @@ state by construction: there is no separate replay mode.
      loop.
    - A loop whose output changes on every call (a timestamp in it) is left to `max_turns`.
    - Asking again for a result that a summary took out of the prompt is no repeat: the model could not see
-     it any more ([Compaction](#compaction)). A side effect that was started always is one: the summary's
-     list of actions still shows it.
+     it any more ([Compaction](#compaction)). A side effect that ran is counted whatever was summarized
+     since. One that was held back (step 10) is not: it did nothing.
 9. A call needs approval: ask the `approve` callback, or pause with `needs_approval`.
    - With `Agent(guard=TaintGate(...))`, a side effect that outside text may have steered needs it
      too: an argument was copied from such text, or, after such text, it names an address, a URL or an
@@ -167,6 +167,7 @@ state by construction: there is no separate replay mode.
      (bad_arguments)` at once and can fix the call (T-21). A person then approves only calls that
      can run. A check that says something else the second time never skips the person: the call is
      refused, not run.
+   - Nor is a side effect that is held back because a summary hid that it was done (step 10).
 10. Calls wait for results: run them. In a reply cut off by the output-token limit (finish_reason
     "length") or by the model's context window ("context_window"), the last call may be incomplete
     even when its arguments read as whole JSON. A call cut before any input reads "{}". So that call never runs: it gets an `Error (bad_arguments)`
@@ -178,6 +179,9 @@ state by construction: there is no separate replay mode.
     - a call sent for approval waits for its decision and runs, or is denied, as decided, with
       the arguments the person saw;
     - a call already decided runs, or is denied, as decided.
+
+    A side effect that was done, or done in part, in a turn that a summary replaced does not run the first
+    time the model asks for it again: it gets the earlier result ([Compaction](#compaction)).
 
     Side effects run one at a time, in the order asked, and none starts after one whose outcome is
     unknown: a refund never overlaps the charge it undoes, and never follows one nobody can vouch
@@ -279,10 +283,18 @@ await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=2.0))
   setting is lower. That setting is what ended the run, and after a crash nobody is there to
   repeat the raise. To tighten such a run again, start a new one.
 - A limit left at None stays as it is, so a number that is missing never takes a budget away.
-- `ValueError`, and nothing written, for a lower value, for a limit the run does not have, for a run
+- A run that ended `context_full` can also get a `max_context_tokens` it never had (its server refused
+  the request), and the same number again from an agent that now has `compaction=`: room is what it
+  lacked. It then compacts and goes on, and the turn has all its tries for a summary again (CTX-R2).
+  When no summary can be asked for, the refused request is sent once more, for a server that was started
+  with a larger window. Proof: "a run that ended context_full goes on with compaction or a larger limit,
+  also when it never had a limit and its server refused the request, and it repeats nothing" (CTX-N5;
+  ADR 0011, 14).
+- Otherwise `ValueError`, and nothing written, for a lower value, for a limit the run does not have, for a run
   that ended another way (`answer`, `cancelled`, a `StopRun`), and when the run would stop again at
   once: the agent decides once on the log as it would be, so a budget still under what was spent is
-  refused. The same raise sent twice changes nothing.
+  refused. The same raise sent twice pays for nothing twice, and writes nothing unless there is
+  something new to try.
 - `loop_limit` cannot be raised: the same call with the same result, once more, is not progress.
 
 Proof: "a run that a limit ended goes on only when the caller raises that limit, and repeats
@@ -690,18 +702,22 @@ order (CTX-12, ADR 0011):
 2. **The provider's count.** English counts four times too high by its bytes, so when the bound does
    not fit, a provider that can count is asked (`CountingProvider.count_tokens`):
    `AnthropicProvider` uses the API's free endpoint, `OpenAICompatible(token_counter=)` a function of
-   yours. It is asked before a summary is bought for want of room, too.
+   yours. It is asked before a summary is bought for want of room, too. It has 30 seconds
+   (`COUNT_TIMEOUT_S`, or `hook_timeout_s` when that is shorter); after that the estimate decides (CTX-N8).
 3. **A careful estimate**, when nobody can count: a token for three letters of a plain word, and one
    for every other byte. It is above the real count for text and code, and can be under it for text
    that only looks like words, so the agent says when it sends a request on it, a summary call
-   included: one WARNING per `arun`, with the number.
+   included: one WARNING per `arun`, with the number. Behind a router, where every reply is counted by a
+   model of another name, the larger of the last two counts and a quarter more is used when it is lower
+   (CTX-N7).
 
 A budget reservation always uses the bound (see
 [Budget reservations and crashes](#budget-reservations-and-crashes)).
 
 A server that refuses a request as too long (HTTP 400 or 422 in the wordings of the known servers, or
 413) sets `ProviderError.too_long`. The run ends `context_full`, not `error`, and the error says which
-settings help. The same request is never sent again (CTX-N1).
+settings help. The same request is never sent again (CTX-N1), unless the caller raises
+`max_context_tokens` ([Raising a limit](#raising-a-limit)).
 
 A model can also fill its own window in the middle of a reply (Claude's
 `model_context_window_exceeded`; finish_reason "context_window"). That run ends `context_full` too, not
@@ -741,6 +757,17 @@ summary loses detail and costs a call.
   decision order.
 - **Taint survives.** The gate reads the log, not the prompt, and a summary written after outside text was
   read is outside text itself.
+- **What it hid is not done twice.** When the model asks again for a side effect that was done in a
+  turn the summary replaced, and nothing in the prompt shows its result, the call does not run: the
+  model reads the earlier result (`tool_finished.repeats` names that call) and that a second ask will
+  run. So a repeat on purpose costs one turn, and a refund made again in ignorance is not made. Two
+  calls are the same ask unless they give an argument two different values, so a refund with another
+  wording in its `note` is another call. Proof: "a side effect that a summary took out of the
+  conversation is not done again before the model has read its earlier result, also when the new call
+  leaves out, adds or spells out an argument, and wherever the run crashed" (CTX-N4, CTX-R1; ADR 0011,
+  13).
+- **One long result is not the end.** When the call for a summary would not fit either, it shows the last results
+  cut to their two ends. The log keeps them whole.
 - **Bounded.** 3 tries for a turn, 3 turns in a row without one, however the tries ended, and only when the
   turns it replaces are at least twice its largest size. Then the run goes on without one. It asks once more
   when it would end otherwise, and if that fails too it ends `context_full` and says why.
@@ -748,11 +775,11 @@ summary loses detail and costs a call.
   reply's room and the margin) unless it is set, from 256 to 4,000 tokens. Settings that never leave room for a
   summary are a `ConfigError`.
 - **No false loop, and no missed one.** Reading the same file again after each summary does not count for the
-  loop check; asking again for what is still in the prompt does, and so does a side effect that was started,
+  loop check; asking again for what is still in the prompt does, and so does a side effect that ran,
   whatever was summarized since. Proof: "after a summary, the same side effect asked for again still counts as
   a loop, and a result that is read again because the summary took it out does not".
 - **Measured** with a scripted model, so for the mechanism and not for quality: 800 tool turns, 12 windows
-  long, 100 kills, no request refused and nothing done twice (`benchmarks/long_run.py`; ADR 0011 has the
+  long, 102 kills, no request refused and nothing done twice (`benchmarks/long_run.py`; ADR 0011 has the
   numbers).
 
 **Settings for an agent that runs long.** All of these are off by default, because each one stops a run,
@@ -849,7 +876,8 @@ messages. So (`prompt.py`):
    real break, counted as one. Tools are sorted by name.
 2. Messages are only appended. This holds by construction, because requests are built from an
    append-only log. A [compaction](#compaction) is the one planned exception: the first request after it
-   starts a new history. It is not counted in `prefix_breaks`; `result.compactions` has one entry for each.
+   starts a new history. It is not counted in `prefix_breaks`, has no entry in `prefix_break_causes` and no
+   warning; `result.compactions` has one entry for each.
 3. It is also checked: each request is rendered as JSON lines in reading order. Call N is
    *cache-safe* when its bytes start with all of call N-1's bytes. After a resume, call N-1 is
    rebuilt from today's agent, which cannot show a schema now written with its keys in another
@@ -1870,7 +1898,7 @@ one, raises `LogError`. A reader never guesses. So any change to what is stored 
 new optional field, and a newer meshloop keeps reading every older version by converting it as it
 reads.
 
-`tests/sdk/data/golden-v1.jsonl` and the thirty-four `golden-v1-shapes-*.jsonl` logs are version 1 logs
+`tests/sdk/data/golden-v1.jsonl` and the thirty-five `golden-v1-shapes-*.jsonl` logs are version 1 logs
 that are never edited. Together they hold the other value of every optional and enum field, in one
 log per way a run ends.
 
@@ -1888,7 +1916,8 @@ log per way a run ends.
   `-rejected-answer`, `-max-tool-calls`, `-limits-raised` and `-defaults-limits-raised` hold the
   caller's controls (`tests/sdk/data/golden_controls.py` wrote them).
 - `golden-v1-shapes-compaction`, `-defaults-compaction` and `-too-long` hold those of ADR 0011
-  (`tests/sdk/data/golden_compaction.py` wrote them).
+  (`tests/sdk/data/golden_compaction.py` wrote them), and `-held-back` that of a side effect that is
+  not done again after a summary (`tests/sdk/data/golden_held_back.py`).
 - `golden-v1-shapes-tool-costs` and `-child-run` hold those of a tool's cost, an agent run as a tool
   and outside text in the input (`tests/sdk/data/golden_agent_shapes.py` wrote them).
 
@@ -1934,7 +1963,8 @@ stop reason, and the `approval_decided.note`, `retry` and `by`, `tool_finished.s
 `limits.max_tool_calls` fields. Then came the `tool_spent`
 and `children_waiting` events, `run_started.parent_run_id`, `parent_call_id` and `outside`,
 `tool_finished.partly_done`, and `cost_usd` and `child_run_id` on `tool_finished` and
-`tool_output_stored`, and last `run_started.outside_tools` (the definitions of MCP tools).
+`tool_output_stored`, and last `run_started.outside_tools` (the definitions of MCP tools)
+and `tool_finished.repeats` and `compaction_failed.request_hash` (stored only when they are set).
 `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
@@ -2344,6 +2374,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A resume runs under the stricter limits | a resume runs under the stricter of the logged limits and its own |
 | A model call is written down before it is sent ([The loop](#the-loop)) | no model call is sent before the log has stored its request |
 | A run goes on past a limit only when the caller raises it ([Raising a limit](#raising-a-limit)) | a run that a limit ended goes on only when the caller raises that limit, and repeats nothing |
+| A run whose conversation did not fit goes on once it has room ([Raising a limit](#raising-a-limit)) | a run that ended context_full goes on with compaction or a larger limit, also when it never had a limit and its server refused the request, and it repeats nothing |
 | No run makes more tool calls than it may ([The decision order](#the-decision-order), step 7c) | no call of a reply that passes max_tool_calls runs, whoever continues the run |
 | `StopRun` ends a run from a hook or a tool ([Stopping a run](#stopping-a-run-from-a-hook-or-a-tool)) | StopRun from a hook or a tool ends the run with its reason, and no later call starts |
 | A generator's `StopRun` outlives its cleanup ([Stopping a run](#stopping-a-run-from-a-hook-or-a-tool)) | a StopRun that a generator yielded stops the run even when its cleanup fails, yields again or hangs |
@@ -2360,6 +2391,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A resume after a compaction sends the same bytes ([Compaction](#compaction)) | after a compaction, a resumed run sends the request the first one would have sent, byte for byte |
 | A crash around a summary repeats no side effect ([Compaction](#compaction)) | a crash at any record of a run that compacts does no side effect twice, and pays for at most one summary more |
 | A summary does not hide a repeated side effect from the loop check ([Compaction](#compaction)) | after a summary, the same side effect asked for again still counts as a loop, and a result that is read again because the summary took it out does not |
+| A side effect that a summary hid is not done again in ignorance ([Compaction](#compaction)) | a side effect that a summary took out of the conversation is not done again before the model has read its earlier result, also when the new call leaves out, adds or spells out an argument, and wherever the run crashed |
 | A long tool result is kept whole ([Tools](#tools)) | a tool result stored whole in the log is read back exactly, and a crash after it is stored never runs the tool again |
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
 | An agent run as a tool does its work once ([Agents that call agents](#agents-that-call-agents)) | an agent run as a tool does its work once: a pause, an outage, a crash or a failure of its run never starts a second one |

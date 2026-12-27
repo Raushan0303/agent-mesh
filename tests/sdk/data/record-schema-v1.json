@@ -212,6 +212,18 @@
     "replied": {
      "type": "boolean"
     },
+    "request_hash": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "retryable": {
      "type": "boolean"
     },
@@ -1108,6 +1120,18 @@
     "partly_done": {
      "default": false,
      "type": "boolean"
+    },
+    "repeats": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     },
     "reported": {
      "default": false,

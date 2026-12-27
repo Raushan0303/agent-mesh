@@ -219,6 +219,7 @@ class RunState:
     compactions: list[ContextCompacted] = field(default_factory=list)
     pending_compaction: CompactionRequested | None = None  # as pending_request, for a summary
     compaction_failure: CompactionFailed | None = None  # as model_failure, for a summary
+    failed_summary: CompactionFailed | None = None  # the last one since the last reply
     # Summary calls asked for since the last reply. One that failed for good uses up the turn.
     compaction_tries: int = 0
     # Turns in a row that used up their tries without a summary, however each try ended.
@@ -233,6 +234,8 @@ class RunState:
     planned_breaks: int = 0  # the same, for the first request after a compaction
     finished: RunFinished | None = None
     events: list[Event] = field(default_factory=list)
+    # What ``_repeats.py`` has read of the turns so far: a cache, and no part of the state.
+    action_index: object = field(default=None, repr=False, compare=False)
     _reply_cost: float = field(default=0.0, repr=False)  # replies whose cost is known
     _lost_cost: float = field(default=0.0, repr=False)  # reservations of lost calls
     _unknown_costs: int = field(default=0, repr=False)  # replies or lost calls of unknown cost
@@ -334,9 +337,10 @@ class RunState:
                 self.pending_request = None
                 self.unanswered_requests = 0
                 self.model_failure = None
+                self.failed_summary = None
                 self.compaction_tries = 0
                 if not event.cache_safe:
-                    if self.compactions and self.compactions[-1].turn == event.turn:
+                    if self.is_planned_break(event.turn):
                         self.planned_breaks += 1
                     else:
                         self.prefix_breaks += 1
@@ -360,6 +364,7 @@ class RunState:
                 self.pending_compaction = None
                 self.compactions.append(event)
                 self.failed_compactions = 0
+                self.failed_summary = None
                 self.model_failure = None  # the next request is not the one that failed
             case CompactionFailed():
                 if event.replied:  # not usable, but paid for like any reply
@@ -367,7 +372,7 @@ class RunState:
                 else:
                     self._charge_lost(event.lost_attempts, self.pending_compaction)
                 self.pending_compaction = None
-                self.compaction_failure = event
+                self.compaction_failure = self.failed_summary = event
                 if not event.retryable:
                     self.compaction_tries = COMPACTION_ATTEMPTS
                 self._end_failed_try()
@@ -413,6 +418,9 @@ class RunState:
             case AnswerRejected():
                 self.turns[-1].feedback = event.feedback
             case LimitsRaised():
+                if self._is_full:  # a caller made room, so the turn has all its tries again
+                    self.unanswered_requests = self.compaction_tries = 0
+                    self.compaction_failure = None
                 self.raised = self.raised.replaced_by(event.limits)
                 self.finished = None
             case RunPickedUp():
@@ -573,11 +581,22 @@ class RunState:
             if not waits:
                 raise LogError(f"run_paused for {call_id!r}, which waits for no {event.kind}")
 
+    @property
+    def _is_full(self) -> bool:
+        """Whether the run ended because its conversation did not fit."""
+        return self.finished is not None and self.finished.stop_reason is StopReason.CONTEXT_FULL
+
     def _check_raise(self, event: LimitsRaised) -> None:
-        """A raise only goes up, and opens only a run that one of the raised limits ended."""
+        """A raise only goes up, and opens only a run that one of the raised limits ended. The
+        one limit that may be named again as it is: ``max_context_tokens``, by an agent that has
+        compaction since, for a run whose conversation did not fit."""
+        full = self._is_full
         for name, value in event.limits:
-            before = getattr(self.raised, name)
-            if value is not None and (name not in LIMIT_BEHIND.values() or value <= (before or 0)):
+            if value is None:
+                continue
+            before = getattr(self.raised, name) or 0
+            again = full and name == LIMIT_BEHIND[StopReason.CONTEXT_FULL] and value == before
+            if name not in LIMIT_BEHIND.values() or not (value > before or again):
                 raise LogError(f"limits_raised does not raise {name} (to {value!r})")
         if self.finished is None:
             return
@@ -700,8 +719,12 @@ class RunState:
         again), not going round in a circle (CORE-M3).
 
         Only requests made with the earlier result in view count, and every one for a side
-        effect that was started (``_asked_in_view``)."""
+        effect that was started (``_asked_in_view``). One more loop: the last ``limit`` replies
+        or more did nothing but ask for what was held back, this call each time."""
         signature = call_signature(call)
+        held = self._held_in_a_row(signature)
+        if held >= limit:
+            return held + 1
         asked = self._asked_in_view(signature)
         current = self.last_turn.number if self.last_turn is not None else None
         earlier = [n for n in asked if n != current]
@@ -716,10 +739,14 @@ class RunState:
         run that reads its rules again after each summary is not going round in a circle; one
         that asks for what stands in its prompt is, whatever was summarized between.
 
-        A side effect that was started never leaves the prompt: the summary's list of actions
-        has it, from the log. So no summary starts its count again, or a run could make the
-        same payment once in every window without end."""
-        asked = self.signature_turns.get(signature, [])
+        No summary starts the count of a side effect again, or a run could make the same payment
+        once in every window without end. An ask that was held back (``_repeats.py``) is not
+        counted: it did nothing, and the model could not know that it was a repeat."""
+        asked = [
+            n
+            for n in self.signature_turns.get(signature, [])
+            if not self._held_back(self.turns[n - 1], signature)
+        ]
         start = 0
         for i, (before, after) in enumerate(itertools.pairwise(asked), start=1):
             compacted = self.compaction_for(after)
@@ -728,6 +755,28 @@ class RunState:
             if not self._acted(self.turns[before - 1], signature):
                 start = i
         return asked[start:]
+
+    def _held_in_a_row(self, signature: str) -> int:
+        """How many of the replies right before the last one asked for ``signature`` and had it
+        held back, as far back as every call of every reply was. Nothing happens in such turns,
+        and when a summary hides the answer each time, the run would pay for one after another."""
+        count = 0
+        for turn in reversed(self.turns[:-1]):
+            if not turn.calls or any(
+                (r := turn.results.get(c.id)) is None or r.repeats is None for c in turn.calls
+            ):
+                break
+            count += self._held_back(turn, signature)
+        return count
+
+    def _held_back(self, turn: Turn, signature: str) -> bool:
+        """Whether a call of ``turn`` with ``signature`` was answered with the result of the
+        same call before a summary, and not run."""
+        return any(
+            r.repeats is not None and call_signature(c) == signature
+            for c in turn.calls
+            if (r := turn.results.get(c.id)) is not None
+        )
 
     def _acted(self, turn: Turn, signature: str) -> bool:
         """Whether a call of ``turn`` with ``signature`` was started: ``tool_started`` is
@@ -780,6 +829,11 @@ class RunState:
     def compaction_for(self, turn: int) -> ContextCompacted | None:
         """The summary that the model call for ``turn`` is built from, or None."""
         return next((c for c in reversed(self.compactions) if c.turn <= turn), None)
+
+    def is_planned_break(self, turn: int) -> bool:
+        """Whether the model call for ``turn`` is the first one built from the last summary: it
+        does not repeat the call before it, on purpose."""
+        return bool(self.compactions) and self.compactions[-1].turn == turn
 
     @property
     def compacted_through(self) -> int:
