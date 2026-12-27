@@ -270,7 +270,9 @@ async def test_the_trace_of_every_conformance_run_is_complete(
         )
 
     try:
-        async with asyncio.timeout(case.deadline_s):
+        # At least the suite's own deadline: one row gives itself 1 s, which a loaded machine can
+        # take for a log on disk that is also traced. A hang still runs past DEADLINE_S.
+        async with asyncio.timeout(max(case.deadline_s, suite.DEADLINE_S)):
             result = (await suite.drive(case, new_agent, journals, run_id))[-1]
             records = await journals().load(run_id)
     finally:

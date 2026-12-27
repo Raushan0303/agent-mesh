@@ -136,9 +136,15 @@ ROOT_SPAN = (
     "every exported trace has exactly one root, the run span, and every other span hangs "
     "from it; the backend cost keys add up to the run's cost"
 )
-ROOT_KILLED = (
-    "a trace keeps its root when the process that began the run is killed before it sent a span: "
-    "the process that goes on with the run sends the same root, and none after a clean pause"
+TAKEN_OVER = (
+    "whenever a run's process is killed, the process that goes on with the run leaves a trace with "
+    "one root and no orphan, and an export of the log completes it: each span under one id, the "
+    "run's cost once"
+)
+LINKED = "a run that another run's tool call started links to that call's span in the other's trace"
+TRACE_HANGS = (
+    "tracing that hangs, once or again and again, costs a run one timeout for its exporter and one "
+    "for its journal, a hundredth of one for each hang after that, and never the run"
 )
 TRACE_COMPLETE = (
     "the trace of every conformance run is complete, live and exported: each model call, tool "
@@ -556,16 +562,16 @@ MUTANTS: tuple[Mutant, ...] = (
         "root-no-run-span",
         ROOT_SPAN,
         OTEL,
-        "            if emit:  # the process that sees the run begin sends its run span",
-        "            if False:",
+        "            ops.append(self._run_span())",
+        "            pass",
         "no run span: the trace has no root, and LangSmith drops it",
     ),
     Mutant(
         "root-under-the-callers-span",
         ROOT_SPAN,
         OTEL,
-        "            context=Context(),",
-        "            context=None,",
+        "context=Context(), kind=SpanKind.INTERNAL, links=links",
+        "context=None, kind=SpanKind.INTERNAL, links=links",
         "the run span hangs from whatever span is current, so it is no root",
     ),
     Mutant(
@@ -581,7 +587,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "root-random-ids",
         ROOT_SPAN,
         OTEL,
-        "    with planter.planted(trace_id, span_id):",
+        "    with plant:",
         "    with contextlib.nullcontext():",
         "the run span gets random ids, so it is a trace of its own",
     ),
@@ -595,44 +601,94 @@ MUTANTS: tuple[Mutant, ...] = (
         "carries a flag its segments lack",
     ),
     Mutant(
-        "root-killed-not-sent-again",
-        ROOT_KILLED,
+        "taken-over-structure-not-sent-again",
+        TAKEN_OVER,
         OTEL,
-        "        if cut_off and not self.run_span_sent:",
-        "        if False:",
+        "                    owed += segment if record.seq > seen else []",
+        "                    owed += []",
+        "a segment that died with its process is never sent, so its calls have no parent",
+    ),
+    Mutant(
+        "taken-over-root-not-sent-again",
+        TAKEN_OVER,
+        OTEL,
+        "                    owed += [op] if seen < 0 else []",
+        "                    owed += []",
         "a run span that died with its process is never sent, so the trace has no root",
     ),
     Mutant(
-        "root-killed-sent-while-a-person-decides",
-        ROOT_KILLED,
+        "taken-over-calls-sent-again",
+        TAKEN_OVER,
         OTEL,
-        "        return not self.emitting and not self._waits_for_a_person()",
-        "        return not self.emitting",
-        "a resume that decided only some calls looks like a kill, so the next one adds a root",
+        "            for op in trace.apply(record, emit=False):\n                if",
+        "            for op in trace.apply(record, emit=True):\n                if",
+        "the calls another process sent go out again, and a backend that keeps copies counts "
+        "their cost twice",
     ),
     Mutant(
-        "root-killed-not-sent-after-an-outage",
-        ROOT_KILLED,
+        "taken-over-ids-by-chance",
+        TAKEN_OVER,
         OTEL,
-        "            return bool(self.state.events) and isinstance(self.state.events[-1], ModelFailed)",
-        "            return False",
-        "a process killed just after a provider outage takes the trace's root with it",
+        "        return _span_id(started.run_id, started.nonce, kind, *key)",
+        "        return _span_id(started.run_id, started.nonce, kind, *key, id(self))",
+        "each process gives a span another id, so a lost one is never closed and an export doubles "
+        "the cost",
     ),
     Mutant(
-        "root-killed-placed-at-the-resume",
-        ROOT_KILLED,
+        "taken-over-own-spans-forgotten",
+        TAKEN_OVER,
         OTEL,
-        "        return _RunSpan(name, self.run_ns, attributes)",
-        "        return _RunSpan(name, self.clock_ns, attributes)",
-        "the root sent again starts at the resume, so it is another span under the same id",
+        "        self._traced[spans.trace.trace_id] = record.seq",
+        "        pass",
+        "a hook that is alive sends every segment again each time it picks a run up",
     ),
     Mutant(
-        "root-killed-own-runs-forgotten",
-        ROOT_KILLED,
+        "linked-to-the-last-attempt",
+        LINKED,
         OTEL,
-        "            self._traced[found.trace.trace_id] = None",
+        'self.parent_nonce, "tool", call_id, 1))',
+        'self.parent_nonce, "tool", call_id, 0))',
+        "the link names a span that is not in the parent's trace",
+    ),
+    Mutant(
+        "linked-never-looked-up",
+        LINKED,
+        OTEL,
+        "        if nonce is not None or self._journal is None:",
+        "        if True:",
+        "a hook that did not trace the parent sends no link, though journal= has the parent",
+    ),
+    Mutant(
+        "trace-hangs-journal-read-with-no-limit",
+        TRACE_HANGS,
+        OTEL,
+        "            done, _ = await asyncio.wait({reading}, timeout=limit)",
+        "            done, _ = await asyncio.wait({reading})",
+        "a journal that never answers the hook stops the run for ever",
+    ),
+    Mutant(
+        "trace-hangs-exporter-waited-for-each-time",
+        TRACE_HANGS,
+        OTEL,
+        "            self._held = self._worker.doing",
+        "            self._held = None",
+        "an exporter that hangs costs every record a timeout, not the run one",
+    ),
+    Mutant(
+        "trace-hangs-each-hang-costs-a-timeout",
+        TRACE_HANGS,
+        OTEL,
+        '            self._lost_patience("spans", run_id)',
         "            pass",
-        "a hook that let go of a working run sends its root again when it picks the run up",
+        "an exporter that gives up and hangs again costs the run a timeout each time",
+    ),
+    Mutant(
+        "trace-hangs-journal-read-by-its-own-load",
+        TRACE_HANGS,
+        OTEL,
+        "        load, thread = _blocking_load(journal), None",
+        "        load, thread = None, None",
+        "agent.run waits for a file journal's hung thread, long after the hook gave up on it",
     ),
     Mutant(
         "trace-complete-cut-off-request-left-out",
@@ -667,23 +723,20 @@ MUTANTS: tuple[Mutant, ...] = (
         "a model call's backend cost leaves out the attempts that were lost",
     ),
     Mutant(
-        "live-export-history-emitted",
+        "live-export-history-not-read",
         LIVE_EXPORT,
         OTEL,
-        "            spans.trace.apply(earlier, emit=False)",
-        "            self._emitter.emit(spans, spans.trace.apply(earlier, emit=True))",
-        "a process that resumes a run sends the spans of the records it only read",
+        "        owed = self._owed(spans.trace, history[: record.seq])",
+        "        owed = self._owed(spans.trace, history[:1])",
+        "a process that resumes a run traces it without the records it did not see",
     ),
     Mutant(
-        "live-export-gap-leaves-segment-open",
+        "live-export-gap-not-noticed",
         LIVE_EXPORT,
         OTEL,
-        """        del self._runs[run_id]
-        self._end(spans)
-        if self._journal is None:""",
-        """        del self._runs[run_id]
-        if self._journal is None:""",
-        "a run that went on in another process leaves this process's segment never ended",
+        "        if seq == len(events) or seq < 0:  # the next record",
+        "        if seq != len(events) - 1 or seq < 0:  # the next record",
+        "a run that went on in another process is folded with a hole in it",
     ),
     # Layer 3: two drivers never both perform a step.
     Mutant(
@@ -926,11 +979,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "live-export-close-forgets-open-runs",
         LIVE_EXPORT,
         OTEL,
-        """            for run_id, spans in runs:
-                self._end(spans)
-                self._let_go(run_id, spans)""",
-        """            for run_id, spans in runs:
-                self._let_go(run_id, spans)""",
+        "        if not self._end_as_logged(spans, log):\n            self._end(spans)",
+        "        self._end_as_logged(spans, log)",
         "close() lets go of a run without ending the segment it holds open",
     ),
     # ---- the rest of DESIGN.md's guarantees table (the headline claims) ----------------------

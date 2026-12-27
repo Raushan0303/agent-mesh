@@ -321,6 +321,94 @@ Anthropic's Messages API through the official SDK. It needs the `anthropic` extr
 its key from `ANTHROPIC_API_KEY` (or the SDK's other sign-in methods). To use any other
 server, pass your own provider with `provider=`.
 
+## Tracing
+
+`meshloop.otel` turns each run into an OpenTelemetry trace: one span for the run, one for each
+stretch of work between pauses, and one for each model call and tool call, with their times,
+tokens and cost. It needs the OpenTelemetry SDK and an exporter, which come from OpenTelemetry:
+
+```bash
+pip install ".[otel]" opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # your collector or backend
+```
+
+Put one hook in the agent, and give it the agent's own journal:
+
+```python
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+from meshloop import Agent, JsonlJournal, tool
+from meshloop.otel import OpenTelemetryHooks
+
+provider = TracerProvider(resource=Resource({"service.name": "shop"}))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+journal = JsonlJournal("runs")
+hook = OpenTelemetryHooks(tracer_provider=provider, journal=journal, agent_name="prices")
+
+
+@tool
+def get_price(item: str) -> float:
+    """Price of one unit of an item, in USD."""
+    return 4.0
+
+
+agent = Agent("groq/llama-3.3-70b-versatile", tools=[get_price], journal=journal, hooks=[hook])
+result = agent.run("What do 3 USB-C cables cost?", run_id="price-1")
+
+# When the process stops: end what is open, then send what is still in the queue.
+hook.close()
+provider.shutdown()
+```
+
+- **A run that pauses and goes on elsewhere stays one trace.** The ids come from the run's log,
+  so every process computes the same ones. `journal=` lets a process read what it did not see.
+- **After a kill, export the log.** A killed process loses the spans still in its queue. The
+  process that goes on with the run sends the run's structure again, so the trace has its root and
+  no loose parts, but a model or tool call may be missing. An export sends them all under the same
+  ids, so a backend that keeps one span for each id ends with the whole trace. One that keeps every
+  copy counts the calls it already had twice. Do it too for a run that ended just before its process
+  was killed: nobody goes on with a finished run, so its trace may have loose parts, or be missing.
+- **Prompts, replies, tool arguments and results, and who approved a call are left out**, since
+  they may hold personal data. `capture_content=True` records them.
+- **A backend that is down does not stop a run.** An exporter that hangs holds the run for
+  `timeout_s` (5 seconds) once, and so does a journal. Each later hang costs the run a hundredth of
+  that. The hook skips records until the exporter answers. A journal class of your own must let go
+  when its `load` is cancelled, or `agent.run` waits for it before it returns.
+- **Close the hook when the process stops.** `close()` reads the log of each run it still has open, so
+  that a run another process finished meanwhile is not shown as unfinished. With `PostgresJournal`,
+  or a journal of your own, call `await hook.aclose()` in the event loop instead.
+- **A run that another run's tool call started** has a trace of its own, which links to that call.
+
+This sends a stored run, whole:
+
+```python
+import asyncio
+
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+from meshloop import JsonlJournal
+from meshloop.otel import export_run
+
+provider = TracerProvider(resource=Resource({"service.name": "shop"}))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+log = asyncio.run(JsonlJournal("runs").load("price-1"))
+trace_id = export_run(log, tracer_provider=provider, agent_name="prices")
+provider.shutdown()
+print(trace_id)  # look for this trace in your backend
+```
+
+Give both the same `agent_name`, `provider_name` and `capture_content`, or the copies differ.
+`python examples/otel_trace.py` shows a trace on the terminal, with no key and no backend.
+The tests send real OTLP requests to a receiver on the same machine and decode them. No trace has
+been checked in a real backend yet: [ADR 0004](adr/0004-opentelemetry.md) has the steps, the names
+of the attributes, and what is left out.
+
 ## How a run ends
 
 Every run ends with one stop reason, never with an exception. There is one known limit, for
@@ -373,7 +461,7 @@ import-not-found errors, from the `TYPE_CHECKING` imports in `anthropic.py`. An
 `Any`.
 
 The `interop` group installs the official MCP SDK, for the tests that run `meshloop.mcp`
-against its server, and the `otel-test` group the OpenTelemetry SDK, for the tests of
+against its server, and the `otel-test` group the OpenTelemetry SDK and exporter, for the tests of
 `meshloop.otel`. Without them those tests skip, and `python scripts/proofs.py --check` fails,
 because the MCP interop and OpenTelemetry claims then have no passing test.
 

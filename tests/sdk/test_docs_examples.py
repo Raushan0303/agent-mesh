@@ -37,8 +37,12 @@ PACKAGE = ROOT / "src" / "meshloop" / "__init__.py"
 READMES = [ROOT / "README-meshloop.md", ROOT / "README.md"]
 KEYS = ["GROQ_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]
 
-# A unique piece of an example's text -> why it cannot run offline. Empty: every example runs.
-NOT_RUN: dict[str, str] = {}
+# A unique piece of an example's text -> why it does not run here.
+_NEEDS_A_COLLECTOR = "needs an OTLP exporter and a collector: test_otel_otlp.py runs it with both"
+NOT_RUN: dict[str, str] = {
+    "OpenTelemetryHooks(tracer_provider=provider": _NEEDS_A_COLLECTOR,
+    "export_run(log, tracer_provider=provider": _NEEDS_A_COLLECTOR,
+}
 
 _FENCE = re.compile(r"^```python\n(.*?)^```", re.DOTALL | re.MULTILINE)
 _IMPORTS_MESHLOOP = re.compile(r"^\s*(from|import) meshloop\b", re.MULTILINE)

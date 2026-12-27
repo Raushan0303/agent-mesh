@@ -326,6 +326,9 @@ class MemoryJournal:
                 self._leased.discard(run_id)
 
     async def load(self, run_id: str) -> list[Record]:
+        return self._load(run_id)
+
+    def _load(self, run_id: str) -> list[Record]:
         with self._lock:
             return list(self._runs.get(run_id, ()))
 
