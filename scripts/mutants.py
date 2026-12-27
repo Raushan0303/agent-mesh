@@ -2610,7 +2610,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "replay-runs-the-tools",
         REPLAYS,
         REPLAY,
-        '        object.__setattr__(tools, "run", self._run_tool)\n',
+        '            "run": self._run_tool,\n',
         "",
         "a replay sends the refund again",
     ),

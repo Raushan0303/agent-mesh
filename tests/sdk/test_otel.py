@@ -2011,7 +2011,10 @@ async def test_a_pause_written_down_by_the_next_process_is_no_work_of_its_own(
 ):
     """A process is killed between a pause's request and run_paused, and the next one, which only asks how the run is, writes that record. It did no work, so it adds no segment of its own. It sends the run span and the first process's segment again, since both may have died with that process."""
     script = FakeLLM(
-        calls(call("refund", {"order": 7}, id="c2"), call("lookup_order", {"order": 7}, id="c1")),
+        calls(
+            call("refund", {"order": 7, "amount_usd": 25}, id="c2"),
+            call("lookup_order", {"order": 7}, id="c1"),
+        ),
         reply(ANSWER),
     )
     first, live = JsonlJournal(tmp_path), sinks()
@@ -3214,18 +3217,9 @@ LINKED_CLAIM = (
 
 
 def child_started(parent: str, call_id: str) -> RunStarted:
-    """The start of a run that a tool call of ``parent`` made, as Agent.as_tool writes it. A
-    RunStarted that has no such fields yet gets them from a subclass."""
-    base = started("child", "n2")
-    fields = {"parent_run_id": parent, "parent_call_id": call_id}
-    if set(fields) <= set(RunStarted.model_fields):
-        return base.model_copy(update=fields)
-
-    class Started(RunStarted):
-        parent_run_id: str
-        parent_call_id: str
-
-    return Started(**base.model_dump(), **fields)
+    """The start of a run that a tool call of ``parent`` made, as Agent.as_tool writes it."""
+    links = {"parent_run_id": parent, "parent_call_id": call_id}
+    return started("child", "n2").model_copy(update=links)
 
 
 def family() -> tuple[list[Record], list[Record]]:
@@ -3335,8 +3329,8 @@ def test_a_tool_span_names_the_run_its_call_started():
     assert span.attributes["meshloop.tool.child_run_id"] == "kid"
 
 
+@pytest.mark.proof(LINKED_CLAIM)
 @pytest.mark.asyncio
-@pytest.mark.skipif(not hasattr(Agent, "as_tool"), reason="this meshloop has no Agent.as_tool")
 async def test_an_agent_used_as_a_tool_is_linked_to_the_call(sinks):
     """End to end, with a real child agent (Agent.as_tool) on the same journal and hook."""
     live, journal = sinks(), MemoryJournal()
@@ -3578,7 +3572,8 @@ async def test_a_hook_sends_again_only_what_another_process_may_have_lost(sinks,
     """The same hook traces a run across its pauses and lets go of it at each one. It is alive, so what it sent arrives: it sends nothing twice. When another process drives one stretch, only the segment of that stretch is sent again here, not the run span and not the first segment."""
     live, after = sinks(), sinks()
     script = FakeLLM(
-        *[calls(call("refund", {"order": n}, id=f"c{n}")) for n in (1, 2, 3)], reply(ANSWER)
+        *[calls(call("refund", {"order": n, "amount_usd": 25}, id=f"c{n}")) for n in (1, 2, 3)],
+        reply(ANSWER),
     )
     mine, other = JsonlJournal(tmp_path), JsonlJournal(tmp_path)
     here = refund_agent(script, mine, live.hook(journal=mine))
@@ -3880,7 +3875,9 @@ async def test_an_exporter_that_hangs_holds_the_hooks_thread_and_not_the_run(sin
     live.provider.add_span_processor(SimpleSpanProcessor(exporter))
     journal = MemoryJournal()
     hook = live.hook(journal=journal, timeout_s=HUNG_S)
-    script = FakeLLM(*[calls(call("refund", {"order": 7}, id="c2"))] * 2, *[reply(ANSWER)] * 2)
+    script = FakeLLM(
+        *[calls(call("refund", {"order": 7, "amount_usd": 25}, id="c2"))] * 2, *[reply(ANSWER)] * 2
+    )
     agent = refund_agent(script, journal, hook)
     try:
         with caplog.at_level(logging.WARNING, logger="meshloop.otel"):
@@ -4021,7 +4018,9 @@ def test_a_disk_that_hangs_holds_neither_agent_run_nor_asyncio_run(sinks, tmp_pa
 async def test_a_disk_that_never_answers_does_not_collect_threads(sinks, tmp_path, caplog):
     """Each run that is resumed asks the hook to read its log. With four reads stuck the hook starts no fifth, and that run waits for nothing. Once the disk answers, the hook reads again."""
     store, free, asked = MemoryJournal(), threading.Event(), []
-    script = FakeLLM(*[calls(call("refund", {"order": 7}, id="c2"))] * 7, *[reply(ANSWER)] * 7)
+    script = FakeLLM(
+        *[calls(call("refund", {"order": 7, "amount_usd": 25}, id="c2"))] * 7, *[reply(ANSWER)] * 7
+    )
     before = refund_agent(script, store, on_event=None)
     stuck = slow_to_load("jsonl", tmp_path, free, asked)
     live = sinks()

@@ -71,9 +71,11 @@ def tracers() -> Iterator[Any]:
 
 
 def spans_as_data(spans: Any) -> list[dict[str, Any]]:
-    """Finished spans as plain data that two tracer setups can compare. Span ids are random,
-    so a parent is named by its place in a stable order."""
-    order = sorted(spans, key=lambda s: (s.start_time, s.end_time, s.name))
+    """Finished spans as plain data that two tracer setups can compare. Of two with one id the
+    later counts, as in a backend: a process that goes on with a run sends its run span again.
+    A parent is named by its place in a stable order."""
+    kept = {s.context.span_id: s for s in spans}.values()
+    order = sorted(kept, key=lambda s: (s.start_time, s.end_time, s.name))
     place = {s.context.span_id: n for n, s in enumerate(order)}
     return [
         {
