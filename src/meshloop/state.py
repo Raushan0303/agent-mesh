@@ -8,9 +8,9 @@ stopped are in the same state by construction: there is no separate "replay mode
 
 * Data that came from the model never makes it raise. A tool call with arguments that do
   not parse is still a tool call; the tool reports the problem to the model.
-* A log that breaks the shape every run has (it starts with ``run_started``, nothing follows
-  ``run_finished``, results belong to calls of the current turn, every call id is used once
-  in the run, a ``tool_started`` carries the key this run gives that call, and so on) raises
+* A log that breaks the shape every run has (it starts with ``run_started``, nothing but a
+  raised limit follows ``run_finished``, results belong to calls of the current turn, every
+  call id is used once in the run, a ``tool_started`` carries the key this run gives that call, and so on) raises
   ``LogError``. Such a log was edited, or written by something else, and continuing from it
   could repeat or skip work.
 """
@@ -25,23 +25,46 @@ from dataclasses import dataclass, field
 from .context import handle_for
 from .errors import LogError
 from .events import (
+    AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
     Event,
+    LimitsRaised,
     ModelFailed,
     ModelRequested,
     ModelResponded,
     OutcomeRequested,
     RunFinished,
+    RunPaused,
     RunStarted,
+    StopRequested,
     ToolFinished,
     ToolOutputStored,
     ToolStarted,
 )
 from .prompt import canonical_json
 from .tools import idempotency_key
-from .types import AssistantMessage, Message, ToolCall, ToolMessage, Usage, UserMessage
+from .types import (
+    AssistantMessage,
+    Message,
+    RunLimits,
+    StopReason,
+    ToolCall,
+    ToolMessage,
+    Usage,
+    UserMessage,
+)
+
+# The limit that ended a run, by its stop reason: raising that limit can open the run again
+# (``limits_raised``). ``loop_limit`` is not one: the same call with the same result, once more,
+# is not progress, and a run that needs it can be started without the limit.
+LIMIT_BEHIND: dict[StopReason, str] = {
+    StopReason.BUDGET: "budget_usd",
+    StopReason.MAX_TURNS: "max_turns",
+    StopReason.CONTEXT_FULL: "max_context_tokens",
+    StopReason.MAX_TOOL_CALLS: "max_tool_calls",
+}
 
 
 def call_signature(call: ToolCall) -> str:
@@ -80,6 +103,9 @@ class Turn:
     results: dict[str, ToolFinished] = field(default_factory=dict)
     # Outputs too long to show whole, by call id. Each is stored just before its result.
     stored: dict[str, ToolOutputStored] = field(default_factory=dict)
+    # The answer was not accepted, and this is the user message sent back for it
+    # (``answer_rejected``): the reply ends no run, and the model is asked again.
+    feedback: str | None = None
 
     @property
     def calls(self) -> tuple[ToolCall, ...]:
@@ -131,6 +157,7 @@ class RunState:
     attempts: Counter[str] = field(default_factory=Counter)  # ToolStarted events per call
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
+    decided: dict[str, ApprovalDecided] = field(default_factory=dict)  # with note, retry, by
     outcome_requests: dict[str, OutcomeRequested] = field(default_factory=dict)
     stored_outputs: dict[str, ToolOutputStored] = field(default_factory=dict)  # by handle
     signatures: Counter[str] = field(default_factory=Counter)  # replies asking for each one
@@ -148,6 +175,11 @@ class RunState:
     # leaves the run open ("provider_unavailable"); any other one finishes it.
     model_failure: ModelFailed | None = None
     cancel_requested: bool = False  # a cancel that waits for cut-off calls to get a result
+    # The pause the log ends with; None once anything follows it, and in a log written before
+    # run_paused (its pause is in the requests).
+    pause: RunPaused | None = None
+    stop_request: StopRequested | None = None  # the first StopRun of a hook or a tool
+    raised: RunLimits = field(default_factory=RunLimits)  # limits raised since (limits_raised)
     prefix_breaks: int = 0
     finished: RunFinished | None = None
     events: list[Event] = field(default_factory=list)
@@ -184,9 +216,23 @@ class RunState:
         )
         return self._unknown_costs == 0 and not pending_unknown
 
+    @property
+    def tool_calls_asked(self) -> int:
+        """How many tool calls the model has asked for, whatever became of each."""
+        return len(self.call_ids)
+
+    def limits_under(self, own: RunLimits) -> RunLimits:
+        """The limits of a run driven by an agent whose own are ``own``: each at the stricter of
+        the logged value and the agent's (ADR 0007 B), but for one the caller raised, which is
+        what the log says. The agent's own setting is what stopped the run, so it would stop it
+        again, also after a crash, when nobody is there to repeat the raise."""
+        logged = self.started.limits if self.started is not None else RunLimits()
+        return logged.stricter(own).replaced_by(self.raised)
+
     def apply(self, event: Event) -> None:
         self._check(event)
         self.events.append(event)
+        self.pause = event if isinstance(event, RunPaused) else None
         match event:
             case RunStarted():
                 self.started = event
@@ -227,6 +273,12 @@ class RunState:
                 self.attempts[event.call_id] += 1
             case ToolFinished():
                 self.turns[-1].results[event.call_id] = event
+                if event.stop is not None and self.stop_request is None:
+                    self.stop_request = StopRequested(
+                        turn=event.turn,
+                        stop_reason=event.stop,
+                        reason=event.output or f"the tool {event.name} stopped the run",
+                    )
             case ToolOutputStored():
                 self.turns[-1].stored[event.call_id] = event
                 self.stored_outputs[event.handle] = event
@@ -234,10 +286,20 @@ class RunState:
                 self.requested[event.call.id] = event
             case ApprovalDecided():
                 self.decisions[event.call_id] = event.approved
+                self.decided[event.call_id] = event
             case OutcomeRequested():
                 self.outcome_requests[event.call.id] = event
             case CancelRequested():
                 self.cancel_requested = True
+            case RunPaused():
+                pass  # set above: any other event ends the pause
+            case StopRequested():
+                self.stop_request = event
+            case AnswerRejected():
+                self.turns[-1].feedback = event.feedback
+            case LimitsRaised():
+                self.raised = self.raised.replaced_by(event.limits)
+                self.finished = None
             case RunFinished():
                 self.finished = event
 
@@ -260,7 +322,7 @@ class RunState:
             raise LogError(f"the log starts with {event.type}, not run_started")
         if self.started is not None and isinstance(event, RunStarted):
             raise LogError("the log has a second run_started")
-        if self.finished is not None:
+        if self.finished is not None and not isinstance(event, LimitsRaised):
             raise LogError(f"the log has {event.type} after run_finished")
         turn = self.last_turn
         match event:
@@ -301,6 +363,48 @@ class RunState:
                     raise LogError(f"approval_decided for {event.call_id!r}, not a current call")
                 if event.call_id in self.decisions:
                     raise LogError(f"call {event.call_id!r} was decided twice")
+            case RunPaused():
+                self._check_pause(event)
+            case StopRequested():
+                if turn is None or turn.number != event.turn or not turn.calls:
+                    raise LogError(f"stop_requested for turn {event.turn}, which has no calls now")
+                if self.stop_request is not None:
+                    raise LogError("the log has a second stop_requested")
+            case AnswerRejected():
+                if turn is None or turn.number != event.turn or turn.calls:
+                    raise LogError(f"answer_rejected for turn {event.turn}, which gave no answer")
+                if turn.feedback is not None:
+                    raise LogError(f"the answer of turn {event.turn} was rejected twice")
+            case LimitsRaised():
+                self._check_raise(event)
+
+    def _check_pause(self, event: RunPaused) -> None:
+        """A pause names calls of the current turn that really wait for what it says."""
+        if len(set(event.call_ids)) != len(event.call_ids):
+            raise LogError("run_paused names a call twice")
+        for call_id in event.call_ids:
+            self._check_call(event.turn, call_id, event.type)
+            if event.kind == "approval":
+                waits = call_id in self.requested and call_id not in self.decisions
+            else:
+                waits = call_id in self.outcome_requests
+            if not waits:
+                raise LogError(f"run_paused for {call_id!r}, which waits for no {event.kind}")
+
+    def _check_raise(self, event: LimitsRaised) -> None:
+        """A raise only goes up, and opens only a run that one of the raised limits ended."""
+        for name, value in event.limits:
+            before = getattr(self.raised, name)
+            if value is not None and (name not in LIMIT_BEHIND.values() or value <= (before or 0)):
+                raise LogError(f"limits_raised does not raise {name} (to {value!r})")
+        if self.finished is None:
+            return
+        limit = LIMIT_BEHIND.get(self.finished.stop_reason)
+        if limit is None or getattr(event.limits, limit) is None:
+            raise LogError(
+                f"limits_raised after a run that ended with {self.finished.stop_reason}, which "
+                "it cannot open again"
+            )
 
     def _check_call(self, turn_number: int, call_id: str, kind: str) -> None:
         turn = self.last_turn
@@ -413,6 +517,8 @@ class RunState:
                 result = turn.results.get(call.id)
                 if result is not None:
                     out.append(ToolMessage(tool_call_id=call.id, content=result.output))
+            if turn.feedback is not None:
+                out.append(UserMessage(content=turn.feedback))
         return out
 
     def messages_before_last_turn(self) -> list[Message]:
@@ -425,6 +531,7 @@ class RunState:
         count = 1  # the user message
         for turn in self.turns[:-1]:
             count += 1 + sum(1 for c in turn.calls if c.id in turn.results)
+            count += turn.feedback is not None
         return count
 
     @property

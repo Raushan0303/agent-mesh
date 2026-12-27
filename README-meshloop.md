@@ -183,7 +183,25 @@ journal.close()
 ```
 
 The decision is stored in that run's log. So it can never approve a call of another run.
-With `Agent(approve=callback)`, the callback decides, and the run does not pause.
+With `Agent(approve=callback)`, the callback decides, and the run does not pause. A callback that
+does not answer within `hook_timeout_s` (10 minutes) counts as no answer: the run pauses then.
+
+A no can say why, and who said it. The model reads the reason; the name is only in the log:
+
+```python
+from meshloop.types import Approve, Deny
+
+decisions = {
+    "call_1": Approve(by="ana@example.com"),
+    # retry=True: the model may change the call and ask again. That call is decided on its own.
+    "call_2": Deny("the most is 100 USD", retry=True, by="ana@example.com"),
+}
+```
+
+A `before_tool` hook, or a tool, can end the whole run: it returns
+`StopRun("the refund desk is closed")` (from `meshloop.types`), no later call starts, and
+`result.error` is that reason. A tool that is a generator can yield it, and ends there;
+the stop holds even if its `finally` block then fails, which is logged as a warning.
 
 ## Side effects
 
@@ -258,6 +276,24 @@ A new call is made only while the spend is under the budget. So a run goes over 
 by its last call at most: one reservation for each attempt the provider made for that call.
 [DESIGN.md](DESIGN.md) gives the exact rules and their limits.
 
+`max_turns=` limits the model calls, `max_tool_calls=` the tool calls a run may ask for, and
+`max_context_tokens=` the size of a request. A run that one of these or the budget ended keeps its log. Resuming it
+gives the same end again, also from an agent with a higher limit. To let it go on, say so, and
+nothing it did is done or paid for again:
+
+```python
+from meshloop import Agent, JsonlJournal
+from meshloop.types import RunLimits
+
+journal = JsonlJournal("runs")
+agent = Agent("groq/llama-3.3-70b-versatile", max_turns=1, journal=journal)
+result = agent.run("Which of our orders are late?", run_id="late-orders")
+if result.stop_reason == "max_turns":
+    result = agent.run(run_id="late-orders", raise_limits=RunLimits(max_turns=5))
+print(result.answer)
+journal.close()
+```
+
 ## Streaming
 
 `on_delta` shows each reply while the model writes it. The pieces are only shown, never
@@ -299,6 +335,11 @@ result = agent.run("Quote 3 USB-C cables at 4 USD each.")
 quote = result.output  # a Quote; an answer of another shape ends the run with "error"
 ```
 
+`Agent(output_type=Quote, output_retries=1)` first sends such an answer back once, with what is wrong
+with it. That is one more model call, and it counts for the budget and `max_turns`. The message never
+quotes the answer, so the words of a validator of your own are not sent: write the rule in the field's
+`description`, which the model reads.
+
 ## Providers
 
 A model string `"provider/model"` picks the server, the variable that holds the key, and
@@ -333,8 +374,9 @@ tools: see [Tools in DESIGN.md](DESIGN.md#tools). The stop reasons are:
 | `max_turns` | the run made `max_turns` model calls |
 | `context_full` | the conversation no longer fits: the next request could pass `max_context_tokens`, or the model's context window filled up |
 | `budget` | the spend reached `budget_usd` |
+| `max_tool_calls` | the model asked for more tool calls than `max_tool_calls`; none of that reply's calls ran |
 | `loop_detected` | the model kept asking for a call whose result had stopped changing |
-| `cancelled` | the run was cancelled |
+| `cancelled` | the run was cancelled, or a hook or a tool stopped it (`StopRun`) |
 | `refused` | the model declined, or the provider's content filter stopped the reply |
 | `error` | the run cannot go on (for example, the provider refused the key) |
 | `needs_approval` | paused: a call waits for a person's decision |
@@ -347,6 +389,20 @@ from where it stopped.
 Apart from that limit, exceptions are only for misuse, bugs and storage that fails.
 Examples are `ConfigError` for settings that cannot work, `ReplayError` for a run continued
 with a different setup, and `StorageError` for a full disk. [DESIGN.md](DESIGN.md) lists them all.
+
+## Non-goals
+
+These are left out on purpose. [DESIGN.md](DESIGN.md#non-goals) says why, and shows each way round:
+
+- Interrupting a model call or a tool that is running: put `asyncio.timeout` around `arun`, then
+  call `arun(run_id=...)` again.
+- Holding a run until later: raise an exception of your own in `before_tool`, and resume later.
+- Signals to a waiting run: a tool raises `OutcomeUnknown`, and your webhook answers with `outcomes=`.
+- Asking a finished run another question: start a new run, with the last answer in its input or in
+  `meshloop.memory`.
+- Forking a run from a step, and editing a call before approving it: start a new run, or
+  `Deny("why", retry=True)`.
+- A queue, a timer and a UI.
 
 ## More
 

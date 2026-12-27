@@ -141,6 +141,9 @@ async def scan(
                 "could not continue the runs of this one. Make it with journal= this journal."
             )
     run_ids = await _unfinished(journal)()
+    # A run that waits for a person is not continued, but its log is read too: once it has its
+    # answers, a call of it that a crash cut off goes on with the child run it had started.
+    waiting = set(await _unfinished(journal)(paused=True)) - set(run_ids)
     slots = asyncio.Semaphore(at_once)
 
     async def cut_off(run_id: str) -> set[str] | None:
@@ -160,7 +163,9 @@ async def scan(
     # not continued, even if a second read would work: nobody knows which runs are its children,
     # so this scan may be driving one of them.
     async with asyncio.TaskGroup() as group:
-        reads = {run_id: group.create_task(cut_off(run_id)) for run_id in run_ids}
+        reads = {
+            run_id: group.create_task(cut_off(run_id)) for run_id in [*run_ids, *sorted(waiting)]
+        }
     calls = {run_id: keys for run_id, read in reads.items() if (keys := read.result()) is not None}
     parents = {key: run_id for run_id, keys in calls.items() for key in keys}
     for run_id in run_ids:
@@ -171,7 +176,11 @@ async def scan(
                 parents[run_id],
             )
     async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(one(run_id)) for run_id in calls if run_id not in parents]
+        tasks = [
+            group.create_task(one(run_id))
+            for run_id in calls
+            if run_id not in parents and run_id not in waiting
+        ]
     return [result for task in tasks if (result := task.result()) is not None]
 
 

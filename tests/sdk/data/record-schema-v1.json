@@ -1,13 +1,63 @@
 {
  "$defs": {
+  "AnswerRejected": {
+   "additionalProperties": false,
+   "properties": {
+    "feedback": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "answer_rejected",
+     "default": "answer_rejected",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "feedback"
+   ],
+   "type": "object"
+  },
   "ApprovalDecided": {
    "additionalProperties": false,
    "properties": {
     "approved": {
      "type": "boolean"
     },
+    "by": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "call_id": {
      "type": "string"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "retry": {
+     "default": false,
+     "type": "boolean"
     },
     "type": {
      "const": "approval_decided",
@@ -102,6 +152,23 @@
      "type": "string"
     }
    },
+   "type": "object"
+  },
+  "LimitsRaised": {
+   "additionalProperties": false,
+   "properties": {
+    "limits": {
+     "$ref": "#/$defs/RunLimits"
+    },
+    "type": {
+     "const": "limits_raised",
+     "default": "limits_raised",
+     "type": "string"
+    }
+   },
+   "required": [
+    "limits"
+   ],
    "type": "object"
   },
   "ModelFailed": {
@@ -388,6 +455,18 @@
      ],
      "default": null
     },
+    "max_tool_calls": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "max_turns": {
      "anyOf": [
       {
@@ -401,6 +480,39 @@
      "default": null
     }
    },
+   "type": "object"
+  },
+  "RunPaused": {
+   "additionalProperties": false,
+   "properties": {
+    "call_ids": {
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "kind": {
+     "enum": [
+      "approval",
+      "outcome"
+     ],
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "run_paused",
+     "default": "run_paused",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_ids",
+    "kind"
+   ],
    "type": "object"
   },
   "RunStarted": {
@@ -467,9 +579,36 @@
     "outcome_unknown",
     "refused",
     "provider_unavailable",
-    "context_full"
+    "context_full",
+    "max_tool_calls"
    ],
    "type": "string"
+  },
+  "StopRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "reason": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "stop_reason": {
+     "$ref": "#/$defs/StopReason"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "stop_requested",
+     "default": "stop_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "stop_reason",
+    "reason"
+   ],
+   "type": "object"
   },
   "ToolCall": {
    "additionalProperties": false,
@@ -529,6 +668,17 @@
     "reported": {
      "default": false,
      "type": "boolean"
+    },
+    "stop": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/StopReason"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     },
     "turn": {
      "type": "integer"
@@ -661,15 +811,19 @@
   "event": {
    "discriminator": {
     "mapping": {
+     "answer_rejected": "#/$defs/AnswerRejected",
      "approval_decided": "#/$defs/ApprovalDecided",
      "approval_requested": "#/$defs/ApprovalRequested",
      "cancel_requested": "#/$defs/CancelRequested",
+     "limits_raised": "#/$defs/LimitsRaised",
      "model_failed": "#/$defs/ModelFailed",
      "model_requested": "#/$defs/ModelRequested",
      "model_responded": "#/$defs/ModelResponded",
      "outcome_requested": "#/$defs/OutcomeRequested",
      "run_finished": "#/$defs/RunFinished",
+     "run_paused": "#/$defs/RunPaused",
      "run_started": "#/$defs/RunStarted",
+     "stop_requested": "#/$defs/StopRequested",
      "tool_finished": "#/$defs/ToolFinished",
      "tool_output_stored": "#/$defs/ToolOutputStored",
      "tool_started": "#/$defs/ToolStarted"
@@ -709,6 +863,18 @@
     },
     {
      "$ref": "#/$defs/CancelRequested"
+    },
+    {
+     "$ref": "#/$defs/RunPaused"
+    },
+    {
+     "$ref": "#/$defs/StopRequested"
+    },
+    {
+     "$ref": "#/$defs/AnswerRejected"
+    },
+    {
+     "$ref": "#/$defs/LimitsRaised"
     },
     {
      "$ref": "#/$defs/RunFinished"

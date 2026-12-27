@@ -9,6 +9,7 @@ A run is one question asked over and over: given the log so far, what happens ne
                       AskApproval   some of those calls need a person's decision first
                       AwaitOutcome  a call that changes the outside world was cut off and
                                     nobody knows whether it took effect: a person must say
+                      SendBack      the answer does not match output_type: ask once more
                       Finish        record why the run stopped
 
 ``decide`` reads the state and the Agent's fixed settings, nothing else, so the same log
@@ -28,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import inspect
 import logging
 import math
 import os
@@ -45,6 +45,20 @@ from typing import Any, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ValidationError
 
+from ._controls import (
+    STOP_WITHHELD,
+    WITHHELD,
+    WITHHELD_ERROR,
+    Decision,
+    HookTimeout,
+    as_decisions,
+    decided,
+    denied_text,
+    explained_by_a_person,
+    feedback,
+    raised_limits,
+    within,
+)
 from ._copies import first_copies
 from ._offload import OFFLOAD_LEAST, ReadResult
 from ._redact import mask_known
@@ -61,17 +75,21 @@ from .context import (
 from .errors import ConfigError, LogError, ProviderError, ReplayError, RunBusyError
 from .events import (
     SCHEMA_VERSION,
+    AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
     Event,
+    LimitsRaised,
     ModelFailed,
     ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
+    StopRequested,
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
@@ -89,7 +107,7 @@ from .prompt import (
 )
 from .providers import Provider, StreamingProvider, resolve
 from .result import RunResult
-from .state import RunState, Turn
+from .state import LIMIT_BEHIND, RunState, Turn
 from .tools import (
     DEFAULT_MAX_OUTPUT_CHARS,
     OFFLOAD_CEILING,
@@ -113,6 +131,7 @@ from .types import (
     ReasoningEffort,
     RunLimits,
     StopReason,
+    StopRun,
     StreamDelta,
     SystemMessage,
     ToolCall,
@@ -124,15 +143,11 @@ from .types import (
 logger = logging.getLogger("meshloop.agent")
 
 T = TypeVar("T")
-Approve = Callable[[ToolCall, ToolContext], bool | Awaitable[bool]]
+ApproveFn = Callable[[ToolCall, ToolContext], Decision | Awaitable[Decision]]
 OnEvent = Callable[[str, Record], Awaitable[None] | None]
 # Called with (run_id, turn, delta) for each piece of a reply as it streams in (ADR 0007 G).
 OnDelta = Callable[[str, int, StreamDelta], Awaitable[None] | None]
 
-DENIED = (
-    "Error (denied): a person declined this call, so it did not run. "
-    "Do not try it again; carry on without it or explain what you could not do."
-)
 CANCELLED_INSIDE = "Error (exception): the tool's task was cancelled before it returned a result."
 CUT_BY_LIMIT = (
     "Error (bad_arguments): the output-token limit cut the reply off while this call was "
@@ -176,6 +191,10 @@ _PRICE_TIERS: tuple[tuple[str, int, Price], ...] = (
 _RETRY_FIRST_S = 0.5
 _RETRY_MAX_S = 30.0
 _sleep = asyncio.sleep  # how the agent waits between attempts; tests replace it
+# The generous defaults of two limits that used not to exist: long enough for a hook that asks a
+# slow service or a person at their desk, and as many calls as most APIs take from one client.
+HOOK_TIMEOUT_S = 600.0
+MAX_PARALLEL_TOOLS = 16
 _STILL_RUNNING = (
     "still running in this process: it passed its timeout, and Python cannot stop a thread, "
     "so it may still take effect. A report is refused until it ends; the next arun after "
@@ -187,6 +206,7 @@ _STILL_RUNNING = (
 # at once, so a step nobody reaches, or two steps swapped, fails CI.
 _DecisionStep = Literal[
     "refused",  # 1  the model declined, or the content filter stopped the reply
+    "send_back",  # 1b the answer does not match output_type, and may be tried again
     "final",  # 2  a reply with no calls: answer, max_tokens, or error
     "model_failed",  # 3  a model failure that will not pass
     "finish_stored",  # 3b an output is stored, and a crash took the call's result
@@ -194,6 +214,8 @@ _DecisionStep = Literal[
     "cost_unknown",  # 5  a budget is set and a cost is unknown
     "cancelled",  # 6  a cancel, asked for now or in the log
     "budget",  # 7  the budget is spent
+    "stop_run",  # 7b a hook or a tool stopped the run
+    "max_tool_calls",  # 7c the model asked for more tool calls than the run allows
     "loop",  # 8  the same call, with the same result, again
     "approval",  # 9  a call needs a person's decision
     "run_tools",  # 10 calls wait for their results
@@ -210,6 +232,8 @@ _STOPPING = {
     "be measured",
     StopReason.CANCELLED: "not run again, because the run is stopping: it was cancelled",
     StopReason.BUDGET: "not run again, because the run is stopping: its budget is spent",
+    StopReason.MAX_TOOL_CALLS: "not run again, because the run is stopping: it asked for more "
+    "tool calls than it may",
 }
 
 
@@ -220,11 +244,21 @@ class Hooks:
     from ``after_tool`` or ``on_event`` waits until the turn's other calls have finished
     and their results are stored, so a bug in an observer cuts no side effect off; every
     observer still sees each event, the first exception is raised after them, and each
-    later one is logged. A ``BaseException`` (``KeyboardInterrupt``) stops at once."""
+    later one is logged. A ``BaseException`` (``KeyboardInterrupt``) stops at once.
 
-    def before_tool(self, call: ToolCall, ctx: ToolContext) -> str | Awaitable[str | None] | None:
+    An async hook has ``Agent(hook_timeout_s=...)`` seconds to answer; after that it is cut off
+    and counts as a hook that raised ``TimeoutError``. A hook that is not async runs on the event
+    loop, where nothing can cut it off: write one that may wait as ``async def``."""
+
+    def before_tool(
+        self, call: ToolCall, ctx: ToolContext
+    ) -> str | StopRun | Awaitable[str | StopRun | None] | None:
         """Return a reason to block the call. The model sees it as ``Error (blocked): ...``.
         Runs for every call of a turn before any of them starts.
+
+        Return ``StopRun(reason)`` to end the run instead: no call of the turn starts, and the
+        run ends with the reason. To hold a run for later, raise an exception of your own:
+        nothing of the turn has started, and the next ``arun(run_id=...)`` asks the hooks again.
 
         A call that started before and is run again (``ctx.attempt`` above 1: an idempotent
         call cut off by a crash or a timeout) may already have taken effect. Blocking it
@@ -242,7 +276,13 @@ class Hooks:
         text (a user and password before the host, every query value), since HTTP clients
         quote the whole URL in their errors. Each hook gets the text the one before it
         returned. With ``Agent(offload_over_chars=...)`` a long result comes here whole, up
-        to 1,000,000 characters, since the whole of it is stored."""
+        to 1,000,000 characters, since the whole of it is stored.
+
+        When this raises for a side effect that ended, the call still gets its result, with a
+        text that says it is done and its output was kept back: a bug here must not make the
+        run ask a person about a call that is known to have worked. ``arun`` then raises the
+        exception. A read-only call stays open instead, and runs again when the run goes on.
+        Either way no other call of the reply starts in this ``arun``: the next one runs them."""
         return None
 
     def after_tool(
@@ -297,7 +337,13 @@ class Finish:
     error: str | None = None
 
 
-Action = CallModel | RunTools | FinishStored | AskApproval | AwaitOutcome | Finish
+@dataclass(frozen=True, slots=True)
+class SendBack:
+    turn: int
+    feedback: str
+
+
+Action = CallModel | RunTools | FinishStored | AskApproval | AwaitOutcome | SendBack | Finish
 
 
 class Agent:
@@ -313,9 +359,10 @@ class Agent:
       decide what a reply means (``tool_choice``, ``parallel_tool_calls``, ``output_type``).
       A resume with any of them changed raises
       ``ReplayError``.
-    * The limits (``max_turns``, ``budget_usd``, ``loop_limit``) are recorded when the run
-      starts. A resume runs under the stricter of those and its own: it can tighten a limit,
-      never loosen one.
+    * The limits (``max_turns``, ``budget_usd``, ``loop_limit``, ``max_context_tokens``,
+      ``max_tool_calls``) are recorded when the run starts. A resume runs under the stricter of
+      those and its own: it can tighten a limit, never loosen one. Only
+      ``arun(raise_limits=...)`` raises one, and the log says so.
     * Everything else comes from the Agent that continues the run: ``prices``,
       ``temperature``, ``max_output_tokens``, ``reasoning_effort``, ``metadata``,
       ``approve``, hooks and callbacks.
@@ -334,9 +381,10 @@ class Agent:
         max_turns: int = 10,
         budget_usd: float | None = None,
         prices: Mapping[str, Price] | None = None,
-        approve: Approve | None = None,
+        approve: ApproveFn | None = None,
         loop_limit: int | None = 3,
         max_context_tokens: int | None = None,
+        max_tool_calls: int | None = None,
         offload_over_chars: int | None = None,
         max_output_tokens: int | None = None,
         temperature: float | None = None,
@@ -344,12 +392,15 @@ class Agent:
         reset_tool_choice: bool = True,
         parallel_tool_calls: bool | None = None,
         sequential_side_effects: bool = True,
+        max_parallel_tools: int | None = MAX_PARALLEL_TOOLS,
         output_type: type[BaseModel] | None = None,
+        output_retries: int = 0,
         reasoning_effort: ReasoningEffort | None = None,
         metadata: Mapping[str, str] | None = None,
         journal: Journal | None = None,
         guard: TaintGate | None = None,
         hooks: Iterable[Hooks] = (),
+        hook_timeout_s: float | None = HOOK_TIMEOUT_S,
         on_event: OnEvent | None = None,
         on_delta: OnDelta | None = None,
     ) -> None:
@@ -379,9 +430,10 @@ class Agent:
             approve: called for tools marked ``requires_approval``, and for each copy after
                 the first of a call that one reply asks for more than once (same tool, same
                 arguments) to a side-effecting tool that is not idempotent: ten identical
-                emails in one reply are more likely a glitch than a plan. Without it the run
-                pauses with ``stop_reason="needs_approval"``; continue it with
-                ``approvals=``.
+                emails in one reply are more likely a glitch than a plan. It returns True or
+                False, ``Approve(by=...)`` to say who, or ``Deny("the reason")``, which the model
+                reads. Without it, or when it does not answer within ``hook_timeout_s``, the run
+                pauses with ``stop_reason="needs_approval"``; continue it with ``approvals=``.
             loop_limit: stop when the model asks for the same call (same tool, same
                 arguments) once more after this many earlier replies asked for it and the
                 last ``loop_limit`` of them got the same result. A repeat whose result
@@ -393,6 +445,10 @@ class Agent:
                 estimate starts from the provider's own count of the last request and never
                 guesses low (one token per new byte), so a first request of plain English
                 counts at about four times its real size: leave room. None sends any size.
+            max_tool_calls: the most tool calls the model may ask for in one run, whatever
+                becomes of them. A reply that passes it ends the run with ``max_tool_calls``, and
+                none of its calls runs. None sets no limit; ``max_turns`` bounds the replies, not
+                how many calls one of them asks for.
             offload_over_chars: a successful tool result longer than this (2,500 or more)
                 is kept whole in the log, up to 1,000,000 characters, and the model reads a
                 preview: its start, its end and a handle. The built-in tool ``read_result``,
@@ -413,10 +469,16 @@ class Agent:
                 run one at a time, in the order asked, and none starts after one whose
                 outcome is unknown. Read-only calls next to each other still run together.
                 False runs every call of a reply at the same time.
+            max_parallel_tools: how many calls of one reply run at the same time at most; the
+                others wait for a free place. None sets no limit.
             output_type: a pydantic model the final answer must match. The reply is asked
                 for as JSON of that shape, and ``result.output`` holds the parsed answer; an
                 answer that does not match ends the run with ``error`` (``result.answer``
-                keeps the text).
+                keeps the text), once ``output_retries`` is used up.
+            output_retries: how often in one run an answer that does not match ``output_type``
+                goes back to the model with what is wrong with it. Each one is a model call like
+                any other: it counts for ``max_turns`` and the budget, and is not made when
+                either is used up.
             reasoning_effort: how hard a reasoning model thinks, ``"none"`` to ``"max"``. A
                 provider that cannot honour a value fails the call instead of guessing.
             metadata: string pairs the provider or a gateway may use to attribute cost.
@@ -434,6 +496,10 @@ class Agent:
                 between marks, and the system prompt says what they mean. Its settings are
                 part of the fingerprint.
             hooks: ``Hooks`` objects, called in order.
+            hook_timeout_s: how long one async hook, ``approve``, ``on_event`` or ``on_delta``
+                may take, so that one that hangs cannot hold the run and its lease for ever.
+                A hook that is cut off counts as one that raised; an ``approve`` that is cut off
+                pauses the run. None waits for ever.
             on_event: called with ``(run_id, record)`` for every event once it is stored,
                 after the hooks' ``on_event``. At most once, as ``Hooks.on_event`` says: a
                 crash can lose a call, so dedupe on ``(run_id, record.seq)``.
@@ -500,6 +566,7 @@ class Agent:
                 budget_usd=budget_usd,
                 loop_limit=loop_limit,
                 max_context_tokens=_checked_count("max_context_tokens", max_context_tokens, 1),
+                max_tool_calls=_checked_count("max_tool_calls", max_tool_calls, 1),
             )
         except ValidationError as exc:
             raise ConfigError(
@@ -540,6 +607,7 @@ class Agent:
         self.budget_usd = budget_usd
         self.loop_limit = loop_limit
         self.max_context_tokens = max_context_tokens
+        self.max_tool_calls = max_tool_calls
         self.limits = limits  # recorded in run_started; a resume can only tighten them
         self.prices: Mapping[str, Price] = MappingProxyType(dict(prices or {}))
         self.approve = approve
@@ -548,7 +616,9 @@ class Agent:
         self.reset_tool_choice = reset_tool_choice
         self.parallel_tool_calls = parallel_tool_calls
         self.sequential_side_effects = sequential_side_effects
+        self.max_parallel_tools = _checked_count("max_parallel_tools", max_parallel_tools, 1)
         self.output_type = output_type
+        self.output_retries = _checked_retries(output_retries, output_type)
         self.reasoning_effort = reasoning_effort
         self.metadata: Mapping[str, str] = MappingProxyType(_checked_metadata(metadata))
         self.journal: Journal = journal if journal is not None else MemoryJournal()
@@ -561,6 +631,7 @@ class Agent:
                 type(self.journal).__qualname__,
             )
         self.hooks = tuple(hooks)
+        self.hook_timeout_s = _checked_seconds("hook_timeout_s", hook_timeout_s)
         self.on_event = on_event
         self.on_delta = on_delta
         self._schemas = self.toolbox.schemas()
@@ -703,8 +774,9 @@ class Agent:
         input: str | None = None,
         *,
         run_id: str | None = None,
-        approvals: Mapping[str, bool] | None = None,
+        approvals: Mapping[str, Decision] | None = None,
         outcomes: Mapping[str, str] | None = None,
+        raise_limits: RunLimits | None = None,
     ) -> RunResult:
         """Blocking version of ``arun``, for scripts. Inside a running event loop (Jupyter,
         FastAPI, an async test) use ``await agent.arun(...)`` instead.
@@ -715,7 +787,13 @@ class Agent:
         ``asyncio.run`` and close the provider there."""
         _no_running_loop("run")
         return asyncio.run(
-            self._run_and_close(input, run_id=run_id, approvals=approvals, outcomes=outcomes)
+            self._run_and_close(
+                input,
+                run_id=run_id,
+                approvals=approvals,
+                outcomes=outcomes,
+                raise_limits=raise_limits,
+            )
         )
 
     async def _run_and_close(
@@ -723,11 +801,18 @@ class Agent:
         input: str | None,
         *,
         run_id: str | None,
-        approvals: Mapping[str, bool] | None,
+        approvals: Mapping[str, Decision] | None,
         outcomes: Mapping[str, str] | None,
+        raise_limits: RunLimits | None,
     ) -> RunResult:
         try:
-            return await self.arun(input, run_id=run_id, approvals=approvals, outcomes=outcomes)
+            return await self.arun(
+                input,
+                run_id=run_id,
+                approvals=approvals,
+                outcomes=outcomes,
+                raise_limits=raise_limits,
+            )
         finally:
             await self.aclose()  # the HTTP client belongs to this event loop, which ends here
 
@@ -736,9 +821,10 @@ class Agent:
         input: str | None = None,
         *,
         run_id: str | None = None,
-        approvals: Mapping[str, bool] | None = None,
+        approvals: Mapping[str, Decision] | None = None,
         outcomes: Mapping[str, str] | None = None,
         cancel: asyncio.Event | None = None,
+        raise_limits: RunLimits | None = None,
     ) -> RunResult:
         """Start a run, or continue one.
 
@@ -746,7 +832,8 @@ class Agent:
         * Existing ``run_id``: continues from its log. Finished runs return their result
           without calling the model or any tool.
         * ``approvals={call_id: True/False}`` continues a run paused with
-          ``stop_reason="needs_approval"``.
+          ``stop_reason="needs_approval"``. ``Deny("max is 100", retry=True, by="ana")`` says no
+          with a reason, which the model reads; ``Approve(by="ana")`` says who said yes.
         * ``outcomes={call_id: "what happened"}`` continues a run paused with
           ``stop_reason="outcome_unknown"``: check the outside system, then say what the
           call did. The text is what the model reads as that call's result. Sending the
@@ -764,6 +851,13 @@ class Agent:
           Cancelling the task instead (``task.cancel()``) stops at the next await and
           leaves the log open, like a crash: the run can be continued. A journal write in
           flight is let finish first, however slow the disk, so the log and the run agree.
+        * ``raise_limits=RunLimits(budget_usd=2.0)`` raises limits of a run that exists, also of
+          one that ended because it reached them (``budget``, ``max_turns``, ``context_full``,
+          ``max_tool_calls``): it is open again and goes on from its log, so nothing is done
+          twice and each call keeps its idempotency key. The raise is stored
+          (``limits_raised``) and holds from then on, also over this Agent's own setting. A
+          limit left at None stays as it is; ``loop_limit`` cannot be raised. ``ValueError``,
+          and nothing written, when it would lower a limit or the run would stop again at once.
 
         ``stop_reason="provider_unavailable"``: the provider still failed after its own
         retries, in a way that may pass (an outage, a rate limit). The run is not finished
@@ -792,13 +886,14 @@ class Agent:
             )
         if input is None:  # read first: a load creates nothing (JOURNAL-M1)
             records = await self.journal.load(run_id)
-            if not records or _fold(records, run_id).finished is not None:
+            ended = bool(records) and _fold(records, run_id).finished is not None
+            if not records or (ended and raise_limits is None):
                 done = _Run(self, run_id, records)
                 await done.check(None, approvals or {}, outcomes or {})  # writes nothing
                 return done.result()
         async with self._lease(run_id):
             run = await _Run.open(self, run_id)
-            await run.begin(input, approvals or {}, outcomes or {})
+            await run.begin(input, approvals or {}, outcomes or {}, raise_limits)
             while run.state.finished is None:
                 before = len(run.state.events)
                 cancelled = _is_set(cancel)
@@ -808,10 +903,14 @@ class Agent:
                         await run.finish(action)
                     case AskApproval():
                         if not await self._ask_approval(run, action):
+                            await run.pause("approval", action.turn, action.calls)
                             return run.result()
                     case AwaitOutcome():
                         if await self._await_outcome(run, action):
+                            await run.pause("outcome", action.turn, action.calls)
                             return run.result()
+                    case SendBack():
+                        await run.append(AnswerRejected(turn=action.turn, feedback=action.feedback))
                     case FinishStored():
                         await self._finish_stored(run, action)
                     case RunTools():
@@ -871,10 +970,9 @@ class Agent:
 
     def _limits(self, state: RunState) -> RunLimits:
         """The limits the run is driven under: the stricter of those its log recorded when it
-        started and this Agent's own (ADR 0007 B). A log written before limits were recorded
-        has none, so this Agent's apply."""
-        logged = state.started.limits if state.started is not None else RunLimits()
-        return logged.stricter(self.limits)
+        started and this Agent's own (ADR 0007 B), but for a limit the caller raised since. A
+        log written before limits were recorded has none, so this Agent's apply."""
+        return state.limits_under(self.limits)
 
     def _decide(self, state: RunState, *, cancelled: bool) -> Action:
         return self._decide_step(state, cancelled=cancelled)[1]
@@ -888,8 +986,11 @@ class Agent:
             declined = _declined(turn)
             if declined is not None:  # never act on a reply that was declined or filtered
                 return "refused", declined
-            if not turn.calls:  # a final answer, kept even when its cost is unknown
-                return "final", self._final(turn)
+            if not turn.calls and turn.feedback is None:
+                again = self._send_back(state, turn, limits, cancelled=cancelled)
+                if again is not None:
+                    return "send_back", again
+                return "final", self._final(turn)  # kept even when its cost is unknown
         failure = state.model_failure
         if failure is not None and not failure.retryable:
             return "model_failed", Finish(StopReason.ERROR, error=_failure_text(failure))
@@ -909,7 +1010,7 @@ class Agent:
                     turn.number,
                     stuck,
                     cancel=cancelled and not state.cancel_requested,
-                    stopping=_STOPPING[stop[1].reason] if stop is not None else None,
+                    stopping=_stopping(*stop) if stop is not None else None,
                 )
         if stop is not None:
             return stop
@@ -957,7 +1058,7 @@ class Agent:
     ) -> tuple[_DecisionStep, Finish] | None:
         """How the run must end now, before any other step, and the step that says so, or
         None: a budget whose spend can no longer be told, a cancel, a budget spent (ADR 0007
-        decision order, 5 to 7).
+        decision order, 5 to 7), a hook or a tool that stopped the run, too many tool calls.
 
         ``_decide`` ends the run with it only once no call is cut off: it pauses for those
         first (CORE-5), and the pause names them. So the reason never has a cut-off call to
@@ -969,7 +1070,34 @@ class Agent:
         if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
             return "budget", Finish(StopReason.BUDGET, error=spent)
+        asked = state.stop_request
+        if asked is not None:
+            return "stop_run", Finish(asked.stop_reason, error=asked.reason)
+        most = limits.max_tool_calls
+        if most is not None and state.tool_calls_asked > most:
+            many = f"the model asked for {state.tool_calls_asked:,} tool calls, over the "
+            many += f"max_tool_calls={most:,} of a run, so no more of them run"
+            return "max_tool_calls", Finish(StopReason.MAX_TOOL_CALLS, error=many)
         return None
+
+    def _send_back(
+        self, state: RunState, turn: Turn, limits: RunLimits, *, cancelled: bool
+    ) -> SendBack | None:
+        """Ask again for an answer that does not match ``output_type``, or None: it does match, it
+        was cut off or empty, ``output_retries`` is used up, or the run may make no other model
+        call. Then the answer ends the run, as it would have without retries."""
+        tried = sum(earlier.feedback is not None for earlier in state.turns)
+        if self.output_type is None or tried >= self.output_retries:
+            return None
+        answer = turn.response.message.content or ""
+        if self._final(turn).reason is not StopReason.ERROR or not answer.strip():
+            return None
+        if limits.max_turns is not None and len(state.turns) >= limits.max_turns:
+            return None
+        if self._stop(state, limits, cancelled=cancelled or state.cancel_requested) is not None:
+            return None
+        problem = feedback(self.output_type, answer)
+        return SendBack(turn.number, problem) if problem is not None else None
 
     def _context_full(self, state: RunState, limits: RunLimits) -> Finish | None:
         """How a run ends whose next request is, or could be, too long, or None: found here,
@@ -1093,7 +1221,7 @@ class Agent:
         messages = state.messages_before_last_turn() if last else state.messages()
         replies = state.turns[:-1] if last else state.turns
         if self.guard is not None:  # in the request only: the log keeps each result as it was
-            messages = self.guard.mark_messages(messages)
+            messages = self.guard.mark_messages(messages, spoken=explained_by_a_person(state))
         return build_request(
             model=self._wire_model,
             system=self.system,
@@ -1181,7 +1309,7 @@ class Agent:
                 if not show:
                     continue
                 try:
-                    await _maybe_await(on_delta(run_id, turn, item))
+                    await within(on_delta(run_id, turn, item), self.hook_timeout_s, "on_delta")
                 except Exception as exc:
                     show = False  # a display bug must not throw away a reply that was paid for
                     _log_failure(
@@ -1349,21 +1477,34 @@ class Agent:
         return next((self.prices[name] for name in names if name in self.prices), None)
 
     async def _ask_approval(self, run: _Run, action: AskApproval) -> bool:
-        """Decide every call in ``action``. False means the run pauses for a person."""
+        """Decide every call in ``action``. False means the run pauses for a person: nobody was
+        given to ask, or ``approve()`` did not answer in time. No answer is not a no, and a pause
+        lets go of the lease and keeps the question."""
         if self.approve is None:
-            for call in action.calls:
-                if call.id not in run.state.requested:
-                    await run.append(ApprovalRequested(turn=action.turn, call=call))
+            await self._request_approvals(run, action.turn, action.calls)
             return False
-        for call in action.calls:
-            approved = await _maybe_await(self.approve(call, run.context(call, action.turn)))
-            if not isinstance(approved, bool):
-                raise TypeError(
-                    f"approve() must return True or False, not {approved!r} "
-                    f"(for call {call.id!r} to {call.name!r})"
+        for index, call in enumerate(action.calls):
+            asked = self.approve(call, run.context(call, action.turn))
+            try:
+                answer = await within(asked, self.hook_timeout_s, "approve()")
+            except HookTimeout as late:
+                logger.warning(
+                    "run %r pauses for a person, because nobody decided call %r (%s): %s",
+                    run.run_id,
+                    call.id,
+                    call.name,
+                    late,
                 )
-            await run.append(ApprovalDecided(call_id=call.id, approved=approved))
+                await self._request_approvals(run, action.turn, action.calls[index:])
+                return False
+            what = f"what approve() returns for call {call.id!r} to {call.name!r}"
+            await run.append(decided(call.id, answer, what))
         return True
+
+    async def _request_approvals(self, run: _Run, turn: int, calls: Iterable[ToolCall]) -> None:
+        for call in calls:
+            if call.id not in run.state.requested:
+                await run.append(ApprovalRequested(turn=turn, call=call))
 
     async def _await_outcome(self, run: _Run, action: AwaitOutcome) -> bool:
         """Ask a person what each call in ``action`` did, once per call, so that anyone
@@ -1425,8 +1566,9 @@ class Agent:
         held: list[tuple[ToolCall, str]] = []
         cut = _cut_by_limit(run.state)
         for call in action.calls:
-            if run.state.decisions.get(call.id) is False:
-                skipped.append(_tool_result(turn, call, DENIED, "denied"))
+            decision = run.state.decided.get(call.id)
+            if decision is not None and not decision.approved:
+                skipped.append(_tool_result(turn, call, denied_text(decision), "denied"))
                 continue
             if call.id == cut:
                 finish_reason = run.state.turns[turn - 1].response.finish_reason
@@ -1434,6 +1576,12 @@ class Agent:
                 skipped.append(_tool_result(turn, call, why, "bad_arguments"))
                 continue
             reason = await self._blocked(call, run.context(call, turn))
+            if isinstance(reason, StopRun):  # nothing of the turn has started or been written
+                why = clean_text(mask_known(reason.reason))
+                await run.append(
+                    StopRequested(turn=turn, stop_reason=reason.stop_reason, reason=why)
+                )
+                return
             if reason and call.id in run.state.started_calls:
                 held.append((call, reason))
             elif reason:
@@ -1461,6 +1609,12 @@ class Agent:
         #    (after_tool, on_event) waits until every call has its result: raising it at
         #    once would cut the other calls off mid-flight (CORE-10).
         errors: list[Exception] = []
+        begun: set[str] = set()
+        places = asyncio.Semaphore(self.max_parallel_tools or max(1, len(ready)))
+
+        def halted() -> bool:  # calls that have not started stay that way
+            stopped = run.state.stop_request is not None
+            return _is_set(cancel) or stopped or run.result_hook_failed
 
         async def run_one(call: ToolCall) -> None:
             ctx = run.context(call, turn)
@@ -1481,7 +1635,7 @@ class Agent:
                     entry.forget()
                 await self._back_off(run, call)
             if tool is not None and tool.side_effect:
-                if _is_set(cancel):  # it came while this call waited to start (a back-off)
+                if halted():  # it came while this call waited to start (a back-off)
                     return
                 await run.append(
                     ToolStarted(
@@ -1505,15 +1659,20 @@ class Agent:
 
         async def run_in_order(group: list[ToolCall]) -> None:
             for call in group:
-                await run_one(call)
+                queued = places.locked()
+                async with places:
+                    if queued and halted():  # it came while this call waited for a free place
+                        return
+                    begun.add(call.id)
+                    await run_one(call)
                 if call.id not in results:
                     return  # cut off: no later copy starts under its key until it has a result
 
         ran: list[ToolCall] = []
         for batch in self._batches(ready):
             # Asked before the first batch too: the hooks may have taken long to answer.
-            if _is_set(cancel):
-                break  # these calls stay unstarted, and the next step ends the run
+            if halted():
+                break  # these calls stay unstarted: the next step, or the next arun, sees to them
             try:
                 async with asyncio.TaskGroup() as group:
                     for calls in run.key_groups(turn, batch):
@@ -1536,7 +1695,7 @@ class Agent:
         #    result. A read-only call would then run again at every step, forever: record
         #    it. A side effect stays open, and the next step treats it as cut off.
         for call in ran:
-            if call.id not in results and not self._side_effect(call):
+            if call.id in begun and call.id not in results and not self._side_effect(call):
                 await run.append(_tool_result(turn, call, CANCELLED_INSIDE, "exception"))
 
     def _batches(self, calls: list[ToolCall]) -> list[list[ToolCall]]:
@@ -1592,10 +1751,20 @@ class Agent:
         try:
             text = await self._shown(call, outcome, ctx)
         except Exception as exc:
-            if errors is None:
-                raise
-            errors.append(exc)  # no result: the call stays open, as after a crash here
-            return
+            run.result_hook_failed = True
+            if not self._side_effect(call) and outcome.stop is None:  # running it again is safe
+                if errors is None:
+                    raise
+                errors.append(exc)
+                return
+            # Its result is known, and only the text is not fit to store (RT-5): left open, the
+            # call would look cut off, and a person would be asked what it did.
+            kept.append(exc)
+            text = WITHHELD
+            if outcome.error is not None:
+                text = WITHHELD_ERROR.format(kind=outcome.error)
+            elif outcome.stop is not None:  # the run's error too, so it is written for a person
+                text = STOP_WITHHELD.format(name=call.name)
         over = self._offload_over(call, outcome)
         if over is not None and len(text) > over:
             stored = ToolOutputStored(
@@ -1616,6 +1785,7 @@ class Agent:
                 output=text,
                 error=outcome.error,
                 duration_ms=outcome.duration_ms,
+                stop=outcome.stop,
             )
         await self._finish_call(run, call, finished, ctx, kept)
         if errors is None:
@@ -1634,7 +1804,7 @@ class Agent:
         await run.append(finished, hook_errors=errors)
         for hook in self.hooks:
             try:
-                await _maybe_await(hook.after_tool(call, finished, ctx))
+                await self._answer(hook, "after_tool", hook.after_tool(call, finished, ctx))
             except Exception as exc:
                 errors.append(exc)
 
@@ -1659,9 +1829,11 @@ class Agent:
 
     def _offload_over(self, call: ToolCall, outcome: ToolOutcome) -> int | None:
         """The length above which this result is stored whole, or None when it never is: an
-        error (short already), a page of ``read_result``, and a tool that asks for results
-        shorter than a preview."""
+        error (short already), a page of ``read_result``, a tool that asks for results shorter
+        than a preview, and the reason of a tool that stopped the run."""
         tool = self.toolbox.get(call.name)
+        if outcome.stop is not None:
+            return None
         if self.offload_over_chars is None or tool is None or outcome.error is not None:
             return None
         if tool.max_output_chars < OFFLOAD_LEAST:
@@ -1680,7 +1852,9 @@ class Agent:
             text, limit = outcome.full_output or text, OFFLOAD_CEILING
         for hook in self.hooks:
             shown = dataclasses.replace(outcome, output=text, full_output=None)
-            replaced = await _maybe_await(hook.on_tool_result(call, shown, ctx))
+            replaced = await self._answer(
+                hook, "on_tool_result", hook.on_tool_result(call, shown, ctx)
+            )
             if replaced is None:
                 continue
             if not isinstance(replaced, str):
@@ -1691,9 +1865,15 @@ class Agent:
             text = cap(clean_text(replaced), limit)
         return clean_text(text)
 
-    async def _blocked(self, call: ToolCall, ctx: ToolContext) -> str | None:
+    async def _answer(self, hook: Hooks, method: str, value: T | Awaitable[T]) -> T:
+        """What a hook's method answered, within ``hook_timeout_s``."""
+        return await within(value, self.hook_timeout_s, f"{type(hook).__name__}.{method}")
+
+    async def _blocked(self, call: ToolCall, ctx: ToolContext) -> str | StopRun | None:
         for hook in self.hooks:
-            reason = await _maybe_await(hook.before_tool(call, ctx))
+            reason = await self._answer(hook, "before_tool", hook.before_tool(call, ctx))
+            if isinstance(reason, StopRun):
+                return reason
             if reason:
                 # The reason is stored and sent back to the model: a lone surrogate in it (a
                 # file name from os.listdir) must break neither the log nor the next request.
@@ -1710,7 +1890,7 @@ class Agent:
         first: Exception | None = None
         for observe in observers:
             try:
-                await _maybe_await(observe(run_id, record))
+                await within(observe(run_id, record), self.hook_timeout_s, "on_event")
             except Exception as exc:
                 if first is None:
                     first = exc
@@ -1744,6 +1924,9 @@ class _Run:
         self._lock = asyncio.Lock()
         self._failed_write: BaseException | None = None
         self.started_here: set[str] = set()  # calls this drive has started (see _back_off)
+        # An on_tool_result hook raised. No other call starts in this drive: its result could not
+        # be cleaned either, and the caller should hear of the bug first.
+        self.result_hook_failed = False
         self._first_copies: dict[int, dict[str, ToolCall]] = {}  # by turn: see key_of
         self.previous_render: bytes | None = None
         if self.state.turns:  # resuming: rebuild what the last model call was sent
@@ -1754,10 +1937,15 @@ class _Run:
         return cls(agent, run_id, await agent.journal.load(run_id))
 
     async def begin(
-        self, input: str | None, approvals: Mapping[str, bool], outcomes: Mapping[str, str]
+        self,
+        input: str | None,
+        approvals: Mapping[str, Decision],
+        outcomes: Mapping[str, str],
+        raise_limits: RunLimits | None,
     ) -> None:
         """Check everything the caller passed, then write it. A mistake writes nothing."""
         decisions, reports = await self.check(input, approvals, outcomes)
+        raised = self._check_raise(raise_limits)
         agent = self.agent
         if input is not None and not self.state.events:
             await self.append(
@@ -1772,16 +1960,18 @@ class _Run:
                     reset_tool_choice=agent.reset_tool_choice and agent._forces_a_call(),
                 )
             )
-        for call_id, approved in decisions:
-            await self.append(ApprovalDecided(call_id=call_id, approved=approved))
+        if raised is not None:
+            await self.append(raised)
+        for decision in decisions:
+            await self.append(decision)
         for finished, entry in reports:
             await self.append(finished)
             if entry is not None:
                 entry.forget()
 
     async def check(
-        self, input: str | None, approvals: Mapping[str, bool], outcomes: Mapping[str, str]
-    ) -> tuple[list[tuple[str, bool]], list[tuple[ToolFinished, InFlight | None]]]:
+        self, input: str | None, approvals: Mapping[str, Decision], outcomes: Mapping[str, str]
+    ) -> tuple[list[ApprovalDecided], list[tuple[ToolFinished, InFlight | None]]]:
         """Check everything the caller passed against the log, and raise for a mistake.
         Returns what is new and must be written: decisions, and outcome reports (each with
         the record of a thread left running that it settles, if any)."""
@@ -1819,21 +2009,60 @@ class _Run:
             )
         return decisions, reports
 
-    def _check_approvals(self, approvals: Mapping[str, bool]) -> list[tuple[str, bool]]:
-        new: list[tuple[str, bool]] = []
-        for call_id, approved in approvals.items():
-            if not isinstance(approved, bool):
-                raise TypeError(f"approvals[{call_id!r}] must be True or False, not {approved!r}")
+    def _check_raise(self, asked: RunLimits | None) -> LimitsRaised | None:
+        """The raise to write, or None when ``asked`` changes nothing. A run that ended is opened
+        again only if it can then go on: the agent decides once on the log as it would be, so a
+        budget raised by too little, a model whose own window is full and a run that a hook
+        stopped are refused here, not after another stop in the log."""
+        if asked is None:
+            return None
+        if not isinstance(asked, RunLimits):
+            raise TypeError(f"raise_limits must be a RunLimits or None, not {asked!r}")
+        state, agent, finished = self.state, self.agent, self.state.finished
+        if not state.events:
+            raise ValueError("a new run has no limits to raise: set them on the Agent")
+        new = raised_limits(asked, agent._limits(state))
+        if new is None:
+            return None
+        event = LimitsRaised(limits=new)
+        if finished is None:
+            return event
+        limit = LIMIT_BEHIND.get(finished.stop_reason)
+        if limit is None:
+            raise ValueError(
+                f"run {self.run_id!r} ended with {finished.stop_reason}, not at a limit that "
+                "raise_limits= can raise, so it cannot go on"
+            )
+        if getattr(new, limit) is None:
+            raise ValueError(
+                f"run {self.run_id!r} ended with {finished.stop_reason}: only a higher {limit} "
+                "lets it go on"
+            )
+        next_step = agent._decide(RunState.from_events([*state.events, event]), cancelled=False)
+        if isinstance(next_step, Finish):
+            raise ValueError(
+                f"run {self.run_id!r} would stop again at once with these limits, so nothing was "
+                f"written: {next_step.error or next_step.reason}"
+            )
+        return event
+
+    def _check_approvals(self, approvals: Mapping[str, Decision]) -> list[ApprovalDecided]:
+        new: list[ApprovalDecided] = []
+        for decision in as_decisions(approvals):
+            call_id = decision.call_id
             if call_id not in self.state.requested:
                 raise ValueError(
                     f"run {self.run_id!r} has no approval request for call {call_id!r}"
                 )
-            previous = self.state.decisions.get(call_id)
+            previous = self.state.decided.get(call_id)
             if previous is None:
-                new.append((call_id, approved))
-            elif previous != approved:
+                new.append(decision)
+            elif previous != decision:
+                was = "approved" if previous.approved else "denied"
+                same = previous.approved == decision.approved
                 raise ValueError(
-                    f"call {call_id!r} was already {'approved' if previous else 'denied'}"
+                    f"call {call_id!r} was already {was}"
+                    + (", with another note, retry or by" if same else "")
                 )
         return new
 
@@ -1969,6 +2198,21 @@ class _Run:
     def _commit(self, record: Record) -> None:
         self._seq += 1
         self.state.apply(record.event)
+
+    async def pause(
+        self, kind: Literal["approval", "outcome"], turn: int, calls: Iterable[ToolCall]
+    ) -> None:
+        """Write the pause down, once: not when the log already ends with it, so asking about a
+        paused run again adds nothing."""
+        if self.state.pause is not None:
+            return
+        results = self.state.turns[turn - 1].results
+        waiting = tuple(
+            c.id
+            for c in calls
+            if c.id not in results and (kind == "outcome" or c.id not in self.state.decisions)
+        )
+        await self.append(RunPaused(turn=turn, call_ids=waiting, kind=kind))
 
     async def finish(self, action: Finish) -> None:
         await self.append(
@@ -2276,6 +2520,31 @@ def _checked_count(name: str, value: int | None, least: int) -> int | None:
     return value
 
 
+def _checked_retries(value: int, output_type: type[BaseModel] | None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError(f"output_retries must be a whole number of 0 or more, not {value!r}")
+    if value and output_type is None:
+        raise ConfigError("output_retries needs output_type=: there is no shape to check without")
+    return value
+
+
+def _checked_seconds(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigError(f"{name} must be a number of seconds above 0, or None, not {value!r}")
+    if not (math.isfinite(value) and value > 0):
+        raise ConfigError(f"{name} must be a number of seconds above 0, or None, not {value!r}")
+    return float(value)
+
+
+def _stopping(step: _DecisionStep, stop: Finish) -> str:
+    """What a person reads about a cut-off call that is not run again, since the run stops."""
+    if step == "stop_run":
+        return f"not run again, because the run is stopping: {stop.error}"
+    return _STOPPING[stop.reason]
+
+
 def _checked_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
     checked: dict[str, str] = {}
     for key, value in (metadata or {}).items():
@@ -2478,9 +2747,3 @@ def _no_running_loop(method: str) -> None:
         f"Agent.{method}() was called inside a running event loop. "
         f"Use `await agent.a{method}(...)` instead."
     )
-
-
-async def _maybe_await(value: T | Awaitable[T]) -> T:
-    if inspect.isawaitable(value):
-        return await value
-    return value

@@ -166,6 +166,28 @@ MCP_PINNED = (
 )
 FINISHED = "a finished run is answered from its log, with no model or tool call"
 CONFIG = "a run continues only with the configuration and input that started it"
+NO_WITH_A_REASON = (
+    "a person's no reaches the log with its reason and who gave it, and the model reads the reason"
+)
+ONE_PAUSE = "every pause ends the log with one run_paused, also a second pause of the same turn"
+STOP_RUN = "StopRun from a hook or a tool ends the run with its reason, and no later call starts"
+STOP_HOLDS = (
+    "a StopRun that a generator yielded stops the run even when its cleanup fails, yields again "
+    "or hangs"
+)
+TOO_MANY = "no call of a reply that passes max_tool_calls runs, whoever continues the run"
+HANGS = "a hook or approve() that hangs ends in a clear outcome and lets go of the run's lease"
+RAISED = (
+    "a run that a limit ended goes on only when the caller raises that limit, and repeats nothing"
+)
+KEPT_BACK = (
+    "a bug in on_tool_result never turns a known side effect into an unknown outcome, "
+    "and no later call starts"
+)
+ASKED_AGAIN = (
+    "an answer of the wrong shape goes back to the model at most output_retries times, "
+    "and the message quotes none of it"
+)
 LIMITS = "a resume runs under the stricter of the logged limits and its own"
 WRITE_AHEAD = "no model call is sent before the log has stored its request"
 SHAPE = "a log no run could have written is refused, and the agent never writes one"
@@ -273,6 +295,7 @@ STORED = (
 PINNED = "a run that meshloop f4814ea paused, today's meshloop continues to its end"
 
 AGENT = "src/meshloop/agent.py"
+CONTROLS = "src/meshloop/_controls.py"
 STATE = "src/meshloop/state.py"
 OTEL = "src/meshloop/otel.py"
 TYPES = "src/meshloop/types.py"
@@ -990,8 +1013,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "limits-the-logged-limits-ignored",
         LIMITS,
         AGENT,
-        "        return logged.stricter(self.limits)",
-        "        return self.limits",
+        "        return state.limits_under(self.limits)",
+        "        return self.limits.replaced_by(state.raised)",
         "a resume by a looser agent loosens the limits the run started with",
     ),
     Mutant(
@@ -1057,8 +1080,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "shape-events-after-the-end-taken",
         SHAPE,
         STATE,
-        "        if self.finished is not None:\n            raise LogError(",
-        "        if False:\n            raise LogError(",
+        "        if self.finished is not None and not isinstance(event, LimitsRaised):\n",
+        "        if False:\n",
         "a log goes on after its run_finished",
     ),
     # Layer 1: approvals.
@@ -1066,7 +1089,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "decision-a-changed-decision-taken",
         DECISION,
         AGENT,
-        "            elif previous != approved:",
+        "            elif previous != decision:",
         "            elif False:",
         "a decision given again with the other answer is silently ignored instead of refused",
     ),
@@ -1074,9 +1097,9 @@ MUTANTS: tuple[Mutant, ...] = (
         "decision-a-repeat-is-written-again",
         DECISION,
         AGENT,
-        "            if previous is None:\n                new.append((call_id, approved))",
-        "            if previous is None or previous == approved:\n"
-        "                new.append((call_id, approved))",
+        "            if previous is None:\n                new.append(decision)",
+        "            if previous is None or previous == decision:\n"
+        "                new.append(decision)",
         "a decision given again as it was is written a second time, so the repeat fails",
     ),
     # Layer 6: URL secrets in a tool's error are redacted.
@@ -1990,6 +2013,269 @@ MUTANTS: tuple[Mutant, ...] = (
         "return conn, conn.sessions if isinstance(conn, HTTPConnection) else 0",
         "return conn, hash(conn.session_id) if isinstance(conn, HTTPConnection) else 0",
         "a server deployed again gives the new session the old one's id: its changed tool is called",
+    ),
+    # Layer 1: The caller's controls (tests/sdk/test_controls.py): a no with a reason.
+    Mutant(
+        "no-the-model-never-reads-why",
+        NO_WITH_A_REASON,
+        CONTROLS,
+        '    return text if decision.note is None else f"{text}{NOTE_JOIN}{decision.note}"',
+        "    return text",
+        "the reason is stored, and the model reads only that the call was declined",
+    ),
+    Mutant(
+        "no-try-again-is-lost",
+        NO_WITH_A_REASON,
+        CONTROLS,
+        "    text = DENIED_RETRY if decision.retry else DENIED\n",
+        "    text = DENIED\n",
+        "a person asks for a changed call, and the model is told not to try again",
+    ),
+    Mutant(
+        "no-who-said-it-is-not-stored",
+        NO_WITH_A_REASON,
+        CONTROLS,
+        "            by=_clean(answer.by),\n",
+        "            by=None,\n",
+        "the log holds a denial and not who gave it",
+    ),
+    # Layer 1: One record for each pause.
+    Mutant(
+        "pause-a-second-one-is-not-written",
+        ONE_PAUSE,
+        AGENT,
+        "        if self.state.pause is not None:\n",
+        "        if self.state.pause is not None or self.state.decisions:\n",
+        "a run that waits again after one of two decisions looks like one whose worker died",
+    ),
+    Mutant(
+        "pause-each-poll-writes-one-more",
+        ONE_PAUSE,
+        AGENT,
+        "        if self.state.pause is not None:\n",
+        "        if False:\n",
+        "asking about a paused run again adds a record each time",
+    ),
+    Mutant(
+        "pause-the-journal-does-not-know-it",
+        ONE_PAUSE,
+        JOURNAL,
+        "_PAUSES = (ApprovalRequested, OutcomeRequested, RunPaused)",
+        "_PAUSES = (ApprovalRequested, OutcomeRequested)",
+        "a scan is handed every run that waits for a person",
+    ),
+    # Layer 1: StopRun.
+    Mutant(
+        "stop-a-tools-stop-is-only-text",
+        STOP_RUN,
+        TOOLS,
+        "        stop=output.stop if isinstance(output, _StopText) else None,",
+        "        stop=None,",
+        "a tool returns StopRun and the run goes on, with the reason as an ordinary result",
+    ),
+    Mutant(
+        "stop-one-inside-a-result-is-json",
+        STOP_RUN,
+        TOOLS,
+        "    return to_text(value) if asked is None else _StopText.of(asked)\n",
+        "    return to_text(value) if asked is not value else _StopText.of(asked)\n",
+        "a stop in a list is sent to the model as JSON, and the next side effect starts",
+    ),
+    Mutant(
+        "stop-the-one-a-generator-yields-is-passed-over",
+        STOP_RUN,
+        TOOLS,
+        "        if _asks_to_stop(item):\n            try:\n                items.close()\n",
+        "        if isinstance(item, StopRun):\n            continue\n"
+        "        if _asks_to_stop(item):\n            try:\n                items.close()\n",
+        "a generator that yields StopRun runs on, and so does the run",
+    ),
+    Mutant(
+        "stop-lost-when-the-cleanup-fails",
+        STOP_HOLDS,
+        TOOLS,
+        "            except BaseException as exc:  # on a tool thread, so it is never someone's cancel\n"
+        "                _log_cleanup(exc)\n",
+        "            except BaseException as exc:\n"
+        "                _log_cleanup(exc)\n"
+        "                raise\n",
+        "a generator yields StopRun, its finally block fails, and the call is only a failed one",
+    ),
+    Mutant(
+        "stop-lost-when-an-async-cleanup-fails",
+        STOP_HOLDS,
+        TOOLS,
+        "            except (Exception, SystemExit, KeyboardInterrupt) as exc:\n"
+        "                _log_cleanup(exc)\n",
+        "            except (Exception, SystemExit, KeyboardInterrupt) as exc:\n"
+        "                _log_cleanup(exc)\n"
+        "                raise\n",
+        "the same for an async generator",
+    ),
+    Mutant(
+        "stop-lost-when-the-cleanup-hangs",
+        STOP_HOLDS,
+        TOOLS,
+        "    if attempt.stop is not None and (job is None or not t.side_effect):\n",
+        "    if False:\n",
+        "a cleanup that outlasts the deadline makes a timeout of the stop, and the email goes out",
+    ),
+    Mutant(
+        "stop-the-next-side-effect-starts",
+        STOP_RUN,
+        AGENT,
+        "            stopped = run.state.stop_request is not None\n",
+        "            stopped = False\n",
+        "a tool stopped the run, and the email the same reply asked for next still goes out",
+    ),
+    Mutant(
+        "stop-it-does-not-end-the-run",
+        STOP_RUN,
+        AGENT,
+        "        if asked is not None:\n",
+        "        if False:\n",
+        "the stop is in the log, and the decision passes over it",
+    ),
+    # Layer 1: max_tool_calls.
+    Mutant(
+        "calls-one-reply-too-many",
+        TOO_MANY,
+        AGENT,
+        "state.tool_calls_asked > most:",
+        "state.tool_calls_asked > most + 1:",
+        "a reply one call over the limit runs all of its calls",
+    ),
+    Mutant(
+        "calls-a-looser-agent-drops-the-limit",
+        TOO_MANY,
+        TYPES,
+        "            max_tool_calls=_stricter(self.max_tool_calls, other.max_tool_calls),",
+        "            max_tool_calls=other.max_tool_calls,",
+        "a resume by an agent without the limit runs without it",
+    ),
+    # Layer 1: The time limit for hooks and approve().
+    Mutant(
+        "hang-no-time-limit",
+        HANGS,
+        CONTROLS,
+        "    clock = asyncio.timeout(limit_s)",
+        "    clock = asyncio.timeout(None)",
+        "a hung hook holds the run and its lease for ever",
+    ),
+    Mutant(
+        "hang-approve-raises-instead-of-pausing",
+        HANGS,
+        AGENT,
+        "            except HookTimeout as late:",
+        "            except ZeroDivisionError as late:",
+        "an approve that hangs ends arun with an exception, and nobody is asked",
+    ),
+    # Layer 1: raising a limit.
+    Mutant(
+        "raise-it-does-not-hold",
+        RAISED,
+        STATE,
+        "        return logged.stricter(own).replaced_by(self.raised)",
+        "        return logged.stricter(own)",
+        "the raise is in the log, and the old limit stops the run again",
+    ),
+    Mutant(
+        "raise-a-lower-value-is-taken",
+        RAISED,
+        CONTROLS,
+        "        if value < current:\n",
+        "        if False:\n",
+        "raise_limits with a lower value is not told so",
+    ),
+    Mutant(
+        "raise-too-little-opens-the-run",
+        RAISED,
+        AGENT,
+        "        if isinstance(next_step, Finish):\n",
+        "        if False:\n",
+        "a budget still under what was spent opens the run, only to end it again",
+    ),
+    Mutant(
+        "raise-an-ended-run-stays-ended",
+        RAISED,
+        AGENT,
+        "            if not records or (ended and raise_limits is None):\n",
+        "            if not records or ended:\n",
+        "the raise is ignored without a word, and the old end comes back",
+    ),
+    # Layer 1: A bug in on_tool_result.
+    Mutant(
+        "kept-back-the-call-is-left-open",
+        KEPT_BACK,
+        AGENT,
+        "            if not self._side_effect(call) and outcome.stop is None:  # running it again is safe\n",
+        "            if True:\n",
+        "an email that went out is put to a person as an unknown outcome",
+    ),
+    Mutant(
+        "kept-back-the-raw-text-is-stored",
+        KEPT_BACK,
+        AGENT,
+        "            text = WITHHELD\n",
+        "            text = outcome.output\n",
+        "the text the hook was to clean is stored and sent as it was",
+    ),
+    Mutant(
+        "kept-back-the-bug-is-hidden",
+        KEPT_BACK,
+        AGENT,
+        "            kept.append(exc)\n            text",
+        "            text",
+        "the hook's exception never reaches the caller",
+    ),
+    Mutant(
+        "kept-back-the-next-side-effect-starts",
+        KEPT_BACK,
+        AGENT,
+        "            return _is_set(cancel) or stopped or run.result_hook_failed\n",
+        "            return _is_set(cancel) or stopped\n",
+        "the hook that cleans results is broken, and the reply's next email goes out",
+    ),
+    Mutant(
+        "kept-back-a-lookups-stop-is-lost",
+        KEPT_BACK,
+        AGENT,
+        "            if not self._side_effect(call) and outcome.stop is None:",
+        "            if not self._side_effect(call):",
+        "a read-only tool stopped the run, the hook failed, and the stop is in no record",
+    ),
+    # Layer 1: An answer of the wrong shape.
+    Mutant(
+        "again-once-more-than-allowed",
+        ASKED_AGAIN,
+        AGENT,
+        "tried >= self.output_retries:",
+        "tried > self.output_retries:",
+        "the model is asked once more than output_retries says, also at the default of 0",
+    ),
+    Mutant(
+        "again-without-saying-why",
+        ASKED_AGAIN,
+        STATE,
+        "                out.append(UserMessage(content=turn.feedback))",
+        "                pass",
+        "the model is asked again and never told what was wrong",
+    ),
+    Mutant(
+        "again-a-validators-message-is-sent",
+        ASKED_AGAIN,
+        CONTROLS,
+        'if "url" in error and error["type"] not in _MAY_QUOTE else _OWN_RULE',
+        'if error["msg"] else _OWN_RULE',
+        "a validator's message quotes the value, and text from a web page is a user message",
+    ),
+    Mutant(
+        "again-an-unknown-key-is-named",
+        ASKED_AGAIN,
+        CONTROLS,
+        'str(p) if isinstance(p, int) or p in names else "*" for p',
+        "str(p) for p",
+        "a key the answer made up is written into a user message as it stands",
     ),
 )
 

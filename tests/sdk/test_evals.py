@@ -113,7 +113,7 @@ from meshloop.guard import TaintGate
 from meshloop.providers import OpenAICompatible
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
-from meshloop.types import AssistantMessage, ModelRequest, ModelResponse
+from meshloop.types import AssistantMessage, ModelRequest, ModelResponse, StopRun
 
 pytestmark = pytest.mark.asyncio
 
@@ -2503,6 +2503,8 @@ KEY_SAMPLES: dict[str, Any] = {
     "sequential_side_effects": False,
     "max_context_tokens": 100_000,
     "offload_over_chars": 10_000,
+    "max_tool_calls": 5,
+    "output_retries": 1,
 }
 # Made when a test asks, so no provider or journal outlives it. Each one gives the Agent a
 # provider that sends another request body (an OpenAI-compatible server's extra fields).
@@ -2521,6 +2523,8 @@ LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], dict[str, Any]]] = {
     "hooks": lambda: {"hooks": [Hooks()]},
     "on_event": lambda: {"on_event": lambda event: None},
     "on_delta": lambda: {"on_delta": lambda delta: None},
+    "hook_timeout_s": lambda: {"hook_timeout_s": 5.0},
+    "max_parallel_tools": lambda: {"max_parallel_tools": 2},
 }
 
 
@@ -2550,10 +2554,12 @@ async def test_each_setting_in_the_fingerprint_or_the_key_changes_it_and_one_lef
         other = agent_with(**{name: value})
         assert other.fingerprint != base.fingerprint and agent_key(other) != key, name
     for name, value in KEY_SAMPLES.items():
-        other = agent_with(**{name: value})
+        needs = {"output_type": Status} if name == "output_retries" else {}  # refused without it
+        without = agent_with(**needs)
+        other = agent_with(**needs, **{name: value})
         same_tools = name != "offload_over_chars"  # it adds the read_result tool
-        assert (other.fingerprint == base.fingerprint) is same_tools, name
-        assert agent_key(other) != key, name
+        assert (other.fingerprint == without.fingerprint) is same_tools, name
+        assert agent_key(other) != agent_key(without), name
     longer = agent_with(offload_over_chars=12_000)  # the length is in the key alone
     assert agent_key(longer) != agent_key(agent_with(offload_over_chars=10_000))
     for name, settings in THROUGH_PROVIDER_SAMPLES.items():
@@ -2862,6 +2868,8 @@ async def test_the_key_format_is_frozen():
                 "sequential_side_effects": True,
                 "max_context_tokens": None,
                 "offload_over_chars": None,
+                "max_tool_calls": None,
+                "output_retries": 0,
             },
             "tool": {"timeout_s": 30.0, "max_output_chars": 20_000},
             "provider": {
@@ -3871,6 +3879,7 @@ EVAL_READS = {
     StopReason.REFUSED: {"graded"},
     StopReason.PROVIDER_UNAVAILABLE: {"error"},
     StopReason.CONTEXT_FULL: {"graded"},  # a limit of the agent's own, like max_turns
+    StopReason.MAX_TOOL_CALLS: {"graded"},
 }
 
 
@@ -3920,6 +3929,29 @@ async def test_every_stop_reason_is_placed_and_every_event_type_reaches_the_read
         seen |= {record.event.type for record in records}
     assert endings == set(StopReason), set(StopReason) - endings
     assert seen == event_types(), event_types() - seen
+
+
+@pytest.mark.parametrize("stop_reason", [StopReason.ERROR, StopReason.BUDGET])
+async def test_a_run_that_the_agents_own_tool_or_hook_stopped_is_graded(stop_reason):
+    """StopRun is the agent's own doing, whatever word it ends the run with. So "error" is not read as a model call that failed for good, nor "budget" as an outage that lost attempts spent: either would take the trial out of the pass rate."""
+
+    @tool
+    def close_desk() -> StopRun:
+        """Close the desk."""
+        return StopRun("the desk is closed", stop_reason=stop_reason)
+
+    asks = calls(call("close_desk", id="c1"), cost_usd=0.01, lost_attempts=1)
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(asks),
+        tools=[close_desk],
+        budget_usd=1.0,
+        prices={"fake": Price(input=1.0, output=1.0)},
+        max_output_tokens=10,
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await agent.arun("x")
+    assert (result.stop_reason, eval_reads(list(result.events))) == (stop_reason, "graded")
 
 
 @pytest.mark.parametrize("path", GOLDEN_LOGS, ids=lambda path: path.stem)

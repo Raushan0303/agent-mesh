@@ -79,17 +79,21 @@ from typing import TYPE_CHECKING, Any, Literal, assert_never
 from .agent import CANCELLED_INSIDE, MODEL_ATTEMPTS, Hooks
 from .errors import ConfigError, LogError
 from .events import (
+    AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
     Event,
+    LimitsRaised,
     ModelFailed,
     ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
+    StopRequested,
     ToolFinished,
     ToolOutputStored,
     ToolStarted,
@@ -155,6 +159,7 @@ FAILED_STOPS = frozenset(
         StopReason.REFUSED,
         StopReason.PROVIDER_UNAVAILABLE,
         StopReason.CONTEXT_FULL,
+        StopReason.MAX_TOOL_CALLS,
     }
 )
 # Tool results that did not come from running the tool: they get a span, but no duration.
@@ -525,6 +530,8 @@ def _sent_newest_first(state: RunState) -> Iterator[dict[str, Any]]:
     each reply and its results in the order the model asked for them), newest first and in
     the GenAI shape. Made one message at a time, as ``_json_newest`` reads them."""
     for turn in reversed(state.turns):
+        if turn.feedback is not None:
+            yield _user_message(turn.feedback)
         for call in reversed(turn.calls):
             result = turn.results.get(call.id)
             if result is not None:
@@ -737,7 +744,9 @@ class _Trace:
     ``run_finished``, with the last approval or outcome request of a pause, or with a model
     failure that leaves the run open (``provider_unavailable``). The last request of a pause
     is known at once when no later call of the turn could still be asked about; otherwise it
-    is known at the next record that is not a request (or at ``finish``).
+    is known at the ``run_paused`` that follows (in an older log, at the next record that is
+    not a request, or at ``finish``). A resume that decided only some calls asks nothing new:
+    there ``run_paused`` itself is the end.
 
     ``_record`` has a case for every event type, and mypy checks that none is missing: a
     reader classifies every event (rule R4).
@@ -804,6 +813,14 @@ class _Trace:
             self.call_base = before.cost
         self.clock_ns = max(self.clock_ns, at)
         ops: list[_Op] = []
+        if isinstance(event, RunPaused) and self.phase != "open":
+            # The segment ends, or has ended, at the pause's last request. In another process
+            # than the one that wrote the requests it adds no segment: nothing was done in it.
+            if self.phase == "pausing":
+                ops += self._close(self.pause, money=before)
+            if not self.run_span_sent and cut_off:
+                ops.append(self._run_span())
+            return ops if emit else []
         if self.phase == "pausing" and not self._continues_pause(event):
             ops += self._close(self.pause, money=before)  # it ended at the record before
         if isinstance(event, RunStarted):
@@ -907,8 +924,8 @@ class _Trace:
         after a kill or an outage. An outage may well have been sent whole. But a worker often
         stops after one, outages are rare, and equal copies do less harm than no root. A pause
         is common, so after a whole one the span is not sent again. Nor is it while a run still
-        waits for a person in an open segment (a resume that decided only some calls pauses
-        without a record)."""
+        waits for a person in an open segment (a resume that decided only some calls, by a
+        meshloop that did not write ``run_paused`` yet)."""
         if self.phase == "none":
             return bool(self.state.events) and isinstance(self.state.events[-1], ModelFailed)
         if self.phase == "pausing":  # one more request: that process never finished the pause
@@ -1037,6 +1054,11 @@ class _Trace:
         match event:
             case RunFinished():
                 return self._close(event.stop_reason, finished=event)
+            case RunPaused():
+                approval = event.kind == "approval"
+                return self._close(
+                    StopReason.NEEDS_APPROVAL if approval else StopReason.OUTCOME_UNKNOWN
+                )
             case ModelFailed() if self._outage(event):
                 return self._close(StopReason.PROVIDER_UNAVAILABLE, failure=event)
             case ApprovalRequested():
@@ -1057,7 +1079,9 @@ class _Trace:
         return event.retryable and self.state.unanswered_requests < MODEL_ATTEMPTS
 
     def _continues_pause(self, event: Event) -> bool:
-        """True when ``event`` is one more request of the pause that is being written."""
+        """True when ``event`` is one more record of the pause that is being written."""
+        if isinstance(event, RunPaused):
+            return True
         if self.pause is StopReason.NEEDS_APPROVAL:
             return isinstance(event, ApprovalRequested)
         return isinstance(event, OutcomeRequested)
@@ -1176,6 +1200,12 @@ class _Trace:
                 ops.append(_Mark(CANCEL_REQUESTED, at, where))
             case ToolOutputStored():
                 pass  # the call's own tool_finished follows it, and is the tool's span
+            case RunPaused():
+                pass  # it ends the segment (_maybe_end), whose stop reason says it
+            case StopRequested():
+                pass  # the run_finished that follows says it, on the segment
+            case AnswerRejected() | LimitsRaised():
+                pass  # what follows shows it: another model call, or a new segment
             case _:
                 assert_never(event)
         return ops
@@ -1632,6 +1662,11 @@ class _Note:
         event = record.event
         return record.seq == 0 and isinstance(event, RunStarted) and event.nonce == self.nonce
 
+    def is_paused_by(self, record: Record) -> bool:
+        """True when ``record`` is the ``run_paused`` that follows the request noted here."""
+        asked = isinstance(self.event, ApprovalRequested | OutcomeRequested)
+        return asked and record.seq == self.seq + 1 and isinstance(record.event, RunPaused)
+
 
 def _note_of(seq: int, event: Event, nonce: str | None) -> _Note:
     return _Note(seq, None if isinstance(event, RunFinished) else event, nonce)
@@ -1659,8 +1694,7 @@ class OpenTelemetryHooks(Hooks):
     * Times come from the log, never from the clock.
     * No span stays open while a run waits for a person or for its provider: a pause ends
       its segment, and so does a model failure that leaves the run open
-      (``provider_unavailable``). (When the log cannot yet tell whether a pause is complete,
-      the segment ends at the run's next record or at ``close()``; see the ADR.)
+      (``provider_unavailable``).
     * A run resumed in another process continues the same trace. Pass the agent's journal as
       ``journal=`` so this hook can read the records it did not see. Without one, such a run
       gets no spans here, and a warning says so.
@@ -1855,6 +1889,9 @@ class OpenTelemetryHooks(Hooks):
         note = self._done.get(run_id)
         if note is None:
             return True, None
+        if note.is_paused_by(record):  # its segment ended at the last request: nothing to read
+            self._note(self._done, run_id, seq, record.event, note.nonce)
+            return False, None
         if note.repeats(record) or 0 < seq < note.seq:
             return False, None  # delivered again
         del self._done[run_id]

@@ -14,9 +14,9 @@ This file holds that promise in three parts:
    every stop, a budget whose cost is unknown before a cancel, a cancel before a spent budget,
    every stop before the calls of the last reply, a loop before an approval, the calls of the
    last reply before max_turns, and max_turns before the breaker.
-3. Every pair of steps (66, the last step "call the model" aside) is a row of one table: a log
-   where both steps hold, which the earlier one must decide (49 pairs), or the reason the two
-   cannot hold at once in a log a run writes (17). A pair left out fails the table test.
+3. Every pair of steps (136, the last step "call the model" aside) is a row of one table: a log
+   where both steps hold, which the earlier one must decide (98 pairs), or the reason the two
+   cannot hold at once in a log a run writes (38). A pair left out fails the table test.
 
 Swapping 5 and 6, 6 and 7, or 11 and 12 once passed every test. Later, a loop moved before the
 stops, a rejected key moved after them, and the stops moved before a final reply still passed
@@ -35,6 +35,7 @@ from itertools import combinations
 from typing import Any, get_args
 
 import pytest
+from pydantic import BaseModel
 
 from meshloop import (
     Agent,
@@ -61,11 +62,12 @@ from meshloop.agent import (
     Finish,
     FinishStored,
     RunTools,
+    SendBack,
     _DecisionStep,
     _declined,
 )
 from meshloop.context import handle_for
-from meshloop.events import Event, ToolOutputStored
+from meshloop.events import AnswerRejected, Event, StopRequested, ToolOutputStored
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM
 from meshloop.tools import idempotency_key
@@ -78,6 +80,14 @@ ORDER_CLAIM = (
 MODEL = "fake"
 PRICES = {MODEL: Price(input=1.0, output=1.0)}
 USAGE = Usage(input_tokens=100, output_tokens=10)
+
+
+class Refunded(BaseModel):
+    order: int
+
+
+# An agent whose answers must match a shape, and get one more try when they do not.
+ONE_RETRY: dict[str, Any] = {"output_type": Refunded, "output_retries": 1}
 
 
 @tool
@@ -187,6 +197,12 @@ class Log:
         )
         return self
 
+    def stop_run(self, turn: int) -> "Log":
+        """A hook stopped the run before the calls of ``turn`` started."""
+        why = StopRequested(turn=turn, stop_reason=StopReason.CANCELLED, reason="desk closed")
+        self.events.append(why)
+        return self
+
     def fail(self, turn: int, *, retryable: bool) -> "Log":
         self.request(turn)
         self.events.append(
@@ -258,6 +274,11 @@ STEPS: dict[str, Case] = {
         ),
         stops(StopReason.REFUSED),
     ),
+    "send_back": Case(
+        lambda: Log().reply(1, text="Refunded."),
+        lambda action: isinstance(action, SendBack) and "Refunded" in action.feedback,
+        settings=ONE_RETRY,
+    ),
     "final": Case(lambda: Log().reply(1, text="Refunded."), stops(StopReason.ANSWER)),
     "model_failed": Case(lambda: Log().turn(1).fail(2, retryable=False), stops(StopReason.ERROR)),
     "finish_stored": Case(
@@ -280,6 +301,15 @@ STEPS: dict[str, Case] = {
         lambda: Log().reply(1, lookup_call(1), cost_usd=0.02).result(1, lookup_call(1)),
         stops(StopReason.BUDGET),
         settings={"budget_usd": 0.01},
+    ),
+    "stop_run": Case(
+        lambda: Log().reply(1, lookup_call(1)).stop_run(1),
+        lambda action: stops(StopReason.CANCELLED)(action) and action.error == "desk closed",
+    ),
+    "max_tool_calls": Case(
+        lambda: Log().turn(1).reply(2, lookup_call(2)),
+        stops(StopReason.MAX_TOOL_CALLS),
+        settings={"max_tool_calls": 1},
     ),
     "loop": Case(loop_log, stops(StopReason.LOOP_DETECTED), settings={"loop_limit": 2}),
     "approval": Case(
@@ -321,8 +351,8 @@ def test_every_decision_step_is_reached(step: str):
 
 # ---- 2. the pairs of steps that can hold at once ------------------------------------------------
 
-# Each stop of steps 5 to 7, made by a log and the Agent's settings: (the log, cancelled now,
-# the settings). ``with_call`` adds the reply's calls, so the same stop can meet a later step.
+# Each stop of steps 5 to 7c, made by a log and the Agent's settings: (the log, cancelled now,
+# the settings). ``calls`` are the reply's, so the same stop can meet a later step.
 STOPS: dict[StopReason, Callable[..., tuple[Log, bool, dict[str, Any]]]] = {
     StopReason.ERROR: lambda *calls: (
         Log().reply(1, *calls, cost_usd=None),
@@ -335,11 +365,17 @@ STOPS: dict[StopReason, Callable[..., tuple[Log, bool, dict[str, Any]]]] = {
         False,
         {"budget_usd": 0.01},
     ),
+    StopReason.MAX_TOOL_CALLS: lambda *calls: (
+        Log().reply(1, *calls, lookup_call(9)),
+        False,
+        {"max_tool_calls": 1},
+    ),
 }
 STOP_STEP = {
     StopReason.ERROR: "cost_unknown",
     StopReason.CANCELLED: "cancelled",
     StopReason.BUDGET: "budget",
+    StopReason.MAX_TOOL_CALLS: "max_tool_calls",
 }
 
 
@@ -353,6 +389,51 @@ def test_a_call_cut_off_by_a_crash_is_put_to_a_person_before_any_stop(reason: St
     assert reached == "cut_off"
     assert isinstance(action, AwaitOutcome), action
     assert (action.calls, action.stopping) == ((EMAIL,), _STOPPING[reason])
+
+
+@pytest.mark.proof(ORDER_CLAIM)
+def test_a_run_that_a_hook_stopped_still_asks_about_a_cut_off_call_first():
+    """Step 4 before step 7b. A crash cut off a side effect, and on the resume a hook stops the run. The person is asked first, and reads why the run is stopping: in the hook's own words, not in those of a cancel."""
+    log = Log().reply(1, EMAIL).start(1, EMAIL).stop_run(1)
+    reached, action = decide(log.state())
+    assert reached == "cut_off" and isinstance(action, AwaitOutcome)
+    assert "desk closed" in (action.stopping or "")
+
+
+@pytest.mark.proof(ORDER_CLAIM)
+@pytest.mark.parametrize(
+    ("cost", "cancelled", "settings"),
+    [
+        pytest.param(None, False, {"budget_usd": 1.0}, id="cost_unknown"),
+        pytest.param(0.001, True, {}, id="cancelled"),
+        pytest.param(0.02, False, {"budget_usd": 0.01}, id="budget"),
+        pytest.param(0.001, False, {"max_tool_calls": 1}, id="max_tool_calls"),
+        pytest.param(0.001, False, {"max_turns": 2}, id="max_turns"),
+        pytest.param(0.001, False, {"output_retries": 0}, id="no retries"),
+    ],
+)
+def test_a_wrong_answer_is_not_sent_back_when_the_run_may_not_ask_again(cost, cancelled, settings):
+    """Step 1b holds only for a run that may make another model call. With the budget spent or unmeasurable, a cancel, too many tool calls or no model call left, the malformed answer ends the run at step 2, as it did before retries existed: the caller keeps its text, and nothing more is paid for."""
+    calls_two = (lookup_call(1), lookup_call(9))
+    log = Log().reply(1, *calls_two)
+    for one in calls_two:
+        log.result(1, one)
+    log.reply(2, text="Refunded.", cost_usd=cost)
+    reached, _ = decide(log.state(), **ONE_RETRY)
+    assert reached == "send_back"
+    reached, action = decide(log.state(), cancelled=cancelled, **{**ONE_RETRY, **settings})
+    assert (reached, action.reason) == ("final", StopReason.ERROR)
+
+
+@pytest.mark.proof(ORDER_CLAIM)
+def test_an_answer_that_was_sent_back_no_longer_ends_the_run():
+    """Step 2 passes over an answer that answer_rejected follows: the model is asked again, and only as often as output_retries says."""
+    log = Log().reply(1, text="Refunded.")
+    log.events.append(AnswerRejected(turn=1, feedback="Answer with JSON."))
+    assert decide(log.state(), **ONE_RETRY)[0] == "call_model"
+    log.reply(2, text="Refunded again.")
+    reached, action = decide(log.state(), **ONE_RETRY)
+    assert (reached, action.reason) == ("final", StopReason.ERROR)
 
 
 @pytest.mark.proof(ORDER_CLAIM)
@@ -444,6 +525,7 @@ class Meet:
 SHAPE: dict[str, Callable[[Any], bool]] = {
     "refused": stops(StopReason.REFUSED),
     # a reply with no calls: its answer, or why it has none (cut off, empty, malformed)
+    "send_back": lambda action: isinstance(action, SendBack),
     "final": lambda action: (
         isinstance(action, Finish)
         and action.reason in (StopReason.ANSWER, StopReason.MAX_TOKENS, StopReason.ERROR)
@@ -454,6 +536,8 @@ SHAPE: dict[str, Callable[[Any], bool]] = {
     "cost_unknown": stops(StopReason.ERROR),
     "cancelled": stops(StopReason.CANCELLED),
     "budget": stops(StopReason.BUDGET),
+    "stop_run": stops(StopReason.CANCELLED),
+    "max_tool_calls": stops(StopReason.MAX_TOOL_CALLS),
     "loop": stops(StopReason.LOOP_DETECTED),
     "approval": lambda action: isinstance(action, AskApproval),
     "run_tools": lambda action: isinstance(action, RunTools),
@@ -542,11 +626,105 @@ CALLS_OPEN = (
     "failure or an unanswered request never meets a call that is pending or cut off"
 )
 
+NO_CALL_LEFT = (
+    "a wrong answer is sent back only when the run may ask the model again, which a stop or a "
+    "used-up max_turns rules out (see the test of step 1b above)"
+)
+SENT_BACK_ONCE = (
+    "the model is asked again only after answer_rejected, and an answer is sent back once: no "
+    "model failure and no unanswered request can meet one that still waits for it"
+)
+STOPPED_FOR_GOOD = (
+    "a run that a hook or a tool stopped never asks the model again, also after a raised limit: "
+    "no later reply, model failure or unanswered request can meet the stop"
+)
+
+
+def two_lookups(cost: float | None = 0.001, results: int = 2) -> Log:
+    """A reply with two calls, one more than ``max_tool_calls=1`` allows, and their results."""
+    both = (lookup_call(1), lookup_call(9))
+    log = Log(limits=RunLimits(max_tool_calls=10)).reply(1, *both, cost_usd=cost)
+    for one in both[:results]:
+        log.result(1, one)
+    return log
+
+
+def two_lookups_then_crashes() -> Log:
+    log = two_lookups()
+    for _ in range(MODEL_ATTEMPTS):
+        log.request(2)
+    return log
+
+
+# The run asks for more calls than a resume allows (a resume may tighten the limit).
+ONE_CALL: dict[str, Any] = {"max_tool_calls": 1}
+# The pairs of steps 1b, 7b and 7c: what a caller can ask for.
+CONTROL_PAIRS: dict[tuple[str, str], Meet | str] = {
+    ("refused", "send_back"): Meet(
+        lambda: Log().reply(1, text="Refunded.", finish_reason="content_filter"),
+        settings=ONE_RETRY,
+    ),
+    ("send_back", "final"): Meet(STEPS["send_back"].log, settings=ONE_RETRY),
+    ("send_back", "model_failed"): SENT_BACK_ONCE,
+    ("send_back", "breaker"): SENT_BACK_ONCE,
+    **{
+        ("send_back", step): NO_CALLS
+        for step in ("finish_stored", "cut_off", "loop", "approval", "run_tools")
+    },
+    **{
+        ("send_back", step): NO_CALL_LEFT
+        for step in (*STOP_BY_STEP, "stop_run", "max_tool_calls", "max_turns")
+    },
+    ("refused", "stop_run"): STOPPED_FOR_GOOD,
+    ("final", "stop_run"): STOPPED_FOR_GOOD,
+    ("model_failed", "stop_run"): STOPPED_FOR_GOOD,
+    ("finish_stored", "stop_run"): Meet(
+        lambda: Log().reply(1, lookup_call(1), lookup_call(9)).store(1, lookup_call(1)).stop_run(1)
+    ),
+    ("cut_off", "stop_run"): Meet(lambda: Log().reply(1, EMAIL).start(1, EMAIL).stop_run(1)),
+    **{
+        (stop, "stop_run"): with_stop(
+            stop, lambda cost: Log().reply(1, lookup_call(1), cost_usd=cost).stop_run(1)
+        )
+        for stop in STOP_BY_STEP
+    },
+    ("stop_run", "max_tool_calls"): Meet(
+        lambda: two_lookups(results=0).stop_run(1), settings=ONE_CALL
+    ),
+    ("stop_run", "loop"): Meet(lambda: looping().stop_run(3), settings={"loop_limit": 2}),
+    ("stop_run", "approval"): Meet(lambda: Log().reply(1, REFUND).stop_run(1)),
+    ("stop_run", "run_tools"): Meet(STEPS["stop_run"].log),
+    ("stop_run", "max_turns"): Meet(STEPS["stop_run"].log, settings={"max_turns": 1}),
+    ("stop_run", "breaker"): STOPPED_FOR_GOOD,
+    ("refused", "max_tool_calls"): Meet(lambda: refusal(2)(two_lookups()), settings=ONE_CALL),
+    ("final", "max_tool_calls"): Meet(
+        lambda: two_lookups().reply(2, text="Done."), settings=ONE_CALL
+    ),
+    ("model_failed", "max_tool_calls"): Meet(
+        lambda: two_lookups().fail(2, retryable=False), settings=ONE_CALL
+    ),
+    ("finish_stored", "max_tool_calls"): Meet(
+        lambda: two_lookups(results=0).store(1, lookup_call(1)), settings=ONE_CALL
+    ),
+    ("cut_off", "max_tool_calls"): Meet(
+        lambda: Log().reply(1, EMAIL, lookup_call(9)).start(1, EMAIL), settings=ONE_CALL
+    ),
+    **{(stop, "max_tool_calls"): with_stop(stop, two_lookups, **ONE_CALL) for stop in STOP_BY_STEP},
+    ("max_tool_calls", "loop"): Meet(looping, settings={"loop_limit": 2, **ONE_CALL}),
+    ("max_tool_calls", "approval"): Meet(
+        lambda: Log().reply(1, REFUND, lookup_call(9)), settings=ONE_CALL
+    ),
+    ("max_tool_calls", "run_tools"): Meet(STEPS["max_tool_calls"].log, settings=ONE_CALL),
+    ("max_tool_calls", "max_turns"): Meet(two_lookups, settings={"max_turns": 1, **ONE_CALL}),
+    ("max_tool_calls", "breaker"): Meet(two_lookups_then_crashes, settings=ONE_CALL),
+}
+
 # Every pair of steps of the order, the earlier first: a log where both hold (the earlier one
 # must decide), or the reason they cannot meet. "call_model" is left out: it decides only when
 # no other step holds, which each row of STEPS shows for its step. A step added to the order
 # without its pairs here fails the table test below.
 PAIRS: dict[tuple[str, str], Meet | str] = {
+    **CONTROL_PAIRS,
     ("refused", "final"): Meet(STEPS["refused"].log),
     ("refused", "model_failed"): AFTER_THE_END,
     ("refused", "finish_stored"): NOTHING_STORED,
@@ -723,8 +901,15 @@ HOLDS: dict[str, Callable[[Agent, RunState, RunLimits, bool], bool]] = {
     "refused": lambda ag, state, limits, cancelled: (
         state.last_turn is not None and _declined(state.last_turn) is not None
     ),
+    "send_back": lambda ag, state, limits, cancelled: (
+        state.last_turn is not None
+        and not state.last_turn.calls
+        and ag._send_back(state, state.last_turn, limits, cancelled=cancelled) is not None
+    ),
     "final": lambda ag, state, limits, cancelled: (
-        state.last_turn is not None and not state.last_turn.calls
+        state.last_turn is not None
+        and not state.last_turn.calls
+        and state.last_turn.feedback is None
     ),
     "model_failed": lambda ag, state, limits, cancelled: (
         state.model_failure is not None and not state.model_failure.retryable
@@ -737,6 +922,11 @@ HOLDS: dict[str, Callable[[Agent, RunState, RunLimits, bool], bool]] = {
     "cancelled": lambda ag, state, limits, cancelled: cancelled or state.cancel_requested,
     "budget": lambda ag, state, limits, cancelled: (
         limits.budget_usd is not None and state.cost_usd >= limits.budget_usd
+    ),
+    "stop_run": lambda ag, state, limits, cancelled: state.stop_request is not None,
+    "max_tool_calls": lambda ag, state, limits, cancelled: (
+        limits.max_tool_calls is not None
+        and sum(len(turn.calls) for turn in state.turns) > limits.max_tool_calls
     ),
     "loop": lambda ag, state, limits, cancelled: _repeats(state, limits),
     "approval": lambda ag, state, limits, cancelled: _asks(ag, state),

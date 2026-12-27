@@ -40,11 +40,12 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, time
 from typing import Any
 
+from .._controls import Decision
 from ..agent import Agent
 from ..errors import ConfigError, ReplayError
 from ..events import RunStarted
 from ..result import RunResult
-from ..types import clean_text
+from ..types import RunLimits, clean_text
 from .base import (
     MAX_FACT_CHARS,
     MAX_QUERY_CHARS,
@@ -194,9 +195,10 @@ class MemoryContext:
         group: str | None = None,
         query: str | None = None,
         run_id: str | None = None,
-        approvals: Mapping[str, bool] | None = None,
+        approvals: Mapping[str, Decision] | None = None,
         outcomes: Mapping[str, str] | None = None,
         cancel: asyncio.Event | None = None,
+        raise_limits: RunLimits | None = None,
     ) -> RunResult:
         """Start a run with recalled facts, or continue one, as ``Agent.arun`` does.
 
@@ -228,7 +230,11 @@ class MemoryContext:
                             f"run {run_id!r} already exists with a different question"
                         )
                 return await agent.arun(
-                    run_id=run_id, approvals=approvals, outcomes=outcomes, cancel=cancel
+                    run_id=run_id,
+                    approvals=approvals,
+                    outcomes=outcomes,
+                    cancel=cancel,
+                    raise_limits=raise_limits,
                 )
         if input is None:
             raise ValueError("input= is required to start a new run")
@@ -239,6 +245,8 @@ class MemoryContext:
                 "a new run has no calls to decide yet: approvals= and outcomes= continue a "
                 "run that paused"
             )
+        if raise_limits is not None:
+            raise ValueError("a new run has no limits to raise: set them on the Agent")
         composed = await self.compose(input, group=group, query=query, cancel=cancel)
         return await agent.arun(composed, run_id=run_id, cancel=cancel)
 

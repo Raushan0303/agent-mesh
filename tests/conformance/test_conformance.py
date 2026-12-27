@@ -1118,6 +1118,16 @@ CASES: list[Case] = [
         tool_errors=(None, None),
         checks=(stop_says("used all 2 model calls"),),
     ),
+    Case(
+        "a-reply-that-asks-for-too-many-calls",
+        "max_tool_calls ends the run before any call of the reply that passes it runs",
+        script=(add_call(1, 2), calls(*(call("add", {"a": n, "b": n}) for n in range(9)))),
+        agent={"max_tool_calls": 9},
+        expect=StopReason.MAX_TOOL_CALLS,
+        turns=2,
+        ran=("add",),
+        checks=(stop_says("asked for 10 tool calls"),),
+    ),
     # -- The conversation gets too long ----------------------------------------------------
     Case(
         "next-request-over-the-context-limit",

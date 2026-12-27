@@ -47,6 +47,7 @@ from meshloop.events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
     ToolFinished,
     ToolStarted,
@@ -686,7 +687,8 @@ async def test_a_run_that_will_only_ask_a_person_does_not_wait_for_its_child(chi
         (result,) = await scan(journal, agents)
     if depth == "the run itself":
         assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
-    assert isinstance((await journal.load(asking))[-1].event, OutcomeRequested)
+    asked, paused = (await journal.load(asking))[-2:]
+    assert isinstance(asked.event, OutcomeRequested) and isinstance(paused.event, RunPaused)
     later = await scan(journal, agents)
     assert [(r.run_id, r.answer) for r in later] == (
         [] if child_is == "damaged" else [(child, "42")]
@@ -762,8 +764,8 @@ async def test_a_plain_call_does_not_wait_for_the_child_of_a_call_that_looks_the
 
 
 async def test_the_child_of_a_call_a_person_was_asked_about_does_not_wait_for_the_answer(caplog):
-    """A person was asked about c1 and c2 and has answered c1. The parent still waits, but the
-    answer is its last record now, so a scan reads it again. Neither call will ever run again,
+    """A person was asked about c1 and c2 and has answered c1. The parent still waits, so no scan
+    continues it, but each one reads which children are the parent's own. Neither call will ever run again,
     so their children are runs of their own. c3 will run again, and gets its child."""
     questions = ("6 x 7", "40 + 2", "84 / 2")
     whole, journal = MemoryJournal(), MemoryJournal()
@@ -788,7 +790,7 @@ async def test_the_child_of_a_call_a_person_was_asked_about_does_not_wait_for_th
     three = parent_of(after.child, "three", questions=questions)
     answered = await three.arun(run_id="zz-parent", outcomes={"c1": "42, by hand"})
     assert [c.id for c in answered.unknown_outcomes] == ["c2"]
-    assert "zz-parent" in await journal.unfinished()
+    assert "zz-parent" not in await journal.unfinished()  # it waits, and the log says so
 
     caplog.set_level(logging.INFO, logger="meshloop.recovery")
     results = await scan(journal, [three, after.child])

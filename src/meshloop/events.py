@@ -20,16 +20,29 @@ from __future__ import annotations
 import json
 from typing import Annotated, Literal
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError, model_validator
 
 from .errors import LogError
-from .types import AssistantMessage, Frozen, RunLimits, StopReason, ToolCall, Usage
+from .types import (
+    STOP_RUN_REASONS,
+    AssistantMessage,
+    Frozen,
+    RunLimits,
+    StopReason,
+    ToolCall,
+    Usage,
+)
 
 SCHEMA_VERSION = 1
 
 ToolErrorKind = Literal[
     "unknown_tool", "bad_arguments", "timeout", "exception", "denied", "blocked"
 ]
+
+
+def _check_stop_run(reason: StopReason) -> None:
+    if reason not in STOP_RUN_REASONS:
+        raise ValueError(f"a hook or a tool cannot stop a run with {reason.value!r}")
 
 
 class RunStarted(Frozen):
@@ -145,6 +158,15 @@ class ToolFinished(Frozen):
     # True: the call was cut off and a person reported what happened (``outcomes=``); the
     # tool itself never returned this output.
     reported: bool = False
+    # The tool returned StopRun: the run ends with this stop reason, and ``output`` says why.
+    # Here and not in a record of its own, so no crash can keep the result and lose the stop.
+    stop: StopReason | None = None
+
+    @model_validator(mode="after")
+    def _a_tool_may_ask_for_this_stop(self) -> ToolFinished:
+        if self.stop is not None:
+            _check_stop_run(self.stop)
+        return self
 
 
 class ToolOutputStored(Frozen):
@@ -193,10 +215,78 @@ class ApprovalDecided(Frozen):
     type: Literal["approval_decided"] = "approval_decided"
     call_id: str
     approved: bool
+    # The three below come from Deny and Approve. The model reads ``note`` in the call's result;
+    # ``by`` is for an audit and never reaches it.
+    note: str | None = Field(default=None, min_length=1)
+    retry: bool = False  # the person asked for a changed call
+    by: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _only_a_no_has_a_note(self) -> ApprovalDecided:
+        if self.approved and (self.note is not None or self.retry):
+            raise ValueError("an approval has no note and no retry: only a denial has them")
+        return self
+
+
+class RunPaused(Frozen):
+    """The run stopped to wait for a person. The last record of a pause, after the requests it
+    waits on, and written again when a resume settled only some of them: so every pause is one
+    record, and a reader need not work it out from the requests. Logs written before it have
+    the requests alone.
+
+    ``kind`` "approval": the calls need a decision (``approvals=``); "outcome": a person must
+    say what they did (``outcomes=``)."""
+
+    type: Literal["run_paused"] = "run_paused"
+    turn: int
+    call_ids: tuple[str, ...] = Field(min_length=1)  # the calls that wait, in call order
+    kind: Literal["approval", "outcome"]
+
+
+class StopRequested(Frozen):
+    """A ``before_tool`` hook ended the run (``StopRun``) before any call of ``turn`` started.
+    Stored at once, so the stop holds whoever continues the run: it ends with ``stop_reason``
+    as soon as no call is cut off. (A tool's ``StopRun`` is in its ``tool_finished``.)"""
+
+    type: Literal["stop_requested"] = "stop_requested"
+    turn: int
+    stop_reason: StopReason
+    reason: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _a_hook_may_ask_for_this_stop(self) -> StopRequested:
+        _check_stop_run(self.stop_reason)
+        return self
+
+
+class AnswerRejected(Frozen):
+    """The answer of ``turn`` does not match ``Agent(output_type=...)``, and the model gets
+    another try (``output_retries``): ``feedback`` is the user message it reads next."""
+
+    type: Literal["answer_rejected"] = "answer_rejected"
+    turn: int
+    feedback: str = Field(min_length=1)
+
+
+class LimitsRaised(Frozen):
+    """The caller raised limits of this run (``arun(raise_limits=...)``). ``limits`` holds the
+    new values; None means that limit was left alone. From here on they are the run's limits,
+    whoever continues it. The one event that may follow ``run_finished``, when a limit ended the
+    run: the run is open again, with its log, its call ids and its idempotency keys."""
+
+    type: Literal["limits_raised"] = "limits_raised"
+    limits: RunLimits
+
+    @model_validator(mode="after")
+    def _raises_something(self) -> LimitsRaised:
+        if self.limits == RunLimits():
+            raise ValueError("limits_raised names no limit")
+        return self
 
 
 class RunFinished(Frozen):
-    """Last event of a run. A run with this event is never continued."""
+    """Last event of a run. A run with this event is never continued, unless one of its limits
+    ended it and the caller raises that limit (``limits_raised``)."""
 
     type: Literal["run_finished"] = "run_finished"
     stop_reason: StopReason
@@ -216,6 +306,10 @@ Event = Annotated[
     | ApprovalDecided
     | OutcomeRequested
     | CancelRequested
+    | RunPaused
+    | StopRequested
+    | AnswerRejected
+    | LimitsRaised
     | RunFinished,
     Field(discriminator="type"),
 ]
@@ -269,17 +363,21 @@ def load_record(line: str) -> Record:
 
 __all__ = [
     "SCHEMA_VERSION",
+    "AnswerRejected",
     "ApprovalDecided",
     "ApprovalRequested",
     "CancelRequested",
     "Event",
+    "LimitsRaised",
     "ModelFailed",
     "ModelRequested",
     "ModelResponded",
     "OutcomeRequested",
     "Record",
     "RunFinished",
+    "RunPaused",
     "RunStarted",
+    "StopRequested",
     "ToolErrorKind",
     "ToolFinished",
     "ToolOutputStored",
