@@ -8,7 +8,9 @@
   span is sent again after a kill, the backends' cost keys moved from the segments to the
   model calls, and the names got a version policy and tracing a measured cost; on 2026-12-27
   every span got an id from the log, so a takeover sends the structure again and an export
-  repairs a trace, a child run links to its parent, and a hang in tracing no longer holds a run
+  repairs a trace, a child run links to its parent, and a hang in tracing no longer holds a run;
+  later that day a takeover sends the structure of the child runs too, `export_with_children` and
+  `resend_calls=True` repair a trace whole, and a tool's own cost is on its span
 
 ## Context
 
@@ -83,7 +85,8 @@ of that stretch hang under it. The pause and the resume are span events on the s
 `meshloop.approval.requested`, `meshloop.approval.decided`, `meshloop.outcome.requested` and
 `meshloop.outcome.reported`, and so is a cancel that must wait, `meshloop.cancel.requested`.
 (Added 2026-12-27: `meshloop.outcome.verified`, when the tool's own check, not a person, said
-what a cut-off call did.)
+what a cut-off call did. Added 2026-12-28: `meshloop.outcome.found`, when a person had been asked and
+then the run that the call had started ended by itself: the call has its span already, as cut off.)
 All segments share the run's trace, through A.
 
 **iii. Flat.** Only `chat` and `execute_tool` spans, straight under the run context. This
@@ -291,6 +294,57 @@ which kind it is. So a call that a kill lost is missing until someone exports th
 sends every span, each under its own id. The hook logs this, with the line to run, when it takes a
 run over.
 
+**Unless you say that your backend keeps one span for each id**: `OpenTelemetryHooks(...,
+resend_calls=True)`. Then a takeover sends the calls of the past as well, and the trace of a killed
+run repairs itself as soon as the run goes on, with no export. A test kills a process of five runs at
+every third record, with nothing sent, and the live trace then equals the export's, span for span.
+The metrics count only the calls each process made. It is off by default, since we have seen no
+backend do it (default taken 2026-12-27, owner to confirm).
+
+**The runs its tools started are sent again too.** An agent used as a tool has a run of its own. When
+it ended in the killed process, no record of it ever comes again, so no process takes it over, and
+its trace kept its loose spans although the first run went on: in 150 runs with a child agent, random
+kills and random losses, 71 had orphans in the child's trace. So the process that takes the first run
+over also sends the run span and the ended segments of every run its log names, and of those that
+these name in turn. The same probe now finds 8 runs with orphans, all of them killed after the first
+run itself had ended. The rules:
+
+- Each run is sent by the `OpenTelemetryHooks` of **its own agent**, with that hook's name for the
+  agent, its journal and its choice about content. The hook of the first run never sends another
+  agent's run under its own settings: that could record prompts that agent keeps out. An agent
+  without such a hook, or whose hook has no `journal=`, stays untraced.
+- **An agent that has changed since does not send its old runs.** The hook finds the agent through the
+  tool's name, and checks that it has the configuration the child run started with, as a resume does.
+  A tool may run another agent after a deploy, and a log cannot tell that from the same agent with a
+  new prompt. So such a run is left out, with a warning that names `export_run`: its trace may keep
+  loose spans until you send it (default taken 2026-12-27, owner to confirm).
+- A hook sends only what it did not see in this process. A run that it saw end for good is not read
+  again. One that it saw pause, lost in the middle, or saw end at a limit is read: another worker may
+  have taken the answer or raised the limit, ended the run and been killed, while this process lived.
+- The record of the first run that brings this up waits for all of it together at most the
+  `timeout_s` of the first run's hook, whatever the other hooks have. What fails or takes too long
+  costs a warning that names `export_with_children`, and later ones cost a hundredth of that.
+- A run that a tool of your own started (`arun(parent=ctx)` without `Agent.as_tool`) has no agent the
+  hook can find. Export its log.
+
+**When to export.** Two moments, both already in a worker's code (`examples/worker.py`): for each run
+that `recovery.scan` returns, since a scan goes on with what a dead process left, and for each run a
+worker finds ended that nobody had reported, since its process died right after the end:
+
+```python
+for result in await scan(journal, agents):
+    await export_with_children(agents, result.run_id)
+```
+
+`export_with_children(agents, run_id)` reads the logs, and sends the run and every run its agents
+started, whole, each through its own agent's hook. Of `agents` (or the one agent you give it) it takes
+the one with the configuration that the run's log names, as the scan did. With none it raises
+`ConfigError` and sends nothing: a run of an agent that keeps its texts out must not go out through
+one that records them. Two agents with the same model, prompt and tools cannot be told apart, here or
+in a scan: give them the same tracing settings. When they trace differently, the export refuses. With `resend_calls=True` only the second moment
+is left. For a backend that keeps every copy and a cost that must be right, do it the other way
+round: give the agents no hook, and export each run once, when it has ended.
+
 **An open segment that must be sent early says so.** When a hook closes in the middle of a segment
 (`close()`, a run let go of, a record it missed), it sends the segment as it is, marked
 `meshloop.run.in_progress = true`, with no stop reason. The whole one follows under the same id. An
@@ -338,7 +392,7 @@ Such a run has a trace of its own: it may outlive its parent, pause by itself an
 elsewhere. Its run span has a **span link** to the span of the tool call that started it, and names
 the run and the call (`meshloop.run.parent_id`, `meshloop.run.parent_call_id`). The other way
 round, the call's span names the run it started (`meshloop.tool.child_run_id`), when the result
-record says which.
+record says which, and what that run has cost (`meshloop.usage.cost_usd`).
 
 The link needs the parent's trace id, which needs the nonce in the parent's log. The hook knows it
 when it traces the parent too, else it reads it from `journal=`. An export takes the parent's log:
@@ -381,8 +435,8 @@ records do.
 |---|---|---|
 | `run` or `run <agent_name>` (the trace's root, zero-length) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root`; for a run that another run's call started, `meshloop.run.parent_id` and `meshloop.run.parent_call_id` |
 | `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason` (or `meshloop.run.in_progress`, when it was sent before it ended), `meshloop.usage.cost_usd` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
-| `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd` (the reply's own cost), `gen_ai.usage.cost` and `operation.cost` (what the call cost the run, its reservations included, on every kind of `chat` span whose cost the log can tell), `meshloop.prompt.cache_safe`, `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
-| `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `meshloop.tool.child_run_id` (when the call started a run), `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
+| `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd` (the reply's own cost), `gen_ai.usage.cost` and `operation.cost` (what the call cost the run, its reservations included, on every kind of `chat` span whose cost the log can tell), `meshloop.prompt.cache_safe` and `meshloop.prompt.break` (the first part of the request that changed: `system`, `tools`, `settings` or `history`), `meshloop.usage.by_model` (when more than one model served the call), `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
+| `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `meshloop.tool.child_run_id` (when the call started a run), `meshloop.usage.cost_usd` (what the call spent, when it reported any) or `meshloop.tool.cost_unknown`, `meshloop.tool.verdict` (what the tool's check said) and, with content, `meshloop.tool.verdict_note`, `meshloop.tool.partly_done` (it failed after it had changed something), `meshloop.tool.repeats` (it was not run: the id of the earlier call it repeats), `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
 
 The event `meshloop.approval.decided` carries `meshloop.approval.approved`, and, when the log has
 them, `meshloop.approval.retry` (the person said no and asked for a changed call),
@@ -492,14 +546,22 @@ checks that neither key is in OpenTelemetry's semantic-conventions package.
 - Each `chat` span carries **what its call cost the run**: its reply's cost, plus the
   reservation of each attempt that got no reply. So a failed call and a cut-off request have a
   cost too: 0 for a failure that surely was not billed, else their reservations. The sum over
-  the generations is therefore `RunResult.cost_usd`, not just the replies' part of it.
+  the generations is therefore all that the run's model calls cost, not just the replies' part of it.
 - The **segments carry neither key**. A backend that sums a key over all the spans of a trace,
-  whatever their kind, gets the run's cost as well, and counts no call twice. What a segment
+  whatever their kind, gets the same amount, and counts no call twice. What a segment
   cost stays under `meshloop.usage.cost_usd`, which no backend adds up by itself.
-- What **tools** report that they spent (added 2026-12-27, owner to confirm) is in the segment's
-  `meshloop.usage.cost_usd` and in `RunResult.cost_usd`, and on no span under the backends' keys. So
-  for such a run the keys add up to the cost of its model calls. An agent run as a tool has a trace
-  of its own, whose keys hold its calls: on the parent's tool span they would count twice.
+- What **tools** report that they spent (added 2026-12-27, owner to confirm) is on the span of the
+  tool call as `meshloop.usage.cost_usd`, in the segment's, and in `RunResult.cost_usd`, and on no
+  span under the backends' keys. **So for such a run a backend shows what its model calls cost, not
+  the run's cost**: a tool that spent $2.00 in a run of $2.204 leaves the keys at $0.204. The keys
+  and the tool spans' own amounts together are the run's cost, but for what a call spends after its
+  last span (next point). An agent run as a tool has a trace of
+  its own, whose keys hold its calls: on the parent's tool span they would count twice.
+- Each tool span holds what its call spent since the call's last span, as the fold counts it: an
+  attempt that was cut off has its own part, a run that two copies of a call share is on one of them,
+  and an outcome a person or a check reported carries it as an event. What a thread spends after its
+  call has ended is on the segment alone. A tool that could not say how much it spent has
+  `meshloop.tool.cost_unknown = true`; one that reported nothing has neither.
 - A call whose cost the log cannot tell (a reply with no price, or a lost attempt with no
   reservation) has neither key: absent means unknown, and 0 would mean free. A backend may then
   show its own estimate for that call.
@@ -566,8 +628,9 @@ cost key must be in OpenTelemetry's own package.
 ## Consequences
 
 - `OpenTelemetryHooks(tracer_provider=, meter_provider=, journal=, capture_content=,
-  max_content_chars=, agent_name=, provider_name=, max_runs=, timeout_s=)` and
-  `export_run(records, parent=, ...)` live in `meshloop.otel`, which imports without OpenTelemetry.
+  max_content_chars=, agent_name=, provider_name=, max_runs=, timeout_s=, resend_calls=)`,
+  `export_run(records, parent=, ...)` and `await export_with_children(agents, run_id)` live in
+  `meshloop.otel`, which imports without OpenTelemetry.
   Making either one without `opentelemetry-api` raises `ConfigError` naming
   `pip install 'meshloop[otel]'`. `run_trace_id(run_id, nonce)` needs no package.
 - `run_trace_id` has no default nonce. Every run the agent starts has a random one, so an
@@ -621,11 +684,14 @@ cost key must be in OpenTelemetry's own package.
   "The run span and the backend cost keys") no run span is sent, and the trace has no root, as
   before 2026-12-26. A run that began without a hook and paused before one was added gets its run
   span from the first hook that sees it.
-- **A kill loses model and tool calls until the log is exported.** The live trace then has its whole
-  structure and less than the run's cost in its calls. Nothing exports it by itself: run
-  `export_run` for runs that were taken over, or for all runs of a day. A backend that keeps every
-  copy of a span will then count the calls it already had twice.
-- **A run that nobody goes on with stays as the kill left it**, until its log is exported.
+- **A kill loses model and tool calls until the log is exported**, or until the run goes on under
+  `resend_calls=True`. Until then the live trace has its whole structure and less than the run's cost
+  in its calls. Nothing exports it by itself: see "When to export". A backend that keeps every copy
+  of a span will then count the calls it already had twice.
+- **A run that nobody goes on with stays as the kill left it**, until its log is exported: one whose
+  process died right after its end, and an agent's run whose first run nobody goes on with.
+- **A child run in another journal than its parent's** is linked by an export or a takeover, and live
+  only when one hook traces both: its own hook cannot read the parent's log.
 - **The trace ids are not random.** They are hashes, spread evenly, so ratio sampling works.
   But they do not carry the W3C "random" flag. They also do not suit backends that need
   time-based ids, such as AWS X-Ray's own format. Anyone who has the log can compute a
@@ -660,11 +726,10 @@ cost key must be in OpenTelemetry's own package.
   `providers.resolve` sends it; a test checks every prefix `resolve` knows. An agent given
   `provider=` or `base_url=` sends the string whole, and the log cannot show that. Set
   `provider_name=` for such agents: the model is then recorded as written. The example does.
-- **A call that two models served shows their sum.** With Anthropic's server-side fallback,
-  the provider reports each model's tokens, and the agent prices each part at its own
-  model's price. The log keeps only the sum and the cost, so the `chat` span shows those and
-  the model that answered. Showing each model's tokens needs them in the log: a change of the
-  log's shape, with new golden logs (rule R3), which is not this module's to make.
+- **A backend sees the sum of a call that two models served.** With Anthropic's server-side
+  fallback, the `chat` span has the summed tokens, the cost and the model that answered, which is what
+  backends read. What each model used and cost is on it as JSON, `meshloop.usage.by_model`, for a
+  person to read (since 2026-12-27; a log from before has only the sum).
 - **One thread sends for all runs of a hook.** A slow synchronous exporter (a `SimpleSpanProcessor`
   that sends over the network) makes runs take turns, and past `timeout_s` the hook skips records.
   Use a `BatchSpanProcessor`.
@@ -676,6 +741,8 @@ cost key must be in OpenTelemetry's own package.
 - **No context from the caller.** The segments hang from the run context, never from a span
   that is current where `arun` is called. A run that should show up inside a web request's
   trace needs a span link, which is not built, and a `traceparent` the caller sends is not read.
+  The other way round needs nothing from meshloop: put the run's trace id on the request's own span
+  (see "Not recorded, on purpose").
 
 - **A journal of your own can still hold `agent.run`.** The hook can only cancel its `load`. One that
   goes on when cancelled, or that reads with `asyncio.to_thread`, whose threads `asyncio.run` waits
@@ -692,7 +759,20 @@ export would differ. These are not in the log:
 - **The provider's id for a reply** (`gen_ai.response.id`). It helps when a provider's support asks
   which call failed. It needs a new optional field in `ModelResponse`, every provider and
   `model_responded`; the trace would then carry it. Nobody has asked for it yet.
-- **The caller's trace** (`traceparent`), as said above.
+- **The caller's trace** (`traceparent`), as said above. To find a run from the request that started
+  it, write its ids on the request's span, where a click or a search finds the run's trace:
+
+  ```python
+  started = result.events[0]
+  span = opentelemetry.trace.get_current_span()
+  span.set_attribute("meshloop.run.id", result.run_id)
+  span.set_attribute("meshloop.trace_id", run_trace_id(started.run_id, started.nonce))
+  ```
+
+- Fields of the log that say nothing to someone who reads a trace (random ids, hashes, settings, the
+  stored text of a long result). `UNTRACED` in `tests/sdk/test_otel.py` lists each with its reason,
+  and a field somebody adds to an event fails a test until it is on that list or on the one next to
+  it, `TRACED`. The lists go by event and field: the same name in another event does not hide it.
 
 ## Check it once in a real backend
 

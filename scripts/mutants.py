@@ -127,6 +127,11 @@ KILLED = (
     "an agent killed with SIGKILL at any crash point, or at a random moment, and resumed "
     "repeats no side effect, uses no wrong key, and gives the right answer from a valid log"
 )
+FAMILY = (
+    "an agent that runs another one, summarizes its old turns and has its limit raised, killed with "
+    "SIGKILL at any crash point or at a random moment and resumed, repeats no side effect, loses no "
+    "result and counts what each child run cost once"
+)
 SCAN = "after a crash, one scan continues every open run once, and two scans never drive one twice"
 POISON = (
     "a run that kills its process stops the recovery of no other run, and is set aside after 3 "
@@ -158,12 +163,26 @@ LIVE_EXPORT = (
 )
 ROOT_SPAN = (
     "every exported trace has exactly one root, the run span, and every other span hangs "
-    "from it; the backend cost keys add up to the run's cost"
+    "from it; the backend cost keys add up to what the run's model calls cost"
 )
 TAKEN_OVER = (
     "whenever a run's process is killed, the process that goes on with the run leaves a trace with "
     "one root and no orphan, and an export of the log completes it: each span under one id, the "
     "run's cost once"
+)
+CHILDREN_TAKEN_OVER = (
+    "whenever a process is killed, the one that goes on with a run also leaves the traces of the "
+    "agents it ran as tools with one root and no orphan, whether it had met them before or not, and "
+    "export_with_children brings back every call and the run's whole cost"
+)
+OWN_SETTINGS = (
+    "a run is traced only as its own agent would trace it: a takeover and an export send each run "
+    "through its agent's hook, refuse a run of another agent, and leave out a child run whose agent "
+    "has changed"
+)
+TOOL_COST = (
+    "what a tool reports that it spent before its call ended is on the span of that call, and with "
+    "the backend cost keys it adds up to the run's cost; what it spends later is on the segment alone"
 )
 LINKED = "a run that another run's tool call started links to that call's span in the other's trace"
 TRACE_HANGS = (
@@ -1071,24 +1090,24 @@ MUTANTS: tuple[Mutant, ...] = (
         "taken-over-structure-not-sent-again",
         TAKEN_OVER,
         OTEL,
-        "                    owed += segment if record.seq > seen else []",
-        "                    owed += []",
+        "                    owed.ended += owed.open if record.seq > owed.seen else []",
+        "                    owed.ended += []",
         "a segment that died with its process is never sent, so its calls have no parent",
     ),
     Mutant(
         "taken-over-root-not-sent-again",
         TAKEN_OVER,
         OTEL,
-        "                    owed += [op] if seen < 0 else []",
-        "                    owed += []",
+        "                    owed.ended += [op] if owed.seen < 0 else []",
+        "                    owed.ended += []",
         "a run span that died with its process is never sent, so the trace has no root",
     ),
     Mutant(
         "taken-over-calls-sent-again",
         TAKEN_OVER,
         OTEL,
-        "            for op in trace.apply(record, emit=False):\n                if",
-        "            for op in trace.apply(record, emit=True):\n                if",
+        "            for op in trace.apply(record, emit=self._resend_calls):",
+        "            for op in trace.apply(record, emit=True):",
         "the calls another process sent go out again, and a backend that keeps copies counts "
         "their cost twice",
     ),
@@ -1105,9 +1124,101 @@ MUTANTS: tuple[Mutant, ...] = (
         "taken-over-own-spans-forgotten",
         TAKEN_OVER,
         OTEL,
-        "        self._traced[spans.trace.trace_id] = record.seq",
+        "        self._traced[trace_id] = seq",
         "        pass",
         "a hook that is alive sends every segment again each time it picks a run up",
+    ),
+    Mutant(
+        "children-not-sent-after-a-takeover",
+        CHILDREN_TAKEN_OVER,
+        OTEL,
+        "            await self._send_children(run_id, _children_named(events, since))",
+        "            pass",
+        "a child that ended in the killed process keeps spans whose parent never comes",
+    ),
+    Mutant(
+        "children-that-end-unrecorded-not-sent",
+        CHILDREN_TAKEN_OVER,
+        OTEL,
+        "                await self._send_children(run_id, {event.child_run_id: event.name})",
+        "                pass",
+        "a child that ended just before the kill, with its result not yet in the parent's log, "
+        "is never sent again",
+    ),
+    Mutant(
+        "children-sent-by-the-parents-hook",
+        OWN_SETTINGS,
+        OTEL,
+        "                started, nonce = await hook._send_run_again(run_id, behind, parent_nonce, until)",
+        "                started, nonce = await _tracing_hooks(agent)[0]._send_run_again(\n"
+        "                    run_id, behind, parent_nonce, until\n                )",
+        "a child's trace goes out under its parent's name, with the texts its own agent keeps out",
+    ),
+    Mutant(
+        "children-of-children-not-sent",
+        CHILDREN_TAKEN_OVER,
+        OTEL,
+        "                await _send_again(started, behind, nonce, until)",
+        "                pass",
+        "only the first level is repaired: the runs a child started keep their loose spans",
+    ),
+    Mutant(
+        "children-left-out-of-the-export",
+        CHILDREN_TAKEN_OVER,
+        OTEL,
+        "        if behind is not None and child and run_id not in sent and _is_run_of(behind, child):",
+        "        if False:",
+        "the export sends the first run alone, so the calls its agents made stay lost",
+    ),
+    Mutant(
+        "children-paused-here-count-as-seen",
+        CHILDREN_TAKEN_OVER,
+        OTEL,
+        "        return note is not None and note.final",
+        "        return note is not None",
+        "a child that another worker ended before it was killed keeps loose spans, when the "
+        "process that goes on had seen it pause",
+    ),
+    Mutant(
+        "export-under-another-agents-settings",
+        OWN_SETTINGS,
+        OTEL,
+        "    agent = _agent_for(first, candidates)",
+        "    agent = candidates[0]",
+        "a run's texts, which its own agent keeps out of traces, go to another agent's backend",
+    ),
+    Mutant(
+        "children-sent-by-whatever-the-tool-runs-now",
+        OWN_SETTINGS,
+        OTEL,
+        "            if not log or not _is_run_of(agent, log):",
+        "            if not log:",
+        "the same in a takeover, when the tool runs another agent since a deploy",
+    ),
+    Mutant(
+        "tool-cost-not-on-its-span",
+        TOOL_COST,
+        OTEL,
+        "        attributes: Attributes = {_COST: spent} if spent and math.isfinite(spent) else {}",
+        "        attributes: Attributes = {}",
+        "a trace does not say which tool spent the money",
+    ),
+    Mutant(
+        "tool-cost-of-an-attempt-counted-again",
+        TOOL_COST,
+        OTEL,
+        "        spent = self.tool_spent.pop(call_id, 0.0)",
+        "        spent = self.tool_spent.get(call_id, 0.0)",
+        "the span of the second attempt holds what the first one spent as well",
+    ),
+    Mutant(
+        "tool-cost-under-a-backend-key",
+        TOOL_COST,
+        OTEL,
+        "        attributes.update(self._spent_by(event.call_id))",
+        "        attributes.update(self._spent_by(event.call_id))\n"
+        "        attributes.update(_backend_costs(event.cost_usd))",
+        "what an agent run as a tool cost is counted in its own trace and in its parent's",
     ),
     Mutant(
         "linked-to-the-last-attempt",
@@ -1137,8 +1248,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "trace-hangs-exporter-waited-for-each-time",
         TRACE_HANGS,
         OTEL,
-        "            self._held = self._worker.doing",
-        "            self._held = None",
+        "        self._held = self._worker.doing",
+        "        self._held = None",
         "an exporter that hangs costs every record a timeout, not the run one",
     ),
     Mutant(
@@ -2880,6 +2991,32 @@ MUTANTS: tuple[Mutant, ...] = (
         "            owner = self._first_copies[turn].get(call.id, call)\n",
         "            owner = call\n",
         "a charge the model asked for twice goes out under two keys",
+    ),
+    Mutant(
+        "family-child-starts-again-in-a-new-run",
+        FAMILY,
+        SUBAGENT,
+        "        run_id = ctx.idempotency_key\n",
+        '        run_id = f"{ctx.idempotency_key}-{ctx.attempt}"\n',
+        "a kill in the middle of a child agent's work makes another child do all of it again",
+    ),
+    Mutant(
+        "family-child-cost-added-each-time",
+        FAMILY,
+        STATE,
+        "            self._child_costs[event.child_run_id] = event.cost_usd\n",
+        "            self._child_costs[event.child_run_id] = (event.cost_usd or 0.0) + (\n"
+        "                self._child_costs.get(event.child_run_id) or 0.0\n"
+        "            )\n",
+        "a child that waited and was gone on with is charged to its parent twice",
+    ),
+    Mutant(
+        "family-summary-hides-a-turn",
+        FAMILY,
+        STATE,
+        "_index_of_reply(messages, compacted.through_turn + 1) : end]]",
+        "_index_of_reply(messages, compacted.through_turn + 2) : end]]",
+        "the first turn after a summary is in neither, so its results are lost to the model",
     ),
     Mutant(
         "scan-takes-only-the-first-run",

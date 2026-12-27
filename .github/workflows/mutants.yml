@@ -52,12 +52,13 @@ jobs:
 
   # The large set of the random-kill suite (tests/chaos): 2,000 runs on each of the JSON lines
   # and SQLite journals and 200 on Postgres, killed at random moments from a new seed every
-  # night, and every crash point on all three; then 20,000 bits of each of three real log files,
+  # night, and every crash point on all three; the same for an agent that runs another agent
+  # (family.py), with 1,000, 1,000 and 200 runs; then 20,000 bits of each of three real log files,
   # flipped one at a time (test_journal_damage.py). A failure prints its seed and run number. The kill
   # moments follow from the seed, but where a kill lands still depends on the machine.
   chaos:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:16

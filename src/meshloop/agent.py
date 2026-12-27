@@ -52,6 +52,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -3123,6 +3124,14 @@ class Agent:
         return None
 
     async def _emit(self, run_id: str, record: Record) -> None:
+        """``_show_to_each``, with ``showing`` set."""
+        token = showing.set(self)
+        try:
+            await self._show_to_each(run_id, record)
+        finally:
+            showing.reset(token)
+
+    async def _show_to_each(self, run_id: str, record: Record) -> None:
         """Show a stored record to each hook's ``on_event``, then to ``on_event``. One that
         raises keeps the record from none of the others: the first exception is raised once
         all have seen it, and any later one is logged. A ``BaseException`` stops at once."""
@@ -3148,6 +3157,11 @@ class Agent:
                 )
         if first is not None:
             raise first
+
+
+# The agent whose record the observers are shown. ``on_event`` gets a run id and a record, and a
+# tracer that takes a run over must also reach the agents behind its tools (``meshloop.otel``).
+showing: ContextVar[Agent | None] = ContextVar("meshloop_showing", default=None)
 
 
 class _RunUnusable(LogError):

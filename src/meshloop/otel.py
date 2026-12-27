@@ -34,10 +34,14 @@ export has the same id. A process that is killed loses the spans its exporter ha
 and nobody can tell which. So the process that goes on with a run sends the run span and every
 earlier segment again, and the lost one is closed. It does not send the model and tool calls
 again: they carry the cost, and a backend that keeps both copies would count it twice. An
-export of the log sends them all, each under its own id (``export_run``).
+export of the log sends them all, each under its own id (``export_run``), and so does the
+takeover itself with ``resend_calls=True``, for a backend that keeps one span for each id.
 
 A run that another run's tool call started has a trace of its own. Its run span links to the
-span of that call, and names the run and the call.
+span of that call, and names the run and the call. When the process that did both is killed, the
+one that goes on with the first run also sends the run span and the segments of the runs its log
+names (``Agent.as_tool``), by their own agents' hooks. ``export_with_children`` sends a run and
+all of those whole.
 
 A pause (``needs_approval``, ``outcome_unknown``) ends a segment, and the resume starts the
 next one in the same trace, however many hours and processes later. So does a model call that
@@ -48,7 +52,10 @@ summed here: a segment's ``meshloop.usage.cost_usd`` is what the run spent durin
 reservations of model calls with no reply included, so a run's segments add up to its
 ``RunResult.cost_usd``. The keys backends read money from, ``gen_ai.usage.cost`` and
 ``operation.cost``, are on the ``chat`` spans only, each with what its call cost, reservations
-included. So a backend's sum over a trace is the run's cost too, and counts nothing twice.
+included. So a backend's sum over a trace is what the run's model calls cost, and counts nothing
+twice. It leaves out what tools report that they spent: that is on the span of the tool call, as
+``meshloop.usage.cost_usd``. The two together are the run's cost, except for what a call spends
+after its last span (a thread that works on after its timeout), which only the segment has.
 ``adr/0004-opentelemetry.md`` explains why.
 
 Message content is recorded only with ``capture_content=True``: prompts, replies, tool
@@ -90,7 +97,8 @@ from functools import partial
 from queue import SimpleQueue
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, TypeVar, assert_never
 
-from .agent import CANCELLED_INSIDE, MODEL_ATTEMPTS, Hooks
+from ._subagent import AgentTool
+from .agent import CANCELLED_INSIDE, MODEL_ATTEMPTS, Agent, Hooks, showing
 from .context import COMPACTION_ATTEMPTS, with_summary
 from .errors import ConfigError, LogError
 from .events import (
@@ -121,10 +129,12 @@ from .events import (
 )
 from .journal import Journal
 from .providers import PRESETS
-from .state import RunState, waiting_reason
+from .recovery import _agent_for
+from .state import LIMIT_BEHIND, RunState, waiting_reason
 from .types import (
     AssistantMessage,
     Message,
+    ModelCost,
     StopReason,
     SystemMessage,
     ToolMessage,
@@ -145,6 +155,7 @@ __all__ = [
     "SEMCONV_VERSION",
     "OpenTelemetryHooks",
     "export_run",
+    "export_with_children",
     "run_trace_id",
 ]
 
@@ -252,11 +263,21 @@ _RESERVED = "meshloop.usage.reserved_usd"
 _LOST = "meshloop.model.lost_attempts"  # model attempts that may be billed and left no reply
 _RETRYABLE = "meshloop.model.retryable"  # a failed model call that trying again may fix
 _CACHE_SAFE = "meshloop.prompt.cache_safe"
+_CACHE_BREAK = "meshloop.prompt.break"  # the first part of the request that broke the cache
+# What each model of a call that more than one served used and cost (a server-side fallback), in
+# the order they ran, as a JSON array: a span attribute holds no nested values.
+_BY_MODEL = "meshloop.usage.by_model"
+_MAX_MODELS = 16  # models in that attribute: no fallback list is near as long
 # On the span of a call that asks for a summary (ADR 0011): that it does, and, once there is a
 # summary, the last turn it stands for.
 _COMPACTION = "meshloop.compaction"
 _COMPACTED_THROUGH = "meshloop.compaction.through_turn"
 _ATTEMPT = "meshloop.tool.attempt"
+_COST_UNKNOWN = "meshloop.tool.cost_unknown"  # it spent money, and could not say how much
+_VERDICT = "meshloop.tool.verdict"  # what the tool's own check said of the call
+_VERDICT_NOTE = "meshloop.tool.verdict_note"  # with capture_content only
+_PARTLY_DONE = "meshloop.tool.partly_done"  # it failed after it had changed the outside world
+_REPEATS = "meshloop.tool.repeats"  # it was not run: the id of the earlier call it repeats
 _APPROVED = "meshloop.approval.approved"
 _RETRY = "meshloop.approval.retry"  # the person said no and asked for a changed call
 _DECIDED_BY = "meshloop.approval.by"  # with capture_content only: it may name a person
@@ -266,9 +287,9 @@ _TRUNCATED = "meshloop.content.truncated"
 _IS_ROOT = "langsmith.is_root"
 # What a model call cost, under the names backends read money from: gen_ai.usage.cost
 # (Langfuse, which documents a cost on generations only) and operation.cost (Logfire). Neither
-# is in the GenAI conventions. Only chat spans carry them, never segments, so a backend that
-# sums them over a trace gets RunResult.cost_usd, reservations included, and counts no call
-# twice (default taken 2026-12-26, owner to confirm; see ADR 0004).
+# is in the GenAI conventions. Only chat spans carry them, never segments or tools, so a backend
+# that sums them over a trace gets what the run's model calls cost, reservations included, and
+# counts no call twice (default taken 2026-12-26, owner to confirm; see ADR 0004).
 _BACKEND_COSTS = ("gen_ai.usage.cost", "operation.cost")
 _RUN_SPAN = "run"  # the name of the run span, followed by the agent's name when it has one
 
@@ -278,6 +299,7 @@ APPROVAL_DECIDED = "meshloop.approval.decided"
 OUTCOME_REQUESTED = "meshloop.outcome.requested"
 OUTCOME_REPORTED = "meshloop.outcome.reported"
 OUTCOME_VERIFIED = "meshloop.outcome.verified"  # the tool's own check said what a call did
+OUTCOME_FOUND = "meshloop.outcome.found"  # a call that was cut off: the log of its run said it
 CANCEL_REQUESTED = "meshloop.cancel.requested"
 
 _log = logging.getLogger("meshloop.otel")
@@ -790,7 +812,26 @@ def _reply_attributes(event: _Answered | CompactionFailed) -> dict[str, Any]:
         attributes[_RESPONSE_MODEL] = _label(event.model)
     if cost is not None:
         attributes[_COST] = cost
+    if isinstance(event, ModelResponded) and event.cost_by_model:
+        attributes[_BY_MODEL] = _by_model(event.cost_by_model)
     return attributes
+
+
+def _by_model(parts: Sequence[ModelCost]) -> str:
+    """Each model's tokens and cost under the names a chat span has for them. What is unknown is
+    left out, as it is there."""
+    shown: list[dict[str, Any]] = []
+    for part in parts[:_MAX_MODELS]:
+        item: dict[str, Any] = {_RESPONSE_MODEL: _label(part.model)}
+        if part.usage is not None:
+            item[_INPUT_TOKENS] = part.usage.input_tokens
+            item[_OUTPUT_TOKENS] = part.usage.output_tokens
+            item[_CACHE_READ_TOKENS] = part.usage.cache_read_tokens
+            item[_CACHE_WRITE_TOKENS] = part.usage.cache_write_tokens
+        if part.cost_usd is not None and math.isfinite(part.cost_usd):
+            item[_COST] = part.cost_usd
+        shown.append(item)
+    return _dump(shown)
 
 
 def _backend_costs(cost: float | None) -> Attributes:
@@ -886,6 +927,10 @@ class _Trace:
         self.request_timed = False  # that request's record had a time of its own
         self.request_seq = 0  # that request's place in the log, which names the call's span
         self.seq = 0  # the place of the record being folded
+        # This turn: what each call spent that no span of it shows yet, and the calls that spent
+        # an amount they could not name.
+        self.tool_spent: dict[str, float] = {}
+        self.tool_unpriced: set[str] = set()
         self.starts: dict[str, list[int]] = {}  # this turn: call id -> its tool_started times
         self.cut_off: set[tuple[str, int]] = set()  # (call id, attempt) given a cut-off span
         self._system: tuple[str | None, bool] | None = None  # see _system_instructions
@@ -917,8 +962,10 @@ class _Trace:
         model_call = isinstance(event, _Answered | _Failure)
         if emit and self.settings.capture_content and model_call:
             sent = _json_newest(_sent_newest_first(self.state), self.settings.max_content_chars)
-        before = _Money.of(self.state)
+        before, by_tools = _Money.of(self.state), self.state.tool_cost_usd
         self.state.apply(event)
+        if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
+            self._note_spent(event, self.state.tool_cost_usd - by_tools)
         cost = self._call_cost(event, pending, before)
         if isinstance(event, _Asked):
             self.call_base = before.cost
@@ -996,6 +1043,26 @@ class _Trace:
                 return None
         reserved = pending.reserved_usd if pending is not None else None
         return spent if math.isfinite(spent) and not (lost and reserved is None) else None
+
+    def _note_spent(self, event: ToolFinished | ToolOutputStored | ToolSpent, moved: float) -> None:
+        """Keep what a call spent for its next span. ``moved``: how far the fold's own count of
+        the tools' money went with this record. So a run that two records or two copies of a call
+        report is on one span, as it is counted once in the run's cost."""
+        self.tool_spent[event.call_id] = self.tool_spent.get(event.call_id, 0.0) + moved
+        if event.cost_usd is None:
+            self.tool_unpriced.add(event.call_id)
+        elif event.child_run_id is not None:  # all that run cost: it replaces what was unknown
+            self.tool_unpriced.discard(event.call_id)
+
+    def _spent_by(self, call_id: str) -> Attributes:
+        """What a call spent since its last span, for its next one: nothing when it reported
+        nothing. An amount it could not name is said, since no attribute would look like that."""
+        spent = self.tool_spent.pop(call_id, 0.0)
+        attributes: Attributes = {_COST: spent} if spent and math.isfinite(spent) else {}
+        if call_id in self.tool_unpriced:
+            self.tool_unpriced.discard(call_id)
+            attributes[_COST_UNKNOWN] = True
+        return attributes
 
     # ---- segments -----------------------------------------------------------------------
 
@@ -1210,6 +1277,8 @@ class _Trace:
             case ModelResponded():
                 self.starts.clear()  # attempts are per turn
                 self.cut_off.clear()
+                self.tool_spent.clear()  # what comes late is on the segment alone
+                self.tool_unpriced.clear()
             case ToolStarted():
                 if event.call_id in self.starts:  # started again: the last attempt was cut off
                     cut.append(event.call_id)
@@ -1233,8 +1302,9 @@ class _Trace:
             attempt = len(self.starts.get(call_id, ()))
             if attempt and (call_id, attempt) not in self.cut_off:
                 self.cut_off.add((call_id, attempt))
+                span = self._cut_off_span(call_id, attempt)
                 if emit:
-                    ops.append(self._cut_off_span(call_id, attempt))
+                    ops.append(span)
         if isinstance(event, ToolStarted):
             self.starts.setdefault(event.call_id, []).append(at)
         elif isinstance(event, _Asked):
@@ -1259,12 +1329,15 @@ class _Trace:
                 if emit:
                     ops.append(self._failed(event, start, at, sent, timed=measured, cost=cost))
             case ToolFinished(verified=True):  # no run of the tool gave this result
-                ops.append(self._mark(OUTCOME_VERIFIED, at, event.call_id, result=event.output))
+                ops.append(self._outcome(OUTCOME_VERIFIED, event, at))
+            case ToolFinished(reported=False) if self._has_its_span(event):
+                ops.append(self._outcome(OUTCOME_FOUND, event, at))
             case ToolFinished(reported=False):
+                span = self._tool(event, start, at, timed=timed)
                 if emit:
-                    ops.append(self._tool(event, start, at, timed=timed))
+                    ops.append(span)
             case ToolFinished():
-                ops.append(self._mark(OUTCOME_REPORTED, at, event.call_id, result=event.output))
+                ops.append(self._outcome(OUTCOME_REPORTED, event, at))
             case ApprovalRequested():
                 ops.append(self._mark(APPROVAL_REQUESTED, at, event.call.id, arguments=True))
             case OutcomeRequested():
@@ -1287,7 +1360,7 @@ class _Trace:
             case RunPickedUp():
                 pass  # the segment it begins is what a trace shows of it
             case ToolSpent():
-                pass  # money only: the segment's cost holds it, read from the fold
+                pass  # money only: on the segment, and on the call's next span (_spent_by)
             case ChildrenWaiting():
                 pass  # the segment ends here, with the reason (see _maybe_end)
             case _:
@@ -1334,6 +1407,8 @@ class _Trace:
             message, finish_reason = AssistantMessage(content=event.summary), "stop"
         else:
             attributes[_CACHE_SAFE] = event.cache_safe
+            if event.prefix_break is not None:
+                attributes[_CACHE_BREAK] = event.prefix_break
             message, finish_reason = event.message, event.finish_reason
         usage = event.usage
         tokens = None if usage is None else (usage.input_tokens, usage.output_tokens)
@@ -1480,6 +1555,12 @@ class _Trace:
         child = getattr(event, "child_run_id", None)  # not in every log: see _parent_of
         if isinstance(child, str):
             attributes[_CHILD_RUN] = clean_text(child)
+        attributes.update(self._spent_by(event.call_id))
+        attributes.update(self._verdict(event))
+        if event.partly_done:
+            attributes[_PARTLY_DONE] = True
+        if event.repeats is not None:
+            attributes[_REPEATS] = clean_text(event.repeats)
         description = None
         if event.error is not None:
             attributes[_ERROR_TYPE] = event.error
@@ -1503,13 +1584,31 @@ class _Trace:
             measured=timed and ran,
         )
 
+    def _has_its_span(self, event: ToolFinished) -> bool:
+        """Whether the attempt that this result is of was already shown as cut off: a person was
+        asked, and then the run it had started ended by itself. A second span would have the same
+        id, and a backend that keeps one for each would lose what the other says was spent."""
+        attempt = len(self.starts.get(event.call_id, ()))
+        return event.error not in _NOT_RUN and (event.call_id, attempt) in self.cut_off
+
+    def _verdict(self, event: ToolFinished) -> Attributes:
+        """What the tool's own check said of the call. Its note may quote anything: content."""
+        if event.verdict is None:
+            return {}
+        said: Attributes = {_VERDICT: event.verdict}
+        if self.settings.capture_content and event.verdict_note:
+            content = _Content(self.settings.max_content_chars)
+            content.text(_VERDICT_NOTE, event.verdict_note)
+            said.update(content.attributes)
+        return said
+
     def _cut_off_span(self, call_id: str, attempt: int) -> _Leaf:
         """A zero-length span at the time the attempt started: the log says when it began,
         not when, or whether, it ended. Only a tool the agent has is started, so its name is
         a real tool's."""
         name, arguments, turn = self._call(call_id)
         attributes = self._tool_attributes(call_id, name, turn)
-        attributes.update({_ATTEMPT: attempt, _ERROR_TYPE: _CUT_OFF})
+        attributes.update({_ATTEMPT: attempt, _ERROR_TYPE: _CUT_OFF, **self._spent_by(call_id)})
         if self.settings.capture_content:
             content = _Content(self.settings.max_content_chars)
             content.text(_TOOL_ARGUMENTS, arguments)
@@ -1533,6 +1632,14 @@ class _Trace:
                     content.text(key, text)
             decided.update(content.attributes)
         return decided
+
+    def _outcome(self, name: str, event: ToolFinished, at: int) -> _Mark:
+        """A result that no attempt of the call gave while it had a span of its own: a person's
+        report, its check's word, or what the log of the run it started says."""
+        extra = self._spent_by(event.call_id) | self._verdict(event)
+        if name == OUTCOME_FOUND and event.error is not None:
+            extra[_ERROR_TYPE] = event.error
+        return self._mark(name, at, event.call_id, result=event.output, extra=extra)
 
     def _mark(
         self,
@@ -1797,6 +1904,7 @@ class _Note:
     seq: int
     event: Event | None  # None once the run finished: after that, only repeats can come
     nonce: str | None  # the run's, when this hook folded its start: names the run, not the id
+    final: bool = False  # it finished, and not at a limit: raising one opens a run again
 
     def repeats(self, record: Record) -> bool:
         """True when ``record`` is the one this note is of, or the run's start, delivered
@@ -1813,7 +1921,9 @@ class _Note:
 
 
 def _note_of(seq: int, event: Event, nonce: str | None) -> _Note:
-    return _Note(seq, None if isinstance(event, RunFinished) else event, nonce)
+    if not isinstance(event, RunFinished):
+        return _Note(seq, event, nonce)
+    return _Note(seq, None, nonce, final=event.stop_reason not in LIMIT_BEHIND)
 
 
 def _nonce(spans: _Spans) -> str | None:
@@ -1824,6 +1934,63 @@ def _nonce(spans: _Spans) -> str | None:
 def _nonce_in(log: Sequence[Record]) -> str | None:
     first = log[0].event if log else None
     return first.nonce if isinstance(first, RunStarted) else None
+
+
+@dataclass(slots=True)
+class _Owed:
+    """What a hook that meets a run in the middle sends of its past (``_owed``)."""
+
+    seen: int = -1  # the last record this hook had traced itself; -1: it never met the run
+    ended: list[_Op] = field(default_factory=list)  # the run span, and each segment that ended
+    through: int = 0  # the last record ``ended`` covers
+    open: list[_Op] = field(default_factory=list)  # the segment the log leaves open
+
+
+def _children_named(events: Iterable[Event], since: int = 0) -> dict[str, str]:
+    """The runs that a run's tool calls started, by run id, each with its tool's name: those the
+    log names from record ``since`` on. A call cut off before its log named a run is made again,
+    and goes on with that run itself."""
+    tools: dict[str, str] = {}
+    children: dict[str, str] = {}
+    for seq, event in enumerate(events):
+        if isinstance(event, ModelResponded):
+            tools.update((call.id, call.name) for call in event.message.tool_calls)
+        if seq < since:
+            continue
+        if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent) and event.child_run_id:
+            children[event.child_run_id] = tools.get(event.call_id, "")
+        elif isinstance(event, ChildrenWaiting):
+            children.update(
+                (child.run_id, tools.get(child.call_id, "")) for child in event.children
+            )
+    return children
+
+
+def _agent_behind(agent: Agent, tool_name: str) -> Agent | None:
+    """The agent that ``agent`` runs as the tool ``tool_name`` (``Agent.as_tool``)."""
+    tool = agent.toolbox.get(tool_name)
+    return tool.agent if isinstance(tool, AgentTool) else None
+
+
+def _is_run_of(agent: Agent, log: Sequence[Record]) -> bool:
+    """Whether ``agent``, found behind a tool's name, has the configuration this child run
+    started with, as a resume checks it. When not, a warning says so and nobody sends the run.
+    The tool may run another agent by now, whose hook records texts that the run's own agent
+    kept out, and a log cannot tell that from the same agent with a new prompt."""
+    started = log[0].event
+    if not isinstance(started, RunStarted) or agent._as_started(started) is not None:
+        return True  # a log that starts otherwise is refused where it is folded
+    _log.warning(
+        "meshloop.otel: the trace of run %r was not sent: the agent behind the tool that started "
+        "it has other settings now (model, prompt or tools), so its hook may not speak for that "
+        "run. export_run(await journal.load(run_id)) sends it with the settings you give.",
+        started.run_id,
+    )
+    return False
+
+
+def _tracing_hooks(agent: Agent) -> list[OpenTelemetryHooks]:
+    return [hook for hook in agent.hooks if isinstance(hook, OpenTelemetryHooks)]
 
 
 class _Hangs(Exception):
@@ -1971,7 +2138,14 @@ class OpenTelemetryHooks(Hooks):
       and every segment of the past again, each under its own span id, since a process that
       was killed may have died with them unsent. A segment that was open ends where the log
       says it did. It never sends a model or tool call that did not reach it: those carry the
-      cost, and the process that made the call may have sent it. ``export_run`` sends them.
+      cost, and the process that made the call may have sent it. ``export_run`` sends them, and
+      ``resend_calls=True`` makes the hook do it, for a backend that keeps one span for each id.
+    * It does the same for each run that a tool call started (``Agent.as_tool``), when it takes
+      the first run over and when that call gets its result: the ``OpenTelemetryHooks`` of that
+      agent sends what it had not seen, with its own settings, read from its own ``journal=``.
+      The record of the first run that brings this up waits for all of them together at most
+      the ``timeout_s`` of the first run's hook. A run whose agent has other settings by now is
+      not sent, and a warning says so.
       (An earlier hook that raises an exception does not keep a record from this one, and
       neither does a cancel while a record is written: the agent shows the record to every
       observer either way.)
@@ -2027,6 +2201,7 @@ class OpenTelemetryHooks(Hooks):
         provider_name: str | None = None,
         max_runs: int = DEFAULT_MAX_RUNS,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        resend_calls: bool = False,
     ) -> None:
         """
         Args:
@@ -2045,6 +2220,10 @@ class OpenTelemetryHooks(Hooks):
                 such an agent sends it (``"openai/gpt-4o"`` to OpenRouter stays whole).
             max_runs: the most runs traced at once. Keep it above the runs in flight.
             timeout_s: the longest one record's tracing may hold its run, in seconds.
+            resend_calls: True only for a backend that keeps one span for each span id. When
+                this hook takes a run over, it then sends the model and tool calls of the past
+                again too, so the trace of a killed process repairs itself. A backend that keeps
+                every copy it gets would count the cost of each such call twice.
         """
         self._settings = _check_settings(
             capture_content=capture_content,
@@ -2059,10 +2238,16 @@ class OpenTelemetryHooks(Hooks):
         number = isinstance(timeout_s, int | float) and not isinstance(timeout_s, bool)
         if not number or not (math.isfinite(timeout_s) and timeout_s > 0):
             raise ConfigError("timeout_s must be a finite number of seconds above 0")
+        if not isinstance(resend_calls, bool):
+            raise ConfigError("resend_calls must be True or False")
         _require_otel()
         self._journal = journal
         self._max_runs = max_runs
+        self._resend_calls = resend_calls
         self._emitter = _Emitter(_tracer(tracer_provider), _histograms(meter_provider))
+        self._sends_to = (tracer_provider, self._settings)
+        # For spans of the past: another process measured them, so they are in no metric here.
+        self._again = _Emitter(self._emitter.tracer)
         # A run is in at most one of these, each least recently used first.
         self._runs: OrderedDict[str, _Spans] = OrderedDict()  # traced now
         self._done: OrderedDict[str, _Note] = OrderedDict()  # let go: finished, paused...
@@ -2114,8 +2299,12 @@ class OpenTelemetryHooks(Hooks):
                 self._warn_of_failure(run_id, record)
                 await self._do(run_id, partial(self._give_up, run_id, record))
         except _Hangs as hang:
-            self._held = self._worker.doing
+            self._hold()
             self._warn_of_hang(run_id, record, hang.waited_s)
+
+    def _hold(self) -> None:
+        """Give the hook no more work until what its thread is doing now has ended."""
+        self._held = self._worker.doing
 
     def _warn_of_hang(self, run_id: str, record: Record, waited_s: float) -> None:
         """The 1st, 2nd, 4th... time: a dead backend may make its exporter hang all day."""
@@ -2218,13 +2407,21 @@ class OpenTelemetryHooks(Hooks):
         if len(self._wary) > TRACED_RUNS_REMEMBERED:
             self._wary.popitem(last=False)
 
-    async def _do(self, run_id: str, work: Callable[[], _T]) -> _T:
+    async def _do(self, run_id: str, work: Callable[[], _T], until: float | None = None) -> _T:
         """Do a piece of the hook's work for a record of ``run_id`` on the hook's own thread,
         and wait for it, as long as the run has patience: then ``_Hangs``. Cancelled meanwhile,
-        the work is still done."""
+        the work is still done.
+
+        ``until``: when somebody else, who waits for this too, has to go on (``_send_again``).
+        That may be long before this hook's own time is up, so it says nothing about the hook:
+        ``TimeoutError``, and the hook goes on as before."""
+        patience = self._patience("spans", run_id)
+        limit = patience if until is None else min(patience, max(until - time.monotonic(), 0))
         try:
-            return await self._wait_for(self._worker.submit(work), self._patience("spans", run_id))
+            return await self._wait_for(self._worker.submit(work), limit)
         except _Hangs:
+            if limit < patience:
+                raise TimeoutError(f"the spans were not sent within {limit:g} s") from None
             self._lost_patience("spans", run_id)
             raise
 
@@ -2320,6 +2517,9 @@ class OpenTelemetryHooks(Hooks):
         handled = partial(self._handle, run_id, record, route, nothing)
         start, nonce = await self._do(run_id, handled)
         if not start:
+            event = record.event
+            if isinstance(event, ToolFinished) and event.child_run_id is not None:
+                await self._send_children(run_id, {event.child_run_id: event.name})
             return
         history: list[Record] = []
         if record.seq != 0 and self._journal is not None:
@@ -2327,7 +2527,10 @@ class OpenTelemetryHooks(Hooks):
         started = history[0].event if history else record.event
         parent_nonce = await self._parent_nonce(run_id, started)
         begin = partial(self._start, run_id, record, nonce, history, parent_nonce)
-        await self._do(run_id, partial(self._handle, run_id, record, begin, None))
+        since = await self._do(run_id, partial(self._handle, run_id, record, begin, None))
+        if since is not None:
+            events = [item.event for item in history[: record.seq + 1]]
+            await self._send_children(run_id, _children_named(events, since))
 
     def _handle(self, run_id: str, record: Record, step: Callable[[], _T], failed: _T) -> _T:
         """Do one step of handling ``record``, with the lock held. ``failed`` when it raised:
@@ -2468,11 +2671,12 @@ class OpenTelemetryHooks(Hooks):
         nonce: str | None,
         history: list[Record],
         parent_nonce: str | None,
-    ) -> None:
+    ) -> int | None:
         """Begin tracing a run this hook holds no fold for, at ``record``: from its first
         record, or with a fold rebuilt from ``history`` when it began elsewhere or went on
         without this hook. ``nonce``: the run's, when this hook traced its start, so the
-        history must be that run's. Called with the lock held."""
+        history must be that run's. Returns the first record that this hook had not traced, or
+        None when it cannot trace the run. Called with the lock held."""
         if run_id in self._runs or run_id in self._done or run_id in self._skipped:
             # _route left nothing for this id, and one run's records come one at a time:
             # another run with this id reached the hook while this one's log was read.
@@ -2480,15 +2684,16 @@ class OpenTelemetryHooks(Hooks):
             if stale is not None:
                 self._end(stale)
             self._conflict(run_id, record)
-            return
+            return None
         if record.seq != 0 and not self._holds(history, run_id, record, nonce):
             self._note(self._skipped, run_id, record.seq, record.event, None)
-            return
+            return None
         spans = _Spans(_Trace(run_id, self._settings, parent_nonce))
         owed = self._owed(spans.trace, history[: record.seq])
         self._keep(run_id, spans)  # before any span opens, so a failure can end it
-        self._emitter.emit(spans, owed)
+        self._again.emit(spans, owed.ended + owed.open)
         self._trace(run_id, spans, record)
+        return owed.seen + 1
 
     def _holds(self, history: list[Record], run_id: str, record: Record, nonce: str | None) -> bool:
         """Whether ``history`` is the log of the run that ``record`` reached this hook from.
@@ -2513,47 +2718,137 @@ class OpenTelemetryHooks(Hooks):
         )
         return False
 
-    def _owed(self, trace: _Trace, history: list[Record]) -> list[_Op]:
+    async def _send_children(self, run_id: str, children: dict[str, str]) -> None:
+        """Send the structure of these runs again, which calls of ``run_id`` started: ``{run id:
+        tool name}``. One that ended in a process that was then killed gets no further record,
+        so no hook would take it over, and what that process had not sent would stay lost.
+
+        Each is sent by the tracing hooks of its own agent, under their settings (what is
+        content, the agent's name), and only what they had not seen of it in this process. A run
+        that a tool of your own started has no agent this hook can find: ``export_run`` sends
+        it. The one record that waits for this does so for at most ``timeout_s``, however many
+        runs there are and whatever ``timeout_s`` their own hooks have."""
+        agent = showing.get()
+        if agent is None or not children:
+            return
+        nonce = await self._do(run_id, partial(self._known_nonce, run_id))
+        if nonce is None:
+            return  # this hook does not trace the run itself
+        until = time.monotonic() + self._patience("journal", run_id)
+        try:
+            await _send_again(children, agent, nonce, until)
+        except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                self._lost_patience("journal", run_id)
+            _log.warning(
+                "meshloop.otel: the traces of the runs that run %r started could not all be sent "
+                "again (%s). A process that was killed may have left them with missing parts: "
+                "export_with_children(agent, run_id) sends them.",
+                run_id,
+                type(exc).__name__,
+            )
+
+    async def _send_run_again(
+        self, run_id: str, agent: Agent, parent_nonce: str | None, until: float
+    ) -> tuple[dict[str, str], str | None]:
+        """Send what this hook has not seen of a run of its ``agent``: the run span and the ended
+        segments. Returns the runs it started in turn, with its nonce. Nothing for a run whose
+        end this hook saw."""
+        nothing: tuple[dict[str, str], str | None] = ({}, None)
+        held = self._held is not None and not self._held.done()
+        if self._journal is None or held:
+            return nothing
+        try:
+            if await self._do(run_id, partial(self._is_done_with, run_id), until):
+                return nothing
+            log = await self._read(self._journal, run_id, max(until - time.monotonic(), 0))
+            if not log or not _is_run_of(agent, log):
+                return nothing
+            send = partial(self._send_past, run_id, log, parent_nonce)
+            return await self._do(run_id, send, until), _nonce_in(log)
+        except _Hangs:
+            self._hold()
+            raise
+
+    def _is_done_with(self, run_id: str) -> bool:
+        """Whether nothing of this run can be missing here: this hook saw it end for good, or
+        does not trace it. A pause it saw is not enough, nor an end that a raised limit undoes:
+        another process may have gone on from there, ended the run and been killed, while this
+        one lives."""
+        with self._locked():
+            return self._saw_end(run_id) or run_id in self._skipped
+
+    def _saw_end(self, run_id: str) -> bool:
+        note = self._done.get(run_id)
+        return note is not None and note.final
+
+    def _send_past(
+        self, run_id: str, log: list[Record], parent_nonce: str | None
+    ) -> dict[str, str]:
+        """Send what ended of a run, from its log, after what this hook saw of it. A segment
+        that is still open is left to the process that goes on with it: it is sent when it
+        ends."""
+        with self._locked():
+            if self._saw_end(run_id) or run_id in self._skipped:
+                return {}  # it ended here meanwhile
+            here = self._runs.get(run_id)
+            if here is not None and len(log) <= len(here.trace.state.events):
+                return {}  # it goes on here
+            spans = _Spans(_Trace(run_id, self._settings, parent_nonce))
+            owed = self._owed(spans.trace, log)
+            # What this hook has open stays open, and no note says that the run ended: its last
+            # records may be stored and still on their way here. If none comes (a lease lost, a
+            # task cancelled), close() ends it as the log says. _traced keeps all this from being
+            # sent again the next time.
+            self._again.emit(spans, owed.ended)
+            self._remember(spans.trace.trace_id, owed.through)
+            return _children_named((record.event for record in log), owed.seen + 1)
+
+    def _remember(self, trace_id: int, seq: int) -> None:
+        """This hook sent the trace up to record ``seq``."""
+        self._traced[trace_id] = seq
+        if len(self._traced) > TRACED_RUNS_REMEMBERED:
+            self._traced.popitem(last=False)
+
+    def _owed(self, trace: _Trace, history: list[Record]) -> _Owed:
         """Fold the records before the one this hook takes a run over at, and return the spans
         to send again: the run span, each segment that ended, and the one still open, which goes
         on here. A process that was killed may have sent the calls of a segment and not the
         segment, or nothing, and the log cannot say, so without them its spans could hang from
         nothing. They are equal copies of what it sent: same ids, times and attributes. The
-        model and tool calls are not sent again: a backend that keeps every copy it gets would
-        count their cost twice. ``export_run`` sends them, when they are missing.
+        model and tool calls are not sent again, unless ``resend_calls`` says that the backend
+        keeps one span for each id: one that keeps every copy it gets would count their cost
+        twice. ``export_run`` sends them, when they are missing.
 
         What this hook sent itself is not owed: it is alive, so that arrives."""
-        owed: list[_Op] = []
-        segment: list[_Op] = []
-        seen = -1
+        owed = _Owed()
         for record in history:
-            for op in trace.apply(record, emit=False):
+            for op in trace.apply(record, emit=self._resend_calls):
                 if isinstance(op, _RunSpan):
-                    seen = self._traced.get(trace.trace_id, -1)
-                    owed += [op] if seen < 0 else []
+                    owed.seen = self._traced.get(trace.trace_id, -1)
+                    owed.ended += [op] if owed.seen < 0 else []
                     continue
-                segment.append(op)
+                owed.open.append(op)
                 if isinstance(op, _Close):
-                    owed += segment if record.seq > seen else []
-                    segment = []
-        if history and seen < 0:
+                    owed.ended += owed.open if record.seq > owed.seen else []
+                    owed.open, owed.through = [], record.seq
+        trace.live_ns = None  # this process's part of the open segment begins with what comes now
+        if history and owed.seen < 0 and not self._resend_calls:
             _log.info(
-                "meshloop.otel: run %r goes on here from record %d. Its run span and segments "
-                "are sent again, under the same ids. If the process before this one was killed, "
-                "model and tool calls it had not sent yet are missing: "
+                "meshloop.otel: run %r was driven by another process up to record %d. Its run "
+                "span and segments are sent again, under the same ids. If that process was "
+                "killed, model and tool calls it had not sent yet are missing: "
                 "export_run(await journal.load(run_id)) sends them.",
                 trace.run_id,
-                len(history),
+                len(history) - 1,
             )
-        return owed + segment
+        return owed
 
     def _trace(self, run_id: str, spans: _Spans, record: Record) -> None:
         """Fold one record and send the spans it causes. Called with the lock held."""
         ops = spans.trace.apply(record, emit=True)
         self._emitter.emit(spans, ops)
-        self._traced[spans.trace.trace_id] = record.seq
-        if len(self._traced) > TRACED_RUNS_REMEMBERED:
-            self._traced.popitem(last=False)
+        self._remember(spans.trace.trace_id, record.seq)
         paused = spans.trace.phase == "none" and self._journal is not None
         if spans.trace.finished or paused:  # nothing is open; a resume reads the journal
             self._runs.pop(run_id, None)
@@ -2673,6 +2968,108 @@ class OpenTelemetryHooks(Hooks):
             self._note(self._skipped, run_id, record.seq, record.event, None)
 
 
+async def _send_again(
+    children: dict[str, str], agent: Agent, parent_nonce: str | None, until: float
+) -> None:
+    """``_send_children``, for the runs that ``agent``'s tools started and, in turn, those that
+    each of them did. One whose log cannot be read keeps back no other; its error is raised at
+    the end. What hangs stops it at once, and so does the time ``until``, before each run."""
+    failed: Exception | None = None
+    for run_id, tool_name in children.items():
+        behind = _agent_behind(agent, tool_name)
+        if behind is None:
+            continue
+        for hook in _tracing_hooks(behind):
+            if time.monotonic() >= until:
+                raise TimeoutError("the runs sent before this one took all the time there was")
+            try:
+                started, nonce = await hook._send_run_again(run_id, behind, parent_nonce, until)
+                await _send_again(started, behind, nonce, until)
+            except (TimeoutError, _Hangs):
+                raise
+            except Exception as exc:
+                failed = exc
+    if failed is not None:
+        raise failed
+
+
+async def export_with_children(agents: Agent | Sequence[Agent], run_id: str) -> dict[str, str]:
+    """Send the whole trace of a stored run again, and of every run that its tools started
+    through ``Agent.as_tool``, at any depth. Returns ``{run id: trace id}``.
+
+    ``agents``: the run's agent, or all the agents you give ``recovery.scan``. As a scan does,
+    this takes the one with the configuration that the run's log says it started with.
+
+    It repairs what a killed process left: run it for each run that ``recovery.scan`` returns,
+    and for each run you find ended that no process of yours reported. Every span goes out under
+    the id it had, so a backend that keeps one span for each id ends with the whole trace. One
+    that keeps every copy counts the calls it already had twice.
+
+    Each run is read from its own agent's journal and sent as that agent's ``OpenTelemetryHooks``
+    would send it: to their provider, with their settings. An agent without such a hook is not
+    traced, so its runs are left out, and so is a run that a tool of your own started
+    (``export_run`` takes its log). A child run whose agent has other settings by now is left
+    out too, with a warning. No metrics are recorded, as in ``export_run``.
+
+    Raises ``ConfigError`` when no agent here has the run's configuration (it may be another
+    agent's run, whose texts that one keeps out), when two have it and trace differently, when none has ``OpenTelemetryHooks``, or when
+    they do not share one journal; ``ValueError`` when that journal has no such run; and
+    ``LogError`` for a log no run could have written."""
+    candidates = [agents] if isinstance(agents, Agent) else list(agents)
+    if not any(_tracing_hooks(agent) for agent in candidates):
+        raise ConfigError(
+            "export_with_children sends a run as its agent's OpenTelemetryHooks would, and no "
+            "agent here has one: use export_run(await journal.load(run_id)), or add the hook"
+        )
+    journal = candidates[0].journal
+    if any(agent.journal is not journal for agent in candidates):
+        raise ConfigError("the agents given to export_with_children must share one journal")
+    log = await journal.load(run_id)
+    if not log:
+        raise ValueError(f"there is no run {run_id!r} in the journal of the agents")
+    log, first = _whole_log(log)
+    agent = _agent_for(first, candidates)
+    if agent is None:
+        raise ConfigError(
+            f"no agent given to export_with_children has the configuration that run {run_id!r} "
+            "started with (model, prompt, tools), so none may send it under its own settings: "
+            "pass the run's own agent, or, when that one has changed since, use "
+            "export_run(await journal.load(run_id))"
+        )
+    targets = [
+        [hook._sends_to for hook in _tracing_hooks(each)]
+        for each in candidates
+        if each.fingerprint == agent.fingerprint
+    ]
+    if any(target != targets[0] for target in targets):
+        raise ConfigError(
+            f"two agents given to export_with_children have the configuration of run {run_id!r} "
+            "(model, prompt, tools) and trace to different places or with different settings, and "
+            "its log does not say which of them it was: pass the run's own agent alone"
+        )
+    parent, _ = _parent_of(first)
+    nonce = _nonce_in(await journal.load(parent)) if parent is not None else None
+    sent: dict[str, str] = {}
+    await _export_family(agent, log, nonce, sent)
+    return sent
+
+
+async def _export_family(
+    agent: Agent, log: list[Record], parent_nonce: str | None, sent: dict[str, str]
+) -> None:
+    log, first = _whole_log(log)
+    for hook in _tracing_hooks(agent):
+        # On a thread: an exporter that sends each span at once would hold the event loop.
+        sent[first.run_id] = await asyncio.to_thread(
+            _export, log, first, hook._emitter.tracer, hook._settings, parent_nonce
+        )
+    for run_id, tool_name in _children_named(record.event for record in log).items():
+        behind = _agent_behind(agent, tool_name)
+        child = await behind.journal.load(run_id) if behind is not None else []
+        if behind is not None and child and run_id not in sent and _is_run_of(behind, child):
+            await _export_family(behind, child, first.nonce, sent)
+
+
 def export_run(
     records: Iterable[Record],
     *,
@@ -2730,6 +3127,17 @@ def export_run(
                 + (f"started by run {named!r}" if named else "started by no other run")
             )
         parent_nonce = caller.nonce
+    return _export(log, first, tracer, settings, parent_nonce)
+
+
+def _export(
+    log: list[Record],
+    first: RunStarted,
+    tracer: Tracer,
+    settings: _Settings,
+    parent_nonce: str | None,
+) -> str:
+    """Send every span of a log. Its trace id."""
     trace = _Trace(first.run_id, settings, parent_nonce)
     ops = [op for record in log for op in trace.apply(record, emit=True)]
     ops += trace.finish()  # every check has passed: now send

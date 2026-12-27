@@ -4,7 +4,8 @@ The harness (``harness.py``) does the killing, in a process of its own; its docs
 it checks after each run. Two sizes:
 
 * every pull request: every crash point of the script once, and ``RUNS`` runs killed at random
-  moments from a fixed seed, on each journal, in about a minute;
+  moments from a fixed seed, on each journal, and the same for an agent that runs another one
+  (``family.py``) with half the runs, in about three minutes;
 * nightly (the ``chaos`` job of mutants.yml), and by hand, any number of runs from any seed:
 
       MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q
@@ -20,6 +21,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -30,7 +33,7 @@ from meshloop import StopReason, StorageError
 from meshloop.events import Record, ToolFinished, ToolStarted
 from meshloop.journal import MemoryJournal
 from meshloop.recovery import PICKUP_LIMIT
-from tests.chaos import ablation, harness
+from tests.chaos import ablation, family, harness
 from tests.chaos.world import ORDERS, REFUND, Points, World, drive, make_agent, not_done
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +49,11 @@ CLAIM = (
 CHECKED = (
     "a side effect whose tool has a check is checked after it ran and before a person is asked, "
     "and a call whose verdict is in the log is never checked or run again"
+)
+FAMILY = (
+    "an agent that runs another one, summarizes its old turns and has its limit raised, killed with "
+    "SIGKILL at any crash point or at a random moment and resumed, repeats no side effect, loses no "
+    "result and counts what each child run cost once"
 )
 POISON = (
     "a run that kills its process stops the recovery of no other run, and is set aside after 3 "
@@ -87,10 +95,16 @@ def test_a_killed_agent_resumes_without_repeating_a_side_effect(journal, tmp_pat
     assert ran.returncode == 0, ran.stdout
 
 
-@pytest.mark.proof(CLAIM, env="postgres")
+@pytest.mark.parametrize(
+    "agent",
+    [
+        pytest.param([], id="one agent", marks=pytest.mark.proof(CLAIM, env="postgres")),
+        pytest.param(["--family"], id="family", marks=pytest.mark.proof(FAMILY, env="postgres")),
+    ],
+)
 @pytest.mark.integration("postgres")
 @pytest.mark.asyncio
-async def test_a_killed_agent_resumes_on_postgres(tmp_path, capsys):
+async def test_a_killed_agent_resumes_on_postgres(agent, tmp_path, capsys):
     """The same on PostgresJournal, as an application role that is not a superuser. A killed
     worker's lease lasts until it runs out there, so each kill costs a second or more: a tenth
     of the runs are killed at random, and every crash point is tried in the large set only."""
@@ -101,11 +115,73 @@ async def test_a_killed_agent_resumes_on_postgres(tmp_path, capsys):
         kills = ["--runs", str(max(RUNS // 10, 1)), *(["--points"] if LARGE else [])]
         ran = run_harness(
             tmp_path,
-            *("--journal", "postgres", "--seed", SEED, *kills),
+            *("--journal", "postgres", "--seed", SEED, *kills, *agent),
             env={harness.POSTGRES: db.as_app(), harness.POSTGRES_SCHEMA: db.schema},
         )
     show(capsys, ran.stdout)
     assert ran.returncode == 0, ran.stdout
+
+
+def shows_the_family_was_killed(report: dict[str, Any]) -> None:
+    """The kills say something only when they cut calls off, in runs that did all three things."""
+    assert report["cut_off"] > 0
+    assert all(report["seen"][what] > 0 for what in ("summaries", "raised limits", "child runs"))
+
+
+@pytest.mark.proof(FAMILY)
+@pytest.mark.parametrize("journal", ["jsonl", "sqlite"])
+def test_an_agent_that_runs_another_one_is_killed_and_resumed(journal, tmp_path, capsys):
+    """The agent of ``family.py``. Its crash points are tried once per pull request, on JSON lines,
+    and on SQLite in the large set: there are more of them than in the first script."""
+    found = tmp_path / "found.json"
+    points = ["--points"] if LARGE or journal == "jsonl" else []
+    ran = run_harness(
+        tmp_path,
+        *("--family", "--journal", journal, *points, "--runs", str(RUNS // 2), "--seed", SEED),
+        *("--json", str(found)),
+    )
+    show(capsys, ran.stdout)
+    assert ran.returncode == 0, ran.stdout
+    for report in json.loads(found.read_text()):
+        shows_the_family_was_killed(report)
+
+
+@pytest.mark.asyncio
+async def test_the_check_of_the_family_finds_what_it_looks_for(tmp_path):
+    """A check that cannot fail proves nothing. A run that nobody kills is right; then each book is
+    spoiled in turn, and the check names it."""
+    journal, world = harness.open_journal("jsonl", tmp_path), World(tmp_path)
+    shop = family.open_shop(world, journal, Points())
+    await family.drive(shop, world, "day")
+
+    async def wrong() -> str:
+        return "; ".join((await family.check(world, journal, "day", shop))["wrong"])
+
+    assert await wrong() == ""
+    for book, entry, expected in (
+        ("email", (11,), "email 11 happened 2 times"),
+        ("charge", (13, "another key"), "a charge went out under a wrong key"),
+        ("model", ("clerk",), "the model was called more often than the log says"),
+        ("acknowledged", ("day", 1, "another record"), "records lost or changed"),
+        ("acknowledged", ("a stranger", 1, "a record"), "that no call of the shop has"),
+    ):
+        path = world.folder / book
+        before = path.read_text()
+        world.note(book, *entry)
+        assert expected in await wrong(), book
+        path.write_text(before)
+    assert await wrong() == ""
+
+
+def test_the_check_of_the_family_compares_what_the_child_runs_cost():
+    """The shop's log counts one run of the clerk twice, or does not name it."""
+
+    def state(**costs: float) -> SimpleNamespace:
+        return SimpleNamespace(cost_usd=0.25, child_costs=costs, events=[object()])
+
+    for counted, wrong in (({"a": 0.25}, ""), ({"a": 0.5}, "the shop counts"), ({}, "not name")):
+        found = family._costs("shop", {"shop": state(**counted), "a": state()})
+        assert wrong in "".join(found) and bool(wrong) == bool(found)
 
 
 @pytest.mark.proof(CHECKED)
@@ -161,13 +237,24 @@ def test_the_ablation_shows_what_happens_without_a_protection():
     assert row.kinds == (("every scan was killed", 1),)
 
 
-def test_the_harness_catches_a_side_effect_that_is_repeated(tmp_path):
+@pytest.mark.parametrize(
+    "agent",
+    [
+        pytest.param([], id="one agent"),
+        pytest.param(
+            ["--family"],
+            id="family",
+            marks=pytest.mark.skipif(not LARGE, reason="in the large set: half a minute"),
+        ),
+    ],
+)
+def test_the_harness_catches_a_side_effect_that_is_repeated(agent, tmp_path):
     """A check that cannot fail proves nothing. The harness's planted bug, an email tool that
     calls itself idempotent and is not, is caught at the points where the email had left and
-    its result was not stored, and only there."""
-    ran = run_harness(tmp_path, "--journal", "jsonl", "--points", "--blind-email")
+    its result was not stored, and only there. In the family that is an email of the child too."""
+    ran = run_harness(tmp_path, "--journal", "jsonl", "--points", "--blind-email", *agent)
     assert ran.returncode == 1, ran.stdout
-    assert "email 1 happened 2 times" in ran.stdout
+    assert f"email {11 if agent else 1} happened 2 times" in ran.stdout
     assert "went wrong" in ran.stdout and "point 1:" not in ran.stdout
 
 

@@ -897,12 +897,24 @@ provider.shutdown()
 
 - **A run that pauses and goes on elsewhere stays one trace.** The ids come from the run's log,
   so every process computes the same ones. `journal=` lets a process read what it did not see.
-- **After a kill, export the log.** A killed process loses the spans still in its queue. The
-  process that goes on with the run sends the run's structure again, so the trace has its root and
-  no loose parts, but a model or tool call may be missing. An export sends them all under the same
-  ids, so a backend that keeps one span for each id ends with the whole trace. One that keeps every
-  copy counts the calls it already had twice. Do it too for a run that ended just before its process
-  was killed: nobody goes on with a finished run, so its trace may have loose parts, or be missing.
+- **After a kill, export the run.** A killed process loses the spans still in its queue. The
+  process that goes on with the run sends its structure again, and that of the agents it ran as
+  tools, so the traces have their roots and no loose parts, but a model or tool call may be missing.
+  `await export_with_children(agents, run_id)` sends them all under the same ids. Call it for each
+  run that `recovery.scan` returns, with the agents you gave the scan, and for a run you find ended
+  that nobody reported: its process died right after the end, and nobody goes on with a finished run.
+- **A run is only sent under its own agent's settings.** `export_with_children` takes the agent whose
+  model, prompt and tools are those the run started with, and raises `ConfigError` when you gave it
+  none: another agent's hook might record texts that this one keeps out. For a run whose agent you
+  have changed since, use `export_run` (below), with the settings you want. Agents with the same model,
+  prompt and tools count as one, in a scan too: give them the same tracing settings. When you pass two
+  that trace differently, the export raises `ConfigError`.
+- **Does your backend keep one span for each id?** Then `OpenTelemetryHooks(..., resend_calls=True)`
+  repairs a trace by itself when its run goes on. A backend that keeps every copy would count the
+  cost of the calls it already had twice, after an export too.
+- **What a backend shows as cost is what the model calls cost.** What a tool says it spent
+  (`ToolResult(cost_usd=)`, `ctx.report_cost`) is on that tool's span, as
+  `meshloop.usage.cost_usd`, and backends do not add it up. `result.cost_usd` has both.
 - **Prompts, replies, tool arguments and results, and who approved a call are left out**, since
   they may hold personal data. `capture_content=True` records them.
 - **A backend that is down does not stop a run.** An exporter that hangs holds the run for
@@ -913,6 +925,7 @@ provider.shutdown()
   that a run another process finished meanwhile is not shown as unfinished. With `PostgresJournal`,
   or a journal of your own, call `await hook.aclose()` in the event loop instead.
 - **A run that another run's tool call started** has a trace of its own, which links to that call.
+  Give that agent a hook too: each agent's runs are traced by its own hook, under its own name.
 
 This sends a stored run, whole:
 
@@ -1013,7 +1026,7 @@ against its server, and the `otel-test` group the OpenTelemetry SDK and exporter
 because the MCP interop and OpenTelemetry claims then have no passing test.
 
 `tests/chaos` kills a real process with `SIGKILL` at random moments and resumes its run, in
-about a minute. `MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q` kills more often;
+about three minutes. `MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q` kills more often;
 DESIGN.md has the numbers.
 
 `python -m tests.injection --write` plays the scripted injection attacks and writes

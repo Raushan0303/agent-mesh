@@ -233,6 +233,22 @@ def person_reports(world: World, unknown: tuple[ToolCall, ...]) -> dict[str, str
     return reports
 
 
+async def once_free(
+    world: World, step: Callable[[], Awaitable[RunResult]], *, storage_retries: int = 0
+) -> RunResult:
+    """Take ``step`` as soon as nobody else holds the run: a killed driver's lease can outlive it.
+    ``storage_retries``: see ``drive``."""
+    while True:
+        try:
+            return await step()
+        except (RunBusyError, FencedError):
+            await asyncio.sleep(0.02)
+        except StorageError as exc:
+            if len(world.read("storage")) >= storage_retries:
+                raise
+            world.note("storage", str(exc))
+
+
 async def drive(
     agent: Agent, world: World, run_id: str, *, storage_retries: int = 0, rival: bool = False
 ) -> RunResult:
@@ -247,16 +263,8 @@ async def drive(
     answer that comes after the rival's is refused when it differs (a person looked later, and
     saw more), so this process reads the run again instead."""
 
-    async def once_free(step: Callable[[], Awaitable[RunResult]]) -> RunResult:
-        while True:
-            try:
-                return await step()
-            except (RunBusyError, FencedError):
-                await asyncio.sleep(0.02)
-            except StorageError as exc:
-                if len(world.read("storage")) >= storage_retries:
-                    raise
-                world.note("storage", str(exc))
+    async def free(step: Callable[[], Awaitable[RunResult]]) -> RunResult:
+        return await once_free(world, step, storage_retries=storage_retries)
 
     async def answer(result: RunResult) -> RunResult:
         if result.stop_reason is StopReason.NEEDS_APPROVAL:
@@ -272,8 +280,8 @@ async def drive(
         world.note("person", *outcomes)
         return answered
 
-    result = await once_free(lambda: agent.arun(INPUT, run_id=run_id))
+    result = await free(lambda: agent.arun(INPUT, run_id=run_id))
     while result.paused:
         paused = result
-        result = await once_free(lambda paused=paused: answer(paused))  # type: ignore[misc]
+        result = await free(lambda paused=paused: answer(paused))  # type: ignore[misc]
     return result

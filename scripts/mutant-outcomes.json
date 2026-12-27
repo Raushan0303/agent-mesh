@@ -199,6 +199,34 @@
     "result": "killed",
     "fingerprint": "16938cf5ad1c75af"
   },
+  "children-left-out-of-the-export": {
+    "result": "killed",
+    "fingerprint": "c83e11df596037c2"
+  },
+  "children-not-sent-after-a-takeover": {
+    "result": "killed",
+    "fingerprint": "c7ae034a316e6836"
+  },
+  "children-of-children-not-sent": {
+    "result": "killed",
+    "fingerprint": "1949c3b836558cee"
+  },
+  "children-paused-here-count-as-seen": {
+    "result": "killed",
+    "fingerprint": "c8a8475d347a32cb"
+  },
+  "children-sent-by-the-parents-hook": {
+    "result": "killed",
+    "fingerprint": "257e28a0d59864be"
+  },
+  "children-sent-by-whatever-the-tool-runs-now": {
+    "result": "killed",
+    "fingerprint": "983403f500b34384"
+  },
+  "children-that-end-unrecorded-not-sent": {
+    "result": "killed",
+    "fingerprint": "8c0807b2054b18b0"
+  },
   "ci-gate-always-ok": {
     "result": "killed",
     "fingerprint": "141920eb164b30f2"
@@ -431,9 +459,25 @@
     "result": "killed",
     "fingerprint": "1c31c0a0cf17ed89"
   },
+  "export-under-another-agents-settings": {
+    "result": "killed",
+    "fingerprint": "33b0efc91e106492"
+  },
   "false-passes-of-all-trials": {
     "result": "killed",
     "fingerprint": "fd8cf80085ad3b45"
+  },
+  "family-child-cost-added-each-time": {
+    "result": "killed",
+    "fingerprint": "df4ad0f63a043c42"
+  },
+  "family-child-starts-again-in-a-new-run": {
+    "result": "killed",
+    "fingerprint": "fb70f7a95e2b8666"
+  },
+  "family-summary-hides-a-turn": {
+    "result": "killed",
+    "fingerprint": "e9152b0669464f79"
   },
   "fence-off-for-a-lease-holder": {
     "result": "killed",
@@ -1069,23 +1113,23 @@
   },
   "root-cost-keys-on-segments-too": {
     "result": "killed",
-    "fingerprint": "deb15e41d9054d88"
+    "fingerprint": "3ba2ef377397608a"
   },
   "root-no-run-span": {
     "result": "killed",
-    "fingerprint": "0753aaa2a0faad22"
+    "fingerprint": "dae4e13191d9aac2"
   },
   "root-random-ids": {
     "result": "killed",
-    "fingerprint": "ead682dd1a293ff8"
+    "fingerprint": "1106e2b6877c250d"
   },
   "root-trace-id-called-random": {
     "result": "killed",
-    "fingerprint": "87a2eec891830941"
+    "fingerprint": "c1d5833ff19a2098"
   },
   "root-under-the-callers-span": {
     "result": "killed",
-    "fingerprint": "68bf7071333f25ff"
+    "fingerprint": "c2b6feeaa2f3fabf"
   },
   "run-mode-asks-as-value-mode": {
     "result": "killed",
@@ -1205,7 +1249,7 @@
   },
   "taken-over-calls-sent-again": {
     "result": "killed",
-    "fingerprint": "c115124b62d26e09"
+    "fingerprint": "d41e9a9a4bdbc60c"
   },
   "taken-over-ids-by-chance": {
     "result": "killed",
@@ -1213,15 +1257,15 @@
   },
   "taken-over-own-spans-forgotten": {
     "result": "killed",
-    "fingerprint": "7a37490c125710df"
+    "fingerprint": "fb0d72147a38579a"
   },
   "taken-over-root-not-sent-again": {
     "result": "killed",
-    "fingerprint": "9b12b66bc3688cb4"
+    "fingerprint": "557aee5e199903a2"
   },
   "taken-over-structure-not-sent-again": {
     "result": "killed",
-    "fingerprint": "00d4dd14f05d8a4f"
+    "fingerprint": "df97395839a47231"
   },
   "tiers-cached-tokens-do-not-count": {
     "result": "killed",
@@ -1242,6 +1286,18 @@
   "tiers-the-step-itself-is-past-it": {
     "result": "killed",
     "fingerprint": "39065f2f7d001f75"
+  },
+  "tool-cost-not-on-its-span": {
+    "result": "killed",
+    "fingerprint": "91a4dd1d646602a2"
+  },
+  "tool-cost-of-an-attempt-counted-again": {
+    "result": "killed",
+    "fingerprint": "b8ac1eef73d769cf"
+  },
+  "tool-cost-under-a-backend-key": {
+    "result": "killed",
+    "fingerprint": "22a862a82e337350"
   },
   "tool-error-loses-its-message": {
     "result": "killed",
@@ -1277,7 +1333,7 @@
   },
   "trace-hangs-exporter-waited-for-each-time": {
     "result": "killed",
-    "fingerprint": "3824ad2f4c38af2d"
+    "fingerprint": "d0807f787b78989d"
   },
   "trace-hangs-journal-read-by-its-own-load": {
     "result": "killed",

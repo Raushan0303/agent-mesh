@@ -45,6 +45,43 @@ change is listed under "Unreleased".
   busy machine. The part that hangs now moves the clock itself. Two tests of the agent no longer measure how busy the
   machine is either: one waits for its two calls to meet, and one counts processor time.
 
+### Changed: traces after a kill, and money in a trace
+
+- `meshloop.otel`: when a process takes a run over, it also sends the run span and the segments of the
+  runs that the run's log names (`Agent.as_tool`), at any depth, each through its own agent's hook
+  and settings. A child that had ended in the killed process kept loose spans before, although its
+  parent went on: 71 of 150 random runs with a child agent, now none while the parent goes on (OB-X1).
+  This holds too when the process that goes on was alive all the time and another worker ended the
+  child and was killed. The first run waits for all of it together at most its own `timeout_s`.
+- New: `await meshloop.otel.export_with_children(agents, run_id)` sends a stored run and every run its
+  agents started, whole. README and ADR 0004 name the two moments to call it. It sends a run only as
+  the agent that has the configuration the run started with, and refuses it otherwise: another
+  agent's hook could record texts that the run's own agent keeps out. A child run whose agent has
+  changed since is left out, with a warning (default taken 2026-12-27, owner to confirm).
+  Two agents with one configuration that trace differently are refused: the log cannot say which it was.
+- A call that was cut off and asked about, and whose agent's run then ended by itself, has one span and the
+  event `meshloop.outcome.found`. It had two under one id, and a backend that keeps one lost part of the cost.
+- New: `OpenTelemetryHooks(resend_calls=True)`, for a backend that keeps one span for each id: a
+  takeover sends the model and tool calls of the past too, so a trace repairs itself without an export.
+  Off by default (default taken 2026-12-27, owner to confirm; OB-X3).
+- The span of a tool call says what the call spent (`meshloop.usage.cost_usd`), or that it could not
+  say (`meshloop.tool.cost_unknown`). The backends' keys stay on the model calls, so what a backend
+  shows is what those cost. The module, ADR 0004 and the proof claimed that it was the run's cost;
+  with a paid tool it was not, and they now say so (OB-X2).
+- New on spans: `meshloop.prompt.break`, `meshloop.usage.by_model`, `meshloop.tool.verdict` (its note
+  with `capture_content` only) and `meshloop.tool.partly_done`. A test fails for any field of an event
+  that is neither in the trace nor listed with a reason (OB-X4).
+
+### Changed: the random-kill suite
+
+- `tests/chaos` kills a second agent too (`--family`): one that runs another agent as a tool,
+  summarizes its old turns and has its limit raised. 2,000 random runs on JSON lines and SQLite and 300 on
+  Postgres, killed 5,667 times, and every crash point on each: none went wrong (RT-7).
+- The first agent was killed 2,470 times in 1,000 random runs on Postgres, up from 100 runs. None went
+  wrong, so the 95% upper bound is 0.30% there too (RT-8).
+- DESIGN.md says what the agent's own work costs per step and how it grows with the run: about 1 to 2 ms
+  of CPU at turn 100, and 10 to 17 at turn 1,200 (RT-9).
+
 ### Changed: a failed side effect
 
 - A side effect that fails is an ordinary error only when its failure proves that nothing was done.

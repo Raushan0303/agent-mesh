@@ -513,15 +513,30 @@ answer is not what the books add up to, or when opening the finished run does an
 each numbered point between two steps in turn, and at random moments. A test plants a bug (an email
 tool that calls itself idempotent and is not) and checks that the suite finds it.
 
-A large set, run on 2026-12-26 on a busy laptop (macOS, Python 3.14, 28 minutes, seed 20261226) with
-`MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q -k killed_agent` and
-`MESHLOOP_PG_DSN` set:
+A second agent (`tests/chaos/family.py`, `--family`) covers three newer paths at once. A shop hands two
+orders to a clerk, which is an agent run as a tool with a log of its own; it writes a summary for its
+old turns three times; and its `max_turns` ends it twice, after which the caller raises it. So a kill
+also lands between a child's last record and its parent's, in the call that writes a summary, and
+between the end of a run and its raise. The checks are the same, over all three logs. Two more: the
+parent counts what each child run cost once, and no result is lost to a summary (the scripted models
+know nothing but what they are sent, so a lost result would be asked for again).
 
-| Journal | Runs killed at a crash point | Runs killed at random moments (kills) | Side effects cut off | Went wrong | 95% upper bound (random kills) |
-|---|:-:|:-:|:-:|:-:|:-:|
-| `JsonlJournal` | 104 | 1,000 (2,344) | 1,190 | 0 | 0.30% |
-| `SqliteJournal` | 104 | 1,000 (1,847) | 830 | 0 | 0.30% |
-| `PostgresJournal` | 104 | 100 (246) | 118 | 0 | 2.95% |
+Large sets, run on a busy laptop (macOS, Python 3.14): the first two rows on 2026-12-26 (seed 20261226),
+the others on 2026-12-27 (seed 20261227; on Postgres four processes at once, seeds 20261227 to 20261230):
+
+| Agent | Journal | Runs killed at a crash point | Runs killed at random moments (kills) | Side effects cut off | Went wrong | 95% upper bound (random kills) |
+|---|---|:-:|:-:|:-:|:-:|:-:|
+| one agent | `JsonlJournal` | 104 | 1,000 (2,344) | 1,190 | 0 | 0.30% |
+| one agent | `SqliteJournal` | 104 | 1,000 (1,847) | 830 | 0 | 0.30% |
+| one agent | `PostgresJournal` | 106 | 1,000 (2,470) | 214 | 0 | 0.30% |
+| with a child agent, summaries and raised limits | `JsonlJournal` | 170 | 1,000 (2,458) | 870 | 0 | 0.30% |
+| with a child agent, summaries and raised limits | `SqliteJournal` | 170 | 1,000 (2,463) | 796 | 0 | 0.30% |
+| with a child agent, summaries and raised limits | `PostgresJournal` | 170 | 300 (746) | 156 | 0 | 0.99% |
+
+The commands: `python -m tests.chaos.harness --journal jsonl --points --runs 1000 --seed 20261227`, with
+`--family` for the second agent; `MESHLOOP_CHAOS_RUNS=1000 python -m pytest tests/chaos -q` runs both, on
+Postgres too when `MESHLOOP_PG_DSN` is set. On Postgres fewer kills cut a side effect off, because more
+of a run's time goes into the database.
 
 An earlier set reported two runs, and both changed the suite, not meshloop. One was a wrong alarm:
 a person had rightly reported that a cut-off charge did not happen, and then its copy charged, once.
@@ -531,11 +546,17 @@ would, at most three times, and prints how often it did (in the set above: never
 
 A bound is not a proof that the rate is zero, and what a kill cannot show is a power cut: the
 operating system keeps what a killed process had written (see [Writes and syncs](#writes-and-syncs)).
-Every pull request runs the crash points and 40 random runs per journal from a fixed seed, about a
-minute in all; the nightly `chaos` job runs 2,000 from a new seed. Postgres gets a tenth of the
-random runs, and its crash points at night only, since each kill there waits for a lease to run out.
+It also shows only what these two scripts do: not a child of a child, nor a budget shared between agents
+that run side by side.
+Every pull request runs the crash points and 40 random runs per journal from a fixed seed, and 20 of the
+second agent (its crash points on JSON lines only), about three minutes in all; the nightly `chaos` job
+runs 2,000 and 1,000 from a new seed. Postgres gets a tenth of the random runs, and its crash points at
+night only, since each kill there waits for a lease to run out.
 Proof: "an agent killed with SIGKILL at any crash point, or at a random moment, and resumed repeats
-no side effect, uses no wrong key, and gives the right answer from a valid log".
+no side effect, uses no wrong key, and gives the right answer from a valid log", and for the second agent
+"an agent that runs another one, summarizes its old turns and has its limit raised, killed with SIGKILL
+at any crash point or at a random moment and resumed, repeats no side effect, loses no result and counts
+what each child run cost once".
 
 ### What each protection is for
 
@@ -790,6 +811,14 @@ one), `max_output_tokens` so that the reply's room is kept, `compaction=Compacti
 is not the end, `offload_over_chars` (10,000 is a fair start) so that one long tool result does not fill
 the window by itself, `max_turns` well above what the job needs (the default is 10), and `budget_usd` with
 `prices` so that a run that goes wrong stops spending. Use a journal on disk, or a crash loses all of it.
+
+**What each step costs here.** For each model call the agent builds the whole conversation from the log
+and renders it, to check that the request only added to the last one. So its own work per step grows
+with the run: about 1 to 2 ms of CPU at turn 100, 3 to 5 at turn 400 and 10 to 17 at turn 1,200 (short
+messages, `JsonlJournal`, a busy laptop, 2026-12-27). Opening a run of 1,200 turns again takes about 0.1 s.
+That is little next to a model call, which takes a second or more and must be sent the same conversation
+anyway, so nothing is kept between steps to save it. It matters when one process drives hundreds of
+long runs at once: they share one CPU.
 
 **What stays out.** Sharing context between a parent run and the runs its tools start, the compaction or
 context editing that a provider does on its side, and any judgement of how good a summary is (ADR 0011,
@@ -2322,7 +2351,7 @@ the marks on text from outside stay on the text they were on.
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs, `FakeLLM.from_records` for the replies of a stored one; `Golden` and `replay` for recorded runs |
 | 6 Security | `Hooks.before_tool` (a text blocks a call, `StopRun` ends the run); `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.net.guarded_transport` does so for an MCP client and any library that makes its own client; `meshloop.guard.TaintGate` asks for a person when outside text (an MCP server's descriptions included) may have steered a side effect, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
 | 7 Cost + caching | `Price` and its `tiers`, provider-reported cost, `cost_by_model`, `Usage.cache_read_tokens` and `cache_write_tokens`, `cache_hit_rate`, `prefix_breaks` and `prefix_break_causes`; a provider's `cache_ttl` and `cache_minimum` |
-| 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from; every span's id comes from the log, so the process that goes on with a run sends the run span and the segments again, and an export repairs a trace that a kill cut short; a child run links to the call that started it; tracing that hangs costs a run one `timeout_s` for its exporter and one for its journal, not one for each hang; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
+| 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from; every span's id comes from the log, so the process that goes on with a run sends the run span and the segments again, those of the agents it ran as tools too, and an export (`export_with_children`) repairs a trace that a kill cut short; a child run links to the call that started it; tracing that hangs costs a run one `timeout_s` for its exporter and one for its journal, not one for each hang; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is what the run's model calls cost, and what a tool spent is on that tool's span as `meshloop.usage.cost_usd` (ADR 0004, which says when the live spans can differ from the export's) |
 
 Proof for layer 8: "on_event is called at most once per event, even across a crash".
 
@@ -2428,6 +2457,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A flipped bit in a JSONL log is never a different event | a flipped bit in a JSONL log is a LogError, never a different event |
 | A flipped bit never changes what a JSONL or SQLite log says ([Reading](#reading-torn-lines-and-checksums)) | a flipped bit in a JSONL or SQLite log gives the log as it was, a clean prefix or a LogError, never a changed log |
 | `kill -9` at any moment, and a resume, repeat no side effect ([The random-kill suite](#the-random-kill-suite)) | an agent killed with SIGKILL at any crash point, or at a random moment, and resumed repeats no side effect, uses no wrong key, and gives the right answer from a valid log |
+| The same for an agent that runs another one, with summaries and a raised limit ([The random-kill suite](#the-random-kill-suite)) | an agent that runs another one, summarizes its old turns and has its limit raised, killed with SIGKILL at any crash point or at a random moment and resumed, repeats no side effect, loses no result and counts what each child run cost once |
 | A scan continues every open run once ([Recovery](#recovery-after-a-crash)) | after a crash, one scan continues every open run once, and two scans never drive one twice |
 | A run that kills its process cannot stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | a run that kills its process stops the recovery of no other run, and is set aside after 3 pickups in a row with nothing done |
 | A side effect can be checked against the outside system ([A check for a side effect](#a-check-for-a-side-effect)) | a side effect whose tool has a check is checked after it ran and before a person is asked, and a call whose verdict is in the log is never checked or run again |
@@ -2472,10 +2502,13 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The export gives the live hook's spans, across a pause and a resume | an exported run log gives the same OpenTelemetry spans as the live hook, across a pause and a resume in a new process |
 | Every golden log exports through OpenTelemetry | every log the fix round can write exports without error: golden-v1 and golden-v1-shapes |
 | A killed process costs a trace neither its root nor a parent, and an export repairs the rest (ADR 0004, "A killed process, and a process that takes over") | whenever a run's process is killed, the process that goes on with the run leaves a trace with one root and no orphan, and an export of the log completes it: each span under one id, the run's cost once |
+| The same holds for the agents it ran as tools, unless such an agent has been changed since (ADR 0004, same section) | whenever a process is killed, the one that goes on with a run also leaves the traces of the agents it ran as tools with one root and no orphan, whether it had met them before or not, and export_with_children brings back every call and the run's whole cost |
+| No agent's hook sends the run of another one, whose texts may be private; agents with the same model, prompt and tools count as one (ADR 0004, same section) | a run is traced only as its own agent would trace it: a takeover and an export send each run through its agent's hook, refuse a run of another agent, and leave out a child run whose agent has changed |
 | A child run's trace is linked to its parent's (ADR 0004, "A run started by another run's tool call") | a run that another run's tool call started links to that call's span in the other's trace |
 | Tracing that hangs does not hang a run (ADR 0004, "When a journal or an exporter hangs") | tracing that hangs, once or again and again, costs a run one timeout for its exporter and one for its journal, a hundredth of one for each hang after that, and never the run |
 | Every conformance run's trace is complete (ADR 0004, "Is a trace complete?") | the trace of every conformance run is complete, live and exported: each model call, tool call, pause and stop in its log has exactly one span, under one root, and nothing else has |
-| A trace has one root that backends can build it from, and its cost keys add up to the run's cost (ADR 0004, "The run span and the backend cost keys"; what tools report that they spent is on the segments only) | every exported trace has exactly one root, the run span, and every other span hangs from it; the backend cost keys add up to the run's cost |
+| A trace has one root that backends can build it from; its cost keys add up to what the model calls cost (ADR 0004, "The run span and the backend cost keys") | every exported trace has exactly one root, the run span, and every other span hangs from it; the backend cost keys add up to what the run's model calls cost |
+| A trace says which tool spent money (ADR 0004, "The run span and the backend cost keys") | what a tool reports that it spent before its call ended is on the span of that call, and with the backend cost keys it adds up to the run's cost; what it spends later is on the segment alone |
 
 These guarantees have tests, but no proof row yet:
 
