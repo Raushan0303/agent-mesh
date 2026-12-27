@@ -3942,12 +3942,15 @@ async def test_an_exporter_that_hangs_again_and_again_costs_a_run_one_timeout(si
 
     hook = Watched(tracer_provider=live.provider, journal=journal, timeout_s=HUNG_S)
 
+    def hang_again() -> None:
+        while exporter.given_up.acquire(blocking=False):
+            pass  # one too many on a slow machine, and the next span would not hang
+
     async def until_it_gave_up() -> None:
         while hook._held is not None and not hook._held.done():
             exporter.given_up.release()  # a job can send more than one span
             await asyncio.sleep(0.001)
-        while exporter.given_up.acquire(blocking=False):
-            pass  # one too many on a slow machine, and the next span would not hang
+        hang_again()
 
     @tool
     async def slow_lookup(order: int) -> str:
@@ -3970,6 +3973,11 @@ async def test_an_exporter_that_hangs_again_and_again_costs_a_run_one_timeout(si
                 assert later == [pytest.approx(HUNG_S / 100)] * len(later)
                 total += len(waits)
                 waits.clear()
+                # A hang may have hidden the run's end from the hook, which then holds the run
+                # open, and rightly refuses another one with its id. So it lets go of it here.
+                exporter.given_up.release(1000)
+                hook.close()
+                hang_again()
     assert len(warnings_from_otel(caplog)) == total.bit_length()  # the 1st, 2nd, 4th...
     exporter.given_up.release(1000)
 
