@@ -9,8 +9,11 @@ the files as text, so they need no YAML library and run offline.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -41,6 +44,53 @@ def test_dependabot_updates_the_pinned_actions() -> None:
     config = (ROOT / ".github" / "dependabot.yml").read_text()
     assert re.search(r"package-ecosystem:\s*github-actions", config)
     assert re.search(r"package-ecosystem:\s*pip", config)
+
+
+def _ci_lock() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("ci_lock", ROOT / "scripts" / "ci_lock.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _package(name: str, source: dict[str, Any]) -> dict[str, Any]:
+    return {"metadata": {"name": name, "version": "1.2"}, "download_info": source}
+
+
+def test_the_lock_pins_every_package_to_the_hash_of_its_file() -> None:
+    """SEC-9: made from pip's own report. This project has no hash, and any other package without one would be an install nobody can check."""
+    lock = _ci_lock().lock
+    wheel = {"archive_info": {"hashes": {"sha256": "ab" * 32}}}
+    ours = _package("meshloop", {"dir_info": {}})
+    first, *lines = lock(
+        {"install": [ours, _package("Typing_Extensions", wheel), _package("anyio", wheel)]}
+    ).splitlines()
+    assert first.startswith("#")
+    assert lines == [
+        f"anyio==1.2 --hash=sha256:{'ab' * 32}",
+        f"typing-extensions==1.2 --hash=sha256:{'ab' * 32}",
+    ]
+    with pytest.raises(SystemExit, match=r"anyio 1\.2 has no SHA-256"):
+        lock({"install": [_package("anyio", {"archive_info": {}})]})
+
+
+def test_a_committed_lock_has_a_hash_on_every_line() -> None:
+    """A line without a hash would switch pip's check off for that package, or stop the install."""
+    path = ROOT / ".github" / "ci-lock.txt"
+    if not path.exists():
+        pytest.skip("no lock yet: the security workflow's audit job prints one")
+    lines = [line for line in path.read_text().splitlines() if not line.startswith("#")]
+    assert all(re.fullmatch(r"[a-z0-9-]+==\S+ --hash=sha256:[0-9a-f]{64}", line) for line in lines)
+    assert {"httpx", "pydantic", "pytest"} <= {line.partition("==")[0] for line in lines}
+
+
+def test_ci_audits_the_dependencies_and_runs_the_sandbox_in_docker() -> None:
+    """SEC-5, SEC-9: both need what a test here cannot have, so this only holds that the jobs are there and that the sandbox's cannot pass by skipping."""
+    workflow = (ROOT / ".github" / "workflows" / "security.yml").read_text()
+    assert "python -m pip_audit" in workflow and "schedule:" in workflow
+    assert 'MESHLOOP_DOCKER_TESTS: "1"' in workflow
+    assert "python scripts/proofs.py --check --env docker" in workflow
 
 
 def test_there_is_a_private_way_to_report_a_vulnerability() -> None:

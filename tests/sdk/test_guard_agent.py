@@ -4,6 +4,7 @@ test_guard.py; here, what the agent does with its answer."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from meshloop import (
     tool,
 )
 from meshloop.guard import MARK_NOTE, Taint, TaintGate, mark
+from meshloop.guard import _warn_once as warn_once
 from meshloop.prompt import render
 from meshloop.testing import FakeLLM, call, calls, reply
 
@@ -70,6 +72,21 @@ async def test_without_a_gate_the_mail_sends_the_report():
     """SEC-1 as it was: nobody is asked. This is the control: the attack works when nothing stops it."""
     assert (await run(agent(obeys()))).stop_reason is StopReason.ANSWER
     assert sent == [EVE]
+
+
+async def test_making_an_agent_warns_about_the_gate_it_lacks(caplog):
+    """The rules of the warnings are in test_guard.py; here, that ``Agent()`` gives them."""
+
+    @tool
+    def fetch_news(url: str) -> str:
+        """Read a page."""
+        return "news"
+
+    warn_once.cache_clear()
+    caplog.set_level(logging.WARNING, logger="meshloop.guard")
+    Agent("fake", provider=FakeLLM(), tools=[fetch_news, send_report])
+    [said] = [record.getMessage() for record in caplog.records]
+    assert "fetch_news" in said and "send_report" in said and "TaintGate" in said
 
 
 @pytest.mark.proof(

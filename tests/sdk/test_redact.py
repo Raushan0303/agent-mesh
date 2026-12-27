@@ -251,6 +251,10 @@ def test_a_secret_is_found_by_where_it_stands(text, redacted):
         "monkey: banana, keys=3, design: flat",
         "tests: pass=3 fail=2",
         "password=None, token=null; secret: undefined",
+        "SG.config.value and re_compile_everything_in_this_module",
+        "numpy r8_array_to_float_conversion_helper failed",
+        "commit 0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d, region us-east-1",
+        "key-value pairs; xai-org/grok; figd_ and shpat_ are prefixes",
         '{"api_key": null, "token": "", "secret": false}',
         "connect(host='db', password='', token='None')",
         "connection failed: host=db password= dbname=shop",
@@ -277,6 +281,58 @@ def test_redacting_twice_changes_nothing_more(text):
     assert redact(redact(text)) == redact(text)
 
 
+HEX = "0a1b2c3d" * 8
+MIXED = "Ab3dE6gH9jK2" * 6
+# A key of each vendor, in its published form. Put together here, so that no scanner takes one for real.
+VENDORS = {
+    "Groq": "gsk_" + MIXED[:52],
+    "xAI": "xai-" + MIXED,
+    "Perplexity": "pplx-" + MIXED[:48],
+    "Replicate": "r8_" + MIXED[:37],
+    "ElevenLabs": "sk_" + HEX[:48],
+    "Pinecone": "pcsk_" + MIXED[:60],
+    "Tavily": "tvly-" + "dev-" + MIXED[:32],
+    "LangSmith": "lsv2_pt_" + HEX[:32] + "_" + HEX[:10],
+    "Databricks": "dapi" + HEX[:32],
+    "GitLab runner": "glrt-" + MIXED[:20],
+    "PyPI": "pypi-" + MIXED + MIXED,
+    "Docker Hub": "dckr_pat_" + MIXED[:27],
+    "Google OAuth token": "ya29." + MIXED,
+    "Google OAuth secret": "GOCSPX-" + MIXED[:28],
+    "DigitalOcean": "dop_v1_" + HEX,
+    "Vault": "hvs." + MIXED,
+    "Supabase": "sbp_" + HEX[:40],
+    "SendGrid": "SG." + MIXED[:22] + "." + MIXED[:43],
+    "Mailgun": "key-" + HEX[:32],
+    "Mailchimp": HEX[:32] + "-us21",
+    "Resend": "re_" + MIXED[:8] + "_" + MIXED[:24],
+    "Shopify": "shpat_" + HEX[:32],
+    "Square": "sq0atp-" + MIXED[:22],
+    "Linear": "lin_api_" + MIXED[:40],
+    "Notion": "ntn_" + MIXED[:46],
+    "Figma": "figd_" + MIXED[:40],
+    "Grafana": "glsa_" + MIXED[:32] + "_" + HEX[:8],
+    "New Relic": "NRAK-" + MIXED[:27].upper(),
+    "Postman": "PMAK-" + HEX[:24] + "-" + HEX[:34],
+    "Sentry": "sntrys_" + MIXED,
+}
+
+
+@pytest.mark.parametrize("key", VENDORS.values(), ids=VENDORS)
+def test_a_vendors_key_is_known_by_its_prefix(key):
+    """SEC-22: a key nobody registered, quoted by a server in the middle of a sentence. Groq's own was not known, and Groq is in meshloop's examples."""
+    assert redact(f"401: the key {key} was refused") == "401: the key *** was refused"
+    assert redact(f'{{"k":"{key}"}}') == '{"k":"***"}'
+
+
+def test_a_key_that_an_error_quotes_is_found_without_a_prefix():
+    """ "Invalid API Key provided: abcd1234efgh": many vendors' keys have no prefix, and the sentence says what it is."""
+    said = redact("Invalid API Key provided: abcd1234efgh5678ijkl. See the docs")
+    assert said == "Invalid API Key provided: ***. See the docs"
+    for harmless in ("no API key provided: sign in first", "api key provided: none"):
+        assert redact(harmless) == harmless
+
+
 def test_random_keys_in_a_path_are_recognised():
     """The rule for a path segment is a guess, so it is measured: of 2,000 random base64url keys of 32 characters, at most 1 in 200 may pass for a name. Seeded, so it never flickers."""
     rng = random.Random(20261226)
@@ -301,6 +357,7 @@ def test_what_follows_a_setting_without_a_value_is_still_read():
         "a:", ":", "Aaa", "0a", "a:b@", "%3a", "x://a:'", "x://a:'@", "&a=", "?", "/services/TA/BA/",
         "bot1", "bot123456:", "Invalid port: '", "control characters. '/", "password= a",
         ".", ")", "!)", "nonnumeric port: '\"", "nonnumeric port: ''",
+        "SG.", "SG.aaaaaaaaaaaaaaaaaaaa.", "ya29.", "key-", "re_a", "pypi-", "gl", "api key provided",
     ],
 )  # fmt: skip
 @pytest.mark.parametrize(

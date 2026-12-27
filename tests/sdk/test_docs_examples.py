@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 import textwrap
 from pathlib import Path
@@ -30,7 +31,9 @@ import pytest
 
 import meshloop.agent
 import meshloop.providers
+import meshloop.secrets as secrets_module
 from meshloop import RunResult
+from meshloop.secrets import SecretRegistry
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "src" / "meshloop" / "__init__.py"
@@ -194,6 +197,15 @@ def groq(monkeypatch, tmp_path) -> GroqServer:
     return server
 
 
+def forget_secrets(namespace: dict[str, Any]) -> None:
+    """Undo what an example's ``SecretRegistry`` did: it masks its values, and filters meshloop's
+    log lines, for the whole process, so also for every test that runs after this one."""
+    for registry in [v for v in namespace.values() if isinstance(v, SecretRegistry)]:
+        registry.clear()
+        for name in secrets_module._LOGGERS:
+            logging.getLogger(name).removeFilter(secrets_module._own_filter)
+
+
 @pytest.mark.proof("the examples in the documents run as written")
 @pytest.mark.parametrize(
     "code",
@@ -207,7 +219,10 @@ def test_each_example_runs_as_written(code: str, groq: GroqServer):
     """The example runs offline as it is written, and the run it makes ends with an answer.
     An example that sets prices knows what its run cost."""
     namespace: dict[str, Any] = {"__name__": "__docs_example__"}
-    exec(compile(code, "<example>", "exec"), namespace)
+    try:
+        exec(compile(code, "<example>", "exec"), namespace)
+    finally:
+        forget_secrets(namespace)
     result = namespace.get("result")
     if result is not None:
         assert isinstance(result, RunResult)

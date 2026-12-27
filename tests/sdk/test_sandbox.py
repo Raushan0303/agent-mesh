@@ -3,7 +3,7 @@
 Docker is played by FAKE below, a program that records each command line it gets and acts as the
 real client would. So these tests check the exact command, the pipes, the limits and the
 clean-up, and need no Docker. The tests at the end run real containers, and only when
-MESHLOOP_DOCKER_TESTS=1 asks for them.
+MESHLOOP_DOCKER_TESTS=1 asks for them, as the security workflow's sandbox job does.
 """
 
 from __future__ import annotations
@@ -30,6 +30,10 @@ BOXED = (
     "the sandbox asks Docker for a new container with no network, no privileges, a read-only root "
     "and limits, and removes it after a normal end, a timeout and a cancel (checked with a stand-in "
     "for Docker)"
+)
+HELD = (
+    "in a real container, code from the sandbox has no network, no root, no writes outside /tmp and "
+    "no more memory, processes and time than its limits, and no container is left"
 )
 IMAGE = "python:3.13-slim@sha256:" + "a" * 64
 
@@ -424,6 +428,7 @@ ESCAPES = {
 
 
 @real
+@pytest.mark.proof(HELD, env="docker")  # the security workflow's sandbox job proves it
 @pytest.mark.asyncio
 async def test_a_real_container_holds(monkeypatch):
     """The escape tests, in one test so that the image and the limits are set once: each probe tries what the sandbox forbids, and prints that it failed. Then a loop is stopped in time, a run over its memory is killed, and no container is left."""

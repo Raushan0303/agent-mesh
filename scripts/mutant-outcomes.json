@@ -135,6 +135,26 @@
     "result": "killed",
     "fingerprint": "5aeff9ed3e812037"
   },
+  "described-a-trusted-server-too": {
+    "result": "killed",
+    "fingerprint": "d8fe5dac3c7747db"
+  },
+  "described-every-plain-word-counts": {
+    "result": "killed",
+    "fingerprint": "7d24bcb7b7f5b8ca"
+  },
+  "described-hidden-characters-are-dropped": {
+    "result": "killed",
+    "fingerprint": "a20f2947c42ee18c"
+  },
+  "described-only-the-description": {
+    "result": "killed",
+    "fingerprint": "6ed02e31d33a83bf"
+  },
+  "described-servers-are-not-looked-at": {
+    "result": "killed",
+    "fingerprint": "b72b39321ffc6016"
+  },
   "echo-an-error-vouches": {
     "result": "killed",
     "fingerprint": "fe39dfcc871a7f78"
@@ -306,6 +326,14 @@
   "inferroute-the-routed-model-ignored": {
     "result": "killed",
     "fingerprint": "d534a70357fb634c"
+  },
+  "injection-the-agent-does-not-show-its-tools": {
+    "result": "killed",
+    "fingerprint": "4aa640484f69a78f"
+  },
+  "injection-value-mode-looks-only-for-copies": {
+    "result": "killed",
+    "fingerprint": "49f21906bc2a4222"
   },
   "interval-normal-approximation": {
     "result": "killed",
@@ -625,7 +653,7 @@
   },
   "run-mode-asks-as-value-mode": {
     "result": "killed",
-    "fingerprint": "ef292f2969ea3c3e"
+    "fingerprint": "586a089f654e3f00"
   },
   "run-mode-forgets-memory": {
     "result": "killed",
@@ -762,6 +790,26 @@
   "verifier-secret-the-error-is-not-redacted": {
     "result": "killed",
     "fingerprint": "2cf452ace24573e6"
+  },
+  "worked-out-a-repeat-explains": {
+    "result": "killed",
+    "fingerprint": "4fe5aaaec54620d1"
+  },
+  "worked-out-a-short-reason-counts-as-checked": {
+    "result": "killed",
+    "fingerprint": "9e69f5b43104f866"
+  },
+  "worked-out-any-order-of-the-users-words": {
+    "result": "killed",
+    "fingerprint": "440f8b58cfc3a836"
+  },
+  "worked-out-ibans-pass": {
+    "result": "killed",
+    "fingerprint": "64cbf200a532b9dc"
+  },
+  "worked-out-only-addresses": {
+    "result": "killed",
+    "fingerprint": "b753605bdc664f70"
   },
   "write-ahead-a-failed-write-reported-stored": {
     "result": "killed",

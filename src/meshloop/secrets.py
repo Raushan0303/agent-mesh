@@ -63,6 +63,7 @@ _CUT_NOTICE = "\n[truncated: showing "  # what meshloop.tools.cap writes after a
 _LOGGERS = (
     "meshloop.agent",
     "meshloop.evals",
+    "meshloop.guard",
     "meshloop.journal",
     "meshloop.journal_postgres",
     "meshloop.journal_sqlite",

@@ -77,7 +77,7 @@ from .events import (
     ToolOutputStored,
     ToolStarted,
 )
-from .guard import TaintGate, add_note
+from .guard import TaintGate, add_note, warn_about_tools
 from .journal import Journal, LeasingJournal, MemoryJournal
 from .prompt import (
     build_request,
@@ -429,7 +429,9 @@ class Agent:
             guard: a ``meshloop.guard.TaintGate``: a call to a side effect whose arguments
                 carry text copied from outside (a web page, an email, a recalled memory) needs
                 a person's decision, as one marked ``requires_approval`` does: ``approve=`` is
-                asked, or the run pauses. ``guard.explain(records, call_id)`` says why. Unless
+                asked, or the run pauses. ``guard.explain(records, call_id, agent.toolbox)`` says
+                why. Without one, an agent whose tools show that it reads outside text and acts
+                without asking gets one warning. Unless
                 it has ``mark_untrusted=False``, results from outside also reach the model
                 between marks, and the system prompt says what they mean. Its settings are
                 part of the fingerprint.
@@ -513,6 +515,7 @@ class Agent:
             guard.check_names(self.toolbox)
             if guard.mark_untrusted:
                 self.system = add_note(self.system)
+        warn_about_tools(guard, self.toolbox)
         self.tool_choice = _checked_tool_choice(tool_choice, self.toolbox)
         self.offload_over_chars = _checked_count(
             "offload_over_chars", offload_over_chars, OFFLOAD_LEAST
@@ -1079,7 +1082,7 @@ class Agent:
         the call's own, so the answer is the same on a resume."""
         if self.guard is None:
             return False
-        return bool(self.guard.check(state, call, self.toolbox.get(call.name)))
+        return bool(self.guard.check(state, call, self.toolbox.get(call.name), self.toolbox))
 
     def _idempotent(self, call: ToolCall) -> bool:
         tool = self.toolbox.get(call.name)
