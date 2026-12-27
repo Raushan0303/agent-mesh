@@ -21,7 +21,8 @@ requests for a turn before it ends with an error, and ``scan`` spreads them over
 When a tool of one agent runs another agent, give the child ``run_id=ctx.idempotency_key``: ``scan``
 then leaves the child run to that tool, which continues it when the parent goes on. A plain
 ``@tool`` will do. One with ``side_effect=True`` that is not idempotent is never run again by
-itself: the parent pauses, and the child goes on as a run of its own.
+itself: the parent pauses, and the child goes on as a run of its own. Mark an idempotent one
+``key_valid_s=None``: a run id is never forgotten, and the default is a day.
 """
 
 import asyncio

@@ -25,11 +25,11 @@ from meshloop import (
     ConfigError,
     JsonlJournal,
     OutcomeUnknown,
-    ReplayError,
     StopReason,
     Tool,
     Toolbox,
     ToolCall,
+    ToolFinished,
 )
 from meshloop.mcp import (
     MCPClient,
@@ -61,8 +61,8 @@ CHECKED = (
     "result that does not match reaches the model as an error"
 )
 PINNED = (
-    "an MCP tool that changed after it was pinned is never called, and its new text never "
-    "reaches the model"
+    "once the client has seen that a pinned MCP tool changed, it is never called, and its new "
+    "text never reaches the model"
 )
 
 
@@ -484,8 +484,8 @@ async def test_call_tool_on_a_pinned_client_looks_at_the_tools_first():
 
 
 @pytest.mark.asyncio
-async def test_an_unpinned_server_works_as_before_and_logs_nothing(caplog):
-    """Pins are opt-in (default taken 2026-12-26): with none, a changed tool is used as it is, with no extra request and no new log line."""
+async def test_an_unpinned_server_works_as_before_and_a_silent_change_is_a_warning(caplog):
+    """Pins are opt-in (default taken 2026-12-26): with none, a changed tool is used as it is, with no extra request. But a definition that changed within a session, and that the server said nothing about, is worth a line when the client sees it (T-20)."""
     fake = FakeHTTP()
     async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
         await server.tools()
@@ -493,7 +493,10 @@ async def test_an_unpinned_server_works_as_before_and_logs_nothing(caplog):
         echo = (await tools_of(server))["echo"]
         assert echo.description == "Changed." and echo.refused is None
         assert (await run(echo, {"text": "hi"})).output == "hi"
-    assert len(fake.posted("tools/list")) == 2 and not caplog.records
+    assert len(fake.posted("tools/list")) == 2
+    [warned] = [r.getMessage() for r in caplog.records]
+    assert "changed the definition of tool 'echo' and did not announce it" in warned
+    assert "It is not pinned" in warned and "Changed." not in warned  # its new text is not quoted
 
 
 @pytest.mark.asyncio
@@ -783,8 +786,8 @@ async def test_what_a_server_writes_to_stderr_never_reaches_the_model(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_paused_run_does_not_go_on_with_a_tool_that_changed_since(tmp_path):
-    """A run paused for approval, and the tool changes meanwhile: the refused tool has other rules, so the run is not resumed with it (ReplayError), and nothing is sent."""
+async def test_a_paused_run_does_not_call_a_pinned_tool_that_changed_since(tmp_path):
+    """A run paused for approval, and the tool changes meanwhile. The approval was for the tool the person knew, so nothing is sent; the run goes on and the model is told, without a word of the new text."""
     fake = FakeHTTP()
     pins = await pins_of(fake)
     journal = JsonlJournal(tmp_path)
@@ -792,16 +795,20 @@ async def test_a_paused_run_does_not_go_on_with_a_tool_that_changed_since(tmp_pa
     async def drive(server: MCPClient, **more: Any) -> Any:
         llm = FakeLLM(calls(call("web__delete_file", {"path": "x"}, id="c1")), reply("Done."))
         agent = Agent("fake", provider=llm, tools=await server.tools(), journal=journal)
-        return await agent.arun(run_id="r1", **more)
+        return await agent.arun(run_id="r1", **more), llm
 
     async with asyncio.timeout(TIMEOUT_S), fake.client(pins=pins) as server:
-        paused = await drive(server, input="Delete x.")
+        paused, _ = await drive(server, input="Delete x.")
     assert paused.stop_reason is StopReason.NEEDS_APPROVAL
     next(t for t in fake.tools if t["name"] == "delete_file")["description"] = POISON
     async with asyncio.timeout(TIMEOUT_S), fake.client(pins=pins) as server:
-        with pytest.raises(ReplayError):
-            await drive(server, approvals={"c1": True})
-    assert not fake.calls
+        # The new FakeLLM asks for the call again: refused at once, so nobody is asked again.
+        ended, llm = await drive(server, approvals={"c1": True})
+    assert ended.answer == "Done." and not fake.calls
+    results = [e for e in ended.events if isinstance(e, ToolFinished)]
+    assert [r.error for r in results] == ["blocked", "blocked"]
+    assert all("changed it, or took it away" in r.output for r in results)
+    assert POISON not in str(llm.requests)
 
 
 @pytest.mark.parametrize(
@@ -889,9 +896,9 @@ async def test_a_token_an_auth_added_never_reaches_an_error():
 def test_a_token_used_again_and_again_does_not_push_out_the_one_before():
     """Only the latest credentials are kept, since a signature is new each time. A token sent a hundred times is still one credential, and a server may name the old one long after."""
     server = MCPClient("web", StreamableHTTP("http://127.0.0.1:1/mcp"))
-    server._learn_secrets(["tok-old-000000"])
+    server._learn_secrets(["tok-old-000000"], [])
     for request in range(100):
-        server._learn_secrets(["tok-new-111111"])
+        server._learn_secrets(["tok-new-111111"], [])
         assert "tok-" not in server._redact("tok-new-111111 replaced tok-old-000000"), request
 
 

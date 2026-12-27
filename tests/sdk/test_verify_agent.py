@@ -42,6 +42,7 @@ from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import (
     StopRun,
     Toolbox,
+    ToolFailure,
     ToolOutcome,
     ToolResult,
     idempotency_key,
@@ -67,7 +68,8 @@ HANG_S = 30.0  # nothing here takes long; a wait this long means that it never c
 
 class Bank:
     """A payment tool and its check, both scripted. ``does``: what the tool does after the
-    charge was made: returns, fails, or loses the reply."""
+    charge was made: returns, fails (and says that it was not made), loses the reply, or raises
+    an error that proves nothing."""
 
     def __init__(self, does: str, *verdicts: Verdict) -> None:
         self.does, self.verdicts = does, list(verdicts)
@@ -87,6 +89,8 @@ class Bank:
             if self.does == "loses the reply":
                 raise OutcomeUnknown("the connection dropped after sending")
             if self.does == "fails":
+                raise ToolFailure("exception", "502 from the bank")
+            if self.does == "raises":
                 raise RuntimeError("502 from the bank")
             return self.says
 
@@ -182,7 +186,7 @@ async def test_a_check_is_not_part_of_the_fingerprint():
             "fails",
             REFUSED,
             (
-                "Error (exception): RuntimeError: 502 from the bank",
+                "Error (exception): 502 from the bank",
                 "exception",
                 "did_not_happen",
                 REFUSED.text,
@@ -193,7 +197,7 @@ async def test_a_check_is_not_part_of_the_fingerprint():
             "fails",
             UNSURE,
             (
-                "Error (exception): RuntimeError: 502 from the bank",
+                "Error (exception): 502 from the bank",
                 "exception",
                 "still_unknown",
                 UNSURE.text,
@@ -307,6 +311,22 @@ async def test_what_a_hook_hides_is_hidden_in_the_words_of_a_check_too(does, mak
     stored = "".join(record.model_dump_json() for record in await journal.load("r1"))
     assert "the bank wrote to [address]" in stored
     assert ADDRESS not in stored and ADDRESS not in repr(llm.requests)
+
+
+async def test_what_a_hook_hides_is_hidden_in_the_note_about_an_unclear_failure_too():
+    """The person reads how the tool failed. An error quotes what the tool was given."""
+
+    @tool(side_effect=True)
+    async def pay(cents: int) -> str:
+        """Charge the card."""
+        await asyncio.sleep(0)  # else it is a check at the top, which proves that nothing was done
+        raise RuntimeError(f"no answer about {ADDRESS}")
+
+    journal = MemoryJournal()
+    agent = Agent("fake", provider=model(), tools=[pay], hooks=[HidesAddresses()], journal=journal)
+    (question,) = questions(await drive(agent, "pay", run_id="r1"))
+    assert question.note is not None and "no answer about [address]" in question.note
+    assert ADDRESS not in "".join(r.model_dump_json() for r in await journal.load("r1"))
 
 
 @pytest.mark.parametrize(
@@ -444,14 +464,18 @@ async def test_what_a_disputed_call_spent_is_in_the_log_before_a_person_is_asked
 
 @pytest.mark.proof(CLAIM)
 @pytest.mark.parametrize("verdict", [HAPPENED, REFUSED, UNSURE], ids=lambda v: v.kind)
-async def test_a_cut_off_call_is_checked_before_a_person_is_asked(verdict):
-    bank, llm = Bank("loses the reply", verdict), model()
+@pytest.mark.parametrize("does", ["loses the reply", "raises"])
+async def test_a_cut_off_call_is_checked_before_a_person_is_asked(does, verdict):
+    """Also one whose tool raised an error that proves nothing: the check knows more than it."""
+    bank, llm = Bank(does, verdict), model()
     result = await drive(Agent("fake", provider=llm, tools=[bank.tool()]), "pay")
     assert (bank.charged, len(bank.asked)) == (1, 1)
     if verdict is UNSURE:
         assert result.stop_reason is StopReason.OUTCOME_UNKNOWN and results(result) == []
         (question,) = questions(result)
-        assert question.note == "the tool's check could not tell: the bank is slow"
+        said = {"loses the reply": "the connection dropped", "raises": "502 from the bank"}[does]
+        assert question.note is not None and said in question.note  # and what the check said:
+        assert question.note.endswith("; the tool's check could not tell: the bank is slow")
         return
     assert result.stop_reason is StopReason.ANSWER and questions(result) == []
     (stored,) = results(result)

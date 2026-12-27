@@ -114,6 +114,8 @@ state by construction: there is no separate replay mode.
    - A call that runs another agent, whose run waits, is not cut off: that run's log says how it
      stands. It is only looked at here when a stop is waiting (see
      [Agents that call agents](#agents-that-call-agents)).
+   - An idempotent call pauses too once its receiver may have forgotten its key (`key_valid_s`, see
+     [Side effects and crashes](#side-effects-and-crashes)).
    - A waiting cancel is written first, as `cancel_requested`. Once every cut-off call has a
      result, the run ends `cancelled`, whoever continues it, without being cancelled again.
 5. A budget is set but a call's cost is unknown: stop with `error`.
@@ -160,6 +162,11 @@ state by construction: there is no separate replay mode.
      tool failed after it had changed the outside world (`tool_finished.partly_done`).
    - The last call of a reply that the output-token limit cut off is never asked about (step 10),
      unless the log already holds a request or a decision for it.
+   - Nor is a call whose arguments do not fit the tool (`Toolbox.refusal`, an MCP tool's
+     `inputSchema` included): no answer could make it run, so the model gets the `Error
+     (bad_arguments)` at once and can fix the call (T-21). A person then approves only calls that
+     can run. A check that says something else the second time never skips the person: the call is
+     refused, not run.
 10. Calls wait for results: run them. In a reply cut off by the output-token limit (finish_reason
     "length") or by the model's context window ("context_window"), the last call may be incomplete
     even when its arguments read as whole JSON. A call cut before any input reads "{}". So that call never runs: it gets an `Error (bad_arguments)`
@@ -241,7 +248,8 @@ The rules for a resume:
 - The configuration must be the one that started the run: the fingerprint in `run_started` must
   match (see [Settings and the fingerprint](#settings-and-the-fingerprint)), or the resume raises
   `ReplayError`. So must the input, when one is passed. Proof: "a run continues only with the
-  configuration and input that started it".
+  configuration and input that started it". One thing may differ: the tools of an MCP server, which
+  somebody else can change (see [MCP](#mcp)).
 - The limits are the stricter of those `run_started` recorded and the resuming Agent's own: a
   resume can tighten a limit, never loosen one, unless the caller says so
   ([Raising a limit](#raising-a-limit)). Proof: "a resume runs under the stricter of the
@@ -778,6 +786,12 @@ forcing (ADR 0009; default taken 2026-12-26, owner to confirm). Everything else 
 `max_output_tokens`, `reasoning_effort`, `metadata`, `approve`, hooks and callbacks) comes from the
 Agent that continues the run.
 
+`run_started.outside_tools` holds the definitions of the agent's MCP tools (name, text, schema,
+flags and the fingerprint of what the server sent), so a run can go on under the tools it started
+with when only the server changed (see [MCP](#mcp)). It is empty for an agent with no such tool.
+How long a tool's receiver remembers a key (`key_valid_s`) is not in the fingerprint: correcting it
+must not strand the runs that need the correction.
+
 With `output_type`, the reply's JSON schema is `output_type.model_json_schema()` with
 `additionalProperties: false` on every object that lists its properties and sets no rule of its own.
 A `dict[str, X]` field keeps its rule, and a free-form dict stays open. `strict` is true only when
@@ -903,8 +917,18 @@ callable object's `__call__`, else its class. A tool with no description (no doc
 re-run; a hook shown the outcome of an attempt that ran on past its timeout gets that attempt's own
 number) and never shown to the model; so is a keyword bound with `functools.partial`.
 
+meshloop does not ask a provider for its strict mode for tools: a non-goal (T-13; default taken
+2026-12-27, owner to confirm). Strict mode makes the provider hold the model to the schema while it
+writes. It takes only a part of JSON Schema (every property required, no open objects, no defaults),
+so most schemas made from Python functions and nearly all of an MCP server's would have to be
+rewritten, and each provider draws the line elsewhere. What it would save is a round trip and not a
+wrong call: arguments are checked before a call runs, and before a person is asked, and the model
+reads what to fix. *Instead*: keep schemas small, use enums, and make every parameter required.
+
 A tool's failure becomes a result the model can read, `Error (<kind>): ...`, and the model can fix
-its call. That holds for an unknown name, arguments that do not parse or fit the schema, a timeout,
+its call. (A side effect's failure does so only when it proves that nothing was done: see
+[Side effects and crashes](#side-effects-and-crashes).) That holds for an unknown name, arguments
+that do not parse or fit the schema, a timeout,
 and any `Exception`, even one whose `str()` raises. The one exception is an agent run as a tool that
 is not over: there is no result to read, so the run waits (see
 [Agents that call agents](#agents-that-call-agents)). It holds as well for a `SystemExit`,
@@ -1029,21 +1053,8 @@ uses the record in this way:
 [Side effects and crashes](#side-effects-and-crashes) gives the rest. Network calls are better
 written as async tools, which a timeout really cancels.
 
-A side-effecting call reports its outcome as unknown when it may have taken effect without
-returning:
-
-- it was cut off by its timeout (whatever it raised once the deadline passed), or by a
-  `CancelledError` from inside it;
-- it failed with a timeout or a dropped connection after its request may have left. That means
-  `TimeoutError`, a `ConnectionError` other than `ConnectionRefusedError`, or httpx's timeouts,
-  network errors and `RemoteProtocolError`, other than `ConnectTimeout`, `PoolTimeout` and
-  `ConnectError`. These are found through `__cause__` and `__context__`. Behind an error that says
-  nothing was sent, its own causes (an exception group's members included) are the same failure and
-  are not judged. Only an exception it was raised while handling still counts, such as the
-  `ReadTimeout` of a retry made by hand inside `except ReadTimeout`;
-- or it raised `OutcomeUnknown`.
-
-See [Side effects and crashes](#side-effects-and-crashes).
+A side effect that failed without proof that nothing was done has an unknown outcome:
+[Side effects and crashes](#side-effects-and-crashes) has the list of proofs.
 
 ## Approvals
 
@@ -1089,7 +1100,8 @@ stored in `run_started`, so the key stays the same on resume, while a new run th
 run id (after its log was deleted) gets new keys. Pass the key to the outside system (an email API's
 `Idempotency-Key` header, for example) and a retried send happens once. The key covers re-runs of
 the same call. A new call the model makes gets a new key, which is why a side effect that may have
-happened is never handed back to the model as an ordinary error. One exception: a copy (same tool,
+happened is never handed back to the model as an ordinary error (the rule is below). One exception
+to the new key: a copy (same tool,
 same arguments once parsed) in the same reply of a call to an `idempotent` tool uses the first copy's
 key, since the tool declared that a repeat under one key is safe. It starts only after the first copy
 has a result, so two attempts never run under one key at once; the fold refuses a log in which one
@@ -1099,17 +1111,84 @@ arguments, so it accepts the key of any earlier call of the reply to the same to
 when a deploy changed how its arguments are read.
 
 A side-effecting call with `tool_started` but no `tool_finished` was **cut off**, and nobody knows
-whether it took effect. A crash, a hard cancel or a timeout stopped it, or it failed in a way that
-leaves its outcome open (a timeout or a dropped connection after its request may have left, or
-`OutcomeUnknown`). A timeout counts, because a thread cannot be stopped and a request cannot be
-unsent. A sync tool's call that never started, because every tool thread was busy, does not count:
-it is an ordinary timeout result. Such a call is never run again blindly. Proof: "a side effect cut
-off by a crash is never run again blindly".
+whether it took effect. A crash, a hard cancel or a timeout stopped it, or it failed and its failure
+does not prove that nothing was done. A timeout counts, because a thread cannot be stopped and a
+request cannot be unsent. A sync tool's call that never started, because every tool thread was busy,
+does not count: it is an ordinary timeout result. Such a call is never run again blindly. Proof: "a
+side effect cut off by a crash is never run again blindly".
+
+**When a failed side effect is an ordinary error.** The model answers an ordinary error by calling
+again, under a new key. So a side effect's failure is one only when it is known to mean "nothing was
+done", and everything else is unknown (RT-1, T-17; default taken 2026-12-27, owner to confirm). The
+proofs are listed, and argued one by one, in `meshloop/_outcomes.py`:
+
+| Proof that nothing was done | Unknown |
+|---|---|
+| the tool says so: `NothingDone`, or a plain `ToolFailure` with nothing unclear behind it | the tool says so: `OutcomeUnknown` |
+| the request never left: refused, no such host, a connect or pool timeout of a sync client, a proxy or certificate error, `EgressDenied` | a timeout or a dropped connection after it may have left (httpx, urllib, requests, aiohttp, smtplib, sockets) |
+| | a connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp): it looks the same when the tool had sent a request before, by hand, that got no answer |
+| an HTTP 4xx, other than those on the right | an HTTP 5xx, a 3xx, and 408, 409, 423, 425 and 499 |
+| an SMTP reply that refuses the message | `SMTPServerDisconnected` |
+| the system refused the one file operation that a tool starts with (`FileNotFoundError`, `PermissionError`...) | a file error from anywhere else: a receipt that could not be saved after a charge, a line that does more than open the file (`with session, open(...)`), or `shutil` and `mkdir(parents=True)`, which do many operations |
+| | a request that failed after a redirect, whatever the error: the first server had answered (httpx, requests, aiohttp, urllib, urllib3) |
+| | a request that urllib3, or requests through it, had sent before by itself, as urllib3 does with a PUT or DELETE whose answer was lost |
+| | an exception group: `asyncio.TaskGroup` leaves out the tasks it cancelled, and one of them may have acted |
+| an MCP server refused the request before it called the tool | an MCP `isError` result, an internal error, a request for more input, or no readable answer |
+| an exception from the checks a tool starts with (`if amount <= 0: raise ValueError(...)`) | every other exception, a bug in the tool included |
+
+- *The tool's own exceptions.* A bug after the charge looks just like a bug before it, so the
+  default has to be the safe one. Two things keep that from pausing a run for every mistake. What a
+  function raises itself in its opening checks, before it has called anything that could act, is an
+  ordinary error (`_first_checks.py` reads the function's source once, when the tool is made; with
+  no source, it proves nothing). A method counts as a check only on JSON data, an argument or
+  something made from one: `replace` on a `str` makes a string, and on a `Path` it moves a file. On
+  a global it never counts, since a client that `connect()` sets later is `None` when the tool is
+  made. Reading can act too (a property, an index, `str()`), so a check may use a global or an
+  attribute of a module only when it is plain data or a path. And an exception raised `from` a proof
+  is that proof.
+- *What an author writes.* `raise NothingDone("the card was declined")` when nothing was done, and
+  `raise OutcomeUnknown("charged, but the receipt failed")` when something may have been. The log
+  line of an unknown outcome names `NothingDone`, and the pause's note says how the call failed.
+- *A later attempt settles nothing.* The second try of an idempotent call can fail to connect while
+  the first had gone through. So from the second start on, only a result or a failure with
+  `final=True`, which speaks for every attempt, ends the call.
+- *A proof is about the operation that failed.* A tool that charges a card and then cannot reach the
+  mail server raises `ConnectionRefusedError`, and that reads as "nothing was done". So does one
+  that does both at once with `asyncio.gather`, which raises the first error while the others go on.
+  And so may one that sends again by hand, in a loop or in an `except`, after a request that got no
+  answer, when the last attempt is refused. aiohttp is one more case: it sends a PUT or DELETE again
+  by itself when a connection it had kept open breaks, and leaves no record of it. Only the tool knows better: wrap what follows the first
+  effect and raise `OutcomeUnknown`, or make two tools of it.
+- `memory_add` is the one tool of meshloop's own that ends its call though the fact may have been
+  saved: a fact stored twice costs less than a run that stops (ADR 0006, section 6).
+
+Read-only tools are not affected: any failure of theirs is an ordinary error. Proof: "a side effect
+that fails without proof that nothing was done is never handed to the model as an ordinary error".
+What only looks like a proof has a claim of its own. Proof: "a request that failed after a redirect,
+a group of failed tasks, and a file error or a ValueError from a line after a tool's first action
+are not read as proof that nothing was done".
+
+What happens to a cut-off call:
 
 - A tool marked `idempotent=True` says the outside system drops a repeat of the same key. A cut-off
   call is run again, with the same key, up to `IDEMPOTENT_ATTEMPTS` (3) starts. Each start is a
   `tool_started` event, so the count survives the crashes it counts. After that, something is wrong
   that a retry will not fix, and the run pauses.
+  - Its key has a lifetime (RT-2). A receiver forgets keys: Stripe after 24 hours at the earliest,
+    and a repeat after that is a second charge. `key_valid_s=` says how long this one remembers. A
+    call is run again only if its first start, plus the tool's timeout, lies inside that time;
+    otherwise the run pauses and a person says what the call did. The default is 24 hours, the
+    shortest promise common among such APIs, so a tool that says nothing is safe with most of them
+    (default taken 2026-12-27, owner to confirm). `key_valid_s=None` is for a receiver that never
+    forgets: a unique column in your own database, or a run id made from the key
+    (`Agent.as_tool` sets it). A tool's check is asked before the person is, as for any call that
+    was cut off. The age is counted
+    from the first start, since that is when the receiver first saw the key, and by the clock that
+    wrote the log: a start whose time the log does not hold counts as too old, and so does one that
+    lies as far in the future. A copy of an earlier call (above) whose shared key is too old is
+    refused, and the model reads that the first copy has its result. Proof: "a cut-off call is not
+    run again once its receiver may have forgotten the call's idempotency key: the run asks a person
+    instead".
   - An attempt still running in this process (a sync tool past its timeout) is waited for first, up
     to the tool's timeout. If it ends with a known outcome, that outcome is the result. If it ends
     with its outcome still unknown, the call is run again as usual. If it is still running when
@@ -1131,7 +1210,8 @@ off by a crash is never run again blindly".
     raises `ValueError`.
   - `outcome_requested.note` says why a person is asked when the pause alone does not: the call is
     still running in this process, its thread ended after its timeout with the outcome still
-    unknown, its retries are used up, the run is stopping, or a hook blocked its re-run.
+    unknown, its retries are used up, its key may be forgotten, the run is stopping, or a hook
+    blocked its re-run. It also says how the last attempt failed, when this process saw it.
   - A call whose thread is still running in this process is waited for first, as above. If the
     thread ends with a known outcome, that outcome is the result, and the run does not pause for
     the call. While the thread still runs, a report raises `ValueError`. Once the thread ends with
@@ -1318,10 +1398,30 @@ was started again, or forgot its HTTP session (it was deployed again), they are 
 (and once more if it says so during that),
 and a call that is sent again in a new session, or whose `auth` took long enough for either to happen,
 is compared again. The client counts the sessions it
-opened, because the server chooses a session's id and may give the same one again. Pins are opt-in:
-without them a changed tool is used as it is, and nothing is logged (default taken 2026-12-26, owner
-to confirm; L-T4). Proof: "an MCP tool that changed after it was pinned is never called, and its new
-text never reaches the model".
+opened, because the server chooses a session's id and may give the same one again. Pins are opt-in.
+
+The client can only refuse a change that it can see. A server can change a tool in the middle of a
+run, and keep quiet about it: over modern HTTP there is no session whose end would show it. So the
+claim is about what the client has seen. It looks whenever it lists the tools: on `tools()`, and
+with pins also before a call that follows a sign of a change. A tool that changed without being
+announced is a WARNING naming it, pinned or not; an announced change of an unpinned tool is an INFO
+line, and the tool is used as it is (T-20; default taken 2026-12-27, owner to confirm). Proof: "once
+the client has seen that a pinned MCP tool changed, it is never called, and its new text never
+reaches the model".
+
+When the server is deployed again while a run waits for an approval, the agent made after that has
+other tools, and nobody can start the old release of somebody else's server. So the run goes on
+under the tools it started with, which `run_started.outside_tools` holds: a tool that is the same is
+called as before; every call to one that changed or is gone, an approved one too, ends with a
+`blocked` result that says that the server changed it, and nothing is sent; one that the server
+added is not offered. The model sees the list it saw before, byte for byte. A change of your own (a
+policy, the prompt, a local tool) is still a `ReplayError`, and so is an agent without the server,
+or one that leaves out or renames a tool that the server still offers: `scan` never gives it the
+run, and `deploy_check` lists the run. An agent whose configuration is exactly the run's comes
+first, wherever it stands in the list. A server is known by its client's `name` and by its tools,
+so one that has none left reads as dropped. A log written before this field behaves as it did
+(default taken 2026-12-27, owner to confirm). The price is the size of the definitions in each
+run's log.
 
 The server's annotations set the flags from the safe side, and only for a server created with
 `trusted=True`: from any other, every tool reads as if it had no annotations (T-1; default taken
@@ -1332,7 +1432,11 @@ overrides any flag, per tool or for the whole server. As for every tool, the fla
 
 Every failure says whether the request may have reached the server (`MCPConnectionError.sent`); an
 HTTP 5xx counts as reached whatever its body says, unless the body answers that very request. The
-client never sends again a `tools/call` that may have left. When no readable answer comes back (the
+client never sends again a `tools/call` that may have left. An answer that says "error" does not say
+that nothing was done: an `isError` result or an internal error can come after the charge. For a
+side effect it is unknown too, unless the error's code says that the request was refused before the
+tool was called, or `ToolPolicy(errors_are_final=True)` says that this tool's errors mean that
+nothing was done (T-17). When no readable answer comes back (the
 connection broke, the answer cannot be read, or meshloop failed after sending), it cuts the call off
 by the rule every tool follows (`meshloop.tools.cut_off`). For a side effect that is
 `OutcomeUnknown`, so the run pauses with `outcome_unknown`, unless the tool is idempotent: then the
@@ -1340,6 +1444,20 @@ agent runs it again under the same key. The same holds when the tool's `timeout_
 the request left. A cancelled run leaves the call open, as a crash does. The key travels in
 `_meta["meshloop/idempotency-key"]`; the attempt number does not, so every attempt is the very same
 request.
+
+The client masks its own credentials in everything a server sends that is stored, shown to the model
+or exported: successful results, structured or not, as well as errors, descriptions and schemas
+(T-18). A credential is a value that the client was given and whose name says so (`API_KEY`,
+`Authorization`), or that looks random, of 8 characters or more, in the usual encodings; an env
+value such as `production` is left alone. A part of it that a server may quote alone counts too: one
+cookie of a `Cookie` header, the token in `Token token="..."`, the secret of `user:secret`. The rest
+of such a value is not masked in a result: the words a signed header is written in (`username`,
+`content-type`), its settings (`algorithm=`, `nc=`), and a cookie of ordinary words, such as
+`env=production`, unless its name says that it holds a session. What `auth=` adds is judged by the
+same rule. An error still hides every word of it. Two keys of one object that are both masked stay
+two keys (`***` and `*** (2)`), so no value is lost. Not covered: a secret in the server's command line, and one that the client was never given. A name can
+also mislead: the value of `AUTH_MODE` is masked for nothing, while `PWD`, `PRIMARY_KEY` and the
+path of a key file are known to be innocent.
 
 A stdio server gets only the variables you pass plus a short allowlist, runs in its own process
 group, and is stopped with end of input, then SIGTERM, then SIGKILL; when it exits for any reason,
@@ -1816,7 +1934,8 @@ stop reason, and the `approval_decided.note`, `retry` and `by`, `tool_finished.s
 `limits.max_tool_calls` fields. Then came the `tool_spent`
 and `children_waiting` events, `run_started.parent_run_id`, `parent_call_id` and `outside`,
 `tool_finished.partly_done`, and `cost_usd` and `child_run_id` on `tool_finished` and
-`tool_output_stored`. `record-schema-v1.json` shows them all. After the first release, the same change needs
+`tool_output_stored`, and last `run_started.outside_tools` (the definitions of MCP tools).
+`record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
 The set of logs the fold accepts can also grow with no change to a record's shape, and an older
@@ -2035,7 +2154,8 @@ with `setup.world` None, so no world is made; worlds are made only for trials th
 the concurrency limit. The agent's key places every `Agent` parameter in one of four lists, and
 a test walks the signature, so a new parameter is placed on purpose: in the fingerprint; in the
 key by value (limits, the agent's own budget, temperature, reasoning effort, prices, approvals,
-each tool's timeout and output limit), where a setting at its default adds nothing; in the key
+each tool's timeout, output limit and `key_valid_s`), where a setting at its default adds nothing;
+in the key
 through its provider (each setting of a provider meshloop ships that changes the request:
 Anthropic's thinking, cache and fallbacks, an OpenAI-compatible server's extra body fields); or
 left out (how the request travels: the server's address, key, timeouts and retries; metadata;
@@ -2183,6 +2303,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | One driver per run ([One driver per run](#one-driver-per-run)) | two callers that reach the same step perform it once |
 | A log no run could have written is refused, and the agent never writes one ([The log](#the-log)) | a log no run could have written is refused, and the agent never writes one |
 | A cut-off side effect is never run again blindly ([Side effects](#side-effects-and-crashes)) | a side effect cut off by a crash is never run again blindly |
+| A failed side effect is an ordinary error only with proof that nothing was done ([Side effects](#side-effects-and-crashes)) | a side effect that fails without proof that nothing was done is never handed to the model as an ordinary error |
+| What only looks like such a proof is none ([Side effects](#side-effects-and-crashes)) | a request that failed after a redirect, a group of failed tasks, and a file error or a ValueError from a line after a tool's first action are not read as proof that nothing was done |
+| A cut-off call runs again only while its receiver remembers its key ([Side effects](#side-effects-and-crashes)) | a cut-off call is not run again once its receiver may have forgotten the call's idempotency key: the run asks a person instead |
 | A decision belongs to one run, and never changes ([Approvals](#approvals)) | a decision belongs to one run's log and can be repeated but never changed |
 | A tool's failure becomes a result and does not stop the run, apart from the known limit in [Tools](#tools) | a tool's failure becomes an error result the model can read |
 | URL secrets in tool errors are redacted from what is stored, sent and logged ([Tools](#tools)) | a secret in a URL in a tool's error reaches neither the model nor the log |
@@ -2219,7 +2342,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | MCP tools run in an agent as meshloop tools, over stdio and Streamable HTTP, in both protocol eras ([MCP](#mcp)) | The tools of MCP servers on stdio and Streamable HTTP, in both protocol eras, run in an agent as meshloop tools |
 | A side-effecting MCP call cut off by a dead connection or a timeout is never repeated ([MCP](#mcp)) | A side-effecting MCP call that is not idempotent, cut off by a dead connection or a timeout, is never repeated: the run pauses with outcome_unknown |
 | An MCP call that breaks the tool's schema is not sent, and a result that does is an error ([MCP](#mcp)) | an MCP call whose arguments do not match the tool's schema is never sent, and a structured result that does not match reaches the model as an error |
-| A pinned MCP tool that changed is refused ([MCP](#mcp)) | an MCP tool that changed after it was pinned is never called, and its new text never reaches the model |
+| A pinned MCP tool that changed is refused ([MCP](#mcp)) | once the client has seen that a pinned MCP tool changed, it is never called, and its new text never reaches the model |
 | The MCP client works with the official MCP Python SDK server ([MCP](#mcp)) | meshloop's MCP client works with the official MCP Python SDK server |
 | An eval that crashed resumes without buying a reply twice ([Evals](#evals)) | a crashed eval resumes without buying any model reply twice |
 | A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |

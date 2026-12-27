@@ -94,6 +94,7 @@ class AgentTool(Tool):
             requires_approval=requires_approval,
             idempotent=requires_approval or _acts(agent),
             timeout_s=math.inf,
+            key_valid_s=None,  # the key is the id of a run, which its journal never forgets
             max_output_chars=max_output_chars,
         )
         self.agent = agent
@@ -116,7 +117,9 @@ class AgentTool(Tool):
             )
         except NoBudgetLeft:
             raise ToolFailure(
-                "exception", "the budget is spent, so the agent did not start. It did nothing."
+                "exception",
+                "the budget is spent, so the agent did not start. It did nothing.",
+                final=True,
             ) from None
         except Exception as exc:
             # Another caller drives the run, its log cannot be written, its settings changed:
@@ -141,7 +144,7 @@ class AgentTool(Tool):
         try:
             outcome = _outcome(self, self._answer(result, ctx), None, False, start)
         except ToolFailure as exc:
-            output, error, unknown = _failed(self.name, self, exc)
+            output, error, unknown = _failed(self.name, self, exc, ctx)
             outcome = _of_child(_outcome(self, output, error, unknown, start), exc)
         return _with_costs(outcome, ctx)
 

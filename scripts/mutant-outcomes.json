@@ -1,4 +1,24 @@
 {
+  "acted-before-a-global-that-is-none-is-data": {
+    "result": "killed",
+    "fingerprint": "916da89d4eff8d62"
+  },
+  "acted-before-a-group-is-its-members": {
+    "result": "killed",
+    "fingerprint": "257eca8f2297f0fb"
+  },
+  "acted-before-any-replace-is-a-check": {
+    "result": "killed",
+    "fingerprint": "276d14bf5216c049"
+  },
+  "acted-before-in-the-line-that-opens-a-file": {
+    "result": "killed",
+    "fingerprint": "723ed1f5bf6728d5"
+  },
+  "acted-before-redirects-are-not-seen": {
+    "result": "killed",
+    "fingerprint": "0a2ac076c45ed3f3"
+  },
   "again-a-validators-message-is-sent": {
     "result": "killed",
     "fingerprint": "2e391a46a8d2031f"
@@ -277,7 +297,7 @@
   },
   "cut-off-ignores-a-waiting-stop": {
     "result": "killed",
-    "fingerprint": "7abad5b2c2f57dab"
+    "fingerprint": "6ea1c5e02ad5c9ac"
   },
   "cut-off-side-effect-is-a-plain-failure": {
     "result": "killed",
@@ -465,7 +485,7 @@
   },
   "gated-the-agent-does-not-ask": {
     "result": "killed",
-    "fingerprint": "4184756bbb8d5c94"
+    "fingerprint": "cc2b67ba6e4438bc"
   },
   "golden-a-reply-needs-a-request": {
     "result": "killed",
@@ -563,6 +583,22 @@
     "result": "killed",
     "fingerprint": "68702ec4fa626fd2"
   },
+  "key-life-counts-from-the-last-start": {
+    "result": "killed",
+    "fingerprint": "58e53fc662777d7a"
+  },
+  "key-life-is-for-ever": {
+    "result": "killed",
+    "fingerprint": "3059d261b75df6fa"
+  },
+  "key-life-leaves-out-the-timeout": {
+    "result": "killed",
+    "fingerprint": "fa0aa5d8d70312e8"
+  },
+  "key-life-unknown-start-is-young": {
+    "result": "killed",
+    "fingerprint": "f3c3a20df4c20de6"
+  },
   "killed-copies-have-their-own-keys": {
     "result": "killed",
     "fingerprint": "1e2c1ee70c60cb8c"
@@ -633,7 +669,7 @@
   },
   "mcp-announced-change-not-looked-at": {
     "result": "killed",
-    "fingerprint": "fdcf2db4befd6c77"
+    "fingerprint": "0801317a9e0dd802"
   },
   "mcp-arguments-dropped": {
     "result": "killed",
@@ -645,11 +681,11 @@
   },
   "mcp-changed-tool-used-as-it-is": {
     "result": "killed",
-    "fingerprint": "300148342b81ac37"
+    "fingerprint": "3e8475c71d64f924"
   },
   "mcp-dead-connection-is-an-error": {
     "result": "killed",
-    "fingerprint": "2435d41b8cbefc9a"
+    "fingerprint": "85badbca2b69cff3"
   },
   "mcp-legacy-server-taken-for-modern": {
     "result": "killed",
@@ -657,15 +693,15 @@
   },
   "mcp-pin-leaves-out-the-annotations": {
     "result": "killed",
-    "fingerprint": "2a2da6043d471b37"
+    "fingerprint": "f120842905104f33"
   },
   "mcp-refused-tool-keeps-its-new-text": {
     "result": "killed",
-    "fingerprint": "f8cfc1f6720d37c8"
+    "fingerprint": "45b5a2389862c782"
   },
   "mcp-result-not-checked": {
     "result": "killed",
-    "fingerprint": "b5fac72a56868829"
+    "fingerprint": "678d34dccf5dda01"
   },
   "mcp-schema-checks-only-the-top": {
     "result": "killed",
@@ -677,7 +713,7 @@
   },
   "mcp-session-told-by-its-id": {
     "result": "killed",
-    "fingerprint": "fd34d746de52a312"
+    "fingerprint": "155bfbb4ca1b3446"
   },
   "memory-down-a-failed-recall-raises": {
     "result": "killed",
@@ -877,7 +913,7 @@
   },
   "registered-only-the-plain-form": {
     "result": "killed",
-    "fingerprint": "6dbe7e0319438845"
+    "fingerprint": "7e21cf3e445cde70"
   },
   "registered-results-are-not-masked": {
     "result": "killed",
@@ -1114,6 +1150,26 @@
   "trace-hangs-journal-read-with-no-limit": {
     "result": "killed",
     "fingerprint": "2ea513b687b824c4"
+  },
+  "unclear-5xx-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "881b40c48e2abb64"
+  },
+  "unclear-any-error-is-ordinary": {
+    "result": "killed",
+    "fingerprint": "b1600c1e4a18aa66"
+  },
+  "unclear-later-attempt-settles-the-first": {
+    "result": "killed",
+    "fingerprint": "7edaf42c75ae9fc1"
+  },
+  "unclear-mcp-error-answer-is-ordinary": {
+    "result": "killed",
+    "fingerprint": "3b2892395d180088"
+  },
+  "unclear-smtp-hang-up-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "6293229033a20233"
   },
   "url-secret-a-failure-is-cut-first": {
     "result": "killed",

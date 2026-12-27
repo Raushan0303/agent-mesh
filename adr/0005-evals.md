@@ -70,8 +70,9 @@ or was cut off:
     fingerprint is to cover it;
   - in the key by value (`IN_KEY`): the turn and output limits, the loop limit, the agent's
     own budget, the temperature, the reasoning effort, its prices, whether it has an
-    approve function, and each tool's timeout and output limit and whether it has a check
-    (`TOOL_IN_KEY`; the check was added on 2026-12-27, and left out, it changes no key). Each tool
+    approve function, and each tool's timeout, output limit and `key_valid_s`, and whether it
+    has a check (`TOOL_IN_KEY`; the check was added on 2026-12-27, and left out, it changes no
+    key). Each tool
     setting is placed too, in one of three lists, and a second test walks the signatures
     of the ways `meshloop.tools` makes a tool (`Tool.__init__`, which every tool goes
     through, `FunctionTool.__init__` and `@tool`): in the fingerprint

@@ -10,6 +10,7 @@ or waits on a clock.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -33,6 +34,7 @@ from meshloop import (
     StopReason,
     StorageError,
     ToolContext,
+    ToolFailure,
     ToolFinished,
     ToolStarted,
     Usage,
@@ -473,6 +475,20 @@ async def test_a_report_on_a_tool_of_your_own_says_which_run_it_leaves_open(
     assert done.ok and f"run '{child}', which it started, is still open" in caplog.text
 
 
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_an_agent_cut_off_long_ago_goes_on_and_nobody_is_asked(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The key of the call is the id of a run in our own journal, which forgets nothing: no idempotency key gets too old there, however long the process was down."""
+    hangs = Hangs()
+    desk = Desk(hangs, reply("The bill is paid."))
+    await killed(desk.boss().arun("Pay my bill once.", run_id="boss"), hangs)
+    later = time.time() + 30 * 86_400
+    monkeypatch.setattr(time, "time", lambda: later)
+    done = await desk.again()
+    assert done.ok and len(desk.payments) == 1 and events_of(done, OutcomeRequested) == []
+
+
 @pytest.mark.parametrize("names_the_run", [True, False])
 @pytest.mark.proof(ONE_PAYMENT)
 async def test_a_failed_tool_of_the_agents_own_may_have_acted(names_the_run: bool):
@@ -485,7 +501,7 @@ async def test_a_failed_tool_of_the_agents_own_may_have_acted(names_the_run: boo
         """Pay through another agent."""
         result = await payer.arun(task, parent=ctx)
         ctx.report_cost(result.cost_usd, child_run_id=result.run_id if names_the_run else None)
-        raise RuntimeError(f"it ended with {result.stop_reason}")
+        raise ToolFailure("exception", f"it ended with {result.stop_reason}")
 
     middle = Agent(
         "middle",

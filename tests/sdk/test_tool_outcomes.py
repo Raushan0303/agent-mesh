@@ -23,6 +23,7 @@ import pytest
 import meshloop.agent
 from meshloop import (
     Agent,
+    OutcomeRequested,
     OutcomeUnknown,
     RunResult,
     StopReason,
@@ -227,7 +228,7 @@ async def test_a_sync_tool_whose_command_line_program_exits_lets_the_run_go_on(c
 
 @pytest.mark.asyncio
 async def test_an_async_tool_that_calls_sys_exit_leaves_every_run_on_its_loop_running():
-    """click and typer commands raise SystemExit even when they succeed. From an async tool it went through the event loop itself: in a server, every run on that loop died with it, and the deploy, a side effect, came back on resume as outcome_unknown although it had returned. Now the exit is the deploy's error, and a run waiting on the same loop at the time finishes too."""
+    """click and typer commands raise SystemExit even when they succeed. From an async tool it went through the event loop itself: in a server, every run on that loop died with it, and the deploy, a side effect, and a run waiting on the same loop at the time never finished. Now that run finishes, and the deploy pauses with what the tool said: exit code 0 read as an ordinary error made the model deploy again."""
     deployed = asyncio.Event()
 
     async def deploy(service: str) -> str:
@@ -248,8 +249,10 @@ async def test_an_async_tool_that_calls_sys_exit_leaves_every_run_on_its_loop_ru
         deployed_run, watched_run = await asyncio.gather(
             deployer.arun("deploy the api"), watcher.arun("tell me when a deploy is done")
         )
-    assert (deployed_run.stop_reason, watched_run.stop_reason) == (StopReason.ANSWER,) * 2
-    assert last_tool_result(deploy_llm) == "Error (exception): SystemExit: 0"
+    assert watched_run.stop_reason is StopReason.ANSWER
+    assert deployed_run.stop_reason is StopReason.OUTCOME_UNKNOWN
+    [asked] = [e for e in deployed_run.events if isinstance(e, OutcomeRequested)]
+    assert asked.note is not None and asked.note.startswith("Error (exception): SystemExit: 0.")
     assert last_tool_result(watch_llm) == "a deploy finished"
 
 

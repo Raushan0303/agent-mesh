@@ -1173,7 +1173,9 @@ async def test_a_run_that_will_only_end_does_not_wait_for_its_child(kind):
 
 async def add(journal: MemoryJournal, event: Event, run_id: str = "zz-parent") -> None:
     """Append one more record to the log of a run."""
-    await journal.append(run_id, Record(seq=len(await journal.load(run_id)), event=event))
+    await journal.append(
+        run_id, Record(seq=len(await journal.load(run_id)), at=time.time(), event=event)
+    )
 
 
 GAVE_UP = ToolFinished(turn=1, call_id="c1", name="ask", output="Error", error="timeout")

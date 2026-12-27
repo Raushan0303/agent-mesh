@@ -41,6 +41,7 @@ from .events import (
     ModelRequested,
     ModelResponded,
     OutcomeRequested,
+    Record,
     RunFinished,
     RunPaused,
     RunPickedUp,
@@ -187,6 +188,9 @@ class RunState:
     turns: list[Turn] = field(default_factory=list)
     started_calls: dict[str, ToolStarted] = field(default_factory=dict)
     attempts: Counter[str] = field(default_factory=Counter)  # ToolStarted events per call
+    # When each idempotency key was first used (``Record.at``; None: the log does not say).
+    # Only a state made from records has it: it is about time, which the events do not hold.
+    key_first_used: dict[str, float | None] = field(default_factory=dict, repr=False, compare=False)
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
     decided: dict[str, ApprovalDecided] = field(default_factory=dict)  # with note, retry, by
@@ -243,6 +247,19 @@ class RunState:
         for event in events:
             state.apply(event)
         return state
+
+    @classmethod
+    def from_records(cls, records: Iterable[Record]) -> RunState:
+        """The state of a stored run, with the times its records hold."""
+        state = cls()
+        for record in records:
+            state.apply_record(record)
+        return state
+
+    def apply_record(self, record: Record) -> None:
+        self.apply(record.event)
+        if isinstance(record.event, ToolStarted):
+            self.key_first_used.setdefault(record.event.idempotency_key, record.at)
 
     @property
     def cost_usd(self) -> float:

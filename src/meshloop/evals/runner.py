@@ -318,7 +318,12 @@ TOOL_IN_FINGERPRINT: tuple[str, ...] = (
 # at the value left out (the Tool defaults when the key's format was set). Of ``verify``, which is
 # code, the key holds only that the tool has a check, as it does for ``approve``.
 TOOL_IN_KEY: Mapping[str, object] = MappingProxyType(
-    {"timeout_s": 30.0, "max_output_chars": 20_000, "verify": None}
+    {
+        "timeout_s": 30.0,
+        "max_output_chars": 20_000,
+        "verify": None,
+        "key_valid_s": 86_400.0,
+    }
 )
 # Not in the key: a function tool's function is code (ADR 0005, Limits). Its name, docstring
 # and signature are what make the tool's schema, which the fingerprint holds.

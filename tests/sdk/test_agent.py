@@ -1373,7 +1373,7 @@ async def test_a_call_that_started_keeps_the_key_its_log_holds():
         ToolStarted(turn=1, call_id="p1", name="charge_card", idempotency_key=own),
     ]
     for seq, event in enumerate(events):
-        await journal.append("r", Record(seq=seq, event=event))
+        await journal.append("r", Record(seq=seq, at=time.time(), event=event))
     async with asyncio.timeout(TIMEOUT_S):
         result = await agent.arun(run_id="r")
 

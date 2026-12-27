@@ -665,6 +665,7 @@ async def test_a_record_is_one_json_envelope_around_its_event():
             "parent_run_id": None,
             "parent_call_id": None,
             "outside": [],
+            "outside_tools": [],
         },
     }
 

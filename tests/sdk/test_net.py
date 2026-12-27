@@ -37,6 +37,7 @@ import httpx
 import pytest
 
 from meshloop import ConfigError, MeshloopError, Toolbox, ToolContext, ToolFailure, errors, tool
+from meshloop.errors import MCPConnectionError
 from meshloop.mcp import MCPClient, StreamableHTTP
 from meshloop.net import EgressDenied, EgressPolicy, guarded_client, guarded_transport
 from meshloop.types import ToolCall
@@ -763,8 +764,9 @@ def test_an_mcp_client_reaches_only_the_hosts_its_guarded_transport_allows() -> 
     assert asyncio.run(list_tools("mcp.example")) == ["s__weather"]
     assert set(sent) == {"mcp.example"}
     sent.clear()
-    with pytest.raises(EgressDenied, match="attacker"):
+    with pytest.raises(MCPConnectionError, match=r"egress policy refused.*attacker") as refused:
         asyncio.run(list_tools("attacker.test"))
+    assert not refused.value.sent and not refused.value.retryable
     with pytest.raises(MeshloopError, match="EgressDenied"):
         asyncio.run(list_tools("mcp.example", Detour()))
     assert sent == []
@@ -1771,8 +1773,8 @@ def test_guarded_client_refuses_what_it_cannot_guard() -> None:
 
 
 def test_egress_denied_is_a_meshloop_error_and_neither_a_tool_failure_nor_an_http_error() -> None:
-    """Not a ToolFailure: a ToolFailure is taken at its word, so one raised while handling a
-    timeout would hide that a side effect's outcome is open. Not an httpx error: a refusal is
+    """Not a ToolFailure: that is the tool's own word about its action, and a refusal is the
+    guard's. Not an httpx error: a refusal is
     the policy's answer, not a network failure, and ``except httpx.HTTPError`` must not
     swallow it."""
     assert issubclass(EgressDenied, MeshloopError)

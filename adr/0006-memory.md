@@ -200,8 +200,9 @@ the run for a person (`outcome_unknown`). While memory is down, every run that s
 would stop and wait for a person: memory down would mean the run down (rule 4). Rejected.
 
 **B. A failure the model reads (chosen, as before).** `ToolFailure`: what failed, its type,
-"The fact may not have been saved", "carry on without it". The run goes on. A `ToolFailure`
-is never read as an unknown outcome (ADR 0007's ambiguity rule exempts it). The price: if the
+"The fact may not have been saved", "carry on without it". The run goes on. The failure is
+raised with `final=True`, so it is never read as an unknown outcome, on a later attempt either
+(ADR 0007 J, as changed on 2026-12-27). The price: if the
 model saves the fact again, that is a new call with a new key, so a first write that landed
 after all leaves the fact stored twice (Graphiti usually merges repeated facts; the
 reference backend keeps both).

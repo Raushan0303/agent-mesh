@@ -13,9 +13,9 @@ Every failure becomes a tool result that starts with ``Error (<kind>):``, so the
 fix its call and try again. Nothing a tool raises can crash the run, not even the
 ``SystemExit`` of a command-line library. One case must not be retried blindly: a
 side-effecting call whose action may have happened even though it did not return. It was
-cut off (by its timeout, or by a CancelledError from inside), or it failed in a way that
-leaves the outcome open (a timeout or a dropped connection after the request may have left,
-or ``OutcomeUnknown``). Its outcome is marked unknown, and the agent handles it like a crash.
+cut off (by its timeout, or by a CancelledError from inside), or it failed in a way that does
+not prove that nothing was done (``meshloop._outcomes`` has the list of what does). Its outcome
+is marked unknown, and the agent handles it like a crash.
 """
 
 from __future__ import annotations
@@ -64,6 +64,8 @@ from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError, to_jsonable_python
 
 from ._costs import CallCosts, ToolCost, checked_cost, log_uncounted
+from ._first_checks import did_nothing_yet, first_checks
+from ._outcomes import did_nothing, may_have_acted
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from .errors import ConfigError
 from .events import ToolErrorKind, WaitingChild
@@ -73,6 +75,9 @@ from .verify import Verdict, Verifier, run_verifier, still_unknown
 logger = logging.getLogger("meshloop.tools")
 
 DEFAULT_TIMEOUT_S = 30.0
+# How long the receiver of an idempotent tool is trusted to remember a key. The shortest promise
+# of the well-known APIs: Stripe may forget a key after 24 hours, and Resend does.
+DEFAULT_KEY_VALID_S = 24 * 3600.0
 DEFAULT_MAX_OUTPUT_CHARS = 20_000
 # The most characters of one result an agent that offloads keeps in the log (ADR 0009).
 OFFLOAD_CEILING = 1_000_000
@@ -86,6 +91,10 @@ _ERROR_KINDS: dict[str, ToolErrorKind] = {kind: kind for kind in typing.get_args
 _MAY_HAVE_HAPPENED = (
     "Its action may have happened anyway, or may still happen, so do not repeat it until "
     "someone has checked."
+)
+# The same for a later attempt of a call, whatever this one says.
+_EARLIER_ATTEMPT = (
+    "An earlier attempt of this call was cut off, so its action may have happened all the same."
 )
 # The result's text when even it could not be built (a str subclass that cannot be encoded).
 _UNRECORDABLE = "the tool's result could not be recorded"
@@ -227,17 +236,52 @@ class ToolFailure(Exception):
 
     A tool may raise it too. A kind that is not a ``ToolErrorKind`` is reported as
     ``exception``, because the log stores only those kinds.
+
+    From a tool with a side effect it says that the action was not done, so the model may try
+    again. It is not taken at its word when something unclear lies behind it (it was raised
+    from, or while handling, a timeout or an HTTP 504), nor when an earlier attempt of the call
+    was cut off (``ctx.attempt`` > 1): what is known then is only how this attempt ended.
+    ``final=True`` lifts both: the outcome of the *call* is known, every attempt included, and
+    this is it. ``NothingDone`` lifts the first.
     """
 
-    def __init__(self, kind: ToolErrorKind, message: str):
+    final: bool = False  # for a subclass that does not call this __init__
+
+    def __init__(self, kind: ToolErrorKind, message: str, *, final: bool = False):
         super().__init__(message)
         self.kind: ToolErrorKind = kind
+        self.final = final
+
+
+class NothingDone(ToolFailure):
+    """Raise from a side-effecting tool that knows that its action was not done, whatever went
+    wrong: the bank answered that the card was declined, a transaction was rolled back, a check
+    failed before anything was sent. The model reads ``message`` as an ordinary error.
+
+        try:
+            with db.transaction():
+                ...
+        except db.Error as exc:
+            raise NothingDone(f"rolled back: {exc}") from exc
+
+    Without it, an exception that does not prove as much (``meshloop._outcomes``) leaves the
+    outcome unknown, because the model would answer an ordinary error by doing the action again.
+
+    On a second attempt of a call (``ctx.attempt`` > 1) it speaks for that attempt only, and the
+    outcome stays unknown, unless ``final=True`` says that no attempt did anything.
+    """
+
+    def __init__(
+        self, message: str, *, kind: ToolErrorKind = "exception", final: bool = False
+    ) -> None:
+        super().__init__(kind, message, final=final)
 
 
 class OutcomeUnknown(ToolFailure):
     """Raise from a side-effecting tool when its action may have happened even though the
     tool cannot say so: a request timed out after it was sent, a connection dropped while
-    the reply was on its way, a receiver answered "this idempotency key is in use".
+    the reply was on its way, a receiver answered "this idempotency key is in use", or a
+    later step failed after the first one was done.
 
     The call then gets no result. The agent handles it as a call that was cut off: an
     idempotent tool runs again under the same idempotency key, any other side effect
@@ -245,8 +289,8 @@ class OutcomeUnknown(ToolFailure):
     happened. Raised from a read-only tool, it is an ordinary failure the model reads.
     ``message`` is what the person checking is told.
 
-    The runner raises it too, for a side-effecting call that was cut off, or that raised a
-    timeout or a connection error after its request may have left (ADR 0007).
+    The runner raises it too, for a side-effecting call that was cut off, or that raised
+    anything that does not prove that nothing was done (ADR 0007, ``meshloop._outcomes``).
     """
 
     def __init__(self, message: str, *, kind: ToolErrorKind = "exception") -> None:
@@ -258,7 +302,7 @@ class ChildFailed(ToolFailure):
     world by then, or may have (``tool_finished.partly_done``)."""
 
     def __init__(self, message: str, *, acted: bool) -> None:
-        super().__init__("exception", message)
+        super().__init__("exception", message, final=True)  # its log says so, whatever the attempt
         self.acted = acted
 
 
@@ -270,7 +314,8 @@ class ChildWaits(ToolFailure):
     def __init__(
         self, child: WaitingChild, raised: Exception | None = None, *, started: bool = True
     ) -> None:
-        super().__init__("exception", f"the run {child.run_id} it started is not over")
+        # final: why there is no result is known, whatever lies behind it and whatever the attempt
+        super().__init__("exception", f"the run {child.run_id} it started is not over", final=True)
         self.child = child
         self.raised = raised
         self.started = started
@@ -305,6 +350,20 @@ class ToolOutcome:
     waiting: ChildWaits | None = None  # the call has no result: see ChildWaits
 
 
+@dataclass(frozen=True, slots=True)
+class Outside:
+    """Where the definition of a tool comes from when it is not the application's own.
+
+    ``source`` names who defines it (an MCP client's ``name``) and ``version`` the definition it
+    has now. ``offered``: the version of every tool the source offered at that time, by the name
+    the model would see, so also of the ones the application left out.
+    """
+
+    source: str
+    version: str
+    offered: Mapping[str, str]
+
+
 class Tool:
     """Something the model can call. ``FunctionTool`` (from ``@tool``) is the usual kind;
     subclass this for tools defined by a schema, such as tools from an MCP server.
@@ -313,7 +372,17 @@ class Tool:
     made: pass them to ``__init__``. An agent records them in each run's fingerprint and
     acts on them at every step, so a flag that changed later would make it act against the
     record. Assigning one raises ``AttributeError``.
+
+    ``key_valid_s``: for an ``idempotent`` tool, how many seconds the receiver remembers a key
+    (24 hours unless you say otherwise; None: for ever). It is a fact about the receiver, not a
+    rule of the run, so like ``timeout_s`` it is not in the fingerprint.
+
+    ``outside``: for a tool whose definition somebody else can change, such as an MCP server's,
+    where it comes from. A run records it, and goes on after a change with the definitions it
+    started with (``meshloop._outside``). None: the tool is the application's own.
     """
+
+    outside: Outside | None = None
 
     def __init__(
         self,
@@ -324,6 +393,7 @@ class Tool:
         requires_approval: bool = False,
         side_effect: bool = False,
         idempotent: bool = False,
+        key_valid_s: float | None = DEFAULT_KEY_VALID_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         verify: Verifier | None = None,
@@ -344,6 +414,9 @@ class Tool:
         self._requires_approval = bool(requires_approval)
         self._side_effect = bool(side_effect)
         self._idempotent = bool(idempotent)
+        self.key_valid_s = (
+            None if key_valid_s is None else _positive_seconds(name, key_valid_s, "key_valid_s")
+        )
         self.timeout_s = _positive_seconds(name, timeout_s)
         self.max_output_chars = _positive_count(name, max_output_chars)
         self._verify = _checked_verifier(name, verify, self.side_effect)
@@ -387,7 +460,9 @@ class Tool:
         return ToolSchema(name=self.name, description=self.description, parameters=self.parameters)
 
     def parse(self, arguments: str) -> dict[str, Any]:
-        """Check the model's argument text. Raise ``ToolFailure("bad_arguments", ...)``."""
+        """Check the model's argument text. Raise ``ToolFailure("bad_arguments", ...)``. It must
+        change nothing: an agent also calls it to see whether a call is worth asking a person
+        about."""
         return _json_object(arguments)
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
@@ -425,19 +500,17 @@ def _check_flags_are_set_here(cls: type[Tool], name: str) -> None:
             )
 
 
-def _positive_seconds(name: str, timeout_s: object) -> float:
-    """``timeout_s`` as a float, or a ConfigError. NaN is refused: asyncio.timeout(nan)
+def _positive_seconds(name: str, value: object, setting: str = "timeout_s") -> float:
+    """``value`` as a float, or a ConfigError. NaN is refused: asyncio.timeout(nan)
     would never fire."""
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, numbers.Real):
-        raise ConfigError(
-            f"tool {name!r}: timeout_s must be a number of seconds, not {timeout_s!r}"
-        )
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ConfigError(f"tool {name!r}: {setting} must be a number of seconds, not {value!r}")
     try:
-        seconds = float(timeout_s)
+        seconds = float(value)
     except (OverflowError, ValueError):
         seconds = math.nan
     if not seconds > 0:
-        raise ConfigError(f"tool {name!r}: timeout_s must be positive, not {timeout_s!r}")
+        raise ConfigError(f"tool {name!r}: {setting} must be positive, not {value!r}")
     return seconds
 
 
@@ -514,6 +587,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
         requires_approval: bool = False,
         side_effect: bool = False,
         idempotent: bool = False,
+        key_valid_s: float | None = DEFAULT_KEY_VALID_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         verify: Verifier | None = None,
@@ -538,6 +612,9 @@ class FunctionTool(Tool, Generic[_P, _R]):
         self._is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
             _hint_source(target)
         )
+        # Read now, while the source is the one that was loaded: a deploy may replace the file.
+        acts = side_effect or requires_approval or idempotent
+        self._first_checks = first_checks(target) if acts else None
         super().__init__(
             name=tool_name,
             description=description if description is not None else doc_description,
@@ -545,6 +622,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
             requires_approval=requires_approval,
             side_effect=side_effect,
             idempotent=idempotent,
+            key_valid_s=key_valid_s,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
             verify=verify,
@@ -614,6 +692,7 @@ def tool(
     requires_approval: bool = False,
     side_effect: bool = False,
     idempotent: bool = False,
+    key_valid_s: float | None = DEFAULT_KEY_VALID_S,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     verify: Verifier | None = None,
@@ -629,6 +708,7 @@ def tool(
     requires_approval: bool = False,
     side_effect: bool = False,
     idempotent: bool = False,
+    key_valid_s: float | None = DEFAULT_KEY_VALID_S,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     verify: Verifier | None = None,
@@ -652,9 +732,15 @@ def tool(
     * ``side_effect``: the call changes the outside world (sends, pays, writes). Implied by
       ``requires_approval``. A side-effecting call cut off by a crash or a timeout is never
       run again blindly: the run pauses with ``stop_reason="outcome_unknown"``. So does
-      one that raises a timeout or a connection error after its request may have left.
+      one that raises, unless the error proves that nothing was done: a refused connection,
+      an HTTP 4xx, a check at the top of the function (the full list is in
+      ``meshloop._outcomes``), or ``meshloop.tools.NothingDone``, which says so.
     * ``idempotent``: the outside system drops a repeat of ``ctx.idempotency_key``, so a cut
       off call is simply run again with the same key. Implies ``side_effect``.
+    * ``key_valid_s``: how long the outside system remembers a key, 24 hours by default (None:
+      for ever). A cut-off call whose key was first used longer ago is not run again: it could
+      act twice, so the run pauses for a person. Set it lower for a receiver that forgets
+      sooner (an SQS FIFO queue forgets after 5 minutes).
     * ``timeout_s``: how long one call may take. A sync function runs on a worker thread,
       and Python cannot stop a thread: a sync tool that times out keeps running until it
       returns, and the process cannot exit before then. Write network calls as async tools,
@@ -676,6 +762,7 @@ def tool(
             requires_approval=requires_approval,
             side_effect=side_effect,
             idempotent=idempotent,
+            key_valid_s=key_valid_s,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
             verify=verify,
@@ -727,6 +814,26 @@ class Toolbox:
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
+    def tools(self) -> tuple[Tool, ...]:
+        """Sorted by name."""
+        return tuple(self._tools[n] for n in sorted(self._tools))
+
+    def refusal(self, call: ToolCall) -> ToolOutcome | None:
+        """The result of a call that will never run, because there is no such tool or its
+        arguments do not fit; None for one that could. An agent asks nobody to approve a call
+        with a refusal, and gives the model this result instead of running it."""
+        start = time.perf_counter()
+        t = self._tools.get(call.name)
+        try:
+            self._parse(t, call)
+        except ToolFailure as exc:
+            keep = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
+            output, kind = _failure_text(call.name, exc, keep)
+            return _outcome(t, output, kind, False, start)
+        except Exception:  # a bug in a check of the tool's own: ``run`` reports it
+            return None
+        return None
+
     def schemas(self) -> tuple[ToolSchema, ...]:
         """Sorted by name, so the tool list is byte-identical on every call (cache-safe)."""
         return tuple(self._tools[n].schema for n in sorted(self._tools))
@@ -759,7 +866,7 @@ class Toolbox:
             try:
                 output = await self._call(t, call, ctx)
             except Exception as exc:
-                output, error, unknown = _failed(call.name, t, exc)
+                output, error, unknown = _failed(call.name, t, exc, ctx)
                 failure = exc
             outcome = _of_child(_outcome(t, output, error, unknown, start), failure)
             return _with_costs(outcome, ctx)
@@ -779,12 +886,17 @@ class Toolbox:
     async def _call(self, t: Tool | None, call: ToolCall, ctx: ToolContext) -> str:
         """The call's result as text. Raises ToolFailure when the call cannot run or is cut
         off, and whatever the tool itself raised."""
+        found, args = self._parse(t, call)
+        return await _invoke(found, args, ctx)
+
+    def _parse(self, t: Tool | None, call: ToolCall) -> tuple[Tool, dict[str, Any]]:
+        """The tool and its checked arguments, or a ToolFailure: nothing was done yet."""
         if t is None:
             names = ", ".join(sorted(self._tools)) or "none"
             raise ToolFailure(
                 "unknown_tool", f"there is no tool named {call.name!r}. Available tools: {names}."
             )
-        return await _invoke(t, t.parse(call.arguments), ctx)
+        return t, t.parse(call.arguments)
 
 
 class _StopText(str):
@@ -851,17 +963,29 @@ def _of_child(outcome: ToolOutcome, failure: Exception | None) -> ToolOutcome:
     return outcome
 
 
-def _failed(name: str, t: Tool | None, exc: Exception) -> tuple[str, ToolErrorKind, bool]:
-    """A failed call as the text and kind of its result, and whether its outcome is unknown."""
+def _failed(
+    name: str, t: Tool | None, exc: Exception, ctx: ToolContext
+) -> tuple[str, ToolErrorKind, bool]:
+    """A failed call as the text and kind of its result, and whether its outcome is unknown.
+
+    Only a side effect can have an unknown outcome: a read-only call that raised OutcomeUnknown
+    can simply be made again, so the model reads it as a failure. A later attempt of a side
+    effect that fails settles nothing, even when it proves that it did nothing itself: the
+    receiver may be down now and have acted on the first attempt before."""
+    side_effect = t is not None and t.side_effect
     if isinstance(exc, ToolFailure):
         keep = t.max_output_chars if t is not None else DEFAULT_MAX_OUTPUT_CHARS
         output, kind = _failure_text(name, exc, keep)
-        # Only a side effect can have an unknown outcome: a read-only call that raised
-        # OutcomeUnknown can simply be made again, so the model reads it as a failure.
-        return output, kind, isinstance(exc, OutcomeUnknown) and t is not None and t.side_effect
-    shown = exc.original if isinstance(exc, _Escaped) else exc
-    _log_failure(logging.WARNING, "tool %r raised %s", name, exc=shown)
-    return f"Error (exception): {_exception_text(shown)}", "exception", False
+        unknown = side_effect and isinstance(exc, OutcomeUnknown)
+    else:
+        shown = exc.original if isinstance(exc, _Escaped) else exc
+        _log_failure(logging.WARNING, "tool %r raised %s", name, exc=shown)
+        output, kind = f"Error (exception): {_exception_text(shown)}", "exception"
+        unknown = False
+    final = isinstance(exc, ToolFailure) and exc.final
+    if side_effect and not unknown and ctx.attempt > 1 and not final:
+        return f"{_sentence(output)} {_EARLIER_ATTEMPT}", kind, True
+    return output, kind, unknown
 
 
 # ---- One call, under its deadline ---------------------------------------------------------
@@ -1152,18 +1276,33 @@ def _all_threads_busy(attempt: _Attempt, job: _Job, what: str) -> tuple[int, int
 
 
 def _on_time(t: Tool, exc: Exception) -> Exception:
-    """How an exception from a call that ended within its deadline is reported: as it is,
-    unless the tool has a side effect and the failure leaves its outcome open (ADR 0007 J).
-    Then it is OutcomeUnknown: the request may have reached the other side."""
-    if isinstance(exc, ToolFailure) or not t.side_effect or not _ambiguous(exc):
+    """How an exception from a call that ended within its deadline is reported: as it is, for
+    a read-only tool or a failure that proves that nothing was done. Any other failure of a
+    side effect is OutcomeUnknown (ADR 0007 J)."""
+    if not t.side_effect or isinstance(exc, OutcomeUnknown) or _nothing_was_done(t, exc):
         return exc
     _log_failure(
         logging.WARNING,
-        "tool %r raised %s, so the outcome of its side effect is unknown",
+        "tool %r raised %s, so the outcome of its side effect is unknown. A tool that knows "
+        "that nothing was done raises meshloop.tools.NothingDone",
         t.name,
         exc=exc,
     )
+    if isinstance(exc, ToolFailure):
+        return OutcomeUnknown(f"{_sentence(_safe_str(exc))} {_MAY_HAVE_HAPPENED}", kind=exc.kind)
     return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {_MAY_HAVE_HAPPENED}")
+
+
+def _nothing_was_done(t: Tool, exc: Exception) -> bool:
+    """Whether a failure of a side effect may reach the model as an ordinary error: the tool
+    says so, or the failure proves it."""
+    if isinstance(exc, NothingDone) or (isinstance(exc, ToolFailure) and exc.final):
+        return True
+    if may_have_acted(exc):
+        return False
+    if isinstance(exc, ToolFailure) or did_nothing(exc):
+        return True
+    return isinstance(t, FunctionTool) and did_nothing_yet(t._first_checks, exc)
 
 
 def cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:
@@ -1181,83 +1320,6 @@ def cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:
 
 
 _cut_off = cut_off  # its earlier, private name
-
-
-# ---- Failures whose outcome is open (ADR 0007 J) ------------------------------------------
-
-_CAUSE_DEPTH = 10  # how far back __cause__ and __context__ are followed
-_HTTP_PACKAGES = frozenset({"httpx", "httpx2", "httpcore"})
-_HTTP_NOT_SENT = frozenset({"ConnectTimeout", "PoolTimeout", "ConnectError"})
-_HTTP_MAYBE_SENT = frozenset({"TimeoutException", "NetworkError", "RemoteProtocolError"})
-
-
-def _ambiguous(exc: BaseException) -> bool:
-    """Whether a failure leaves a side effect's outcome open, because the request may have
-    reached the other side. It does when the exception is, or was caused by (through
-    ``__cause__``, ``__context__`` and exception groups, ten levels back):
-
-    * a ``TimeoutError``;
-    * a ``ConnectionError`` other than ``ConnectionRefusedError``;
-    * an httpx (or httpx2, httpcore) ``TimeoutException``, ``NetworkError`` or
-      ``RemoteProtocolError``, other than ``ConnectTimeout``, ``PoolTimeout`` and
-      ``ConnectError``, which mean nothing was sent. They are matched by class name and
-      module, so httpx is never imported.
-
-    What caused an error that says nothing was sent is that same failure seen from lower
-    down (the socket's TimeoutError behind a ConnectTimeout), so it is not judged again. An
-    exception that such an error was raised while handling is another failure, and it is:
-    a retry made by hand inside ``except ReadTimeout`` that cannot connect leaves the first
-    request's outcome open.
-    """
-    # Each entry: an error, how far back it is, and whether its own kind counts.
-    todo: list[tuple[BaseException, int, bool]] = [(exc, 0, True)]
-    seen: set[tuple[int, bool]] = set()
-    while todo:
-        error, depth, judged = todo.pop()
-        if (id(error), judged) in seen:
-            continue
-        seen.add((id(error), judged))
-        if judged:
-            sent = _may_have_been_sent(error)
-            if sent:
-                return True
-            judged = sent is None  # False: what lies behind it is the same failure
-        if depth < _CAUSE_DEPTH:
-            todo.extend((behind, depth + 1, j) for behind, j in _behind(error, judged))
-    return False
-
-
-def _behind(error: BaseException, judged: bool) -> Iterator[tuple[BaseException, bool]]:
-    """The exceptions behind ``error``, each with whether its own kind counts. Its cause and
-    the members of a group are part of the same failure, so they count as ``error`` does.
-    An exception it was raised while handling, other than its cause, always counts."""
-    cause, context = error.__cause__, error.__context__
-    if cause is not None:
-        yield cause, judged
-    if context is not None and context is not cause:
-        yield context, True
-    if isinstance(error, BaseExceptionGroup):
-        for member in error.exceptions:
-            yield member, judged
-
-
-def _may_have_been_sent(error: BaseException) -> bool | None:
-    """True: the request may have left. False: it cannot have. None: this error does not
-    say."""
-    if isinstance(error, ConnectionRefusedError):
-        return False
-    if isinstance(error, (TimeoutError, ConnectionError)):
-        return True
-    names = {
-        cls.__name__
-        for cls in type(error).__mro__
-        if str(getattr(cls, "__module__", "")).partition(".")[0] in _HTTP_PACKAGES
-    }
-    if names & _HTTP_NOT_SENT:
-        return False
-    if names & _HTTP_MAYBE_SENT:
-        return True
-    return None
 
 
 class _Escaped(Exception):
@@ -1600,7 +1662,7 @@ def _late_outcome(attempt: _Attempt, future: Future[Any]) -> ToolOutcome:
     if not isinstance(error, Exception):  # a BaseException the thread guard lets through
         output = f"Error (exception): {_exception_text(error)}"
         return _outcome(t, output, "exception", True, attempt.start)
-    output, kind, unknown = _failed(t.name, t, _on_time(t, error))
+    output, kind, unknown = _failed(t.name, t, _on_time(t, error), attempt.ctx)
     return _outcome(t, output, kind, unknown, attempt.start)
 
 

@@ -175,7 +175,7 @@ should still judge what happened before it.
 
 **Cost.** The model reads the kind `exception`, not `blocked`; the message says what was
 refused. A tool that wants `blocked` catches the error and raises
-`ToolFailure("blocked", str(exc))` itself, when none of its requests was sent.
+`NothingDone(str(exc), kind="blocked")` itself, when none of its requests was sent.
 
 ## F. Names
 

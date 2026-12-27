@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
+import functools
 import logging
 import math
 import os
@@ -40,11 +42,12 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, Literal, TypeVar, get_args
+from typing import Any, Concatenate, Literal, ParamSpec, TypeVar, get_args
 
 from pydantic import BaseModel, ValidationError
 
@@ -66,6 +69,7 @@ from ._controls import (
 from ._copies import first_copies
 from ._costs import RunCosts, ToolCost, costs_of, log_unstored
 from ._offload import OFFLOAD_LEAST, ReadResult
+from ._outside import as_started, outside_tools
 from ._redact import mask_known
 from ._subagent import AgentTool, NoBudgetLeft
 from ._verdicts import (
@@ -168,6 +172,7 @@ from .types import (
     SystemMessage,
     ToolCall,
     ToolChoice,
+    ToolSchema,
     Usage,
     UserMessage,
     clean_text,
@@ -177,6 +182,7 @@ from .verify import Verdict, still_unknown
 logger = logging.getLogger("meshloop.agent")
 
 T = TypeVar("T")
+_P = ParamSpec("_P")
 ApproveFn = Callable[[ToolCall, ToolContext], Decision | Awaitable[Decision]]
 OnEvent = Callable[[str, Record], Awaitable[None] | None]
 # Called with (run_id, turn, delta) for each piece of a reply as it streams in (ADR 0007 G).
@@ -254,6 +260,18 @@ _STILL_RUNNING = (
     "that records how it ended"
 )
 _CHECK_STOPPED = "the run was stopped before the tool's check had answered"
+_OLD_COPY = (
+    "Error (blocked): this call is a copy of an earlier one of the same reply, which has run. It "
+    "was not run as well, because its receiver may have forgotten their shared idempotency key "
+    "and could do it twice. Use the result of the earlier call."
+)
+_NOT_APPROVED = ToolOutcome(
+    output="Error (blocked): this call needs a person's approval, and nobody was asked, because "
+    "its arguments were not valid a moment ago. Nothing was done. Make the call again.",
+    error="blocked",
+    duration_ms=0.0,
+)
+_NOTE_CHARS = 2_000  # how much of a failed attempt's text a pause's note quotes
 # The steps of the decision order (DESIGN.md, "The decision order"), in the order
 # ``Agent._decide`` checks them: when two could decide, the earlier one does. The Literal's own
 # order is the order. A test reaches every step, and pins the order of the pairs that can hold
@@ -422,6 +440,30 @@ Action = (
 # What the size of a request is worked out from (``Agent._measured``): the request, the one the
 # last counted reply answered, and that reply's counts. The arguments of ``context._estimate``.
 _Measured = tuple[ModelRequest, ModelRequest | None, Usage | None]
+
+
+class _StartedWithOtherTools(ReplayError):
+    """The run started with other definitions of this agent's MCP tools. ``agent`` has those."""
+
+    def __init__(self, agent: Agent) -> None:
+        super().__init__("the run started with other definitions of the agent's MCP tools")
+        self.agent = agent
+
+
+def _under_the_tools_it_started_with(
+    drive: Callable[Concatenate[Agent, _P], Awaitable[T]],
+) -> Callable[Concatenate[Agent, _P], Coroutine[Any, Any, T]]:
+    """``drive``, begun again with the agent that has the run's own tools when this one has not.
+    ``_Run.check`` finds that out before anything is written."""
+
+    @functools.wraps(drive)
+    async def driven(self: Agent, /, *args: _P.args, **kwargs: _P.kwargs) -> T:
+        try:
+            return await drive(self, *args, **kwargs)
+        except _StartedWithOtherTools as other:
+            return await drive(other.agent, *args, **kwargs)
+
+    return driven
 
 
 class Agent:
@@ -732,23 +774,9 @@ class Agent:
         self.hook_timeout_s = _checked_seconds("hook_timeout_s", hook_timeout_s)
         self.on_event = on_event
         self.on_delta = on_delta
-        self._schemas = self.toolbox.schemas()
-        if self.offload_over_chars is not None:  # from the first call on: the list never changes
-            offered = (*self._schemas, READ_RESULT_SCHEMA)
-            self._schemas = tuple(sorted(offered, key=lambda schema: schema.name))
+        self._schemas = self._offered()
         self._response_format = response_format_for(output_type) if output_type else None
-        self.fingerprint = fingerprint(
-            model=model,
-            system=self.system,
-            tools=self._schemas,
-            rules=self._rules(),
-            policies={} if guard is None else {"guard": guard.fingerprint_payload()},
-            request={
-                "tool_choice": self.tool_choice,
-                "parallel_tool_calls": parallel_tool_calls,
-                "response_format": self._response_format,
-            },
-        )
+        self.fingerprint = self._fingerprint()
         self._check_fallbacks()
         self._check_budget()
         self._check_price_tiers()
@@ -769,6 +797,43 @@ class Agent:
                 "every run is continued with the settings it started with. Make a new Agent."
             )
         object.__setattr__(self, name, value)
+
+    def _offered(self) -> tuple[ToolSchema, ...]:
+        """The tools the model is told of."""
+        schemas = self.toolbox.schemas()
+        if self.offload_over_chars is None:
+            return schemas
+        # From the first call on: the list never changes.
+        return tuple(sorted((*schemas, READ_RESULT_SCHEMA), key=lambda schema: schema.name))
+
+    def _fingerprint(self) -> str:
+        return fingerprint(
+            model=self.model,
+            system=self.system,
+            tools=self._schemas,
+            rules=self._rules(),
+            policies={} if self.guard is None else {"guard": self.guard.fingerprint_payload()},
+            request={
+                "tool_choice": self.tool_choice,
+                "parallel_tool_calls": self.parallel_tool_calls,
+                "response_format": self._response_format,
+            },
+        )
+
+    def _as_started(self, started: RunStarted) -> Agent | None:
+        """The agent that continues a run that started like this: this one, or a copy of it with
+        the MCP tools the run started with (``_outside``); None when it cannot."""
+        if self.fingerprint == started.fingerprint:
+            return self
+        toolbox = as_started(self.toolbox, started.outside_tools)
+        if toolbox is None or not started.outside_tools:
+            return None
+        agent = copy.copy(self)
+        set_once = functools.partial(object.__setattr__, agent)  # its settings are fixed too
+        set_once("toolbox", toolbox)
+        set_once("_schemas", agent._offered())
+        set_once("fingerprint", agent._fingerprint())
+        return agent if agent.fingerprint == started.fingerprint else None
 
     def _rules(self) -> dict[str, dict[str, bool]]:
         rules: dict[str, dict[str, bool]] = {}
@@ -997,6 +1062,7 @@ class Agent:
             await tool.agent._close_all()
         await self.aclose()
 
+    @_under_the_tools_it_started_with
     async def arun(
         self,
         input: RunInput | None = None,
@@ -1117,11 +1183,13 @@ class Agent:
                 await self._store_late_costs(run)  # first: the decision counts them
                 before = len(run.state.events)
                 cancelled = _is_set(cancel)
-                action = self._decide(run.state, cancelled=cancelled)
+                action = self._decide(run.state, cancelled=cancelled, now=time.time())
                 if isinstance(action, CallModel) and action.count:
                     counted = await self._count(run.state)
                     cancelled = _is_set(cancel)  # counting takes time: it may have come since
-                    action = self._decide(run.state, cancelled=cancelled, counted=counted)
+                    action = self._decide(
+                        run.state, cancelled=cancelled, counted=counted, now=time.time()
+                    )
                 match action:
                     case Finish():
                         await run.finish(action)
@@ -1142,7 +1210,8 @@ class Agent:
                         # Its agents wait: so does it, once a person was asked about any other
                         # call that was cut off. A cancel or a stop that came meanwhile is read
                         # first.
-                        waits = run.state.child_waits and not self._waiting_on_person(run.state)
+                        stuck = self._waiting_on_person(run.state, time.time())
+                        waits = run.state.child_waits and not stuck
                         halted = _is_set(cancel) or run.state.stop_request is not None
                         if waits and not halted:
                             return run.result()
@@ -1265,16 +1334,28 @@ class Agent:
         return state.limits_under(self.limits)
 
     def _decide(
-        self, state: RunState, *, cancelled: bool, counted: _Counted | None = None
+        self,
+        state: RunState,
+        *,
+        cancelled: bool,
+        counted: _Counted | None = None,
+        now: float | None = None,
     ) -> Action:
-        return self._decide_step(state, cancelled=cancelled, counted=counted)[1]
+        return self._decide_step(state, cancelled=cancelled, counted=counted, now=now)[1]
 
     def _decide_step(
-        self, state: RunState, *, cancelled: bool, counted: _Counted | None = None
+        self,
+        state: RunState,
+        *,
+        cancelled: bool,
+        counted: _Counted | None = None,
+        now: float | None = None,
     ) -> tuple[_DecisionStep, Action]:
         """What happens next, and the step of ``_DECISION_ORDER`` that decided it. Pure: it
-        reads only the state and the Agent's settings. ``counted``: what the provider said about
-        the size of the next request, once a first answer (``CallModel.count``) asked for it."""
+        reads only the state, the Agent's settings and what it is given. ``counted``: what the
+        provider said about the size of the next request, once a first answer
+        (``CallModel.count``) asked for it. ``now`` (Unix seconds): whether an idempotency key is
+        too old to use again; None: no key is."""
         limits = self._limits(state)
         turn = state.last_turn
         if turn is not None:
@@ -1299,7 +1380,9 @@ class Agent:
             # A call that was cut off comes before every stop: ending the run would bury a
             # side effect nobody has checked. With a stop waiting, a call that could run
             # again does not either: a person says what it did, then the run stops.
-            stuck = state.cut_off_calls() if stop is not None else self._waiting_on_person(state)
+            stuck = (
+                state.cut_off_calls() if stop is not None else self._waiting_on_person(state, now)
+            )
             if stuck:
                 return "cut_off", AwaitOutcome(
                     turn.number,
@@ -1319,22 +1402,8 @@ class Agent:
                             error=f"the model asked for {call.name} with the same arguments "
                             f"{count} times, and its result stopped changing",
                         )
-            # A call the log says was sent for approval still needs it, whatever the tool's
-            # flag says now; the fingerprint also refuses a resume after the flags changed.
-            repeated = self._repeated_side_effects(turn)
-            cut = _cut_by_limit(state)  # never runs, so nobody is asked about it
             undecided = tuple(
-                c
-                for c in turn.pending
-                if c.id != cut
-                and c.id not in state.decisions
-                and (
-                    self._needs_approval(c)
-                    or c.id in state.requested
-                    or c.id in repeated
-                    or self._after_half_done(state, c, turn)
-                    or self._tainted(state, c)
-                )
+                c for c in self._undecided(state, turn) if self._never_runs(state, c) is None
             )
             if undecided:
                 return "approval", AskApproval(turn.number, undecided)
@@ -1515,9 +1584,10 @@ class Agent:
             "Pass prices={...} and max_output_tokens=."
         )
 
-    def _waiting_on_person(self, state: RunState) -> tuple[ToolCall, ...]:
+    def _waiting_on_person(self, state: RunState, now: float | None) -> tuple[ToolCall, ...]:
         """Calls that were cut off and may not simply run again: only a person can say what
-        they did. An idempotent tool runs again with the same key, a few times at most."""
+        they did. An idempotent tool runs again with the same key, a few times at most, and
+        only while its receiver still remembers the key."""
         return tuple(
             c
             for c in state.cut_off_calls()
@@ -1525,6 +1595,7 @@ class Agent:
             and (
                 c.id in state.outcome_requests
                 or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)
+                or self._key_too_old(state, c, state.started_calls[c.id].idempotency_key, now)
             )
         )
 
@@ -1532,6 +1603,49 @@ class Agent:
         """Whether an earlier turn's call to the same tool failed after it had changed the
         outside world. A model reads an error as "try again", so a person decides."""
         return state.half_done.get(call.name, turn.number) < turn.number
+
+    def _key_too_old(self, state: RunState, call: ToolCall, key: str, now: float | None) -> bool:
+        """Whether the receiver may have forgotten ``key`` by the time an attempt that starts
+        now reaches it, so that it would act a second time. An attempt can take its whole
+        timeout. A first use that the log gives no time for counts as too old."""
+        tool = self.toolbox.get(call.name)
+        if now is None or tool is None or tool.key_valid_s is None:
+            return False
+        if key not in state.key_first_used:
+            return False  # its first use
+        first = state.key_first_used[key]
+        if first is None:
+            return True
+        # abs: a clock that is behind the one that wrote the record is no reason to trust it.
+        return not abs(now - first) + tool.timeout_s <= tool.key_valid_s
+
+    def _undecided(self, state: RunState, turn: Turn) -> tuple[ToolCall, ...]:
+        """The calls that may not run before a person has decided about them, and nobody has.
+        A call the log says was sent for approval still needs it, whatever the tool's flag says
+        now; the fingerprint also refuses a resume after the flags changed."""
+        repeated = self._repeated_side_effects(turn)
+        cut = _cut_by_limit(state)  # never runs, so nobody is asked about it
+        return tuple(
+            c
+            for c in turn.pending
+            if c.id != cut
+            and c.id not in state.decisions
+            and (
+                self._needs_approval(c)
+                or c.id in state.requested
+                or c.id in repeated
+                or self._after_half_done(state, c, turn)
+                or self._tainted(state, c)
+            )
+        )
+
+    def _never_runs(self, state: RunState, call: ToolCall) -> ToolOutcome | None:
+        """The error that ``call`` ends with whatever a person says, because its arguments do
+        not fit the tool: nobody is asked about it (T-21). None for any other call. One that
+        was asked about, or that started, is judged as it was then."""
+        if call.id in state.requested or call.id in state.started_calls:
+            return None
+        return self.toolbox.refusal(call)
 
     def _repeated_side_effects(self, turn: Turn) -> set[str]:
         """Ids of the calls that repeat an earlier call of the same reply (same tool, same
@@ -2160,7 +2274,8 @@ class Agent:
                 continue
             waiting = True
             if not asked:
-                why = left.attempt or self._why_asking(run.state, call, action)
+                said = await self._last_words(run, call, ctx, errors)
+                why = left.attempt or self._why_asking(run.state, call, action, said)
                 note = "; ".join(filter(None, (why, left.check))) or None
                 if isinstance(child, AgentTool):
                     note = _child_note(ctx, seen, note)
@@ -2230,6 +2345,20 @@ class Agent:
             errors.append(exc)
             return None
 
+    async def _last_words(
+        self, run: _Run, call: ToolCall, ctx: ToolContext, errors: list[Exception]
+    ) -> str | None:
+        """How the last attempt of ``call`` failed, as the log may hold it, when this drive made
+        that attempt. It goes through the hooks for the reason ``_shown_verdict`` gives."""
+        outcome = run.unclear.get(call.id)
+        if outcome is None:
+            return None
+        try:
+            return cap(await self._shown(call, outcome, ctx), _NOTE_CHARS)
+        except Exception as exc:
+            errors.append(exc)
+            return None
+
     async def _ask_who_is_right(
         self,
         run: _Run,
@@ -2261,15 +2390,35 @@ class Agent:
         state: RunState,
         call: ToolCall,
         action: AwaitOutcome,
+        said: str | None,
     ) -> str | None:
         """What the person should know before checking (``outcome_requested.note``) about a
-        call that no attempt left running in this process says anything about."""
+        call that no attempt left running in this process says anything about. ``said``: how the
+        last attempt failed, when it was made by this drive."""
         if not self._idempotent(call):
-            return None  # the usual case, which the pause itself explains
+            return said  # None is the usual case, which the pause itself explains
         starts = state.attempts[call.id]
+        key = state.started_calls[call.id].idempotency_key
         if starts >= IDEMPOTENT_ATTEMPTS:
-            return f"started {starts} times and cut off each time; another try will not help"
-        return action.stopping
+            why = f"started {starts} times and cut off each time; another try will not help"
+        elif self._key_too_old(state, call, key, time.time()):
+            why = self._forgotten_key(state, call, key)
+        else:
+            return action.stopping
+        return f"{why}. The last one said: {said}" if said else why
+
+    def _forgotten_key(self, state: RunState, call: ToolCall, key: str) -> str:
+        """Why a cut-off call to an idempotent tool is not simply run again."""
+        first, tool = state.key_first_used.get(key), self.toolbox.get(call.name)
+        assert tool is not None and tool.key_valid_s is not None  # else the key is not too old
+        when = "at an unknown time"
+        if first is not None:
+            when = datetime.fromtimestamp(first, UTC).strftime("on %Y-%m-%d at %H:%M:%S UTC")
+        return (
+            f"its idempotency key was first used {when}, and its receiver remembers a key for "
+            f"{tool.key_valid_s:g} seconds only (key_valid_s), so running it again could do it "
+            "twice"
+        )
 
     async def _run_tools(self, run: _Run, action: RunTools, cancel: asyncio.Event | None) -> None:
         turn = action.turn
@@ -2336,6 +2485,7 @@ class Agent:
         errors: list[Exception] = []
         begun: set[str] = set()
         places = asyncio.Semaphore(self.max_parallel_tools or max(1, len(ready)))
+        undecided = {c.id for c in self._undecided(run.state, run.state.turns[turn - 1])}
 
         def halted() -> bool:  # calls that have not started stay that way
             stopped = run.state.stop_request is not None
@@ -2348,6 +2498,12 @@ class Agent:
             tool = self.toolbox.get(call.name)
             shares = side_by_side if isinstance(tool, AgentTool) else 1
             ctx = run.context(call, turn, shares=shares, cancel=cancel)
+            if call.id in undecided:
+                # Nobody was asked, since its arguments do not fit. It does not run even if
+                # they do now (a check may read a clock): that would skip the person.
+                refused = self._never_runs(run.state, call) or _NOT_APPROVED
+                await self._record(run, call, turn, refused, ctx, errors)
+                return
             waited = call.id in run.state.child_waits  # it started, and is only asked again
             if isinstance(tool, AgentTool) and not await self._has_its_log(
                 run, call, turn, tool, ctx, errors
@@ -2372,6 +2528,21 @@ class Agent:
             if tool is not None and tool.side_effect and not waited:
                 if halted():  # it came while this call waited to start (a back-off)
                     return
+                if self._key_too_old(run.state, call, ctx.idempotency_key, time.time()):
+                    # The hooks or a back-off took long, or this is a copy of a call that ended
+                    # before the run was left alone. No person is needed for a copy.
+                    if call.id not in run.state.started_calls:
+                        copy_held = _tool_result(turn, call, _OLD_COPY, "blocked")
+                        await run.append(copy_held, hook_errors=errors)
+                        return
+                    left = await self._settle_cut_off(run, call, turn, errors)
+                    if left is not None:
+                        why = self._forgotten_key(run.state, call, ctx.idempotency_key)
+                        note = "; ".join(filter(None, (left.attempt, why, left.check)))
+                        await run.append(
+                            OutcomeRequested(turn=turn, call=call, note=note), hook_errors=errors
+                        )
+                    return
                 await run.append(
                     ToolStarted(
                         turn=turn,
@@ -2394,6 +2565,8 @@ class Agent:
                         unstarted.add(call.id)
                     if outcome.waiting.raised is not None:
                         errors.append(outcome.waiting.raised)
+                else:
+                    run.unclear[call.id] = outcome
                 return
             await self._record(run, call, turn, outcome, ctx, errors)
 
@@ -2851,6 +3024,7 @@ class _Run:
         # An on_tool_result hook raised. No other call starts in this drive: its result could not
         # be cleaned either, and the caller should hear of the bug first.
         self.result_hook_failed = False
+        self.unclear: dict[str, ToolOutcome] = {}  # how each call with no result failed, by id
         self._first_copies: dict[int, dict[str, ToolCall]] = {}  # by turn: see key_of
         self._warned_of_estimate = False
         self._costs: RunCosts | None = None  # see costs
@@ -2908,6 +3082,7 @@ class _Run:
                     parent_run_id=parent.run_id if parent is not None else None,
                     parent_call_id=parent.call_id if parent is not None else None,
                     outside=outside,
+                    outside_tools=outside_tools(agent.toolbox),
                 )
             )
         if raised is not None:
@@ -2948,6 +3123,9 @@ class _Run:
             started = state.started
             assert started is not None  # the fold refuses a log that starts otherwise
             if started.fingerprint != agent.fingerprint:
+                fitting = agent._as_started(started)
+                if fitting is not None:
+                    raise _StartedWithOtherTools(fitting)
                 raise ReplayError(
                     f"run {self.run_id!r} was started with a different model, system prompt, "
                     "tool set, tool rules or taint gate, or other request settings (tool_choice, "
@@ -3180,7 +3358,7 @@ class _Run:
 
     def _commit(self, record: Record) -> None:
         self._seq += 1
-        self.state.apply(record.event)
+        self.state.apply_record(record)
         if isinstance(record.event, ToolFinished | ToolOutputStored | ToolSpent):
             self.costs.stored([record])
         elif isinstance(record.event, LimitsRaised):  # it may have ended: its log takes more now
@@ -3327,7 +3505,7 @@ def _fold(records: list[Record], run_id: str) -> RunState:
             )
         if record.seq != index:
             raise LogError(f"run {run_id!r}: record {index} has seq {record.seq}")
-    state = RunState.from_events([r.event for r in records])
+    state = RunState.from_records(records)
     if state.started is not None and state.started.run_id != run_id:
         raise LogError(f"the log opened for run {run_id!r} belongs to run {state.started.run_id!r}")
     return state

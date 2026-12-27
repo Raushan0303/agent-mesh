@@ -596,7 +596,7 @@ async def test_a_retried_write_of_the_same_start_is_the_same_record(journal):
     other = Record(seq=2, event=STARTED_C1.model_copy(update={"attempt_id": uuid.uuid4().hex}))
     async with asyncio.timeout(TIMEOUT_S):
         for seq, event in enumerate(begin):
-            await journal.append("r", Record(seq=seq, event=event))
+            await journal.append("r", Record(seq=seq, at=time.time(), event=event))
         await journal.append("r", started)
         await journal.append("r", started)  # the retry
         with pytest.raises(LogError, match="different event"):
@@ -1108,7 +1108,9 @@ async def test_a_cut_call_that_an_older_log_had_started_is_a_cut_off_call_like_a
     started = ToolStarted(turn=1, call_id="c1", name="charge", idempotency_key=key)
     async with asyncio.timeout(TIMEOUT_S):
         for seq, event in enumerate([start(agent.fingerprint), cut_by_the_limit(c1), started]):
-            await journal.append("r", Record(seq=seq, event=event))  # the log the crash left
+            await journal.append(
+                "r", Record(seq=seq, at=time.time(), event=event)
+            )  # the log the crash left
         resumed = await agent.arun(run_id="r")
     results = [
         (e.call_id, e.output, e.error) for e in resumed.events if isinstance(e, ToolFinished)
@@ -1170,7 +1172,9 @@ async def test_an_older_logs_approval_for_a_cut_call_still_decides_it(
     log = [start(agent.fingerprint), cut_by_the_limit(SEND_REPORT), *logged]
     async with asyncio.timeout(TIMEOUT_S):
         for seq, event in enumerate(log):
-            await journal.append("r", Record(seq=seq, event=event))  # the log the old code left
+            await journal.append(
+                "r", Record(seq=seq, at=time.time(), event=event)
+            )  # the log the old code left
         if approvals is not None:
             waiting = await agent.arun(run_id="r")  # a retry job, say, without the person
             assert waiting.stop_reason is StopReason.NEEDS_APPROVAL
@@ -1449,7 +1453,9 @@ async def test_a_hook_that_blocks_rerunning_a_started_call_holds_the_turns_other
     )
     async with asyncio.timeout(TIMEOUT_S):
         for seq, event in enumerate([start(agent.fingerprint), responded(1, c1, c2), started]):
-            await journal.append("r", Record(seq=seq, event=event))  # the log the crash left
+            await journal.append(
+                "r", Record(seq=seq, at=time.time(), event=event)
+            )  # the log the crash left
         paused = await agent.arun(run_id="r")
         shipped_while_paused = list(shipped)
         done = await agent.arun(run_id="r", outcomes={"c1": "Charged once: the bank has ch_1."})
@@ -2399,7 +2405,7 @@ async def test_an_event_the_log_cannot_take_is_refused_before_it_is_stored(event
     *before, refused = [start(agent.fingerprint) if e == "start" else e for e in events]
     async with asyncio.timeout(TIMEOUT_S):
         for seq, event in enumerate(before):
-            await agent.journal.append("r", Record(seq=seq, event=event))
+            await agent.journal.append("r", Record(seq=seq, at=time.time(), event=event))
         run = await meshloop.agent._Run.open(agent, "r")
         with pytest.raises(LogError, match=says) as raised:
             await run.append(refused)

@@ -96,12 +96,18 @@ class MCPRemoteError(MCPError):
 
     ``code`` is the JSON-RPC error code, or None when the server gave none. ``data`` is the
     server's extra detail. Both come from the server: treat them as untrusted input.
+    ``refused`` is True when the answer means that the server did not do what was asked (it
+    knows no such method, the arguments are wrong, an HTTP 4xx). False means that it may have:
+    an "internal error" can come after the work was done.
     """
 
-    def __init__(self, message: str, *, code: int | None, data: Any = None) -> None:
+    def __init__(
+        self, message: str, *, code: int | None, data: Any = None, refused: bool = False
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.data = data
+        self.refused = refused
 
 
 class MCPConnectionError(MCPError):

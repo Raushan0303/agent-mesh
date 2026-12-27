@@ -317,7 +317,7 @@ async def test_a_run_whose_side_effect_ran_but_whose_result_was_not_drained_in_t
     if drain == "slow":
         assert left_running == [("c2", False)] and "still running" in (asked.note or "")
     else:
-        assert left_running == [] and asked.note is None
+        assert left_running == [] and (asked.note or "").startswith("Error (timeout): ")
 
 
 @pytest.mark.asyncio
@@ -403,10 +403,10 @@ async def test_a_side_effect_left_running_is_in_flight_until_its_thread_ends(
     ("error", "output", "unknown"),
     [
         pytest.param(
-            ValueError("the amount is negative"),
-            "Error (exception): ValueError: the amount is negative",
+            ConnectionRefusedError("the bank is closed"),
+            "Error (exception): ConnectionRefusedError: the bank is closed",
             False,
-            id="an ordinary error: the outcome is known",
+            id="a refused connection: nothing was done",
         ),
         pytest.param(
             TimeoutError("the bank did not answer"),
