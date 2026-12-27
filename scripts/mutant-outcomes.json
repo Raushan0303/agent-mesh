@@ -145,7 +145,7 @@
   },
   "check-overruled-by-the-tool": {
     "result": "killed",
-    "fingerprint": "33f18a41f266b69a"
+    "fingerprint": "f50d68ae9963633a"
   },
   "check-that-cannot-tell-settles-the-call": {
     "result": "killed",
@@ -173,7 +173,7 @@
   },
   "child-another-try-asks-nobody": {
     "result": "killed",
-    "fingerprint": "034ac58c8ec26c6d"
+    "fingerprint": "9a816d7ee677f9b0"
   },
   "child-budget-its-own-alone": {
     "result": "killed",
@@ -961,7 +961,7 @@
   },
   "poison-counts-a-run-that-only-stopped": {
     "result": "killed",
-    "fingerprint": "c91d05891fda759d"
+    "fingerprint": "1899fda3879e6532"
   },
   "poison-goes-on-beside-the-others": {
     "result": "killed",
@@ -1005,19 +1005,19 @@
   },
   "replay-calls-the-model": {
     "result": "killed",
-    "fingerprint": "5c87eadbb2eb43b6"
+    "fingerprint": "8deef3155077b4e4"
   },
   "replay-forgets-a-cancel": {
     "result": "killed",
-    "fingerprint": "e8b5a3e6a3c55a10"
+    "fingerprint": "e007f8e532ebcb1b"
   },
   "replay-loses-a-stored-output": {
     "result": "killed",
-    "fingerprint": "1f7c2064a5988dff"
+    "fingerprint": "f8b032038c1a965e"
   },
   "replay-runs-the-tools": {
     "result": "killed",
-    "fingerprint": "612490b672fba32b"
+    "fingerprint": "9cea69fc2d88946f"
   },
   "resume-forgets-a-started-call": {
     "result": "killed",

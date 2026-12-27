@@ -489,9 +489,12 @@ async def test_a_stop_survives_a_crash_before_the_run_ended(last: type[Any]):
 
 
 @pytest.mark.proof(STOP_RUN)
+@pytest.mark.parametrize("in_turns", [True, False], ids=["in turns", "waits for a free place"])
 @pytest.mark.parametrize("kind", ["sync", "async"])
-async def test_a_tool_stops_the_run_and_the_side_effect_after_it_never_starts(kind: str):
-    """The tool that finds the account frozen knows that nothing after it may happen. Its own result is stored; the email the model asked for next does not go out."""
+async def test_a_tool_stops_the_run_and_the_side_effect_after_it_never_starts(
+    kind: str, in_turns: bool
+):
+    """The tool that finds the account frozen knows that nothing after it may happen. Its own result is stored; the email the model asked for next does not go out, also when the two may run side by side and the email only waits for a free place."""
 
     @tool
     def check_sync() -> StopRun | str:
@@ -504,7 +507,8 @@ async def test_a_tool_stops_the_run_and_the_side_effect_after_it_never_starts(ki
         return StopRun("the account is frozen", stop_reason=StopReason.BUDGET)
 
     asked = calls(call(f"check_{kind}", id="c1"), call("send", {"to": "ana"}, id="c2"))
-    a = agent(None, asked, tools=[check_sync, check_async, send])
+    tools = [check_sync, check_async, send]
+    a = agent(None, asked, tools=tools, sequential_side_effects=in_turns, max_parallel_tools=1)
     result = await drive(a, "x")
     assert (result.stop_reason, result.error) == (StopReason.BUDGET, "the account is frozen")
     assert done == [] and list(results(result)) == ["c1"]

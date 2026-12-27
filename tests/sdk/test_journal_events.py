@@ -401,6 +401,7 @@ OTHER_SHAPES = [
             input="Handle this: hello",
             model="fake",
             fingerprint="3f" * 32,
+            limits=RunLimits(),
             parent_run_id="run-1",
             parent_call_id="call_2",
             outside=(OutsideSpan(start=13, end=18, source="email"),),
