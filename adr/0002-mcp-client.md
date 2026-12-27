@@ -251,13 +251,14 @@ and `_meta`. `MCPClient(pins={name: fingerprint})` then holds the server to it:
   called, and its new text never reaches the model. It is no promise about a change nobody saw. When
   the client lists the tools again and finds one that changed with no sign from the server, it logs
   a WARNING that says so, with or without pins: calls made in between went to the new tool.
-  *Instead*: listing the tools before every call would close most of the gap and not all of it, for
-  one more request per call; a program that wants it calls `tools()` between runs (default taken
-  2026-12-27, owner to confirm).
+  `check_pins_each_call=True` lists the tools right before every call of a pinned tool. That closes
+  most of the gap and not all of it (a server can change the tool between the two requests, or lie in
+  the list), for one more request per call, so it is off by default (default taken 2026-12-27, owner
+  to confirm).
 - *What a pin cannot see*: a server that changes what a tool does and keeps its definition, or that
   changes a definition in the middle of a run and gives no sign of it. The modern HTTP protocol has no
   sessions, so there a new deployment is no sign, and neither is one of a legacy server that goes on
-  taking the old session id. Nor can the client see a server replaced in the moment between sending a
+  taking the old session id. Of these, `check_pins_each_call` sees a changed definition. Nor can the client see a server replaced in the moment between sending a
   call and its arrival, when the new one takes the old session id. The next `tools()` finds the second. A pin is no
   proof of good behaviour: approval and the crash rules still hold.
 - *Unpinned servers* (default taken 2026-12-26, owner to confirm): pins are opt-in. Without them a

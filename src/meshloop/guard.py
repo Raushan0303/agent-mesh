@@ -104,10 +104,11 @@ from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any, Literal
 
+from ._outside import as_described
 from .context import READ_RESULT
 from .errors import ConfigError
 from .events import ContextCompacted, Record, RunStarted, ToolOutputStored
-from .state import RunState
+from .state import RunState, Turn
 from .tools import Tool, Toolbox
 from .types import (
     AssistantMessage,
@@ -710,10 +711,11 @@ class TaintGate:
                 ``"descriptions"``, what MCP servers say of their tools, once a person has
                 read it.
             sinks: the arguments to check, by tool. A side-effecting tool that is not named has
-                all of its arguments checked. A read-only tool is checked only when it is
-                named: name one that takes a URL or a query, which can carry data out. An
-                agent warns about a read-only tool with a URL argument that is not named;
-                an empty list (``{"fetch_page": []}``) says that it needs no check.
+                all of its arguments checked. In run mode, so has a read-only tool with a URL
+                argument, or with a URL in the call, which can carry data out. Any other
+                read-only tool is checked only when it is named: name one that takes a URL
+                (value mode warns about it) or a query. An empty list (``{"fetch_page": []}``)
+                says that it needs no check.
             always_ask: arguments, by tool, that need a person whenever the run has read
                 outside text, whatever their value.
             min_chars: the shortest text argument that counts as copied. Numbers, and values
@@ -796,11 +798,21 @@ class TaintGate:
         nothing, so it is never asked about."""
         if tool is None:
             return ()
-        named = tool.name in self.sinks or tool.name in self.always_ask
-        if not (tool.side_effect or named):
+        named = bool(self.sinks.get(tool.name))
+        sink = tool.side_effect or named or self._is_a_way_out(tool, call)
+        if not (sink or tool.name in self.always_ask):
             return ()
-        sink = tool.side_effect or bool(self.sinks.get(tool.name))
-        return tuple(self._reasons(state, call, tool.parameters, tools, sink=sink))
+        offered = tools.tools() if tools is not None else ()
+        return tuple(self._reasons(state, call, tool.parameters, offered, sink=sink))
+
+    def _is_a_way_out(self, tool: Tool, call: ToolCall) -> bool:
+        """Whether run mode treats ``tool`` as a sink though nobody named it: it only reads, and
+        takes a URL, which can carry data to any address (SEC-21). It is known by the names and
+        formats of its arguments, or by a URL or a host in this call. An empty list in ``sinks``
+        says that a person looked, and that its code reaches only hosts of their choice."""
+        if self.mode != "run" or tool.name in self.sinks:
+            return False
+        return bool(_url_arguments(tool)) or _holds_a_url(call)
 
     def explain(
         self, records: Sequence[Record], call_id: str, tools: Toolbox | None = None
@@ -808,21 +820,23 @@ class TaintGate:
         """What the gate has to say about a call in a run's log, for the person who decides
         (``journal.load(run_id)`` gives the records). The log does not hold the tools, so this
         takes the call's tool for a sink, and each short text for a code: it can name more
-        than ``check`` did, never less, given the same ``tools`` (``agent.toolbox``). Without
-        them it cannot name what an MCP server's description holds. ``ValueError`` when the log
-        has no such call."""
+        than ``check`` did, never less, given the same ``tools`` (``agent.toolbox``). What an MCP
+        server said of its tools is read from the log, as the model read it: the server may have
+        changed it since. Without ``tools`` nobody vouches for it, and in a log written before
+        2026-12-27 it is not there. ``ValueError`` when the log has no such call."""
         state = RunState.from_events([record.event for record in records])
         call = next((c for turn in state.turns for c in turn.calls if c.id == call_id), None)
         if call is None:
             raise ValueError(f"the log has no call {call_id!r}")
-        return self._reasons(state, call, None, tools, sink=True)
+        recorded = state.started.outside_tools if state.started is not None else ()
+        return self._reasons(state, call, None, as_described(tools, recorded), sink=True)
 
     def _reasons(
         self,
         state: RunState,
         call: ToolCall,
         schema: Mapping[str, Any] | None,
-        tools: Toolbox | None,
+        tools: Iterable[Tool],
         *,
         sink: bool,
     ) -> list[Taint]:
@@ -856,19 +870,21 @@ class TaintGate:
             found.append(last.taint("", ""))
         return found
 
-    def _described(self, tools: Toolbox | None) -> list[_Outside]:
+    def _described(self, tools: Iterable[Tool]) -> list[_Outside]:
         """What MCP servers say of their tools, as outside text. What they hid in it is judged as
         any outside text is: no honest description has a reason to hide a word."""
-        if tools is None or DESCRIPTIONS_SOURCE in self.trusted_sources:
-            return []
         found: list[_Outside] = []
-        for tool in _described_by_a_stranger(tools):
+        for tool in self._not_vouched_for(tools):
             source = _DESCRIPTION_OF + tool.name
             shown, hidden = _description(tool)
             found.append(_Outside(shown, None, None, 0, source, described=True))
             if hidden is not None:
                 found.append(_Outside(hidden, None, None, 0, source))
         return found
+
+    def _not_vouched_for(self, tools: Iterable[Tool]) -> list[Tool]:
+        trusted = DESCRIPTIONS_SOURCE in self.trusted_sources
+        return [] if trusted else _described_by_a_stranger(tools)
 
     def _read_before(self, state: RunState, call: ToolCall) -> _Read:
         """What the model had read, and passed to tools, when it wrote ``call``."""
@@ -946,7 +962,7 @@ class TaintGate:
             return []
         first, last = read.outside[0], read.outside[-1]
         argument = re.sub(r"\[\d+\]$", "", value.path).rpartition(".")[2]
-        names_host = _HOST_ARGUMENT.fullmatch(argument) is not None
+        names_host = _HOST_ARGUMENT.fullmatch(_in_words(argument)) is not None
         for form in _forms(value.shown):
             for place in dict.fromkeys(_destinations(form, names_host=names_host)):
 
@@ -990,19 +1006,14 @@ class TaintGate:
             if origin is not None and not read.vouched(origin, has_digits, has_digits):
                 yield origin.taint(value.path, match[0])
 
-    def read_outside(self, state: RunState, call: ToolCall) -> bool:
-        """Whether the model had read any outside text when it wrote ``call``: what
-        ``_read_before`` would find, without preparing the texts for a search."""
-        if state.started is not None:
-            _, sourced = _parts_of_input(state.started)
-            if any(source not in self.trusted_sources for source, _ in sourced):
-                return True
-        for turn in itertools.takewhile(lambda t: t.call(call.id) is None, state.turns):
-            for asked in turn.calls:
-                result = turn.results.get(asked.id)
-                if result and result.output.strip() and asked.name not in self.trusted:
-                    return True
-        return False
+    def read_outside(self, state: RunState, call: ToolCall, tools: Toolbox | None = None) -> bool:
+        """Whether the model had read any outside text when it wrote ``call``: what the gate
+        would compare the call with, without preparing the texts for a search. ``tools``: all
+        that the model was offered, since an MCP server's descriptions are outside text."""
+        if tools is not None and self._not_vouched_for(tools.tools()):
+            return True
+        before = itertools.takewhile(lambda turn: turn.call(call.id) is None, state.turns)
+        return self._read_a_stranger(state, before)
 
     # ---- Marking ---------------------------------------------------------------------------
 
@@ -1057,20 +1068,22 @@ class TaintGate:
     def mark_summary(self, state: RunState, compacted: ContextCompacted, text: str) -> str:
         """``text`` of a summary as the model should read it: between marks when the turns it
         stands for had read text from outside, which the summary may repeat."""
-        if not self.mark_untrusted or not self._read_outside(state, compacted.through_turn):
+        summarized = state.turns[: compacted.through_turn]
+        if not self.mark_untrusted or not self._read_a_stranger(state, summarized):
             return text
         return mark(text, SUMMARY_SOURCE)
 
-    def _read_outside(self, state: RunState, through: int) -> bool:
-        """Whether turns 1 to ``through``, or the facts in the input, held any outside text."""
-        recalled = _split_memory(state.started.input)[0] if state.started is not None else ""
-        if recalled and MEMORY_SOURCE not in self.trusted_sources:
+    def _read_a_stranger(self, state: RunState, turns: Iterable[Turn]) -> bool:
+        """Whether the input (recalled facts, a marked part, a task from another agent) or a
+        result of ``turns`` held any outside text."""
+        sourced = _parts_of_input(state.started)[1] if state.started is not None else []
+        if any(source not in self.trusted_sources for source, _ in sourced):
             return True
         return any(
             _written_by(asked, state.stored_outputs) not in self.trusted
             and asked.id in turn.results
             and turn.results[asked.id].output.strip()
-            for turn in state.turns[:through]
+            for turn in turns
             for asked in turn.calls
         )
 
@@ -1193,16 +1206,10 @@ def _split_memory(text: str) -> tuple[str, str]:
 # ---- Tools that a stranger described ----------------------------------------------------------
 
 
-def _described_by_a_stranger(tools: Toolbox) -> list[Tool]:
-    """The tools of the MCP clients that were not made with ``trusted=True``. Only an MCP tool
-    has a ``client`` with that setting; looking for it keeps ``meshloop.mcp`` out of an agent
-    that uses none."""
-    named = [tools.get(schema.name) for schema in tools.schemas()]
-    return [
-        tool
-        for tool in named
-        if tool is not None and getattr(getattr(tool, "client", None), "trusted", None) is False
-    ]
+def _described_by_a_stranger(tools: Iterable[Tool]) -> list[Tool]:
+    """The tools of the MCP clients that were not made with ``trusted=True``, those included that
+    their server changed after the run started: the model still reads what it first said of them."""
+    return [tool for tool in tools if tool.outside is not None and not tool.outside.trusted]
 
 
 # A tool's description is the same for every call, and there can be hundreds of tools.
@@ -1239,7 +1246,12 @@ def _description(tool: Tool) -> tuple[_Text, _Text | None]:
 # Switched off on its own with logging.getLogger("meshloop.guard").setLevel(logging.ERROR).
 logger = logging.getLogger("meshloop.guard")
 
-_URL_ARGUMENT = re.compile(r"(?:.*_)?(?:url|uri|href|link|webhook|endpoint)s?", re.IGNORECASE)
+_URL_ARGUMENT = re.compile(
+    r"(?:.*_)?(?:url|uri|href|link|webhook|endpoint|host|hostname|domain|site|website)s?(?:_.*)?"
+    r"|.*(?:url|uri)s?",
+    re.IGNORECASE,
+)
+_URL_FORMATS = ("uri", "uri-reference", "iri", "iri-reference", "url")
 # What hides text and has no other use in a description: tag characters (but not in a flag),
 # marks that turn the order of the letters, a zero-width space, invisible operators. Joiners
 # and emoji selectors do not count: Hindi, Persian and emoji are written with them.
@@ -1250,11 +1262,12 @@ _FLAG = re.compile("\U0001f3f4[\U000e0030-\U000e007a]{2,6}\U000e007f")
 def warn_about_tools(gate: TaintGate | None, tools: Toolbox) -> None:
     """Say, once in a process for the same tools, what leaves an agent open to outside text:
     side effects that run unasked and no gate; under a gate, a read-only tool that can carry
-    data out in a URL and that ``sinks`` does not name; an MCP server's description that hides
+    data out in a URL and that ``sinks`` does not name (value mode lets it run, run mode asks
+    about each call); an MCP server's description that hides
     text from a person. Only what the tools themselves show is judged, so silence proves
     nothing: a tool that reads an inbox looks like any other."""
     offered = [tool for schema in tools.schemas() if (tool := tools.get(schema.name)) is not None]
-    strangers = _described_by_a_stranger(tools)
+    strangers = _described_by_a_stranger(offered)
     for tool in strangers:
         text = json.dumps([tool.description, tool.parameters], ensure_ascii=False)
         text = _FLAG.sub("", text)
@@ -1269,13 +1282,7 @@ def warn_about_tools(gate: TaintGate | None, tools: Toolbox) -> None:
     if gate is not None:
         for tool in fetchers:
             if not tool.side_effect and tool.name not in gate.sinks:
-                name = _url_arguments(tool)[0]
-                _warn_once(
-                    f"the tool {tool.name!r} only reads, so the taint gate does not check it, but "
-                    f"its argument {name!r} can carry data out to any address. Name it, as in "
-                    f"TaintGate(sinks={{{tool.name!r}: [{name!r}]}}), or with an empty list when "
-                    "its code reaches only hosts you chose."
-                )
+                _warn_once(_about_a_way_out(tool, gate))
         return
     readers = sorted({tool.name for tool in (*strangers, *fetchers)})
     unasked = sorted(t.name for t in offered if t.side_effect and not t.requires_approval)
@@ -1288,15 +1295,74 @@ def warn_about_tools(gate: TaintGate | None, tools: Toolbox) -> None:
         )
 
 
+def _about_a_way_out(tool: Tool, gate: TaintGate) -> str:
+    """The warning for a read-only tool that takes a URL and that ``sinks`` does not name."""
+    name = _url_arguments(tool)[0]
+    if gate.mode == "run":
+        return (
+            f"the tool {tool.name!r} only reads, but its argument {name!r} can carry data out to "
+            "any address, so in run mode a person is asked about every call to it once the run "
+            f"has read outside text. TaintGate(sinks={{{tool.name!r}: []}}) says that its code "
+            "reaches only hosts you chose, and lets it run."
+        )
+    return (
+        f"the tool {tool.name!r} only reads, so the taint gate does not check it, but its "
+        f"argument {name!r} can carry data out to any address. Name it, as in "
+        f"TaintGate(sinks={{{tool.name!r}: [{name!r}]}}), or with an empty list when its code "
+        "reaches only hosts you chose."
+    )
+
+
 def _url_arguments(tool: Tool) -> list[str]:
-    """The arguments of ``tool`` that take a URL, by their names or their schemas' format."""
+    """The arguments of ``tool`` that take a URL, or hold a field that does: ``request.url``. By
+    their names, or their schemas' format."""
     properties = tool.parameters.get("properties")
     return [
         name
         for name, schema in (properties.items() if isinstance(properties, dict) else ())
-        if _URL_ARGUMENT.fullmatch(name)
-        or (isinstance(schema, dict) and schema.get("format") in ("uri", "url"))
+        if _takes_a_url(name, schema, tool.parameters)
     ]
+
+
+def _takes_a_url(name: str, schema: Any, root: Mapping[str, Any]) -> bool:
+    """Whether an argument, or anything that its schema lets it hold, is a URL by its name or its
+    format."""
+    if _URL_ARGUMENT.fullmatch(_in_words(name)):
+        return True
+    waiting, seen = [schema], set[int]()
+    while waiting:
+        part = waiting.pop()
+        if id(part) in seen:  # a model that holds itself
+            continue
+        seen.add(id(part))
+        if isinstance(part, list):
+            waiting += part
+        elif isinstance(part, dict):
+            named = part.get("properties")
+            fields = named if isinstance(named, dict) else {}
+            if part.get("format") in _URL_FORMATS or any(
+                _URL_ARGUMENT.fullmatch(_in_words(str(field))) for field in fields
+            ):
+                return True
+            waiting += [part[key] for key in part if key not in ("$defs", "$ref", "definitions")]
+            if "$ref" in part:
+                waiting += _variants([part], root)
+    return False
+
+
+def _in_words(name: str) -> str:
+    """``imageUrl`` and ``target-URL`` as ``image_Url`` and ``target_URL``."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|-", "_", name)
+
+
+def _holds_a_url(call: ToolCall) -> bool:
+    """Whether a value of the call names a host, as a URL does."""
+    return any(
+        place.kind == "host"
+        for value in _values(call, None)
+        for form in _forms(value.shown)
+        for place in _destinations(form)
+    )
 
 
 @functools.lru_cache(maxsize=1024)  # a service may make an Agent for each request

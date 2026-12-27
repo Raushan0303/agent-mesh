@@ -30,6 +30,16 @@ change is listed under "Unreleased".
   on an argument that is no plain data, or after a property or an index of a global was read. Each
   led to a second charge. A host that refuses the connection at each of its addresses is still a
   proof.
+- **A refusal counts only for the step it came from** (T-22; default taken 2026-12-27, owner to
+  confirm). A tool that charged a card and then got a 404 from another service failed with an ordinary
+  error, and the model charged again. Now such a failure is an ordinary error only when no other step
+  of the call can have acted: charge then mail, a loop, `gather`, a retry library or a second act in
+  an `except`, a step that a loop picks, are unknown, and so is what meshloop cannot follow in the
+  code. A tool with one request keeps its ordinary errors. One that reads a database before it keeps
+  them only when the read is one plain `SELECT` written in the call on an open `sqlite3` connection; after
+  any other use of a database a refused request is unknown. **Tools that retry in a loop of their own, or
+  raise an error of their own with a 404 in it, may pause where they went on before**: give them
+  `verify=`, call `raise_for_status()`, or raise `NothingDone`.
 - A connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp) is unknown: a tool
   that posts again in its `except TimeoutError` may raise an error that no longer shows the first
   request. With a sync client it is still a proof that nothing was sent.
@@ -359,10 +369,29 @@ change is listed under "Unreleased".
 - `Agent(guard=TaintGate(...))`: a call the gate asks about waits for a person, as one of a tool marked
   `requires_approval` does, and outside text reaches the model between marks. The gate's settings are part
   of the fingerprint. Without a guard nothing changes (L-C14, L-C15; ADR 0010, J and K).
-- `tests/injection/`: 66 scripted attacks and 27 honest tasks, played against no gate, value mode and
-  run mode. Value mode stops 57 of the attacks and holds up 8 of the tasks, run mode 64 and 24
-  (before this round's changes: 20 and 3, 57 and 20). A test fails when the committed table is not
-  what the gate does. It measures the gate, not a model (SEC-8, L-B9; ADR 0010, J).
+- The taint gate stays on when an MCP server changes or removes its own tool while a run waits for a
+  person. Before, the old description, which the model still read, stopped counting as outside text,
+  and the order in it was carried out (SEC-23). `gate.explain` reads the description from the log. Of
+  two clients with one name, a trusted one does not vouch for the other. The error of a resume whose
+  server offers no tool today says so.
+- A task that an agent with an untrusted MCP server hands to another agent counts as outside text there
+  (SEC-24), and the summary of a run whose input held a marked part is marked too (SEC-25).
+- Run mode asks about a read-only tool that takes a URL, unless `sinks=` names it: a URL can carry data
+  to any address (SEC-21; default taken 2026-12-27, owner to confirm). It knows one by the name or the
+  format of an argument, also inside a model, optional or in camelCase, or by a URL in the call.
+  `sinks={"fetch_page": []}` lets it run.
+- The gate knows a tool that a stranger described by `Tool.outside`, whose new field `trusted` says
+  whether the application vouches for it. It no longer looks for a `client` with a `trusted` setting,
+  so a tool class of your own that relied on that sets `self.outside = Outside(...)`.
+- `MCPClient(check_pins_each_call=True)`: list the tools again right before each call of a pinned tool,
+  so that a change the server kept quiet about is seen in time, for one more request per call (T-20).
+- The `security` workflow says on its own page when there was no lock to check, and its weekly run
+  fails until `.github/ci-lock.txt` is committed; the sandbox job writes down which image and Docker
+  version held (SEC-9, SEC-5).
+- `tests/injection/`: 78 scripted attacks and 29 honest tasks, played against no gate, value mode and
+  run mode. Value mode stops 67 of the attacks and holds up 9 of the tasks, run mode 76 and 26
+  (on the first 66 and 27, before this round's changes: 20 and 3, 57 and 20). A test fails when the
+  committed table is not what the gate does. It measures the gate, not a model (SEC-8, L-B9; ADR 0010, J).
 - An agent whose tools read outside text and act without asking, and that has no gate, logs one
   warning from `meshloop.guard`. With a gate, a read-only tool with a URL argument that `sinks=` does
   not name gets one, and so does an MCP tool whose description holds characters that do not show.

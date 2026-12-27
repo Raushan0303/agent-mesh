@@ -50,8 +50,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+      # A green job that checked nothing reads as a promise. So a push says it on the run's own page,
+      # and the weekly run, or one started by hand, fails until somebody commits the lock.
       - if: hashFiles('.github/ci-lock.txt') == ''
-        run: echo "::warning::there is no $LOCK yet, so nothing was checked. Copy it from the audit job's log."
+        run: |
+          echo "::warning::there is no $LOCK yet, so nothing was checked. Copy it from the audit job's log."
+          echo "**Not checked:** there is no \`$LOCK\`." >> "$GITHUB_STEP_SUMMARY"
+          case "$GITHUB_EVENT_NAME" in schedule | workflow_dispatch) exit 1 ;; esac
       - if: hashFiles('.github/ci-lock.txt') != ''
         run: |
           python -m pip install --require-hashes --only-binary :all: -r "$LOCK"
@@ -74,3 +79,8 @@ jobs:
       - run: python -m pip install . --group dev
       - run: docker pull --quiet "$MESHLOOP_DOCKER_IMAGE"  # the sandbox never pulls an image itself
       - run: python scripts/proofs.py --check --env docker
+      # Only reached when the proof ran and passed: what a reader who has no Docker can point at.
+      - run: |
+          version="$(docker version --format '{{.Server.Version}}')"
+          echo "The sandbox held in a real container: \`$MESHLOOP_DOCKER_IMAGE\`, Docker $version," \
+            "commit $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"

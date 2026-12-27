@@ -69,7 +69,7 @@ from ._controls import (
 from ._copies import first_copies
 from ._costs import RunCosts, ToolCost, costs_of, log_unstored
 from ._offload import OFFLOAD_LEAST, ReadResult
-from ._outside import as_started, outside_tools
+from ._outside import as_started, gone_quiet, outside_tools
 from ._redact import mask_known
 from ._subagent import AgentTool, NoBudgetLeft
 from ._verdicts import (
@@ -3137,6 +3137,7 @@ class _Run:
                     "tool set, tool rules or taint gate, or other request settings (tool_choice, "
                     "parallel_tool_calls, output_type). Continue it with the same agent "
                     "configuration, or start a new run."
+                    + gone_quiet(agent.toolbox, started.outside_tools)
                 )
             if input is not None:
                 text, outside = _split_input(input, parent)
@@ -3452,7 +3453,7 @@ class _Run:
             idempotency_key=self.key_of(call, turn),
             attempt=self.state.attempts[call.id] + 1,
             budget_left_usd=left / shares if left is not None else None,
-            read_outside=gate.read_outside(self.state, call),
+            read_outside=gate.read_outside(self.state, call, self.agent.toolbox),
             _costs=self.costs.call(turn, call.id),
             _cancel=cancel,
         )

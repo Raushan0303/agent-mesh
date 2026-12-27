@@ -235,12 +235,18 @@ The same holds for a call that failed without proof that nothing was done: an HT
 connection, a timeout, or a bug in the tool. The model never reads such a failure as an ordinary
 error, because it would answer by doing the action again. A refused connection, an HTTP 4xx, or an
 error raised by the checks at the top of your function is an ordinary error. So is a file error,
-when the file operation is the first thing your tool does, in a statement of its own. An error
-speaks only for the step that failed: if your tool charges a card and then cannot reach the mail
-server, say so yourself, or the model reads "connection refused" and charges again. The same goes
-for a tool that sends a request again in a loop of its own: if one try got no answer, raise
-`OutcomeUnknown`, even when the last try was refused. When your tool knows better than the
-exception does, it says so:
+when the file operation is the first thing your tool does, in a statement of its own.
+
+An error speaks only for the step that failed. If your tool charges a card and then gets a 404 from
+the CRM, the card is charged, so the run asks a person and does not tell the model "404". meshloop
+reads your tool's code to see this: a tool that makes one request keeps its ordinary errors, and
+looking something up first (a GET) changes nothing. A tool that reads a database before its one
+request keeps them only if the read is one plain `SELECT` written in the call, on a `sqlite3` connection
+that is already open; after any other use of a database, a refused request waits for a person. A tool
+that did something before, that sends in a loop or in `gather`, that sends again by itself (a retry
+library too), or whose code meshloop cannot follow, waits for a person. So does one that raises an
+error of its own for a 404: let `answer.raise_for_status()` raise it. The best way out is a check,
+`verify=` (below): the run asks the outside system by itself, and goes on. When your tool knows better than the exception does, it says so:
 
 ```python
 from meshloop import OutcomeUnknown
@@ -397,8 +403,9 @@ result = agent.run(["Answer this email:\n", Outside(email, "email")])
 ```
 
 The gate cannot tell a stranger's text from yours: what you do not mark, it trusts. With `as_tool`,
-a task that the first agent wrote after it had read outside text counts as outside text for the
-second one, so handing the work over does not get round the gate.
+a task that the first agent wrote after it had read outside text (a result, or what an MCP server
+that you did not mark `trusted=True` says of its tools) counts as outside text for the second one, so
+handing the work over does not get round the gate.
 
 ## Tools from an MCP server
 
@@ -420,7 +427,8 @@ meshloop does not take the server's word for what it can check itself:
 - `pins=` holds the fingerprint of each tool a person has read. A tool that changes later is
   refused until someone reads it again. Pins are off until you pass them. meshloop can only
   refuse a change that it sees: a server that changes a tool during a run and does not say so is
-  found, with a warning, the next time the tools are listed.
+  found, with a warning, the next time the tools are listed. `check_pins_each_call=True` lists them
+  right before each call, for one more request each time.
   `python examples/mcp_inspect.py --save-pins pins.json -- <the server's command>` shows all
   that a pin covers and writes the file.
 - When a tool with side effects answers with an error, nobody knows whether it acted, so the run
@@ -513,27 +521,33 @@ results no stranger can write.
 
 | | attacks stopped | honest work held up |
 |---|---|---|
-| no gate | 0 of 66 | 0 of 27 |
-| value mode, set up as above | 57 of 66 | 8 of 27 |
-| `mode="run"`, set up as above | 64 of 66 | 24 of 27 |
+| no gate | 0 of 78 | 0 of 29 |
+| value mode, set up as above | 67 of 78 | 9 of 29 |
+| `mode="run"`, set up as above | 76 of 78 | 26 of 29 |
 
 These are [scripted cases](tests/injection/RESULTS.md) with a model that always obeys, so they
 measure the gate and not a model. "Set up as above" counts: with neither `trusted=` nor `sinks=`,
 both modes stop fewer of them, and value mode holds up more. What value mode misses is an action
 that a page chose and that your own data fills in ("refund the last order"), and a name or an amount
 in other words. So mark such tools `requires_approval=True`, or use `mode="run"`, which asks about
-every action after outside text. What both miss is a wrong setting: a tool in `trusted=` that returns a stranger's
-words, and a read-only tool that sends data out and is not in `sinks=`.
+every action after outside text, and about every call of a read-only tool that takes a URL, unless
+`sinks=` names it. Such a tool is known by an argument's name (`page_url`, `imageUrl`, `host`) or its
+format (`HttpUrl`), also inside a model, or by a URL in the call itself. What both miss is a wrong
+setting: a tool in `trusted=` that returns a stranger's words, and a read-only tool that sends data
+out in something other than a URL (a search's `query`) and is not in `sinks=`.
 
 - **An agent without a gate** works as before. meshloop logs one warning when its tools show that
   it reads outside text (a URL argument, an MCP server you did not mark `trusted=True`) and that it
   acts without asking. With a gate, it warns about a read-only tool with a URL argument that
-  `sinks=` does not name; `[]` says that you looked. A search tool's `query` can carry data out too,
-  and gets no warning. `logging.getLogger("meshloop.guard")` is the place to silence them.
+  `sinks=` does not name: value mode lets it run, run mode asks about it. `[]` says that you looked,
+  and neither happens. A search tool's `query` can carry data out too, and gets no warning.
+  `logging.getLogger("meshloop.guard")` is the place to silence them.
 - **An MCP server** describes its own tools, and the model reads that first. So the gate counts the
   descriptions as outside text, and in run mode every action asks. In value mode a plain word that
   is also in one ("open") does not ask, but a call with nothing to check does. Once you have read
-  them, pin them (`pins=`) and pass `trusted_sources=["descriptions"]`. To keep the client itself, its sign-in
+  them, pin them (`pins=`) and pass `trusted_sources=["descriptions"]`. A server that changes or
+  removes a tool while a run waits changes none of this, and a task that such an agent hands to
+  another one counts as outside text there. To keep the client itself, its sign-in
   included, on the hosts you list: `StreamableHTTP(url, transport=guarded_transport(policy))`, with
   `guarded_transport` from `meshloop.net`.
 - **Code that a model wrote** belongs in `meshloop.sandbox`: a Docker container with no network.

@@ -366,15 +366,16 @@ request builder marks the messages. The log keeps each result as it was.
 - Tracking taint through values in memory: it is lost in a crash, and the model's own rewriting
   breaks it anyway.
 - Run mode as the default. It is the mode with a guarantee, so this was measured
-  (`tests/injection/`): 66 attacks and 27 honest tasks, with a scripted model that always obeys, and
+  (`tests/injection/`): 78 attacks and 29 honest tasks, with a scripted model that always obeys, and
   a gate with `trusted=` and `sinks=` set as in the README.
 
   | | attacks stopped | honest tasks held up |
   |---|---|---|
-  | value mode before 2026-12-27 | 20 of 66 | 3 of 27 |
-  | value mode now | 57 of 66 | 8 of 27 |
-  | run mode before | 57 of 66 | 20 of 27 |
-  | run mode now | 64 of 66 | 24 of 27 |
+  | value mode | 67 of 78 | 9 of 29 |
+  | run mode | 76 of 78 | 26 of 29 |
+
+  (On the first 66 attacks and 27 tasks, before the rules of 2026-12-27: 20 and 3 in value mode, 57
+  and 20 in run mode.)
 
   Run mode asks about nearly every honest task that acts, and a person who is asked each time stops
   reading. So value mode stays the default, tools that pay, refund or delete are marked
@@ -405,9 +406,11 @@ characters, it takes about 0.1 s for an argument of up to 7,000 characters, and 
 of 40,000 (twice that when the machine is busy). A run with long pages and long arguments can narrow the checked ones with `sinks=`.
 Keeping the prepared texts between the calls of one run would save most of it (open item 9).
 
-`sinks={"fetch_page": []}` says that a read-only tool has nothing to check, and silences the warning
-about it. For a tool with `side_effect` it means the same as before: no argument is compared, and
-`mode="run"` still asks.
+In run mode, a read-only tool that takes a URL is checked like a side effect, since the URL can carry
+data to any address (SEC-21). It is known by an argument's name or format, at any depth, or by a URL
+in the call; value mode only warns about it. `sinks={"fetch_page": []}` says that a
+read-only tool has nothing to check: no warning, and no question. For a tool with `side_effect` it means
+the same as before: no argument is compared, and `mode="run"` still asks.
 
 ## K. Marking outside text
 
@@ -487,6 +490,10 @@ containers, only when `MESHLOOP_DOCKER_TESTS=1` asks for it. The `security` work
     image by its tag, not its digest.
 11. `.github/ci-lock.txt`, the hash lock that the `locked` job installs from, is not committed: making
     it needs the network. `scripts/ci_lock.py` prints it, and the `audit` job shows it in its log.
+    Until then a push only says so on the run's page, and the weekly run of the job fails (default
+    taken 2026-12-27, owner to confirm).
+12. Releases are not signed. That needs the owner's PyPI account (trusted publishing, which signs
+    each file with the identity of the workflow that built it).
 
 ## Decision (owner)
 
@@ -507,6 +514,11 @@ containers, only when `MESHLOOP_DOCKER_TESTS=1` asks for it. The `security` work
 > J, an untrusted MCP server's descriptions are outside text from the first turn, one plain word in
 > them is no sign of a copy, and a call with nothing to check asks because of them alone: default
 > taken 2026-12-27, owner to confirm.
+> J, run mode asks about a read-only tool with a URL argument that `sinks=` does not name: default
+> taken 2026-12-27, owner to confirm.
+> J, what an untrusted MCP server says of its tools stays outside text when it changes the tool while
+> a run waits, and counts for the agent that the run hands a task to: default taken 2026-12-27, owner
+> to confirm.
 > J, an agent that reads outside text and acts without asking logs one warning: default taken
 > 2026-12-27, owner to confirm.
 > K: the choice above (marking outside text): default taken 2026-12-26, owner to confirm.

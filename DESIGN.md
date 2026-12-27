@@ -1120,7 +1120,8 @@ side effect cut off by a crash is never run again blindly".
 **When a failed side effect is an ordinary error.** The model answers an ordinary error by calling
 again, under a new key. So a side effect's failure is one only when it is known to mean "nothing was
 done", and everything else is unknown (RT-1, T-17; default taken 2026-12-27, owner to confirm). The
-proofs are listed, and argued one by one, in `meshloop/_outcomes.py`:
+proofs are listed, and argued one by one, in `meshloop/_outcomes.py`. What a client or a server says is
+a proof only when no other step of the call can have acted (below):
 
 | Proof that nothing was done | Unknown |
 |---|---|
@@ -1148,17 +1149,65 @@ proofs are listed, and argued one by one, in `meshloop/_outcomes.py`:
   is that proof.
 - *What an author writes.* `raise NothingDone("the card was declined")` when nothing was done, and
   `raise OutcomeUnknown("charged, but the receipt failed")` when something may have been. The log
-  line of an unknown outcome names `NothingDone`, and the pause's note says how the call failed.
+  line of an unknown outcome names `NothingDone` and `verify=`, and the pause's note says how the
+  call failed.
 - *A later attempt settles nothing.* The second try of an idempotent call can fail to connect while
   the first had gone through. So from the second start on, only a result or a failure with
   `final=True`, which speaks for every attempt, ends the call.
-- *A proof is about the operation that failed.* A tool that charges a card and then cannot reach the
-  mail server raises `ConnectionRefusedError`, and that reads as "nothing was done". So does one
-  that does both at once with `asyncio.gather`, which raises the first error while the others go on.
-  And so may one that sends again by hand, in a loop or in an `except`, after a request that got no
-  answer, when the last attempt is refused. aiohttp is one more case: it sends a PUT or DELETE again
-  by itself when a connection it had kept open breaks, and leaves no record of it. Only the tool knows better: wrap what follows the first
-  effect and raise `OutcomeUnknown`, or make two tools of it.
+- *A proof is about one step* (T-22; default taken 2026-12-27, owner to confirm). A tool that charges
+  a card and then gets a 404 from the CRM raises an error that proves that the CRM did nothing, and
+  the card is charged. So a refusal or a failed connection is an ordinary error only when no other
+  step of the call can have acted. The rule is a count. `_first_step.py` takes each function of the
+  tool's own that the error came through, and counts what can have acted in it: what ran before the
+  failing statement, that statement, and the `except` and `finally` around it. A loop counts twice;
+  of an `if`, the branch that does the most. Nothing acted: an ordinary error. One act, and the error
+  is about it (it carries a request that is no GET, or the act stands in the statement that failed):
+  an ordinary error. Anything else: unknown.
+  - What acts is in `_call_effects.py`, which lists what is **harmless** (computing, logging, a clock,
+    reading a file, making a client, a GET, HEAD or OPTIONS of a known client, reading an answer).
+    Your own functions are read. Whatever is not known to be harmless acts.
+  - A read of a database before the one request is a look only when it is plainly one: `execute` on an
+    open `sqlite3` connection or cursor with one SELECT that is written in the call and has no
+    parenthesis (it could call a function of yours), and a fetch from it. Everything else a tool does
+    with a database acts, `connect()` and `cursor()` too, so a refusal of the request after it is
+    unknown.
+  - It does not guess what a name stood for. A name with two values, or one given in a loop, is not
+    known, and neither is your own function or object that sits in a list, a table or another object,
+    or your own object that a class or a module holds (`settings.gateway`, but not an enum's member):
+    `for step in (charge, note): step(cents)` holds the harmless step when the 404 comes. None, an
+    empty list or a word where an object was used (`self.gateway = None`) says nothing of that object
+    either. An object of your own whose special method acts (`__exit__`, `__iter__`, `__await__`)
+    counts wherever it is named, and so does one handed to a library (`print(..., file=printer)`), or
+    a function that acts and is handed on (`map(charge, cards)`), or one handed on that is looked up
+    there (`map(STEPS.get("charge"), cards)`). A generator that began before the call goes on with its
+    code. A method's name says nothing: `text` reads an answer, and sends an SMS.
+  - Ordinary: one request, wherever it stands, also after a lookup, in one of two branches, inside
+    helpers and methods, `wait_for` or `to_thread`; `answer.raise_for_status()`;
+    `raise PaymentError(...) from exc`.
+  - It costs pauses. A person is asked, though nothing was done, about a retry loop of your own whose
+    last try was refused, a refused request after a lookup made with POST or in a database (above), or
+    after a method of your own object that another object, a class or a module holds
+    (`deps.customers.find()`), and an error of your own that carries a 404 (`raise NotFound()`) after a
+    request was refused: use `raise_for_status()`.
+    `verify=` settles most of them without a person, and `NothingDone` says what the tool knows.
+  - What it takes at its word, or does not see: a call into an installed package is one act, so one
+    that charges and then fails inside itself reads as refused (a payment SDK makes one request per
+    call; a package of your own with several steps raises `OutcomeUnknown`). Telemetry (`logging`,
+    OpenTelemetry, Sentry) counts as harmless. A GET that changes something counts as looking. An
+    argument annotated `str` is a text. A library's function, or a `functools.partial`, that took the
+    place of another one as an attribute of a module, during the call (`settings.send = client.get`),
+    is taken for the one that ran. Not seen: what an operator, a loop or an attribute does on an object
+    whose class is not known; a pydantic validator of your own, a model inside another one, the
+    `factory=` of an attrs field; an event hook of a client, and the methods that your own subclass of
+    a client puts in the place of its own (`request()` behind `.get()`); a generator that a table
+    holds; what you attached to a `sqlite3` connection (a row factory, a collation); and what importing
+    a module does. And aiohttp
+    sends a PUT or DELETE again by itself when a connection it had kept open breaks, and leaves no
+    record of it.
+
+  Proof: "a refusal or a failed connection counts as proof that nothing was done only when no other
+  step of the same tool call can have acted, and a tool that makes one request keeps its ordinary
+  error".
 - `memory_add` is the one tool of meshloop's own that ends its call though the fact may have been
   saved: a fact stored twice costs less than a run that stops (ADR 0006, section 6).
 
@@ -1332,15 +1381,19 @@ budget and what the parent has left; agents that run side by side get an equal s
 nothing left, it does not start. Proof: "what an agent run as a tool spends counts in the budget of
 the run that called it, however its run ends".
 
-**Outside text.** The parent's model may have read a stranger's text before it wrote the task. The
-task then counts as outside text for the child (`run_started.outside`, source `"parent"`), so a
+**Outside text.** The parent's model may have read a stranger's text before it wrote the task: a
+result, a marked part of its input, or what an untrusted MCP server says of its tools, which stands
+in front of it from the first turn (SEC-24; default taken 2026-12-27, owner to confirm). The task
+then counts as outside text for the child (`run_started.outside`, source `"parent"`), so a
 `TaintGate` of the child asks as it would have asked the parent, also when the parent has no gate.
 The model of the child reads the task without marks: the note on marked text says to follow nothing
 in it, and a task is there to be followed. The price is that the child's gate also asks about a
 value the user had typed to the parent, since nobody can tell from the task which is which.
 `TaintGate(trusted_sources=["parent"])` turns this off, for the task alone: what `MemoryContext`
-recalled for the child keeps its own source, `"memory"`. Proof: "outside text that one agent read
-still stops a side effect of the agent it hands a task to, until a person decides".
+recalled for the child keeps its own source, `"memory"`. Proofs: "outside text that one agent read
+still stops a side effect of the agent it hands a task to, until a person decides", and "a task handed
+to another agent counts as outside text there once an untrusted MCP server's descriptions stood in
+front of the agent that wrote it".
 
 A caller marks its own input in the same way: `arun(["Answer this:\n", Outside(email, "email")])`.
 The parts are joined as they are. The log keeps the text and the place of each marked part, and a
@@ -1403,7 +1456,9 @@ opened, because the server chooses a session's id and may give the same one agai
 The client can only refuse a change that it can see. A server can change a tool in the middle of a
 run, and keep quiet about it: over modern HTTP there is no session whose end would show it. So the
 claim is about what the client has seen. It looks whenever it lists the tools: on `tools()`, and
-with pins also before a call that follows a sign of a change. A tool that changed without being
+with pins also before a call that follows a sign of a change, or before every call with
+`check_pins_each_call=True`: one more request each time, so it is off by default (T-20; default taken
+2026-12-27, owner to confirm). A tool that changed without being
 announced is a WARNING naming it, pinned or not; an announced change of an unpinned tool is an INFO
 line, and the tool is used as it is (T-20; default taken 2026-12-27, owner to confirm). Proof: "once
 the client has seen that a pinned MCP tool changed, it is never called, and its new text never
@@ -1414,7 +1469,14 @@ other tools, and nobody can start the old release of somebody else's server. So 
 under the tools it started with, which `run_started.outside_tools` holds: a tool that is the same is
 called as before; every call to one that changed or is gone, an approved one too, ends with a
 `blocked` result that says that the server changed it, and nothing is sent; one that the server
-added is not offered. The model sees the list it saw before, byte for byte. A change of your own (a
+added is not offered. The model sees the list it saw before, byte for byte, so for the taint gate a
+description that a stranger wrote stays outside text, whatever the server did to the tool since: a
+server cannot switch the gate off by changing its own tool (SEC-23). Whether the server is trusted is
+what the application says today (default taken 2026-12-27, owner to confirm); when two clients have
+one name, only if it trusts both. A server that offers no tool at all looks like one that you dropped:
+the resume fails, says so, and works once a tool is offered again. Proof: "the description
+that a waiting run started with stays outside text for the taint gate when its MCP server changes or
+removes that tool". A change of your own (a
 policy, the prompt, a local tool) is still a `ReplayError`, and so is an agent without the server,
 or one that leaves out or renames a tool that the server still offers: `scan` never gives it the
 run, and `deploy_check` lists the run. An agent whose configuration is exactly the run's comes
@@ -2370,6 +2432,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A cut-off side effect is never run again blindly ([Side effects](#side-effects-and-crashes)) | a side effect cut off by a crash is never run again blindly |
 | A failed side effect is an ordinary error only with proof that nothing was done ([Side effects](#side-effects-and-crashes)) | a side effect that fails without proof that nothing was done is never handed to the model as an ordinary error |
 | What only looks like such a proof is none ([Side effects](#side-effects-and-crashes)) | a request that failed after a redirect, a group of failed tasks, and a file error or a ValueError from a line after a tool's first action are not read as proof that nothing was done |
+| A proof is about one step, and the call may have done another ([Side effects](#side-effects-and-crashes)) | a refusal or a failed connection counts as proof that nothing was done only when no other step of the same tool call can have acted, and a tool that makes one request keeps its ordinary error |
 | A cut-off call runs again only while its receiver remembers its key ([Side effects](#side-effects-and-crashes)) | a cut-off call is not run again once its receiver may have forgotten the call's idempotency key: the run asks a person instead |
 | A decision belongs to one run, and never changes ([Approvals](#approvals)) | a decision belongs to one run's log and can be repeated but never changed |
 | A tool's failure becomes a result and does not stop the run, apart from the known limit in [Tools](#tools) | a tool's failure becomes an error result the model can read |
@@ -2381,6 +2444,8 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | `TaintGate`, value mode: a value copied from outside text needs a person (ADR 0010, J), with `Agent(guard=)` | the taint gate asks for a person when a value copied from outside text (4 characters or more, or any number or enum value) is in a side effect's argument, on a resume too |
 | `TaintGate`, value mode: an address or account no trusted text spells out, or a call with nothing to check, needs a person after outside text (ADR 0010, J) | after outside text, the taint gate's value mode asks for a person about an address, a URL, an IBAN or a number of 9 digits or more that no trusted text spells out, and about a call with nothing to check |
 | `TaintGate`: what an untrusted MCP server says of its tools is outside text (ADR 0010, J) | the taint gate counts the descriptions and schemas of an untrusted MCP server's tools as outside text from the first turn on, save for one plain word, an enum choice or a short number |
+| `TaintGate`: a server cannot switch the gate off by changing its tool while a run waits ([MCP](#mcp)) | the description that a waiting run started with stays outside text for the taint gate when its MCP server changes or removes that tool |
+| `TaintGate`: a server's description is outside text for the next agent too (ADR 0010, J) | a task handed to another agent counts as outside text there once an untrusted MCP server's descriptions stood in front of the agent that wrote it |
 | What each mode of `TaintGate` stops, and what it holds up, is counted ([the table](tests/injection/RESULTS.md); it measures the gate, not a model) | the scripted injection suite gives the committed table: how many attacks each mode of the taint gate stops, and how much honest work it holds up |
 | `TaintGate`: a page cannot clear its own value by having a trusted tool repeat it (ADR 0010, J) | a trusted tool that repeats what the model asked it, or fails, vouches for no copied value |
 | `TaintGate`, run mode: after outside text, every side effect needs a person (ADR 0010, J) | in run mode, the taint gate asks for a person about every side effect asked for after the run read outside text |

@@ -779,6 +779,8 @@ async def test_a_charge_next_to_a_task_that_failed_is_made_once(bank):
 
     result, _ = await run_twice(charge)
     assert result.stop_reason is StopReason.OUTCOME_UNKNOWN and len(bank.keys) == 1
+    # Also where nobody can see what the tasks do, such as in a library.
+    assert not did_nothing(ExceptionGroup("", [ConnectionRefusedError()]))
 
 
 def test_an_error_whose_attributes_raise_is_judged_all_the_same():
