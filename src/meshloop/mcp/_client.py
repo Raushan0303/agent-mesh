@@ -30,8 +30,10 @@ What it guarantees:
 * Text from the server reaches an error, and an error the model reads, only after every
   secret you configured (env values, header values and the credentials in them, the URL) is
   replaced by ``***``. That covers JSON-RPC errors, HTTP error bodies and the text of a tool
-  result with ``isError``. A successful result is the server's data and is passed on as it
-  is. stderr is shown only in the error ``connect()`` raises, never to the model.
+  result with ``isError``. A successful result, and what the server says of its tools, is the
+  server's data: there only the credentials you gave this client are replaced, wherever they
+  stand, and everything else is passed on as it is. stderr is shown only in the error
+  ``connect()`` raises, never to the model.
 * The client works on the event loop it connected on; another loop gets a clear error.
 """
 
@@ -143,6 +145,10 @@ class MCPClient:
       tool that has changed since is listed without the server's text, and every call to it is
       refused until its new fingerprint is pinned; a tool with no pin is left out (see
       ``rejected``). None, the default: no tool is pinned, and a changed tool is used as it is.
+    * ``check_pins_each_call``: list the tools again right before each call of a pinned tool, one
+      more request each time. Off by default: then they are listed again only when the server
+      gave a sign of a change, so one that changes a tool and says nothing is found at the next
+      ``tools()``, and calls made until then went to the new tool.
     * ``versions``: the protocol versions to accept, newest first.
     * ``request_timeout_s``: for listing, discovery and the handshake. ``call_timeout_s``:
       the default ``timeout_s`` of each tool. ``probe_timeout_s``: how long a stdio server
@@ -168,6 +174,7 @@ class MCPClient:
         rename: Mapping[str, str] | None = None,
         check_schemas: bool = True,
         pins: Mapping[str, str] | None = None,
+        check_pins_each_call: bool = False,
         versions: Sequence[str] = SUPPORTED_VERSIONS,
         request_timeout_s: float = 30.0,
         call_timeout_s: float = 60.0,
@@ -206,6 +213,11 @@ class MCPClient:
                 raise ConfigError(f"rename[{mcp_name!r}] must be 1-64 letters, digits, '_' or '-'")
         self._check_schemas = check_schemas
         self._pins = checked_pins(pins)
+        if not isinstance(check_pins_each_call, bool):
+            raise ConfigError("check_pins_each_call must be True or False")
+        if check_pins_each_call and self._pins is None:
+            raise ConfigError("check_pins_each_call needs pins: there is nothing to check")
+        self._check_pins_each_call = check_pins_each_call
         self._modern, self._legacy = _checked_versions(versions)
         for label, value in (
             ("request_timeout_s", request_timeout_s),
@@ -568,15 +580,18 @@ class MCPClient:
 
         The tools are listed again only for a new session, or when the server said that they
         changed, so a call usually costs no extra request. A server that changes a tool within a
-        session and does not say so is found out at the next ``tools()``."""
+        session and does not say so is found out at the next ``tools()``, or here with
+        ``check_pins_each_call``."""
         if pin is None:
             return await self._connection()
         name, fingerprint = pin
+        look = self._check_pins_each_call
         for _ in range(_MAX_LOOKS):
             conn = await self._connection()
             async with self._pins_lock:
-                if not self._list_holds(conn):
+                if look or not self._list_holds(conn):
                     await self._look_for_a_call()
+                    look = False
             if self._list_holds(conn):  # not when the server changed while it was listing
                 if self._now.get(name) != fingerprint:
                     raise ToolChanged

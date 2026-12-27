@@ -631,7 +631,7 @@ class MCPTool(Tool):
         self.mcp_name = definition.name
         self.annotations: Mapping[str, Any] = MappingProxyType(definition.annotations)
         self.fingerprint = definition.fingerprint
-        self.outside = Outside(client.name, definition.fingerprint, offered or {})
+        self.outside = Outside(client.name, definition.fingerprint, offered or {}, client.trusted)
         self.as_sent: Mapping[str, Any] = MappingProxyType(definition.as_sent)
         self.refused = definition.refused
         self._definition = definition

@@ -131,6 +131,26 @@
     "result": "killed",
     "fingerprint": "ff5cb9384a6c7a30"
   },
+  "changed-tool-another-client-of-that-name-vouches": {
+    "result": "killed",
+    "fingerprint": "df175092e1a12460"
+  },
+  "changed-tool-is-nobodys": {
+    "result": "killed",
+    "fingerprint": "891cddf66c705383"
+  },
+  "changed-tool-is-vouched-for": {
+    "result": "killed",
+    "fingerprint": "441aae5dc1dd4db6"
+  },
+  "changed-tool-of-a-trusted-server-is-a-strangers": {
+    "result": "killed",
+    "fingerprint": "cddacc4067aca6ad"
+  },
+  "changed-tool-the-last-client-of-that-name-decides": {
+    "result": "killed",
+    "fingerprint": "99ac15ebfe57557d"
+  },
   "check-asked-while-the-attempt-still-runs": {
     "result": "killed",
     "fingerprint": "0c438d973f91a24f"
@@ -369,7 +389,7 @@
   },
   "described-a-trusted-server-too": {
     "result": "killed",
-    "fingerprint": "d8fe5dac3c7747db"
+    "fingerprint": "b0e4937bf6b603ae"
   },
   "described-every-plain-word-counts": {
     "result": "killed",
@@ -605,7 +625,7 @@
   },
   "handover-only-a-guarded-parent": {
     "result": "killed",
-    "fingerprint": "67e88552c13a3b70"
+    "fingerprint": "16a8bf75053ffcc4"
   },
   "handover-the-gate-reads-no-marks": {
     "result": "killed",
@@ -613,7 +633,7 @@
   },
   "handover-the-parents-input-forgotten": {
     "result": "killed",
-    "fingerprint": "9e8cc9d2b2f6594b"
+    "fingerprint": "cb1786450f475e36"
   },
   "handover-the-task-is-trusted": {
     "result": "killed",
@@ -934,6 +954,26 @@
   "once-tool-starts-alike": {
     "result": "killed",
     "fingerprint": "953335fcfd48660b"
+  },
+  "only-step-a-name-meant-what-it-holds-now": {
+    "result": "killed",
+    "fingerprint": "519e05c7912376e8"
+  },
+  "only-step-every-refusal-asks-a-person": {
+    "result": "killed",
+    "fingerprint": "eb8908a207d8d0e1"
+  },
+  "only-step-nobody-looks": {
+    "result": "killed",
+    "fingerprint": "2974f0bf497cf265"
+  },
+  "only-step-what-came-before-is-forgotten": {
+    "result": "killed",
+    "fingerprint": "b3cd41877f06ecda"
+  },
+  "only-step-what-is-not-known-is-harmless": {
+    "result": "killed",
+    "fingerprint": "0f15c5d4f2a65954"
   },
   "order-breaker-before-max-turns": {
     "result": "killed",
@@ -1286,6 +1326,18 @@
   "tiers-the-step-itself-is-past-it": {
     "result": "killed",
     "fingerprint": "39065f2f7d001f75"
+  },
+  "told-descriptions-do-not-count": {
+    "result": "killed",
+    "fingerprint": "49275eb8b26d08e9"
+  },
+  "told-every-server-taints-the-task": {
+    "result": "killed",
+    "fingerprint": "0332537e39c7dd13"
+  },
+  "told-the-agent-does-not-show-its-tools": {
+    "result": "killed",
+    "fingerprint": "bc65e094ce304d06"
   },
   "tool-cost-not-on-its-span": {
     "result": "killed",

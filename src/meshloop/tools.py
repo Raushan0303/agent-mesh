@@ -65,7 +65,9 @@ from pydantic_core import PydanticCustomError, to_jsonable_python
 
 from ._costs import CallCosts, ToolCost, checked_cost, log_uncounted
 from ._first_checks import did_nothing_yet, first_checks
+from ._first_step import nothing_else_done
 from ._outcomes import did_nothing, may_have_acted
+from ._own_code import remember
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from .errors import ConfigError
 from .events import ToolErrorKind, WaitingChild
@@ -91,6 +93,11 @@ _ERROR_KINDS: dict[str, ToolErrorKind] = {kind: kind for kind in typing.get_args
 _MAY_HAVE_HAPPENED = (
     "Its action may have happened anyway, or may still happen, so do not repeat it until "
     "someone has checked."
+)
+# The same when the step that failed did nothing, but one before it may have (T-22).
+_AN_EARLIER_STEP = (
+    "This step did nothing, but another step of the same call may have happened, so do not repeat "
+    "it until someone has checked."
 )
 # The same for a later attempt of a call, whatever this one says.
 _EARLIER_ATTEMPT = (
@@ -356,12 +363,15 @@ class Outside:
 
     ``source`` names who defines it (an MCP client's ``name``) and ``version`` the definition it
     has now. ``offered``: the version of every tool the source offered at that time, by the name
-    the model would see, so also of the ones the application left out.
+    the model would see, so also of the ones the application left out. ``trusted``: the application
+    vouches for what the source writes (``MCPClient(trusted=True)``). If not, the taint gate counts
+    the tool's description as text from outside.
     """
 
     source: str
     version: str
     offered: Mapping[str, str]
+    trusted: bool = False
 
 
 class Tool:
@@ -615,6 +625,8 @@ class FunctionTool(Tool, Generic[_P, _R]):
         # Read now, while the source is the one that was loaded: a deploy may replace the file.
         acts = side_effect or requires_approval or idempotent
         self._first_checks = first_checks(target) if acts else None
+        if acts:
+            remember(target)
         super().__init__(
             name=tool_name,
             description=description if description is not None else doc_description,
@@ -736,9 +748,9 @@ def tool(
     * ``side_effect``: the call changes the outside world (sends, pays, writes). Implied by
       ``requires_approval``. A side-effecting call cut off by a crash or a timeout is never
       run again blindly: the run pauses with ``stop_reason="outcome_unknown"``. So does
-      one that raises, unless the error proves that nothing was done: a refused connection,
-      an HTTP 4xx, a check at the top of the function (the full list is in
-      ``meshloop._outcomes``), or ``meshloop.tools.NothingDone``, which says so.
+      one that raises, unless the error proves that nothing was done: a refused connection or
+      an HTTP 4xx when no other step of the call can have acted, a check at the top of the
+      function (``meshloop._outcomes`` has the list), or ``NothingDone``, which says so.
     * ``idempotent``: the outside system drops a repeat of ``ctx.idempotency_key``, so a cut
       off call is simply run again with the same key. Implies ``side_effect``.
     * ``key_valid_s``: how long the outside system remembers a key, 24 hours by default (None:
@@ -1285,16 +1297,20 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     side effect is OutcomeUnknown (ADR 0007 J)."""
     if not t.side_effect or isinstance(exc, OutcomeUnknown) or _nothing_was_done(t, exc):
         return exc
+    another_step = did_nothing(exc)
     _log_failure(
         logging.WARNING,
-        "tool %r raised %s, so the outcome of its side effect is unknown. A tool that knows "
-        "that nothing was done raises meshloop.tools.NothingDone",
+        "tool %r raised %s, so the outcome of its side effect is unknown"
+        + (": another step of the same call may have acted" if another_step else "")
+        + ". A tool that knows that nothing was done raises meshloop.tools.NothingDone, and "
+        "verify= asks the outside system",
         t.name,
         exc=exc,
     )
     if isinstance(exc, ToolFailure):
         return OutcomeUnknown(f"{_sentence(_safe_str(exc))} {_MAY_HAVE_HAPPENED}", kind=exc.kind)
-    return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {_MAY_HAVE_HAPPENED}")
+    said = _AN_EARLIER_STEP if another_step else _MAY_HAVE_HAPPENED
+    return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {said}")
 
 
 def _nothing_was_done(t: Tool, exc: Exception) -> bool:
@@ -1304,9 +1320,23 @@ def _nothing_was_done(t: Tool, exc: Exception) -> bool:
         return True
     if may_have_acted(exc):
         return False
-    if isinstance(exc, ToolFailure) or did_nothing(exc):
+    if isinstance(exc, ToolFailure):
+        return True
+    if did_nothing(exc) and nothing_else_done(exc, _home_of(t)):
         return True
     return isinstance(t, FunctionTool) and did_nothing_yet(t._first_checks, exc)
+
+
+def _home_of(t: Tool) -> str:
+    """The package that a tool's code is in, or "" for a tool of meshloop's own: each makes one
+    request."""
+    code: Any = type(t)
+    if isinstance(t, FunctionTool):
+        code = t.fn
+        while isinstance(code, functools.partial):
+            code = code.func
+    package = str(getattr(code, "__module__", "")).partition(".")[0]
+    return "" if package == "meshloop" else package
 
 
 def cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:

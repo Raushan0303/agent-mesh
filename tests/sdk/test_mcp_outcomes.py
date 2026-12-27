@@ -49,6 +49,7 @@ from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import ToolFailure
 from meshloop.verify import still_unknown
 from tests.sdk.test_mcp import TIMEOUT_S, FakeHTTP
+from tests.sdk.test_mcp_trust import PINNED
 from tests.sdk.test_tools_failures import UNCLEAR
 
 NO_PERSON = ToolPolicy(requires_approval=False)
@@ -826,6 +827,41 @@ async def test_a_silent_change_is_a_warning_and_an_announced_one_is_not(caplog, 
         [announced] = [r for r in caplog.records if "changed the definition" in r.getMessage()]
         assert "did not announce" not in announced.getMessage()
         assert announced.levelno == (logging.WARNING if pinned else logging.INFO)
+
+
+@pytest.mark.proof(PINNED)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_hand", [False, True])
+async def test_a_silent_change_is_found_before_the_call_when_every_call_is_checked(by_hand):
+    """T-20: with check_pins_each_call the tools are listed again right before each call, so a change that the server kept quiet about is seen in time, and nothing is sent."""
+    fake = FakeHTTP()
+    async with asyncio.timeout(TIMEOUT_S), fake.client() as server:
+        pins = {t.mcp_name: t.fingerprint for t in await server.tools()}
+    async with (
+        asyncio.timeout(TIMEOUT_S),
+        fake.client(
+            pins=pins, check_pins_each_call=True, policies={"delete_file": NO_PERSON}
+        ) as server,
+    ):
+        tools = await server.tools()
+        await server.call_tool("delete_file", {"path": "a"})
+        assert len(fake.posted("tools/call")) == 1  # what is as it was pinned is called
+        changed(fake, "its text changed")
+        if by_hand:
+            with pytest.raises(ValueError, match="cannot be called"):
+                await server.call_tool("delete_file", {"path": "b"})
+        else:
+            llm = FakeLLM(DELETE, reply("I see."))
+            result = await Agent("fake", provider=llm, tools=tools).arun("Delete b.")
+            [refusal] = results(result)
+            assert refusal.error == "blocked" and result.answer == "I see."
+    assert len(fake.posted("tools/call")) == 1
+
+
+@pytest.mark.parametrize("given", [{"check_pins_each_call": True}, {"check_pins_each_call": 1}])
+def test_checking_pins_that_nobody_gave_is_a_mistake(given):
+    with pytest.raises(ConfigError, match="check_pins_each_call"):
+        FakeHTTP().client(**given)
 
 
 # ---------------------------------------------------------------------------------------

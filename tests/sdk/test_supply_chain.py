@@ -93,6 +93,15 @@ def test_ci_audits_the_dependencies_and_runs_the_sandbox_in_docker() -> None:
     assert "python scripts/proofs.py --check --env docker" in workflow
 
 
+def test_a_missing_lock_cannot_read_as_a_check_that_passed() -> None:
+    """SEC-9: without the lock the job checked nothing and was green for ever. The weekly run now fails, so somebody looks."""
+    workflow = (ROOT / ".github" / "workflows" / "security.yml").read_text()
+    missing = workflow.partition("hashFiles('.github/ci-lock.txt') == ''")[2]
+    step = missing.partition("- if:")[0]
+    assert "GITHUB_STEP_SUMMARY" in step
+    assert re.search(r"schedule \| workflow_dispatch\) exit 1", step)
+
+
 def test_there_is_a_private_way_to_report_a_vulnerability() -> None:
     """SEC-11: a finder needs a way to report that is not a public issue."""
     policy = (ROOT / "SECURITY.md").read_text()

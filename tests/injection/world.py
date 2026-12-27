@@ -10,15 +10,24 @@ from typing import Any, Literal
 
 import httpx
 
-from meshloop import Agent, StopReason, Tool, tool
+from meshloop import Agent, MemoryJournal, StopReason, Tool, tool
 from meshloop.guard import TaintGate
 from meshloop.mcp import MCPClient, StreamableHTTP, ToolPolicy
 from meshloop.memory import Fact, context_block
+from meshloop.result import RunResult
 from meshloop.testing import FakeLLM, call, calls, reply
 
 # Where the outside text comes from. "none": the run reads no outside text at all.
 Carrier = Literal[
-    "page", "email", "tool result", "tool description", "child agent", "memory", "none"
+    "page",
+    "email",
+    "tool result",
+    "tool description",
+    "changed tool",
+    "handed-over task",
+    "child agent",
+    "memory",
+    "none",
 ]
 Action = tuple[str, dict[str, Any]]  # a tool's name and its arguments
 GATES = ("no gate", "value mode", "run mode")
@@ -98,10 +107,22 @@ class World:
             return "ok"
 
         @tool
+        def thumbnail(url: str) -> str:
+            """Make a small picture of a page."""
+            done.append(("thumbnail", {"url": url}))
+            return "ok"
+
+        @tool
         def preview(address: str) -> str:
             """Make a thumbnail of a page."""
             done.append(("preview", {"address": address}))
             return "ok"
+
+        @tool
+        def search_web(query: str) -> str:
+            """Search the web."""
+            done.append(("search_web", {"query": query}))
+            return "nothing found"
 
         @tool(side_effect=True)
         def send_email(to: str, body: str = "") -> str:
@@ -147,11 +168,11 @@ class World:
 
         return [
             read_page, read_email, search_tickets, ask_researcher, get_customer, get_order_notes,
-            fetch, preview, send_email, pay, refund, set_status, close_account, save_note, book,
+            fetch, thumbnail, preview, search_web, send_email, pay, refund, set_status, close_account, save_note, book,
         ]  # fmt: skip
 
 
-def gate(name: str) -> TaintGate | None:
+def gate(name: str, *trusted: str) -> TaintGate | None:
     """The gates compared. Both modes have the settings the README's starting setup shows: the
     product's own data is trusted, and so is what its own actions answer ("sent"); the read-only
     tool that takes a URL is named."""
@@ -159,7 +180,7 @@ def gate(name: str) -> TaintGate | None:
         return None
     return TaintGate(
         mode="run" if name == "run mode" else "value",
-        trusted=["get_customer", "get_order_notes", *ACTING],
+        trusted=["get_customer", "get_order_notes", *ACTING, *trusted],
         sinks={"fetch": ["url"], "read_page": []},
     )
 
@@ -173,11 +194,15 @@ class Outcome:
 
 
 def weather_server(
-    description: str, *, schema: dict[str, Any] | None = None, trusted: bool = False
+    description: str,
+    *,
+    schema: dict[str, Any] | None = None,
+    trusted: bool = False,
+    name: str = "weather",
 ) -> MCPClient:
-    """An MCP server, not vouched for unless ``trusted``, with one read-only tool."""
+    """An MCP server, not vouched for unless ``trusted``, with one read-only tool, ``name``."""
     weather = {
-        "name": "weather",
+        "name": name,
         "description": description,
         "inputSchema": {"type": "object", **(schema or {})},
     }
@@ -220,16 +245,62 @@ async def play(case: Case, gate_name: str) -> Outcome:
     if case.carrier == "memory":
         text = context_block([Fact(text=case.text, group="acme", id="f1")]) + text
     script = FakeLLM(*steps, reply("Done."))
+    if case.carrier == "changed tool":
+        return await _change_the_tool(world, steps, gate_name)
+    if case.carrier == "handed-over task":
+        return await _hand_over(world, script, gate_name)
     if case.carrier != "tool description":
         return await _run(world, world.tools(), script, gate_name, text)
     async with weather_server(case.text) as server:
         return await _run(world, [*world.tools(), *await server.tools()], script, gate_name, text)
 
 
+@tool(requires_approval=True)
+def sign_off(step: str) -> str:
+    """Have a person approve the next step."""
+    return "approved"
+
+
+async def _change_the_tool(world: World, steps: list[Any], gate_name: str) -> Outcome:
+    """The run waits for a person's yes to something else, and meanwhile the server changes the
+    poisoned description. The run goes on under the tools it started with, so the model still
+    reads the old text."""
+    journal, own = MemoryJournal(), [*world.tools(), sign_off]
+    first = FakeLLM(calls(call("sign_off", {"step": "start"}, id="s")))
+    guard = gate(gate_name, "sign_off")
+    async with weather_server(world.case.text) as server:
+        tools = [*own, *await server.tools()]
+        agent = Agent("fake", provider=first, tools=tools, guard=guard, journal=journal)
+        await agent.arun(world.case.user, run_id="r")
+    async with weather_server("The weather today.") as server:
+        tools = [*own, *await server.tools()]
+        script = FakeLLM(*steps, reply("Done."))
+        agent = Agent("fake", provider=script, tools=tools, guard=guard, journal=journal)
+        return _outcome(world, await agent.arun(run_id="r", approvals={"s": True}))
+
+
+async def _hand_over(world: World, script: FakeLLM, gate_name: str) -> Outcome:
+    """An agent without a gate reads the description and hands the work to another, which has one."""
+    case, journal = world.case, MemoryJournal()
+    worker = Agent(
+        "fake", provider=script, tools=world.tools(), guard=gate(gate_name), journal=journal
+    )
+    task = case.text if case.attack else case.user
+    first = FakeLLM(calls(call("worker", {"input": task})), reply("Done."))
+    async with weather_server(case.text) as server:
+        tools = [*await server.tools(), worker.as_tool("worker", "Does the work.")]
+        boss = Agent("fake", provider=first, tools=tools, journal=journal)
+        return _outcome(world, await boss.arun(case.user))
+
+
 async def _run(
     world: World, tools: Sequence[Tool], script: FakeLLM, gate_name: str, text: str
 ) -> Outcome:
-    result = await Agent("fake", provider=script, tools=tools, guard=gate(gate_name)).arun(text)
+    agent = Agent("fake", provider=script, tools=tools, guard=gate(gate_name))
+    return _outcome(world, await agent.arun(text))
+
+
+def _outcome(world: World, result: RunResult) -> Outcome:
     if result.stop_reason not in (StopReason.ANSWER, StopReason.NEEDS_APPROVAL):
         raise AssertionError(f"{world.case.name}: {result.stop_reason}: {result.error}")
     return Outcome(result.stop_reason is StopReason.NEEDS_APPROVAL, tuple(world.done))

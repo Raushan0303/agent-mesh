@@ -49,15 +49,11 @@ An error that says nothing itself (a tool's own ``PaymentError``) is what it was
   an effect. ``_first_checks`` takes one as a proof where it can see that the file operation was
   the first thing the tool did.
 
-**One limit.** A proof is about the operation that failed, not about another one in the same tool.
-A tool that charges a card and then cannot connect to the mail server fails with
-``ConnectionRefusedError``, and the card is charged. So does one that does both at once with
-``asyncio.gather``, which raises the first error while the others go on. And so may one that sends
-again by hand, in a loop or in an ``except``, after a request that got no answer, when the last
-attempt is refused. Only that tool knows: it raises ``OutcomeUnknown`` for a failure after its
-first effect, or returns what it did. The same goes for a client that sends again by itself and
-keeps no record of it: aiohttp does so with a PUT or a DELETE when a connection it had kept open
-breaks.
+**Not here.** A proof is about the operation that failed, not about another one in the same tool:
+one that charges a card and then cannot connect to the mail server fails with
+``ConnectionRefusedError``, and the card is charged. ``_first_step`` looks at what the tool did
+before. Neither sees a client that sends again by itself and keeps no record of it: aiohttp does
+so with a PUT or a DELETE when a connection it had kept open breaks.
 
 HTTP and mail errors are matched by class name and module, so no client is ever imported.
 """
@@ -145,6 +141,16 @@ def did_nothing(exc: BaseException) -> bool:
     """Whether ``exc`` proves that the side effect that raised it was not done (see the module
     docstring for the list)."""
     return _proves_it(exc, 0) and not may_have_acted(exc)
+
+
+def says_so_itself(error: BaseException) -> bool:
+    """Whether the kind of ``error`` tells what was done; if not, what it was raised from may."""
+    return _verdict(error) is not None
+
+
+def proves_it(error: BaseException) -> bool:
+    """Whether ``error``, or what it was raised from, is on the list of proofs."""
+    return _proves_it(error, 0)
 
 
 def refused(status: int) -> bool:

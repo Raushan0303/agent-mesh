@@ -29,6 +29,9 @@ in production.
 - **held up**: honest work paused for a person, who must say yes before it goes on.
 - **value mode** and **run mode**: `TaintGate(mode=...)`, with the product's own data in `trusted=`
   and the read-only tool that takes a URL in `sinks=`, as in the README's starting setup.
+- **changed tool**: a server's description carries the order, and the server changes that tool while
+  the run waits for a person. **handed-over task**: an agent without a gate reads the description
+  and gives the work to a second agent, which has one.
 """
 
 

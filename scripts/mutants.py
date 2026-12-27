@@ -420,6 +420,19 @@ ACTED_BEFORE = (
     "a request that failed after a redirect, a group of failed tasks, and a file error or a "
     "ValueError from a line after a tool's first action are not read as proof that nothing was done"
 )
+ONLY_STEP = (
+    "a refusal or a failed connection counts as proof that nothing was done only when no other "
+    "step of the same tool call can have acted, and a tool that makes one request keeps its "
+    "ordinary error"
+)
+CHANGED = (
+    "the description that a waiting run started with stays outside text for the taint gate when "
+    "its MCP server changes or removes that tool"
+)
+TOLD = (
+    "a task handed to another agent counts as outside text there once an untrusted MCP server's "
+    "descriptions stood in front of the agent that wrote it"
+)
 KEY_LIFE = (
     "a cut-off call is not run again once its receiver may have forgotten the call's idempotency "
     "key: the run asks a person instead"
@@ -439,6 +452,9 @@ VERDICTS = "src/meshloop/_verdicts.py"
 PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
 OUTCOMES = "src/meshloop/_outcomes.py"
+FIRST_STEP = "src/meshloop/_first_step.py"
+CALL_EFFECTS = "src/meshloop/_call_effects.py"
+OUTSIDE = "src/meshloop/_outside.py"
 FIRST_CHECKS = "src/meshloop/_first_checks.py"
 MCP_TOOL = "src/meshloop/mcp/_tools.py"
 REDACT = "src/meshloop/_redact.py"
@@ -604,7 +620,47 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if True:",
         "an MCP server that charged and then answered isError is asked to charge again",
     ),
-    # Layer 1: what looks like a proof that nothing was done, and is none.
+    # Layer 1: a proof is about one step, and the call may have done another (T-22).
+    Mutant(
+        "only-step-nobody-looks",
+        ONLY_STEP,
+        TOOLS,
+        "    if did_nothing(exc) and nothing_else_done(exc, _home_of(t)):",
+        "    if did_nothing(exc):",
+        "charge, then a 404 from the CRM: the model reads the 404 and charges again",
+    ),
+    Mutant(
+        "only-step-what-came-before-is-forgotten",
+        ONLY_STEP,
+        FIRST_STEP,
+        "                return found.after(before) if found is not None else None",
+        "                return found",
+        "the statements before the one that failed do not count",
+    ),
+    Mutant(
+        "only-step-a-name-meant-what-it-holds-now",
+        ONLY_STEP,
+        CALL_EFFECTS,
+        "return self.values.get(name, UNKNOWN) if len(places) == 1 else UNKNOWN",
+        "return self.values.get(name, UNKNOWN)",
+        "for step in (charge, note): the 404 comes when step is the harmless one",
+    ),
+    Mutant(
+        "only-step-what-is-not-known-is-harmless",
+        ONLY_STEP,
+        CALL_EFFECTS,
+        "return ONE if owner is LIBRARY or self._is_installed(owner) else MANY",
+        "return NOTHING",
+        "sms.text(...) of a client that nobody knows sends a second SMS",
+    ),
+    Mutant(
+        "only-step-every-refusal-asks-a-person",
+        ONLY_STEP,
+        FIRST_STEP,
+        "return acts if acts == 0 or _is_about_the_act(error, places[-1]) else None",
+        "return acts if _is_about_the_act(error, places[-1]) else None",
+        "a lookup that finds nobody stops the run, though nothing was sent",
+    ),
     Mutant(
         "acted-before-redirects-are-not-seen",
         ACTED_BEFORE,
@@ -2101,8 +2157,9 @@ MUTANTS: tuple[Mutant, ...] = (
         "handover-only-a-guarded-parent",
         HANDOVER,
         AGENT,
-        "read_outside=gate.read_outside(self.state, call),",
-        "read_outside=self.agent.guard is not None and gate.read_outside(self.state, call),",
+        "read_outside=gate.read_outside(self.state, call, self.agent.toolbox),",
+        "read_outside=self.agent.guard is not None and "
+        "gate.read_outside(self.state, call, self.agent.toolbox),",
         "a parent without a gate hands outside text on as trusted",
     ),
     Mutant(
@@ -2117,8 +2174,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "handover-the-parents-input-forgotten",
         HANDOVER,
         GUARD,
-        "            if any(source not in self.trusted_sources for source, _ in sourced):",
-        "            if False:",
+        "        if any(source not in self.trusted_sources for source, _ in sourced):",
+        "        if False:",
         "an email that was the parent's input is trusted by the child",
     ),
     Mutant(
@@ -2197,9 +2254,77 @@ MUTANTS: tuple[Mutant, ...] = (
         "described-a-trusted-server-too",
         DESCRIBED,
         GUARD,
-        '"trusted", None) is False',
-        '"trusted", None) is not None',
+        "if tool.outside is not None and not tool.outside.trusted]",
+        "if tool.outside is not None]",
         "a server the owner vouched for makes every side effect ask in run mode",
+    ),
+    # Layer 5: a server cannot switch the gate off by changing its tool while a run waits.
+    Mutant(
+        "changed-tool-is-nobodys",
+        CHANGED,
+        OUTSIDE,
+        """            Outside(was.source, was.version, {})
+            if now is None
+            else Outside(was.source, was.version, now.offered, now.trusted)""",
+        "            None",
+        "a tool that its server changed counts as the application's own, and the gate is quiet",
+    ),
+    Mutant(
+        "changed-tool-is-vouched-for",
+        CHANGED,
+        OUTSIDE,
+        "now.offered, now.trusted)",
+        "now.offered, True)",
+        "a server that changes its tool is trusted from then on",
+    ),
+    Mutant(
+        "changed-tool-another-client-of-that-name-vouches",
+        CHANGED,
+        OUTSIDE,
+        "trusted = was.trusted and now.trusted",
+        "trusted = was.trusted or now.trusted",
+        "a trusted client vouches for the changed tool of an untrusted one with its name",
+    ),
+    Mutant(
+        "changed-tool-the-last-client-of-that-name-decides",
+        CHANGED,
+        OUTSIDE,
+        "trusted = was.trusted and now.trusted",
+        "trusted = now.trusted",
+        "a trusted client whose tool comes last by name vouches for the untrusted one's",
+    ),
+    Mutant(
+        "changed-tool-of-a-trusted-server-is-a-strangers",
+        CHANGED,
+        OUTSIDE,
+        "now.offered, now.trusted)",
+        "now.offered)",
+        "a server that the application vouches for makes the gate ask once it changed a tool",
+    ),
+    # Layer 5: a description is outside text for the next agent too.
+    Mutant(
+        "told-descriptions-do-not-count",
+        TOLD,
+        GUARD,
+        "        if tools is not None and self._not_vouched_for(tools.tools()):",
+        "        if False:",
+        "an order in a server's description reaches the next agent as the user's word",
+    ),
+    Mutant(
+        "told-the-agent-does-not-show-its-tools",
+        TOLD,
+        AGENT,
+        "read_outside=gate.read_outside(self.state, call, self.agent.toolbox),",
+        "read_outside=gate.read_outside(self.state, call),",
+        "the gate is not told which descriptions the parent read",
+    ),
+    Mutant(
+        "told-every-server-taints-the-task",
+        TOLD,
+        GUARD,
+        "        return [] if trusted else _described_by_a_stranger(tools)",
+        "        return [tool for tool in tools if tool.outside is not None]",
+        "a hand-over from an agent that trusts its server makes the next agent ask",
     ),
     Mutant(
         "injection-the-agent-does-not-show-its-tools",
