@@ -89,6 +89,7 @@ from .events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPickedUp,
     RunStarted,
     ToolFinished,
     ToolOutputStored,
@@ -167,7 +168,7 @@ _NOT_RUN = frozenset({"denied", "blocked"})
 # its bad_arguments result for the last call of a reply that was cut off (Turn.cut_short),
 # which it never runs (see _Trace._cut_by_limit).
 _KNOWN_TOOL: frozenset[str | None] = frozenset(
-    {None, "timeout", "exception", "bad_arguments", "denied"}
+    {None, "timeout", "exception", "bad_arguments", "denied", "did_not_happen"}
 )
 _CUT_OFF = "cut_off"  # error.type of an attempt a crash or a timeout cut off
 _PROVIDER_ERROR = "provider_error"  # error.type of a failed model call with no HTTP status
@@ -228,6 +229,7 @@ APPROVAL_REQUESTED = "meshloop.approval.requested"
 APPROVAL_DECIDED = "meshloop.approval.decided"
 OUTCOME_REQUESTED = "meshloop.outcome.requested"
 OUTCOME_REPORTED = "meshloop.outcome.reported"
+OUTCOME_VERIFIED = "meshloop.outcome.verified"  # the tool's own check said what a call did
 CANCEL_REQUESTED = "meshloop.cancel.requested"
 
 _log = logging.getLogger("meshloop.otel")
@@ -1117,7 +1119,7 @@ class _Trace:
             case ToolStarted():
                 if event.call_id in self.starts:  # started again: the last attempt was cut off
                     cut.append(event.call_id)
-            case ToolFinished(reported=True) | OutcomeRequested():
+            case ToolFinished(reported=True) | ToolFinished(verified=True) | OutcomeRequested():
                 cut.append(event.call_id if isinstance(event, ToolFinished) else event.call.id)
             case ToolFinished() if event.error in _NOT_RUN:
                 # Not the result of the attempt that started (a hook blocked the retry of a
@@ -1159,6 +1161,8 @@ class _Trace:
                 # unknown: a span, but no duration point (a 0 s point would be made up).
                 measured = timed and self.request_timed
                 ops.append(self._failed(event, start, at, sent, timed=measured, cost=cost))
+            case ToolFinished(verified=True):  # no run of the tool gave this result
+                ops.append(self._mark(OUTCOME_VERIFIED, at, event.call_id, result=event.output))
             case ToolFinished(reported=False):
                 ops.append(self._tool(event, start, at, timed=timed))
             case ToolFinished():
@@ -1176,6 +1180,8 @@ class _Trace:
                 ops.append(_Mark(CANCEL_REQUESTED, at, where))
             case ToolOutputStored():
                 pass  # the call's own tool_finished follows it, and is the tool's span
+            case RunPickedUp():
+                pass  # the segment it begins is what a trace shows of it
             case _:
                 assert_never(event)
         return ops

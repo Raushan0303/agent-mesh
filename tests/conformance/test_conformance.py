@@ -79,6 +79,7 @@ from meshloop.journal_sqlite import SqliteJournal
 from meshloop.prompt import prefix_hash, render
 from meshloop.testing import FakeLLM, Step, call, calls, refusal, reply
 from meshloop.tools import idempotency_key
+from meshloop.verify import Verdict, did_not_happen, happened, still_unknown
 
 pytestmark = pytest.mark.asyncio
 
@@ -361,6 +362,25 @@ async def charge_card(cents: int) -> str:
     return f"charged {cents} cents"
 
 
+def ask_the_bank(arguments: dict[str, Any], ctx: ToolContext) -> Verdict:
+    """The check of ``wire_money``: the bank's books show 500 cents, refused 1, and is unsure of
+    anything else."""
+    verdicts = {
+        500: happened("Wired: the bank shows the transfer."),
+        1: did_not_happen("the bank refused the transfer"),
+    }
+    return verdicts.get(arguments["cents"], still_unknown("the bank is slow"))
+
+
+@tool(side_effect=True, verify=ask_the_bank)
+async def wire_money(cents: int) -> str:
+    """Changes the outside world (moves money), and hangs until the crash."""
+    PROBE.ran.append("wire_money")
+    PROBE.in_tool.set()
+    await asyncio.sleep(60)
+    return f"wired {cents} cents"
+
+
 @tool(side_effect=True, timeout_s=0.05)
 async def send_invoice(to: str) -> str:
     """Changes the outside world, and takes longer than its 0.05 s timeout. When the agent
@@ -429,6 +449,7 @@ TOOLS = [
     nap,
     lookup,
     charge_card,
+    wire_money,
     send_invoice,
     refund,
     await_cancelled_work,
@@ -1357,6 +1378,36 @@ CASES: list[Case] = [
         ran=("charge_card",),
         tool_errors=(None,),
         checks=(answer_is("The card was charged $5."), charge_reported_by_a_person),
+    ),
+    Case(
+        "crash-in-a-side-effect-that-its-check-finds",
+        "a cut-off side effect whose check finds it needs no person, and is not run again",
+        script=(
+            calls(call("wire_money", {"cents": 500}, id="wire-1")),
+            reply("The money was sent."),
+        ),
+        crash_in_tool=True,
+        ran=("wire_money",),
+        tool_errors=(None,),
+        checks=(tool_says("the bank shows the transfer"),),
+    ),
+    Case(
+        "crash-in-a-side-effect-that-its-check-rules-out",
+        "a cut-off side effect that certainly did not happen is an error the model reads",
+        script=(calls(call("wire_money", {"cents": 1}, id="wire-1")), reply("It was refused.")),
+        crash_in_tool=True,
+        ran=("wire_money",),
+        tool_errors=("did_not_happen",),
+        checks=(tool_says("the bank refused the transfer"),),
+    ),
+    Case(
+        "crash-in-a-side-effect-that-its-check-cannot-tell",
+        "a check that cannot tell leaves the question to a person",
+        script=(calls(call("wire_money", {"cents": 7}, id="wire-1")),),
+        crash_in_tool=True,
+        expect=StopReason.OUTCOME_UNKNOWN,
+        ran=("wire_money",),
+        checks=(waits_for_outcome_of("wire-1"),),
     ),
     Case(
         "side-effect-times-out",

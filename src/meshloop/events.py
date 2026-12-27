@@ -28,8 +28,9 @@ from .types import AssistantMessage, Frozen, RunLimits, StopReason, ToolCall, Us
 SCHEMA_VERSION = 1
 
 ToolErrorKind = Literal[
-    "unknown_tool", "bad_arguments", "timeout", "exception", "denied", "blocked"
+    "unknown_tool", "bad_arguments", "timeout", "exception", "denied", "blocked", "did_not_happen"
 ]
+VerdictKind = Literal["happened", "did_not_happen", "still_unknown"]
 
 
 class RunStarted(Frozen):
@@ -145,6 +146,13 @@ class ToolFinished(Frozen):
     # True: the call was cut off and a person reported what happened (``outcomes=``); the
     # tool itself never returned this output.
     reported: bool = False
+    # What the tool's own check said of the call (``tool(verify=...)``), or None: it has no
+    # check, or the call never ran. ``verdict_note`` is the check's text when it is not the output.
+    verdict: VerdictKind | None = None
+    verdict_note: str | None = None
+    # True: the check gave this output. The call was cut off, or its tool failed although the
+    # action took effect; the tool itself never returned this output.
+    verified: bool = False
 
 
 class ToolOutputStored(Frozen):
@@ -161,6 +169,11 @@ class ToolOutputStored(Frozen):
     handle: str  # what read_result takes: context.handle_for(run_id, call_id)
     text: str
     duration_ms: float = Field(ge=0)  # the call's own, for the tool_finished that follows
+    # The verdict of the tool's check, for the tool_finished that follows: see there. A crash
+    # between the two records must not lose it, or whose text this is.
+    verdict: VerdictKind | None = None
+    verdict_note: str | None = None
+    verified: bool = False
 
 
 class ApprovalRequested(Frozen):
@@ -195,6 +208,25 @@ class ApprovalDecided(Frozen):
     approved: bool
 
 
+class RunPickedUp(Frozen):
+    """A recovery scan is about to go on with this run (``meshloop.recovery.scan``). Written
+    before anything else, so a run that kills its process each time leaves a count behind.
+
+    ``pickups`` counts the pickups in a row, this one included, with nothing done in between:
+    any other record starts the count again. A scan whose process survived the pickup (the run
+    raised, or the scan was cancelled) writes a second one that sets the count back. 0: that, or
+    somebody put a run that had been set aside back (``recovery.try_again``).
+    """
+
+    type: Literal["run_picked_up"] = "run_picked_up"
+    pickups: int = Field(ge=0)
+    # How many records the runs that its cut-off calls had started held: a child run that got
+    # further is progress too, although its parent's log cannot show it.
+    child_records: int = Field(ge=0)
+    # Random per pickup, so two scans that both reach this point write different records.
+    attempt_id: str = Field(min_length=1)
+
+
 class RunFinished(Frozen):
     """Last event of a run. A run with this event is never continued."""
 
@@ -216,6 +248,7 @@ Event = Annotated[
     | ApprovalDecided
     | OutcomeRequested
     | CancelRequested
+    | RunPickedUp
     | RunFinished,
     Field(discriminator="type"),
 ]
@@ -279,11 +312,13 @@ __all__ = [
     "OutcomeRequested",
     "Record",
     "RunFinished",
+    "RunPickedUp",
     "RunStarted",
     "ToolErrorKind",
     "ToolFinished",
     "ToolOutputStored",
     "ToolStarted",
+    "VerdictKind",
     "dump_record",
     "load_record",
 ]

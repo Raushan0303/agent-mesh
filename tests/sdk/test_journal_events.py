@@ -72,11 +72,13 @@ from meshloop.events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPickedUp,
     RunStarted,
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
     ToolStarted,
+    VerdictKind,
     dump_record,
     load_record,
 )
@@ -107,7 +109,8 @@ SYSTEM = "You buy office supplies."
 # model asks for two tools, a person approves the email, both tools start, a crash cuts the
 # email off, the resumed run asks a person what happened, the person reports it, the
 # provider is down for the next call, and a later arun gets the answer. (OTHER_SHAPES has
-# the rest: a cancel that waits for a cut-off call cannot end in an answer.)
+# the rest: a cancel that waits for a cut-off call cannot end in an answer, and a recovery scan's
+# pickup comes only after a crash.)
 RUN_LOG: list[Event] = [
     RunStarted(
         run_id="run-1",
@@ -243,6 +246,22 @@ OTHER_SHAPES = [
         id="model_responded refused, with no usage and a lost attempt",
     ),
     pytest.param(CancelRequested(), id="cancel_requested"),
+    pytest.param(
+        RunPickedUp(pickups=2, child_records=7, attempt_id="b7" * 16),
+        id="run_picked_up for the second time in a row",
+    ),
+    pytest.param(
+        ToolFinished(
+            turn=1,
+            call_id="call_2",
+            name="send_email",
+            output="Error (did_not_happen): the mail server refused it",
+            error="did_not_happen",
+            verdict="did_not_happen",
+            verified=True,
+        ),
+        id="tool_finished whose result the tool's check gave",
+    ),
     pytest.param(
         OutcomeRequested(turn=1, call=EMAIL, note="it passed its 30 s timeout"),
         id="outcome_requested with a note",
@@ -463,7 +482,7 @@ async def test_the_test_data_has_one_of_every_event_type():
     union = typing.get_args(Event)[0]  # Event is Annotated[A | B | ..., Field(discriminator=...)]
     tags = {member.model_fields["type"].default for member in typing.get_args(union)}
     assert tags == {case.values[0].type for case in EVENT_CASES}
-    assert tags - {event.type for event in RUN_LOG} == {"cancel_requested"}
+    assert tags - {event.type for event in RUN_LOG} == {"cancel_requested", "run_picked_up"}
 
 
 async def test_a_record_is_one_json_envelope_around_its_event():
@@ -3738,6 +3757,10 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-context-full": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-context-window": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-tool-output-stored": StopReason.ANSWER,
+    # Written by tests/sdk/data/golden_recovery_shapes.py.
+    "golden-v1-shapes-verified": StopReason.ANSWER,
+    "golden-v1-shapes-picked-up": StopReason.ANSWER,
+    "golden-v1-shapes-stored-verdict": StopReason.ANSWER,
 }
 
 
@@ -3873,6 +3896,14 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     assert kinds("run_started", "limits", "max_context_tokens") == {"null", "int"}
     covers("model_responded", "finish_reason", values=["context_window"])
     assert all(values_at(records, "tool_output_stored", "text"))
+    # A tool's check, and a recovery scan's pickups.
+    covers("tool_finished", "verdict", values=[None, *typing.get_args(VerdictKind)])
+    covers("tool_finished", "verified", values=[True, False])
+    assert kinds("tool_finished", "verdict_note") == {"null", "str"}
+    covers("tool_output_stored", "verdict", values=[None, "happened", "still_unknown"])
+    covers("tool_output_stored", "verified", values=[True, False])
+    assert kinds("tool_output_stored", "verdict_note") == {"null", "str"}
+    covers("run_picked_up", "pickups", values=[0, 1, 2])
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

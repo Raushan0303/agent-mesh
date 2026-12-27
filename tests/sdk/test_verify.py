@@ -1,8 +1,8 @@
 """Tests for the verdicts and the verifier runner (meshloop.verify, ADR 0009 section L).
 
 A verifier asks the outside system whether a cut-off side effect happened. These tests prove
-the module's half of that, with fakes of their own; the agent's half (``Tool(verify=)``, the
-``verify_cut_off`` step) lands with the train, at M24:
+the module's half of that, with fakes of their own; test_verify_agent.py proves the agent's
+half (``Tool(verify=)``, ``Toolbox(verifiers=)``):
 
  1. Verdicts      the three verdicts, what each holds, and the ones that cannot be made
  2. Answers       a verifier's own verdict comes back as it is, sync or async

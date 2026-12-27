@@ -15,6 +15,7 @@ on the share of runs that do. The Postgres rows need MESHLOOP_PG_DSN (tests/thro
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -28,7 +29,8 @@ if not hasattr(os, "fork"):
 from meshloop import StopReason, StorageError
 from meshloop.events import Record, ToolFinished, ToolStarted
 from meshloop.journal import MemoryJournal
-from tests.chaos import harness
+from meshloop.recovery import PICKUP_LIMIT
+from tests.chaos import ablation, harness
 from tests.chaos.world import ORDERS, REFUND, Points, World, drive, make_agent, not_done
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +40,16 @@ SEED = os.environ.get("MESHLOOP_CHAOS_SEED", "20261226")
 CLAIM = (
     "an agent killed with SIGKILL at any crash point, or at a random moment, and resumed "
     "repeats no side effect, uses no wrong key, and gives the right answer from a valid log"
+)
+
+# Proven here with processes that really die, and in tests/sdk and tests/conformance.
+CHECKED = (
+    "a side effect whose tool has a check is checked after it ran and before a person is asked, "
+    "and a call whose verdict is in the log is never checked or run again"
+)
+POISON = (
+    "a run that kills its process stops the recovery of no other run, and is set aside after 3 "
+    "pickups in a row with nothing done"
 )
 
 
@@ -94,6 +106,59 @@ async def test_a_killed_agent_resumes_on_postgres(tmp_path, capsys):
         )
     show(capsys, ran.stdout)
     assert ran.returncode == 0, ran.stdout
+
+
+@pytest.mark.proof(CHECKED)
+@pytest.mark.parametrize("journal", ["jsonl", "sqlite"])
+def test_with_a_check_for_each_side_effect_nobody_is_asked(journal, tmp_path, capsys):
+    """The hardest set: a kill at every crash point, those inside a check included, and then two
+    processes that drive the run at the same time. Each side effect has a check that reads the
+    outside system's books, so every cut-off call is settled by its check and no person is asked."""
+    found = tmp_path / "found.json"
+    ran = run_harness(
+        tmp_path,
+        *("--journal", journal, "--points", "--checks", "--rivals", "--json", str(found)),
+    )
+    show(capsys, ran.stdout)
+    assert ran.returncode == 0, ran.stdout
+    (report,) = json.loads(found.read_text())
+    assert report["cut_off"] > 0 and report["asked"] == 0
+
+
+@pytest.mark.proof(POISON)
+@pytest.mark.parametrize("journal", ["jsonl", "sqlite"])
+def test_a_run_that_kills_every_scan_stops_no_other_run(journal, tmp_path, capsys):
+    """One of four open runs kills the process that drives it. The scans after it finish the
+    other three, and from the fourth scan on nobody dies any more."""
+    found = tmp_path / "found.json"
+    ran = run_harness(tmp_path, "--journal", journal, "--scans", "--json", str(found))
+    show(capsys, ran.stdout)
+    assert ran.returncode == 0, ran.stdout
+    (report,) = json.loads(found.read_text())
+    assert (report["runs"], report["kills"]) == (4, PICKUP_LIMIT)
+
+
+def test_every_protection_of_the_ablation_can_still_be_switched_off():
+    """``ablation.py`` edits a copy of the source. An edit that no longer fits its file would
+    leave the protection on, and its row in DESIGN.md out of date."""
+    design = (ROOT / "DESIGN.md").read_text(encoding="utf-8")
+    for protection in ablation.PROTECTIONS:
+        for edit in protection.edits:
+            text = (ROOT / edit.path).read_text(encoding="utf-8")
+            assert text.count(edit.old) == 1, f"{protection.name}: {edit.path}"
+            assert edit.old != edit.new
+        assert f"| {protection.name} |" in design, protection.name
+
+
+def test_the_ablation_shows_what_happens_without_a_protection():
+    """The quickest row: without the pickup limit every scan is killed, for ever."""
+    (row,) = (
+        ablation.run_without(protection, ("jsonl",))
+        for protection in ablation.PROTECTIONS
+        if protection.name == "a scan sets a run aside after 3 pickups"
+    )
+    assert row.as_expected, row.broken
+    assert row.kinds == (("every scan was killed", 1),)
 
 
 def test_the_harness_catches_a_side_effect_that_is_repeated(tmp_path):

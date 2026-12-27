@@ -34,6 +34,7 @@ from .events import (
     ModelResponded,
     OutcomeRequested,
     RunFinished,
+    RunPickedUp,
     RunStarted,
     ToolFinished,
     ToolOutputStored,
@@ -238,6 +239,8 @@ class RunState:
                 self.outcome_requests[event.call.id] = event
             case CancelRequested():
                 self.cancel_requested = True
+            case RunPickedUp():
+                pass  # ``pickups`` reads it
             case RunFinished():
                 self.finished = event
 
@@ -301,6 +304,9 @@ class RunState:
                     raise LogError(f"approval_decided for {event.call_id!r}, not a current call")
                 if event.call_id in self.decisions:
                     raise LogError(f"call {event.call_id!r} was decided twice")
+            case RunPickedUp():
+                if event.pickups > self.pickups + 1:
+                    raise LogError(f"run_picked_up counts {event.pickups} after {self.pickups}")
 
     def _check_call(self, turn_number: int, call_id: str, kind: str) -> None:
         turn = self.last_turn
@@ -363,6 +369,13 @@ class RunState:
                 f"tool_started for {event.call_id!r} has an idempotency key this run does not "
                 "give that call"
             )
+
+    @property
+    def pickups(self) -> int:
+        """How many times in a row a recovery scan picked the run up and nothing came of it: 0
+        as soon as any other record follows."""
+        last = self.events[-1] if self.events else None
+        return last.pickups if isinstance(last, RunPickedUp) else 0
 
     @property
     def last_turn(self) -> Turn | None:

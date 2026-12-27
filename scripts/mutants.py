@@ -116,6 +116,18 @@ KILLED = (
     "repeats no side effect, uses no wrong key, and gives the right answer from a valid log"
 )
 SCAN = "after a crash, one scan continues every open run once, and two scans never drive one twice"
+POISON = (
+    "a run that kills its process stops the recovery of no other run, and is set aside after 3 "
+    "pickups in a row with nothing done"
+)
+CHECKED = (
+    "a side effect whose tool has a check is checked after it ran and before a person is asked, "
+    "and a call whose verdict is in the log is never checked or run again"
+)
+CHECK_IS_SAFE = (
+    "a check is never asked while an attempt of its call still runs in this process, and where a "
+    "tool and its check disagree a person decides"
+)
 TOOL_ERROR = "a tool's failure becomes an error result the model can read"
 KEY = "no error message of OpenAICompatible holds its API key"
 CACHE = "each request starts with the previous one byte for byte, and each break is counted"
@@ -280,6 +292,7 @@ EVENTS = "src/meshloop/events.py"
 JOURNAL = "src/meshloop/journal.py"
 JOURNAL_SQLITE = "src/meshloop/journal_sqlite.py"
 RECOVERY = "src/meshloop/recovery.py"
+VERDICTS = "src/meshloop/_verdicts.py"
 PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
 REDACT = "src/meshloop/_redact.py"
@@ -654,8 +667,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "trace-complete-cut-off-attempt-left-out",
         TRACE_COMPLETE,
         OTEL,
-        "            case ToolFinished(reported=True) | OutcomeRequested():",
-        "            case ToolFinished(reported=True):",
+        "            case ToolFinished(reported=True) | ToolFinished(verified=True) | OutcomeRequested():",
+        "            case ToolFinished(reported=True) | ToolFinished(verified=True):",
         "a side effect whose outcome a person is asked about has no span for its attempt",
     ),
     Mutant(
@@ -1901,6 +1914,102 @@ MUTANTS: tuple[Mutant, ...] = (
         "        return isinstance(_decode(lines[-2])[0].event, RunFinished)",
         "        return _decode(lines[-2])[0] is not None",
         "a JSONL log that ends with any whole record counts as finished, so nobody continues it",
+    ),
+    Mutant(
+        "poison-is-never-set-aside",
+        POISON,
+        RECOVERY,
+        "        if self.limit is not None and pickups >= self.limit:\n",
+        "        if False:\n",
+        "a run that kills its process is picked up for ever, and every scan dies in it",
+    ),
+    Mutant(
+        "poison-count-never-rises",
+        POISON,
+        RECOVERY,
+        "        self.written = self._event(pickups + 1)\n",
+        "        self.written = self._event(1)\n",
+        "each pickup counts as the first one, so no run ever reaches the limit",
+    ),
+    Mutant(
+        "poison-counts-a-run-that-only-stopped",
+        POISON,
+        RECOVERY,
+        "            await pickup.take_back(journal, run_id)\n",
+        "",
+        "three scans during an outage of a hook's service set every healthy run aside",
+    ),
+    Mutant(
+        "poison-goes-on-beside-the-others",
+        POISON,
+        RECOVERY,
+        "for run_id in mine if not pickups[run_id]}",
+        "for run_id in mine}",
+        "a run that may have killed the last scan is driven at the same time as the healthy ones",
+    ),
+    Mutant(
+        "poison-ignores-the-progress-of-a-child",
+        POISON,
+        RECOVERY,
+        "    if not isinstance(last, RunPickedUp) or last.child_records != child_records:\n",
+        "    if not isinstance(last, RunPickedUp):\n",
+        "a parent whose child run gets further with each scan is set aside all the same",
+    ),
+    Mutant(
+        "check-not-asked-after-the-tool-ran",
+        CHECKED,
+        AGENT,
+        "        if checked is None and worth_checking(outcome):\n",
+        "        if False:\n",
+        "the tool's word is taken for it: a send that never left counts as done",
+    ),
+    Mutant(
+        "check-not-asked-before-a-person",
+        CHECKED,
+        AGENT,
+        "        verdict = None if asked else await self.toolbox.verify(call, ctx)\n",
+        "        verdict = None\n",
+        "a person is asked about a cut-off call that the check could have settled",
+    ),
+    Mutant(
+        "check-asked-while-the-attempt-still-runs",
+        CHECK_IS_SAFE,
+        AGENT,
+        "        if entry is not None:\n            if ended is None:\n                return _Unsettled",
+        "        if ended is not None:\n            if ended is None:\n                return _Unsettled",
+        "the check sees no charge yet, so the model pays again beside a thread about to charge",
+    ),
+    Mutant(
+        "check-verdict-lost-between-two-records",
+        CHECKED,
+        AGENT,
+        "        verdict=stored.verdict,\n",
+        "        verdict=None,\n",
+        "a crash between a long result's two records loses the verdict and whose text it is",
+    ),
+    Mutant(
+        "check-overruled-by-the-tool",
+        CHECK_IS_SAFE,
+        VERDICTS,
+        '        return None if verdict.kind == "did_not_happen" else Checked(outcome, verdict)\n',
+        "        return Checked(outcome, verdict)\n",
+        "where the tool and its check disagree, the tool is believed and nobody is asked",
+    ),
+    Mutant(
+        "check-that-cannot-tell-settles-the-call",
+        CHECKED,
+        VERDICTS,
+        '    if verdict.kind == "still_unknown":\n',
+        "    if False:\n",
+        "a cut-off call that nobody can vouch for gets a result, and no person hears of it",
+    ),
+    Mutant(
+        "check-that-found-it-reads-as-a-failure",
+        CHECKED,
+        VERDICTS,
+        '    if verdict.kind != "happened":\n',
+        "    if True:\n",
+        "a call that failed after its effect reads as an error, so the model does it again",
     ),
     Mutant(
         "file-bits-checksum-not-compared",

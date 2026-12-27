@@ -403,6 +403,34 @@
    },
    "type": "object"
   },
+  "RunPickedUp": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "child_records": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "pickups": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "type": {
+     "const": "run_picked_up",
+     "default": "run_picked_up",
+     "type": "string"
+    }
+   },
+   "required": [
+    "pickups",
+    "child_records",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
   "RunStarted": {
    "additionalProperties": false,
    "properties": {
@@ -510,7 +538,8 @@
         "timeout",
         "exception",
         "denied",
-        "blocked"
+        "blocked",
+        "did_not_happen"
        ],
        "type": "string"
       },
@@ -537,6 +566,37 @@
      "const": "tool_finished",
      "default": "tool_finished",
      "type": "string"
+    },
+    "verdict": {
+     "anyOf": [
+      {
+       "enum": [
+        "happened",
+        "did_not_happen",
+        "still_unknown"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verdict_note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verified": {
+     "default": false,
+     "type": "boolean"
     }
    },
    "required": [
@@ -573,6 +633,37 @@
      "const": "tool_output_stored",
      "default": "tool_output_stored",
      "type": "string"
+    },
+    "verdict": {
+     "anyOf": [
+      {
+       "enum": [
+        "happened",
+        "did_not_happen",
+        "still_unknown"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verdict_note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verified": {
+     "default": false,
+     "type": "boolean"
     }
    },
    "required": [
@@ -669,6 +760,7 @@
      "model_responded": "#/$defs/ModelResponded",
      "outcome_requested": "#/$defs/OutcomeRequested",
      "run_finished": "#/$defs/RunFinished",
+     "run_picked_up": "#/$defs/RunPickedUp",
      "run_started": "#/$defs/RunStarted",
      "tool_finished": "#/$defs/ToolFinished",
      "tool_output_stored": "#/$defs/ToolOutputStored",
@@ -709,6 +801,9 @@
     },
     {
      "$ref": "#/$defs/CancelRequested"
+    },
+    {
+     "$ref": "#/$defs/RunPickedUp"
     },
     {
      "$ref": "#/$defs/RunFinished"

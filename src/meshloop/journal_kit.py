@@ -45,6 +45,7 @@ from .events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPickedUp,
     RunStarted,
     ToolFinished,
     ToolOutputStored,
@@ -153,6 +154,7 @@ def _sample(run_id: str) -> list[Record]:
         ToolFinished(turn=1, call_id="c2", name="look", output="", error="exception"),
         OutcomeRequested(turn=1, call=send, note=AWKWARD),
         CancelRequested(),
+        RunPickedUp(pickups=1, child_records=0, attempt_id="a4"),
         ToolOutputStored(
             turn=1, call_id="c1", name="send", handle="h", text=AWKWARD, duration_ms=1.5
         ),

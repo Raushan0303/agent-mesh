@@ -302,9 +302,10 @@ TOOL_IN_FINGERPRINT: tuple[str, ...] = (
     "idempotent",
 )
 # Each tool's settings in the key by value, read from the tool's attribute of the same name,
-# at the value left out (the Tool defaults when the key's format was set).
+# at the value left out (the Tool defaults when the key's format was set). Of ``verify``, which is
+# code, the key holds only that the tool has a check, as it does for ``approve``.
 TOOL_IN_KEY: Mapping[str, object] = MappingProxyType(
-    {"timeout_s": 30.0, "max_output_chars": 20_000}
+    {"timeout_s": 30.0, "max_output_chars": 20_000, "verify": None}
 )
 # Not in the key: a function tool's function is code (ADR 0005, Limits). Its name, docstring
 # and signature are what make the tool's schema, which the fingerprint holds.
@@ -316,7 +317,8 @@ def agent_key(agent: Agent) -> str:
     fingerprint (model, system prompt, tool schemas and rules, and the request settings it
     covers) and of every other setting that changes what its runs do (``IN_KEY``): the turn
     and output limits, the loop limit, its own budget, the temperature, the reasoning effort,
-    its prices, whether it has an approve function, each tool's timeout and output limit,
+    its prices, whether it has an approve function, each tool's timeout and output limit
+    and whether it has a check (``verify``),
     and its provider's settings that change the request (``THROUGH_PROVIDER``). Not covered
     (``NOT_IN_KEY``): how its provider reaches the model, its metadata and journal, and the
     code of its tools, hooks and approve function."""
@@ -335,6 +337,8 @@ def agent_key(agent: Agent) -> str:
         settings = {}
         for name, left_out in TOOL_IN_KEY.items():
             value = _plain(getattr(found, name))
+            if name == "verify":  # asked of the toolbox, which can give a tool its check too
+                value = True if agent.toolbox.verifier(schema.name) is not None else None
             if not _same(value, left_out):
                 settings[name] = value
         if settings:

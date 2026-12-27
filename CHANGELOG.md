@@ -7,6 +7,37 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `recovery.scan` survives a run that kills its process (a tool that crashes the interpreter, or
+  uses all the memory). Before, every scan died in that run and the runs after it were never
+  finished. A scan now writes each pickup to the run's log (the new event `run_picked_up`), drives
+  the runs that may be to blame last and one at a time, and sets a run aside after 3 pickups in a
+  row with nothing done. A pickup counts only when the process died: when the run raises or the scan
+  is cancelled, the scan takes it back, so an outage of a service that a hook needs sets no run
+  aside. `recovery.set_aside(journal)` lists those runs, `recovery.try_again(journal, run_id)` puts
+  one back, and `scan(..., pickup_limit=)` changes the limit (RT-3; the 3 is a default taken
+  2026-12-27, owner to confirm).
+- `tool(verify=...)`, and `Toolbox(verifiers={name: ...})` for a tool somebody else made: a check
+  that asks the outside system what a side effect did. It runs after each call and, for a call that
+  was cut off, before a person is asked. Its verdict is stored with the result
+  (`tool_finished.verdict`, `verdict_note`, `verified`; the same three on `tool_output_stored`), so
+  a resume does not ask again. It is never asked while the call's first attempt still runs in this
+  process (a sync tool past its timeout), and its words go through the `on_tool_result` hooks before
+  they are stored. When a tool says that it succeeded and its check says that nothing happened, a
+  person is asked. The new error kind `did_not_happen` is a cut-off call that the check ruled out
+  (RT-4, L-C4). Without `verify=` nothing changes. In an eval store, an agent's key says which of
+  its tools have a check (ADR 0005).
+- `meshloop.otel`: a call whose result came from its check has the span event
+  `meshloop.outcome.verified` (ADR 0004).
+- Older logs load and fold as they did. An older meshloop refuses a log that holds `run_picked_up` or
+  a verdict, so do not roll back over open runs.
+- `examples/worker.py`: a whole worker process to copy. It takes new work, scans when it starts and
+  every minute beside that work, names the runs that need a person, and on SIGTERM finishes what it
+  has. A task is removed only after its answer is stored, and a damaged log stops no other task.
+  Tested with a real SIGKILL and SIGTERM.
+- DESIGN.md, "Deleting old runs": what is safe to delete, and a tested recipe for each journal.
+- `tests/chaos/ablation.py`: the crash points again, with one protection switched off at a time. The
+  table in DESIGN.md, "What each protection is for", shows what goes wrong without each (RT-6). The
+  harness has three new options: `--checks`, `--rivals` (two processes on one run) and `--scans`.
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the

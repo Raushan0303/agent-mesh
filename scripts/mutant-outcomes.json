@@ -55,6 +55,34 @@
     "result": "killed",
     "fingerprint": "ba04bb93d59bf1a1"
   },
+  "check-asked-while-the-attempt-still-runs": {
+    "result": "killed",
+    "fingerprint": "0c438d973f91a24f"
+  },
+  "check-not-asked-after-the-tool-ran": {
+    "result": "killed",
+    "fingerprint": "e4d77675a3871b88"
+  },
+  "check-not-asked-before-a-person": {
+    "result": "killed",
+    "fingerprint": "e4193fff4e818c48"
+  },
+  "check-overruled-by-the-tool": {
+    "result": "killed",
+    "fingerprint": "33f18a41f266b69a"
+  },
+  "check-that-cannot-tell-settles-the-call": {
+    "result": "killed",
+    "fingerprint": "1bf999ad6e0563f0"
+  },
+  "check-that-found-it-reads-as-a-failure": {
+    "result": "killed",
+    "fingerprint": "9798caf76ede2000"
+  },
+  "check-verdict-lost-between-two-records": {
+    "result": "killed",
+    "fingerprint": "389537c645557c92"
+  },
   "ci-gate-always-ok": {
     "result": "killed",
     "fingerprint": "e7b6a49c6fcfa737"
@@ -563,6 +591,26 @@
     "result": "killed",
     "fingerprint": "38f79830ae6528b8"
   },
+  "poison-count-never-rises": {
+    "result": "killed",
+    "fingerprint": "7f3e18248d168027"
+  },
+  "poison-counts-a-run-that-only-stopped": {
+    "result": "killed",
+    "fingerprint": "c91d05891fda759d"
+  },
+  "poison-goes-on-beside-the-others": {
+    "result": "killed",
+    "fingerprint": "fa2c12364fe2d1ae"
+  },
+  "poison-ignores-the-progress-of-a-child": {
+    "result": "killed",
+    "fingerprint": "9947babbd3715d47"
+  },
+  "poison-is-never-set-aside": {
+    "result": "killed",
+    "fingerprint": "a050980010653591"
+  },
   "registered-only-the-plain-form": {
     "result": "killed",
     "fingerprint": "6dbe7e0319438845"
@@ -725,7 +773,7 @@
   },
   "trace-complete-cut-off-attempt-left-out": {
     "result": "killed",
-    "fingerprint": "388b237de1d82810"
+    "fingerprint": "978f45daeb1a99d0"
   },
   "trace-complete-cut-off-request-left-out": {
     "result": "killed",

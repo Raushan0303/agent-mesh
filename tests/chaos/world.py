@@ -30,6 +30,7 @@ from meshloop.events import Record
 from meshloop.journal import LeasingJournal
 from meshloop.testing import call, calls, reply
 from meshloop.tools import Tool, ToolContext
+from meshloop.verify import Verdict, Verifier, did_not_happen, happened
 
 INPUT = "settle the day's orders"
 ORDERS = 3  # one turn each: a lookup, a charge the model asks for twice, and an email
@@ -136,9 +137,29 @@ def not_done(name: str, order: int) -> str:
     return f"{name} {order} did not happen"
 
 
-def make_tools(world: World, point: Point, *, blind_email: bool = False) -> list[Tool]:
+def look_in(world: World, name: str, point: Point) -> Verifier:
+    """A tool's check: it reads the outside system's books, as a person would. A process that
+    was killed sends nothing any more, so here "not in the books" does mean "did not happen"."""
+
+    def check(arguments: dict[str, Any], ctx: ToolContext) -> Verdict:
+        point()
+        order = arguments["order"]
+        found = any(entry[0] == order for entry in world.read(name))
+        point()
+        return happened(done(name, order)) if found else did_not_happen(not_done(name, order))
+
+    return check
+
+
+def make_tools(
+    world: World, point: Point, *, blind_email: bool = False, checks: bool = False
+) -> list[Tool]:
     """``blind_email`` plants the bug the suite exists to catch: an email tool that claims a
-    repeat is harmless, so the agent starts it again after a crash, and it is not."""
+    repeat is harmless, so the agent starts it again after a crash, and it is not. ``checks``:
+    each side effect has a check, so nobody has to be asked what a cut-off call did."""
+
+    def verify(name: str) -> Verifier | None:
+        return look_in(world, name, point) if checks else None
 
     @tool
     def lookup(order: int) -> str:
@@ -146,7 +167,7 @@ def make_tools(world: World, point: Point, *, blind_email: bool = False) -> list
         world.note("lookup", order)
         return done("lookup", order)
 
-    @tool(idempotent=True)
+    @tool(idempotent=True, verify=verify("charge"))
     def charge(order: int, ctx: ToolContext) -> str:
         """Charge an order's card. The payment service drops a repeat of a key it has seen."""
         point()
@@ -155,7 +176,7 @@ def make_tools(world: World, point: Point, *, blind_email: bool = False) -> list
         point()
         return done("charge", order)
 
-    @tool(side_effect=True, idempotent=blind_email)
+    @tool(side_effect=True, idempotent=blind_email, verify=verify("email"))
     async def email(order: int) -> str:
         """Send an order's receipt. A repeat sends it twice."""
         point()
@@ -164,7 +185,7 @@ def make_tools(world: World, point: Point, *, blind_email: bool = False) -> list
         point()
         return done("email", order)
 
-    @tool(side_effect=True, requires_approval=True)
+    @tool(side_effect=True, requires_approval=True, verify=verify("refund"))
     def refund(order: int) -> str:
         """Give the money back. A repeat pays twice."""
         point()
@@ -177,7 +198,12 @@ def make_tools(world: World, point: Point, *, blind_email: bool = False) -> list
 
 
 def make_agent(
-    world: World, journal: LeasingJournal, point: Point, *, blind_email: bool = False
+    world: World,
+    journal: LeasingJournal,
+    point: Point,
+    *,
+    blind_email: bool = False,
+    checks: bool = False,
 ) -> Agent:
     def acknowledged(run_id: str, record: Record) -> None:
         """``on_event`` runs once ``append`` has returned: from here on the record must last."""
@@ -186,7 +212,7 @@ def make_agent(
     return Agent(
         "chaos",
         provider=Model(world, point),
-        tools=make_tools(world, point, blind_email=blind_email),
+        tools=make_tools(world, point, blind_email=blind_email, checks=checks),
         journal=PointedJournal(journal, point),
         on_event=acknowledged,
     )
@@ -207,13 +233,19 @@ def person_reports(world: World, unknown: tuple[ToolCall, ...]) -> dict[str, str
     return reports
 
 
-async def drive(agent: Agent, world: World, run_id: str, *, storage_retries: int = 0) -> RunResult:
+async def drive(
+    agent: Agent, world: World, run_id: str, *, storage_retries: int = 0, rival: bool = False
+) -> RunResult:
     """Start or continue the run until it ends, answering its pauses as a person would. A run
     whose killed driver still holds its lease is tried again until that lease runs out.
 
     ``storage_retries`` is for a journal behind a network, whose connection can break: the run is
     then open and can be continued, so it is, and the break is noted in the ``storage`` book. The
-    checks at the end stay the same."""
+    checks at the end stay the same.
+
+    ``rival``: another process drives the same run at the same time and answers its pauses too. An
+    answer that comes after the rival's is refused when it differs (a person looked later, and
+    saw more), so this process reads the run again instead."""
 
     async def once_free(step: Callable[[], Awaitable[RunResult]]) -> RunResult:
         while True:
@@ -231,7 +263,14 @@ async def drive(agent: Agent, world: World, run_id: str, *, storage_retries: int
             approvals = {c.id: True for c in result.pending_approvals}
             return await agent.arun(run_id=run_id, approvals=approvals)
         outcomes = person_reports(world, result.unknown_outcomes)
-        return await agent.arun(run_id=run_id, outcomes=outcomes)
+        try:
+            answered = await agent.arun(run_id=run_id, outcomes=outcomes)
+        except ValueError:
+            if not rival:
+                raise
+            return await agent.arun(run_id=run_id)
+        world.note("person", *outcomes)
+        return answered
 
     result = await once_free(lambda: agent.arun(INPUT, run_id=run_id))
     while result.paused:

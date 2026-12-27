@@ -48,6 +48,14 @@ from pydantic import BaseModel, ValidationError
 from ._copies import first_copies
 from ._offload import OFFLOAD_LEAST, ReadResult
 from ._redact import mask_known
+from ._verdicts import (
+    Checked,
+    after_cut_off,
+    after_run,
+    could_not_tell,
+    disagreement,
+    worth_checking,
+)
 from .context import (
     _MARGIN_TOKENS,
     READ_RESULT,
@@ -120,6 +128,7 @@ from .types import (
     Usage,
     clean_text,
 )
+from .verify import Verdict, still_unknown
 
 logger = logging.getLogger("meshloop.agent")
 
@@ -181,6 +190,7 @@ _STILL_RUNNING = (
     "so it may still take effect. A report is refused until it ends; the next arun after "
     "that records how it ended"
 )
+_CHECK_STOPPED = "the run was stopped before the tool's check had answered"
 # The steps of the decision order (DESIGN.md, "The decision order"), in the order
 # ``Agent._decide`` checks them: when two could decide, the earlier one does. The Literal's own
 # order is the order. A test reaches every step, and pins the order of the pairs that can hold
@@ -242,7 +252,11 @@ class Hooks:
         text (a user and password before the host, every query value), since HTTP clients
         quote the whole URL in their errors. Each hook gets the text the one before it
         returned. With ``Agent(offload_over_chars=...)`` a long result comes here whole, up
-        to 1,000,000 characters, since the whole of it is stored."""
+        to 1,000,000 characters, since the whole of it is stored.
+
+        A tool's check (``tool(verify=...)``) can quote the same things. So for such a tool
+        this is called a second time, with the check's words as ``outcome.output``, before
+        they are stored beside the result or in a question to a person."""
         return None
 
     def after_tool(
@@ -796,9 +810,26 @@ class Agent:
                 done = _Run(self, run_id, records)
                 await done.check(None, approvals or {}, outcomes or {})  # writes nothing
                 return done.result()
+        return await self._drive(run_id, input, approvals or {}, outcomes or {}, cancel)
+
+    async def _drive(
+        self,
+        run_id: str,
+        input: str | None = None,
+        approvals: Mapping[str, bool] = MappingProxyType({}),
+        outcomes: Mapping[str, str] = MappingProxyType({}),
+        cancel: asyncio.Event | None = None,
+        *,
+        opened: Callable[[_Run], Awaitable[None]] | None = None,
+    ) -> RunResult:
+        """``arun`` once its arguments are checked: drive the run under its lease until it ends
+        or pauses. ``opened`` is called with the run before the first step, so a recovery scan
+        can count its pickup, or refuse the run, while nobody else can write to it."""
         async with self._lease(run_id):
             run = await _Run.open(self, run_id)
-            await run.begin(input, approvals or {}, outcomes or {})
+            await run.begin(input, approvals, outcomes)
+            if opened is not None:
+                await opened(run)
             while run.state.finished is None:
                 before = len(run.state.events)
                 cancelled = _is_set(cancel)
@@ -1378,36 +1409,116 @@ class Agent:
         if action.cancel and not run.state.cancel_requested:
             await run.append(CancelRequested())
         waiting = False
+        errors: list[Exception] = []
         for call in action.calls:
             asked = call.id in run.state.outcome_requests
-            ctx = run.context(call, action.turn)
-            entry, ended = await self._left_running(call, ctx, wait=not asked)
-            if entry is not None and ended is not None:
-                if not ended.unknown:
-                    await self._record(run, call, action.turn, ended, _of_last_start(run, ctx))
-                    entry.forget()
-                    continue
-                entry.forget()  # its thread has ended, and how is still unknown
+            left = await self._settle_cut_off(run, call, action.turn, errors, asked=asked)
+            if left is None:
+                continue
             waiting = True
             if not asked:
-                note = self._why_asking(run.state, call, action, entry, ended)
+                why = left.attempt or self._why_asking(run.state, call, action)
+                note = "; ".join(filter(None, (why, left.check))) or None
                 await run.append(OutcomeRequested(turn=action.turn, call=call, note=note))
+        _raise_first(errors, run.run_id)
         return waiting
+
+    async def _settle_cut_off(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        errors: list[Exception],
+        *,
+        asked: bool = False,
+    ) -> _Unsettled | None:
+        """Find out what a call that was cut off did, without a person. None: it has a result
+        now, or a question of its own. Otherwise a person must say, and reads what is known.
+
+        Its own attempt comes first. One left running in this process (a sync tool past its
+        timeout) is waited for, up to its timeout, and how it ends is the call's outcome (ADR
+        0007 I). Only when none runs here is the tool's check asked (``tool(verify=...)``):
+        "no charge yet" would make the model call again beside a thread that is about to
+        charge. Once a person was ``asked``, the check is not: they decide. ``errors`` gets
+        what a hook raised over the check's words."""
+        ctx = _of_last_start(run, run.context(call, turn))
+        entry, ended = await self._left_running(call, ctx, wait=not asked)
+        attempt: str | None = None
+        if entry is not None:
+            if ended is None:
+                return _Unsettled(attempt=_STILL_RUNNING)
+            if not ended.unknown:
+                await self._record(run, call, turn, ended, ctx)
+                entry.forget()
+                return None
+            entry.forget()  # its thread has ended, and how is still unknown
+            why = _redact_urls(ended.output)  # the note is stored, as a result would be
+            attempt = f"its thread ended after its timeout, still with an unknown outcome: {why}"
+        verdict = None if asked else await self.toolbox.verify(call, ctx)
+        if verdict is None:
+            return _Unsettled(attempt)
+        checked = after_cut_off(verdict, self._max_chars(call))
+        if checked is None:
+            unclear = ToolOutcome(output="", error="exception", duration_ms=0.0, unknown=True)
+            seen = await self._shown_verdict(call, unclear, verdict, ctx, errors)
+            return _Unsettled(attempt, could_not_tell(seen))
+        await self._record(run, call, turn, checked.outcome, ctx, checked=checked)
+        return None
+
+    async def _shown_verdict(
+        self,
+        call: ToolCall,
+        outcome: ToolOutcome,
+        verdict: Verdict,
+        ctx: ToolContext,
+        errors: list[Exception],
+    ) -> str | None:
+        """The check's own words as the log may hold them beside ``outcome``: they can quote
+        what an ``on_tool_result`` hook takes out of the result, so they go through the same
+        hooks. None when it said nothing, or when a hook raised (kept in ``errors``)."""
+        if not verdict.text:
+            return None
+        words = dataclasses.replace(outcome, output=verdict.text, full_output=None)
+        try:
+            return await self._shown(call, words, ctx)
+        except Exception as exc:
+            errors.append(exc)
+            return None
+
+    async def _ask_who_is_right(
+        self,
+        run: _Run,
+        call: ToolCall,
+        outcome: ToolOutcome,
+        verdict: Verdict,
+        ctx: ToolContext,
+        errors: list[Exception],
+    ) -> None:
+        """The tool says it succeeded and its check says that nothing happened: nobody knows, so
+        the call gets no result and a person is asked, with what both of them said."""
+        said: str | None = None
+        found: str | None = None
+        try:
+            said = await self._shown(call, outcome, ctx)
+        except Exception as exc:
+            errors.append(exc)  # without the texts, which the hook may have had to clean
+        else:
+            found = await self._shown_verdict(call, outcome, verdict, ctx, errors)
+        note = disagreement(found, said)
+        await run.append(OutcomeRequested(turn=ctx.turn, call=call, note=note), hook_errors=errors)
+
+    def _max_chars(self, call: ToolCall) -> int:
+        tool = self.toolbox.get(call.name)
+        return tool.max_output_chars if tool is not None else DEFAULT_MAX_OUTPUT_CHARS
 
     def _why_asking(
         self,
         state: RunState,
         call: ToolCall,
         action: AwaitOutcome,
-        entry: InFlight | None,
-        ended: ToolOutcome | None,
     ) -> str | None:
-        """What the person should know before checking (``outcome_requested.note``)."""
-        if entry is not None and ended is None:
-            return _STILL_RUNNING
-        if ended is not None:  # the thread ended after its deadline, in a way that says nothing
-            why = _redact_urls(ended.output)  # the note is stored, as a result would be
-            return f"its thread ended after its timeout, still with an unknown outcome: {why}"
+        """What the person should know before checking (``outcome_requested.note``) about a
+        call that no attempt left running in this process says anything about."""
         if not self._idempotent(call):
             return None  # the usual case, which the pause itself explains
         starts = state.attempts[call.id]
@@ -1444,12 +1555,18 @@ class Agent:
             # A hook blocked a call that started before (CORE-1). Its first attempt may have
             # taken effect, so "blocked" would tell the model it did not: the run pauses for
             # a person instead, and runs nothing of this turn until then.
+            raised: list[Exception] = []
             for call, reason in held:
+                left = await self._settle_cut_off(run, call, turn, raised)
+                if left is None:
+                    continue
                 note = (
                     f"a hook blocked running it again ({reason}); an earlier attempt may "
                     "have taken effect"
                 )
+                note = "; ".join(filter(None, (note, left.attempt, left.check)))
                 await run.append(OutcomeRequested(turn=turn, call=call, note=note))
+            _raise_first(raised, run.run_id)
             return
         for finished in skipped:
             await run.append(finished)
@@ -1585,10 +1702,28 @@ class Agent:
         outcome: ToolOutcome,
         ctx: ToolContext,
         errors: list[Exception] | None = None,
+        *,
+        checked: Checked | None = None,
     ) -> None:
         """Store the result of a call that ran, then show it to every ``after_tool``. With
-        ``errors``, an exception from a hook is kept there instead of raised."""
+        ``errors``, an exception from a hook is kept there instead of raised. The tool's check is
+        asked first when it has one (``checked``: it was already), and its verdict is stored
+        with the result."""
         kept = errors if errors is not None else []
+        if checked is None and worth_checking(outcome):
+            try:
+                verdict = await self.toolbox.verify(call, ctx)
+            except asyncio.CancelledError:
+                await self._record_unchecked(run, call, turn, outcome, ctx)
+                raise
+            if verdict is not None:
+                checked = after_run(outcome, verdict, self._max_chars(call))
+                if checked is None:
+                    await self._ask_who_is_right(run, call, outcome, verdict, ctx, kept)
+                    if errors is None:
+                        _raise_first(kept, run.run_id)
+                    return
+                outcome = checked.outcome
         try:
             text = await self._shown(call, outcome, ctx)
         except Exception as exc:
@@ -1596,6 +1731,9 @@ class Agent:
                 raise
             errors.append(exc)  # no result: the call stays open, as after a crash here
             return
+        said = None  # the check's words, where they are not the result itself
+        if checked is not None and not checked.verified:
+            said = await self._shown_verdict(call, outcome, checked.verdict, ctx, kept)
         over = self._offload_over(call, outcome)
         if over is not None and len(text) > over:
             stored = ToolOutputStored(
@@ -1606,6 +1744,8 @@ class Agent:
                 text=text,
                 duration_ms=outcome.duration_ms,
             )
+            if checked is not None:
+                stored = checked.stamp(stored, said)
             await run.append(stored, hook_errors=kept)
             finished = _finished_from(stored)
         else:
@@ -1617,9 +1757,37 @@ class Agent:
                 error=outcome.error,
                 duration_ms=outcome.duration_ms,
             )
+            if checked is not None:
+                finished = checked.stamp(finished, said)
         await self._finish_call(run, call, finished, ctx, kept)
         if errors is None:
             _raise_first(kept, run.run_id)
+
+    async def _record_unchecked(
+        self, run: _Run, call: ToolCall, turn: int, outcome: ToolOutcome, ctx: ToolContext
+    ) -> None:
+        """Someone stops the run while the tool's check looks. That the tool returned is known,
+        and only here, so it is stored as when the check cannot tell. A failure is not: the call
+        stays open, and the check is asked again before a person is. What goes wrong here is
+        only logged, since whoever stopped the run waits for the cancellation."""
+        if outcome.error is not None:
+            return
+        checked = Checked(outcome, still_unknown(_CHECK_STOPPED))
+        errors: list[Exception] = []
+        try:
+            await self._record(run, call, turn, outcome, ctx, errors, checked=checked)
+        except Exception as exc:
+            errors.append(exc)
+        for error in errors:
+            _log_failure(
+                logging.WARNING,
+                "run %r was stopped while the check of call %r looked, and storing what the tool "
+                "had returned raised: %s",
+                run.run_id,
+                call.id,
+                exc=error,
+                log=logger,
+            )
 
     async def _finish_call(
         self,
@@ -2105,6 +2273,15 @@ def _declined(turn: Turn) -> Finish | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Unsettled:
+    """What is known about a cut-off call that a person must be asked about: what became of
+    its last attempt in this process, and what the tool's check said."""
+
+    attempt: str | None = None
+    check: str | None = None
+
+
 def _of_last_start(run: _Run, ctx: ToolContext) -> ToolContext:
     """``ctx`` for the attempt that already started and whose outcome is being recorded (one
     left running in this process): its ``attempt`` is that start's number, as a hook that
@@ -2329,6 +2506,9 @@ def _finished_from(stored: ToolOutputStored) -> ToolFinished:
         name=stored.name,
         output=preview(stored.text, stored.handle),
         duration_ms=stored.duration_ms,
+        verdict=stored.verdict,
+        verdict_note=stored.verdict_note,
+        verified=stored.verified,
     )
 
 
