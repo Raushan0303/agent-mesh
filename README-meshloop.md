@@ -776,6 +776,13 @@ way. A golden case holds what the run held, so read it before you commit it (`--
 function that removes personal data).
 
 - A store holds one version of the agent. After a change, use a new `store=` (CI starts empty).
+- An agent that runs other agents (`as_tool`) is measured with them: the budget, the cost, the tokens
+  and the models in the report cover them all. With a budget, give each one `journal=setup.journal`
+  and its price. If a tool of your own runs an agent, pass `parent=ctx`, and give the cost with the
+  run's id: `ToolResult(..., cost_usd=r.cost_usd, child_run_id=r.run_id)`. Without the id it counts
+  as a fee beside the run, so twice (a WARNING says so).
+- `compare` may print "look again" about a case that fell without failing the gate: luck could still
+  explain it. It says how many new trials of that case would settle it.
 - `judge("Polite, and says what happens next.", model=...)` in `expect=` asks a model to grade.
   Before you trust one, `python -m meshloop.evals label-sheet` writes its trials as a sheet for a
   person to grade, and `calibrate` says how often the two disagree. Labels are of one run's answers:

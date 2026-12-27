@@ -18,6 +18,7 @@ from ..context import Compaction
 from ..tools import cap
 from ..types import Frozen, Price
 from ._util import digest
+from .runner import agent_key
 
 # Those that are one value each.
 _PLAIN = (
@@ -48,6 +49,9 @@ class Settings(Frozen):
     # A digest of each value: a value may name a customer, and the file goes into a repository.
     metadata: dict[str, str]
     tools: dict[str, ToolLimits]
+    # The key of the agent behind each tool that runs one (``Agent.as_tool``), which covers its
+    # model, its prompt and the agents below it. None in a case from before it was kept.
+    agents: dict[str, str] | None = None
 
     @classmethod
     def of(cls, agent: Agent) -> Settings:
@@ -69,6 +73,7 @@ class Settings(Frozen):
                 for schema in agent.toolbox.schemas()
                 if (tool := agent.toolbox.get(schema.name)) is not None
             },
+            agents={tool.name: agent_key(tool.agent) for tool in agent._agent_tools()} or None,
         )
 
     def max_output_chars(self, tool: str) -> int | None:
@@ -92,6 +97,12 @@ class Settings(Frozen):
         for key in _either(self.metadata, now.metadata):
             if self.metadata.get(key) != now.metadata.get(key):
                 yield f"metadata[{key!r}] changed (it tags a request, and no model reads it)"
+        for tool, key in (self.agents or {}).items():
+            if tool in now.tools and (now.agents or {}).get(tool) != key:
+                yield (
+                    f"the agent behind {tool!r} changed (its model, its prompt, its tools, a "
+                    "setting, or an agent it runs)"
+                )
         for tool, limits in self.tools.items():
             if tool in now.tools:
                 for name in ToolLimits.model_fields:

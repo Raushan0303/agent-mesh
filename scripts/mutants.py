@@ -273,8 +273,13 @@ GOLDEN = "every version 1 golden log still loads and folds"
 ON_EVENT = "on_event is called at most once per event, even across a crash"
 EVAL_RESUME = "a crashed eval resumes without buying any model reply twice"
 EVAL_BUDGET = (
-    "a suite without a world overruns its budget by at most one model call per trial running "
+    "a suite without a world overruns its budget by at most one model call per agent running "
     "at once"
+)
+EVAL_FAMILY = (
+    "a suite's budget and report count what a trial's agent and every agent it runs (as_tool, "
+    "arun(parent=ctx)) have spent, each once, also when a budget stop, a timeout or a SIGKILL cut "
+    "the trial off inside one of them"
 )
 EXPORT_LATER = "a run's trace comes from its log alone: exporting it later gives the same spans"
 EXPORTS = "every log the fix round can write exports without error: golden-v1 and golden-v1-shapes"
@@ -430,6 +435,7 @@ REPLAY = "src/meshloop/evals/replay.py"
 REQUESTS = "src/meshloop/evals/_requests.py"
 EVALS_COMMANDS = "src/meshloop/evals/_commands.py"
 RUNNER = "src/meshloop/evals/runner.py"
+FAMILY = "src/meshloop/evals/_family.py"
 INMEMORY = "src/meshloop/memory/inmemory.py"
 GRAPHITI = "src/meshloop/memory/graphiti.py"
 MEMORY_TOOLS = "src/meshloop/memory/tools.py"
@@ -1278,7 +1284,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "eval-missing-tokens-read-as-zero",
         EVAL_OUTAGE,
         "src/meshloop/evals/runner.py",
-        "            self.usage_known = self.usage_known and state.usage_known",
+        "            self.usage_known = self.usage_known and member.usage_known",
         "            self.usage_known = True",
         "a reply without token counts adds zero tokens and says nothing",
     ),
@@ -2228,9 +2234,66 @@ MUTANTS: tuple[Mutant, ...] = (
         "eval-budget-checked-at-twice-the-limit",
         EVAL_BUDGET,
         RUNNER,
-        "        return self.limit is not None and self.spent >= self.limit",
-        "        return self.limit is not None and self.spent >= 2 * self.limit",
+        "        return self.limit is not None and self.spent - sum(self.in_flight.values()) >= self.limit",
+        "        return self.limit is not None and self.spent - sum(self.in_flight.values()) >= 2 * self.limit",
         "the suite counts its budget as spent only at twice the limit",
+    ),
+    Mutant(
+        "eval-budget-a-caller-asks-once-more",
+        EVAL_BUDGET,
+        RUNNER,
+        "        if isinstance(event, ModelRequested | CompactionRequested) and self._stops():",
+        "        if False:",
+        "the caller of an agent that spent the budget still makes its own next model call",
+    ),
+    Mutant(
+        "eval-budget-a-cut-off-call-is-in-flight-for-ever",
+        EVAL_BUDGET,
+        RUNNER,
+        "            finally:\n                self.spend.landed(run_id)\n",
+        "            finally:\n                pass\n",
+        "a call that a tool's timeout cut off never counts against the budget",
+    ),
+    # Layer 5, evals: what the agents below a trial's agent spent.
+    Mutant(
+        "eval-family-only-the-runs-a-caller-heard-of",
+        EVAL_FAMILY,
+        FAMILY,
+        "    for run_id, call_id in by_run.items():\n",
+        "    for run_id, call_id in by_run.items():\n        if run_id not in costs:\n            continue\n",
+        "an agent that was cut off before its caller logged its cost is left out",
+    ),
+    Mutant(
+        "eval-family-an-agent-costs-what-it-started-too",
+        EVAL_FAMILY,
+        FAMILY,
+        "    return state.cost_usd - sum(cost or 0.0 for cost in state.child_costs.values())",
+        "    return state.cost_usd",
+        "the runs that a run started are counted again in its own cost",
+    ),
+    Mutant(
+        "eval-family-an-id-of-its-own-is-forgotten",
+        EVAL_FAMILY,
+        RUNNER,
+        "            plan.named = list(record.named_runs)\n",
+        "",
+        "the next eval does not know of a run that a tool started under an id of its choice",
+    ),
+    Mutant(
+        "eval-family-the-next-eval-counts-callers-only",
+        EVAL_FAMILY,
+        RUNNER,
+        "        for member in tally.members:",
+        "        for member in tally.members[:1]:",
+        "the budget of the next eval forgets what the agents below spent in the last one",
+    ),
+    Mutant(
+        "eval-family-the-caller-is-believed-over-the-log",
+        EVAL_FAMILY,
+        RUNNER,
+        "        if run_id not in self.logged:",
+        "        if True:",
+        "a run counted from its own log is counted again at the total its caller reports",
     ),
     # Layer 8: an export depends on the log alone.
     Mutant(

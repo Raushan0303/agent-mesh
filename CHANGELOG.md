@@ -5,6 +5,44 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: evals of an agent that runs other agents
+
+- What the agents below a trial's agent spent is counted from their own logs, by the suite's budget
+  and by the report, also when a budget stop, a timeout or SIGKILL cut the trial off inside one of
+  them. Before, their cost was known only once the call had ended: five evals in a row with a budget
+  of $0.30 each spent $1.50 and reported $0.0001 (EV-X1, ADR 0005).
+- With `budget_usd`, an agent below that has no price, or a journal of its own, is a `ConfigError`
+  before any model call. Pass `journal=setup.journal` to every agent (default taken 2026-12-27, owner
+  to confirm).
+- Two agents that ran side by side and both found the suite's budget spent crashed the whole eval
+  with an exception group. The trial is now unfinished, as for one. The budget's overrun is at most
+  one model call for each agent running, not for each trial.
+- Once the suite's budget is spent, no model call is sent. The caller of an agent that had spent it
+  made one more, and so did a run whose answer had to be corrected.
+- A call in flight no longer counts as spent when an eval decides whether to go on. Its reservation is
+  the most it could cost, often many times what it does, so trials and agents side by side stopped
+  with most of the budget left. It still counts in the report, and for good once the call is cut off.
+- A trial's record keeps the ids of runs that a tool started under an id of its own
+  (`arun(run_id=..., parent=ctx)`), so they are counted after a crash or a budget stop too
+  (`TrialRecord.named_runs`). An older meshloop refuses such a record.
+- **A tool that runs an agent and reports its cost must name the run**
+  (`ToolResult(..., cost_usd=..., child_run_id=...)`). Without the id the cost counts as a fee beside
+  the run, so an eval counts it twice, and logs a WARNING that names the tool. Before, the run itself
+  was not counted.
+- `timeout_s` and a report's latency hold the time that an agent below used before a crash. A crash
+  inside it gave the trial that time back, and could turn a timeout into a pass.
+- An agent that spent its own budget by itself has failed, also when a call of an agent below was cut
+  off that it was never charged for.
+- `agent_key` covers the agents that an agent runs as tools. A changed model or prompt there was read
+  as the same agent, and its old passes were served from the store. **A store of a suite whose agent
+  runs others is refused: use a new one.** Keys of agents without any are what they were (EV-X2,
+  default taken 2026-12-27, owner to confirm).
+- A report's `models` has an entry for each agent (`agent`, `agent/helper`), and its tokens are those
+  of all of them.
+- A trial with a world starts over when an agent below had acted on the world and the process died.
+  It went on with a new world that never saw the first action.
+- An eval also closes the providers of the agents below.
+
 ### Changed: a failed side effect
 
 - A side effect that fails is an ordinary error only when its failure proves that nothing was done.
@@ -37,6 +75,18 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `python -m meshloop.evals replay` and `meshloop.evals.replay()` take a run that waited for an agent
+  it runs as a tool; it was refused. The agent behind the tool is not run: the result says so and
+  lists its runs, which replay by themselves. A golden case notes when that agent changed; a case recorded before
+  today has nothing to compare, and a new one of such an agent is refused by an older meshloop
+  (EV-X3, EV-X2).
+- A replay takes a run whose limits were raised twice in a row, for example while it waited for an
+  agent. It called the same agent a changed one.
+- A comparison of two reports names a case that fell further than luck often takes one, and that
+  fails nothing: "look again", with the number of trials that would settle it (`Comparison.suspects`,
+  `meshloop.evals.Suspect`). The verdict stays what it was. In a suite of 40 cases at 5 trials, one
+  case that falls from 100% to 40% is now caught or named in 2 runs of 3; the gate alone catches it in
+  1 of 3 (EV-N3, default taken 2026-12-27, owner to confirm).
 - `Price(tiers=...)`, for a model that charges more for longer prompts, such as Claude Haiku 5.5
   above 100,000 prompt tokens. A call's cost and its reservation both use the rates of the prompt's
   size, so a budget holds past the step; with one flat price, a run could spend five times what it
@@ -253,8 +303,8 @@ change is listed under "Unreleased".
   the agent's other settings, so it also names the tool or the setting that changed: side effects
   that no longer take turns, a shorter `max_output_chars`, a price that would now stop the run at
   its budget. What it prints is searched for secrets. From a shell: `python -m meshloop.evals
-  replay` and `golden`. It cannot show how a real model reacts to a change, and says so. A run that
-  waited for an agent used as a tool is refused by name (E3, L-E3; ADR 0005).
+  replay` and `golden`. It cannot show how a real model reacts to a change, and says so
+  (E3, L-E3; ADR 0005).
 - A run can no longer get stuck when the model asked an agent for the same thing twice in one reply
   and that agent's log is gone: once a person said what the first call did, every later `arun`
   raised `LogError`. The second call is now answered as a copy of the first (found by replaying

@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from enum import StrEnum
 from pathlib import Path
 from statistics import fmean, stdev
@@ -133,7 +133,8 @@ class TrialResult(Frozen):
     in those runs had no token counts: the tokens are then partial, at least what is shown.
     ``turns``, ``latency_ms`` and ``prefix_breaks`` describe the last attempt. ``latency_ms``
     is read from the log: the model's time, plus the slowest tool call of each turn, since
-    the calls of a turn run at once.
+    the calls of a turn run at once. A call that runs an agent took at least the time in that
+    agent's own log, also when it was cut off and went on later.
     """
 
     case: str
@@ -320,6 +321,15 @@ class ChangedCase(NewCase):
     baseline_judged: Count
 
 
+class Suspect(Frozen):
+    """A compared case that fell further than luck often takes one, and not far enough to fail the
+    gate. ``trials``: how many new ones in each report would catch a fall as large as this one looks
+    four times in five, with the case compared alone. None: more than 100."""
+
+    case: str
+    trials: Count | None
+
+
 class Comparison(Frozen):
     """A report against a baseline, over the cases both have in the same version.
 
@@ -380,6 +390,7 @@ class Comparison(Frozen):
     never_passed: tuple[str, ...] = ()  # compared cases that passed no trial in either report
     models: tuple[ModelUsed, ...] = ()  # which models ran and judged now (see Report.models)
     baseline_models: tuple[ModelUsed, ...] = ()
+    suspects: tuple[Suspect, ...] = ()  # cases to run again before "OK" is believed, worst first
 
     def table(self) -> str:
         """The comparison for a CI log."""
@@ -507,6 +518,7 @@ class Comparison(Frozen):
                     else ""
                 )
             )
+        lines += self._look_again()
         if self.single_trial:
             lines.append(
                 f"{_many(len(self.single_trial), 'case')} had one trial in a report: one trial "
@@ -515,6 +527,23 @@ class Comparison(Frozen):
                 "agent is scripted"
             )
         return lines
+
+    def _look_again(self) -> Iterator[str]:
+        """What to do about each case that looks worse and fails nothing."""
+        fell = {change.case: change for change in self.changes}
+        for suspect in self.suspects:
+            case, trials = fell[suspect.case], suspect.trials
+            yield (
+                f"look again: {case.case!r} fell from {case.baseline_passed} of "
+                f"{case.baseline_judged} to {case.passed} of {case.judged}, and does not fail the "
+                f"gate, since luck does that to {_pct(case.p_value)} of unchanged cases. To know, "
+                "run this case alone in new stores, before the change and after: "
+                + (
+                    f"with {trials} trials each, a fall this large fails 4 times in 5"
+                    if trials is not None
+                    else "a fall of this size takes more than 100 trials each"
+                )
+            )
 
 
 class Report(Frozen):
@@ -1030,7 +1059,29 @@ def _worth(changes: Sequence[CaseChange], *, max_drop: float, exact: bool) -> di
         if untested
         else min(1.0, stats.FALSE_ALARM_RATE + stats.collapse_chance(pairs)),
         "single_trial": tuple(c.case for c in changes if min(c.judged, c.baseline_judged) == 1),
+        "suspects": _suspects(changes, max_drop=max_drop),
     }
+
+
+def _suspects(changes: Sequence[CaseChange], *, max_drop: float) -> tuple[Suspect, ...]:
+    """The cases that fell beyond ``max_drop``, further than luck often takes one, and that fail no
+    test. In a suite of 40 cases a lone partial fall is mostly like that: the bound that keeps the
+    gate from crying wolf over all of them cannot see it."""
+    named = stats.significant_drops(_pairs(changes), _TEST_RATE)
+    found = [
+        change
+        for i, (change, pair) in enumerate(zip(changes, _pairs(changes), strict=True))
+        if -change.delta > max_drop + _EPSILON
+        and change.p_value <= stats.SUSPICIOUS
+        and not (pair.collapsed or i in named)
+    ]
+    return tuple(
+        Suspect(
+            case=c.case,
+            trials=stats.trials_to_tell(c.baseline, c.pass_rate, _TEST_RATE, max_drop),
+        )
+        for c in sorted(found, key=lambda c: (c.delta, c.case))
+    )
 
 
 def _unaccepted(

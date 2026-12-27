@@ -2159,7 +2159,9 @@ in the key
 through its provider (each setting of a provider meshloop ships that changes the request:
 Anthropic's thinking, cache and fallbacks, an OpenAI-compatible server's extra body fields); or
 left out (how the request travels: the server's address, key, timeouts and retries; metadata;
-the journal; code). Two more tests walk the signatures of the ways `meshloop.tools` makes a tool
+the journal; code). An agent that runs other agents as tools (`Agent.as_tool`) also has the key of
+each of them in its own, so a changed prompt two levels down needs a new store too.
+Two more tests walk the signatures of the ways `meshloop.tools` makes a tool
 (`Tool`, `FunctionTool`, `@tool`) and of each provider meshloop ships, so a tool or provider
 setting is placed on purpose too. A test pins the key's format, which freezes before the first
 paid suite. Changed graders grade the stored runs again, for free. With a world, a trial whose
@@ -2169,10 +2171,22 @@ the same terms; then only the other graders grade the finished run again.
 
 The suite's budget is the SDK's own count: the suite's journal folds each run's log with
 `RunState` after each event, so reservations and lost attempts count as they do in the run's
-`cost_usd`. A run stops between steps, and the suite overruns by at most one model call per
-running trial; a world trial that has acted on its world runs to its end instead. With a budget,
+`cost_usd`. An agent used as a tool has a log of its own, and its caller's log learns what it cost
+only when the call ends or waits. A trial that was cut off before that (the budget, a timeout,
+SIGKILL) looked nearly free, and every later invocation could spend the whole budget again. So the
+harness finds the runs below a trial's run by their ids, which are the idempotency keys of the calls
+in the caller's log (`evals/_family.py`), and counts each run once, from its own log. The id of a run
+that a tool names itself (`arun(run_id=..., parent=ctx)`) is kept in the trial's record before that
+run starts. The trial's cost, its tokens and its models cover them all. The reservation of a call in
+flight is in the spend and in the report, but does not end the suite: it is what the call could cost
+at most, and ending there would throw away calls beside it that are paid for. A call that was cut off
+counts at its reservation from then on. A run stops between steps, and the suite overruns by
+at most one model call per running agent (a trial has one, unless it runs others side by side); a
+world trial that has acted on its world runs to its end instead. With a budget,
 an agent or a judge whose cost could never be known (no price, and a provider that reports none)
-is a `ConfigError` before any model call. `timeout_s` counts a run's time across invocations.
+is a `ConfigError` before any model call, and so is an agent below that has a journal of its own,
+where the eval could not stop it. `timeout_s` counts a run's time across invocations, the time that
+the agents below it used before a crash included.
 
 An error (a trial that could not be judged) is kept in its record as a note, never reused, and
 in no pass rate. So is an outage (`Outcome.OUTAGE`, X1): a run that stopped at its own budget
@@ -2201,7 +2215,10 @@ trial passing to none, with two trials or more, always fails. That rule is outsi
 unchanged case can do it at most 1 time in 4^trials, which matters at 2 or 3 trials and many
 cases (40 cases of 3 trials that pass 80% of the time: 16% of runs), so use 5 trials or more
 there. The table prints the bound with that rule in it, and the smallest drop the gate could
-have caught, next to the verdict.
+have caught, next to the verdict. A case that fell further than one unchanged case in ten does by
+luck, and fails nothing, is named with the number of trials that would settle it (EV-N3): the gate
+alone sees one case of 40 fall from 100% to 40%, at 5 trials, in one run of three, and naming it
+makes that two in three.
 
 A suite too small to test does not pass for that reason. Any drop fails when luck could explain
 even the loss of all the baseline's passes, and a loss of more than half of the pass rate fails
@@ -2271,8 +2288,10 @@ What a replay cannot show: how a real model reacts to a changed request. The rep
 gave to the old one, so a changed prompt is reported as changed, never as better or worse. It also
 does not run a tool's code, a hook, `approve`, or the provider's translation of the request. A run
 whose end only its process knew (a thread that outlived its timeout, a restart that a hook blocked)
-is refused by name, and so is one that waited for an agent used as a tool: what that agent did
-meanwhile is in its own log. A run that crashed is not: the tests replay every row of the
+is refused by name. One that waited for an agent used as a tool replays from its own log, which says
+that it waited, what for, and what came back; the agent behind the tool is not run, the result says
+so, and names its runs, which can be replayed by themselves. A golden case also says when that agent
+changed. A run that crashed is not refused: the tests replay every row of the
 conformance table, and runs of agents made at random (`tests/sdk/test_evals_replay_random.py`), cut
 off after each of their records, as they are and after another process went on with them. One kind
 of run may be called changed when it is not: side effects ran side by side
@@ -2410,7 +2429,8 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A pinned MCP tool that changed is refused ([MCP](#mcp)) | once the client has seen that a pinned MCP tool changed, it is never called, and its new text never reaches the model |
 | The MCP client works with the official MCP Python SDK server ([MCP](#mcp)) | meshloop's MCP client works with the official MCP Python SDK server |
 | An eval that crashed resumes without buying a reply twice ([Evals](#evals)) | a crashed eval resumes without buying any model reply twice |
-| A suite without a world overruns its budget by at most one model call per running trial ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per trial running at once |
+| An eval counts what the agents below its agent spent, also in a trial that was cut off ([Evals](#evals)) | a suite's budget and report count what a trial's agent and every agent it runs (as_tool, arun(parent=ctx)) have spent, each once, also when a budget stop, a timeout or a SIGKILL cut the trial off inside one of them |
+| A suite without a world overruns its budget by at most one model call per running agent ([Evals](#evals)) | a suite without a world overruns its budget by at most one model call per agent running at once |
 | A provider outage is never an agent failure, and a missing token count is never zero ([Evals](#evals)) | an eval never counts a provider outage as an agent failure, and never reads missing token counts as zero |
 | A report's pass@k and pass^k are exact ([Evals](#evals)) | pass@k and pass^k are the unbiased estimators: exact over every way to pick k trials |
 | The eval gate catches a collapsed case, a weakened grader and a deleted case ([Evals](#evals)) | the eval gate fails when one case falls from every trial passing to none, when a suite too small to test loses more than half of its pass rate, and on a changed or removed case unless it is accepted |
