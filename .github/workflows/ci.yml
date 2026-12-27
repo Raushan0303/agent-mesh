@@ -125,6 +125,7 @@ jobs:
       - run: ruff format --check evals
       - run: MYPYPATH=src mypy evals  # as strict as the package
       - run: python -m evals.gate
+      - run: python -m evals.golden  # recorded runs, replayed to the byte: no model is called
 
   memory-graphiti:
     # meshloop.memory against the real graphiti-core, on its embedded Relate graph: no server,

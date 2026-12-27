@@ -3341,10 +3341,10 @@ async def test_a_comparison_fails_when_the_pass_rate_drops_beyond_max_drop_and_b
 
 
 async def test_only_unchanged_cases_are_compared_and_a_change_must_be_accepted():
-    """A case whose input changed measures something else, so it is listed, not compared. The pass rate compared is over the cases both reports have in the same version. But a changed or removed case could hide a regression (a weakened grader, a deleted failing case), so the gate fails on each one until it is accepted by name (ADR 0005, amendment E5); a new case needs no acceptance."""
+    """A case whose input changed measures something else, so it is listed, not compared. The pass rate compared is over the cases both reports have in the same version. But a changed or removed case could hide a regression (a weakened grader, a deleted failing case), so the gate fails on each one until it is accepted by name (ADR 0005, amendment E5); a new case that passes some trial needs no acceptance (test_evals_compare.py has the new and changed cases that pass none)."""
     baseline = report_of({"same": [True, True], "edited": [True, True], "gone": [True, True]})
     now = report_of(
-        {"same": [True, False], "edited": [False, False], "new": [False, False]},
+        {"same": [True, False], "edited": [True, False], "new": [True, False]},
         keys={"edited": "k2"},
     )
     strict = now.compare(baseline, max_drop=0.6)

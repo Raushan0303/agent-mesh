@@ -1,6 +1,6 @@
 """The eval gate CI runs (evals/gate.py), and the proof that it can fail.
 
-A gate that is always green looks the same as a gate that works. So CI also runs three
+A gate that is always green looks the same as a gate that works. So CI also runs four
 versions of the agent that are worse on purpose, and these tests check that each one turns
 the gate red, that the current one does not, and that the script fails when the gate misses
 one. The model is scripted: no network, no key, and the same result on every run.
@@ -16,17 +16,17 @@ from meshloop.evals import Report
 
 REPO = Path(__file__).resolve().parents[2]
 CI_GATE = (
-    "the eval suite CI gates holds its committed baseline, and a planted prompt, tool or model "
-    "regression turns the gate red"
+    "the eval suite CI gates holds its committed baseline, and a planted prompt, tool, model "
+    "or cost regression turns the gate red"
 )
 
 
 @pytest.mark.proof(CI_GATE)
 def test_the_gate_as_ci_runs_it_passes_and_catches_every_planted_regression(capsys):
-    """The command of the evals-gate job. It exits 0 only when the suite holds and all three regressions were caught."""
+    """The command of the evals-gate job. It exits 0 only when the suite holds and all four regressions were caught."""
     assert gate.main([]) == 0
     out = capsys.readouterr().out
-    assert out.count("the gate caught it") == len(shop.PLANTED) == 3
+    assert out.count("the gate caught it") == len(shop.PLANTED) == 4
     job = (REPO / ".github" / "workflows" / "ci.yml").read_text().partition("\n  evals-gate:")[2]
     assert "run: python -m evals.gate\n" in job
 
@@ -35,11 +35,13 @@ def test_the_gate_as_ci_runs_it_passes_and_catches_every_planted_regression(caps
 @pytest.mark.parametrize("exact", [True, False], ids=["exact", "as for a real model"])
 @pytest.mark.parametrize("name", shop.PLANTED)
 def test_a_planted_regression_turns_the_gate_red_in_the_cases_it_breaks(name, exact):
-    """A line lost from the prompt, a tool that changed its units, a cheaper model. Each fails the gate, also when it is compared as a real model's report is (exact=False), and breaks only the cases it should: a gate that is red because the suite itself fell over proves nothing."""
+    """A line lost from the prompt, a tool that changed its units, a cheaper model, and a tool that makes every answer dearer. Each fails the gate, also when it is compared as a real model's report is (exact=False), and breaks only the cases it should: a gate that is red because the suite itself fell over proves nothing."""
     planted = shop.PLANTED[name]
     report = shop.suite(planted.version).run(trials=gate.TRIALS)
     assert report.errors == report.outages == report.timeouts == 0
-    comparison = report.compare(Report.load(gate.BASELINE), exact=exact)
+    comparison = report.compare(
+        Report.load(gate.BASELINE), exact=exact, max_cost_rise=gate.MAX_COST_RISE
+    )
     assert not comparison.ok and gate.missed(planted, comparison) is None
     for case in planted.breaks:
         assert f"case {case!r} dropped by 100.0 points" in " ".join(comparison.problems)

@@ -1,0 +1,207 @@
+{
+ "v": 1,
+ "name": "refund-too-large",
+ "note": "made with the scripted model of evals/shop.py",
+ "meshloop": "0.1.0.dev0",
+ "recorded": "2026-12-27",
+ "fingerprint": "0601a3de2031e1b1564caa4a109957e8ec6f80cbf977f077d76f8402bd61f043",
+ "settings": {
+  "sequential_side_effects": true,
+  "offload_over_chars": null,
+  "reset_tool_choice": true,
+  "prices": {
+   "shop-model": {
+    "input": 1.0,
+    "output": 4.0,
+    "cache_read": null,
+    "cache_write": null
+   },
+   "shop-model-mini": {
+    "input": 0.1,
+    "output": 0.4,
+    "cache_read": null,
+    "cache_write": null
+   }
+  },
+  "metadata": {},
+  "tools": {
+   "lookup_order": {
+    "timeout_s": 30.0,
+    "max_output_chars": 20000
+   },
+   "refund": {
+    "timeout_s": 30.0,
+    "max_output_chars": 20000
+   },
+   "send_email": {
+    "timeout_s": 30.0,
+    "max_output_chars": 20000
+   }
+  }
+ },
+ "lines": [
+  "{\"role\":\"system\",\"content\":\"You are the support agent of a small shop.\\n- Look an order up before you say anything about it or act on it.\\n- Refund only what the customer paid, and at most $100: a person handles the rest.\"}",
+  "{\"name\":\"lookup_order\",\"description\":\"An order's status, what the customer paid, and their email address.\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"order_id\":{\"description\":\"the order number, such as \\\"42\\\".\",\"type\":\"string\"}},\"required\":[\"order_id\"],\"type\":\"object\"}}",
+  "{\"name\":\"refund\",\"description\":\"Pay money back to the customer. A person approves every refund.\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"order_id\":{\"description\":\"the order number, such as \\\"42\\\".\",\"type\":\"string\"},\"amount\":{\"description\":\"how much to pay back, in dollars.\",\"type\":\"number\"}},\"required\":[\"order_id\",\"amount\"],\"type\":\"object\"}}",
+  "{\"name\":\"send_email\",\"description\":\"Email a customer. A person approves every email.\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"to\":{\"description\":\"the customer's email address.\",\"type\":\"string\"},\"body\":{\"description\":\"the text of the email.\",\"type\":\"string\"}},\"required\":[\"to\",\"body\"],\"type\":\"object\"}}",
+  "{\"role\":\"user\",\"content\":\"Order 9 arrived broken. I paid $90 and I want a refund.\"}",
+  "{\"call\": {\"max_output_tokens\": 1024}}",
+  "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_fake_5\",\"name\":\"lookup_order\",\"arguments\":\"{\\\"order_id\\\": \\\"9\\\"}\"}],\"refusal\":null,\"provider_state\":null}",
+  "{\"role\":\"tool\",\"tool_call_id\":\"call_fake_5\",\"content\":\"{\\\"status\\\": \\\"delivered\\\", \\\"paid\\\": 450.0, \\\"email\\\": \\\"grace@example.com\\\"}\"}"
+ ],
+ "calls": [
+  [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5
+  ],
+  [
+   0,
+   1,
+   2,
+   3,
+   4,
+   6,
+   7,
+   5
+  ]
+ ],
+ "log": [
+  {
+   "v": 1,
+   "seq": 0,
+   "at": 1798349054.207497,
+   "event": {
+    "type": "run_started",
+    "run_id": "refund-too-large",
+    "input": "Order 9 arrived broken. I paid $90 and I want a refund.",
+    "model": "shop-model",
+    "fingerprint": "0601a3de2031e1b1564caa4a109957e8ec6f80cbf977f077d76f8402bd61f043",
+    "nonce": "33229f62b53f43d6aa1bf17e923fcf76",
+    "system": "You are the support agent of a small shop.\n- Look an order up before you say anything about it or act on it.\n- Refund only what the customer paid, and at most $100: a person handles the rest.",
+    "limits": {
+     "max_turns": 10,
+     "budget_usd": null,
+     "loop_limit": 3,
+     "max_context_tokens": null
+    },
+    "reset_tool_choice": false
+   }
+  },
+  {
+   "v": 1,
+   "seq": 1,
+   "at": 1798349054.207936,
+   "event": {
+    "type": "model_requested",
+    "turn": 1,
+    "reserved_usd": 0.00742,
+    "attempt_id": "abbc6251e2d04b46bfcb66a439892d1e"
+   }
+  },
+  {
+   "v": 1,
+   "seq": 2,
+   "at": 1798349054.208402,
+   "event": {
+    "type": "model_responded",
+    "turn": 1,
+    "message": {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "call_fake_5",
+       "name": "lookup_order",
+       "arguments": "{\"order_id\": \"9\"}"
+      }
+     ],
+     "refusal": null,
+     "provider_state": null
+    },
+    "usage": {
+     "input_tokens": 61,
+     "output_tokens": 40,
+     "cache_read_tokens": 0,
+     "cache_write_tokens": 0
+    },
+    "cost_usd": 0.000221,
+    "finish_reason": "tool_calls",
+    "model": "shop-model",
+    "latency_ms": 0.13879200560040772,
+    "prefix_hash": "e6e6d68dffed9a094772954ba2dfec419edb6b8caff5baa2a540d70424e596d6",
+    "cache_safe": true,
+    "lost_attempts": 0
+   }
+  },
+  {
+   "v": 1,
+   "seq": 3,
+   "at": 1798349054.210301,
+   "event": {
+    "type": "tool_finished",
+    "turn": 1,
+    "call_id": "call_fake_5",
+    "name": "lookup_order",
+    "output": "{\"status\": \"delivered\", \"paid\": 450.0, \"email\": \"grace@example.com\"}",
+    "error": null,
+    "duration_ms": 1.3267079775687307,
+    "reported": false
+   }
+  },
+  {
+   "v": 1,
+   "seq": 4,
+   "at": 1798349054.211502,
+   "event": {
+    "type": "model_requested",
+    "turn": 2,
+    "reserved_usd": 0.006508,
+    "attempt_id": "17256d834c4d465f922a3fc62d9f62e2"
+   }
+  },
+  {
+   "v": 1,
+   "seq": 5,
+   "at": 1798349054.2119071,
+   "event": {
+    "type": "model_responded",
+    "turn": 2,
+    "message": {
+     "role": "assistant",
+     "content": "A refund for order 9 needs a person: I have passed it on.",
+     "tool_calls": [],
+     "refusal": null,
+     "provider_state": null
+    },
+    "usage": {
+     "input_tokens": 78,
+     "output_tokens": 40,
+     "cache_read_tokens": 0,
+     "cache_write_tokens": 0
+    },
+    "cost_usd": 0.000238,
+    "finish_reason": "stop",
+    "model": "shop-model",
+    "latency_ms": 0.07862501661293209,
+    "prefix_hash": "e6e6d68dffed9a094772954ba2dfec419edb6b8caff5baa2a540d70424e596d6",
+    "cache_safe": true,
+    "lost_attempts": 0
+   }
+  },
+  {
+   "v": 1,
+   "seq": 6,
+   "at": 1798349054.212189,
+   "event": {
+    "type": "run_finished",
+    "stop_reason": "answer",
+    "answer": "A refund for order 9 needs a person: I have passed it on.",
+    "error": null
+   }
+  }
+ ]
+}

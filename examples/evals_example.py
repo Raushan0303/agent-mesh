@@ -238,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", default="eval-report.json")
     parser.add_argument("--baseline", help="a saved report to compare with")
     parser.add_argument("--max-drop", type=float, default=0.05)
+    parser.add_argument("--max-cost-rise", type=float, help="0.2 allows a fifth more a trial")
     args = parser.parse_args(argv)
 
     report = SUITE.run(
@@ -246,7 +247,12 @@ def main(argv: list[str] | None = None) -> int:
     print(report.table())
     report.save(args.report)
     if args.baseline and Path(args.baseline).exists():
-        comparison = report.compare(Report.load(args.baseline), max_drop=args.max_drop, exact=True)
+        comparison = report.compare(
+            Report.load(args.baseline),
+            max_drop=args.max_drop,
+            exact=True,
+            max_cost_rise=args.max_cost_rise,
+        )
         print(comparison.table())
         return 0 if comparison.ok else 1
     return 0 if report.complete and report.passed == report.finished else 1

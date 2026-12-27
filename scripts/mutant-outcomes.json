@@ -1,4 +1,8 @@
 {
+  "accepted-change-may-fail": {
+    "result": "killed",
+    "fingerprint": "418b466500533cae"
+  },
   "boxed-a-cancel-stops-the-removal": {
     "result": "killed",
     "fingerprint": "a342433a6eee95de"
@@ -55,17 +59,29 @@
     "result": "killed",
     "fingerprint": "ba04bb93d59bf1a1"
   },
+  "calibration-on-few-failures": {
+    "result": "killed",
+    "fingerprint": "a0679c4300637104"
+  },
+  "changed-case-quiet": {
+    "result": "killed",
+    "fingerprint": "ff5cb9384a6c7a30"
+  },
   "ci-gate-always-ok": {
     "result": "killed",
-    "fingerprint": "e7b6a49c6fcfa737"
+    "fingerprint": "141920eb164b30f2"
   },
   "ci-gate-ignores-a-missed-regression": {
     "result": "killed",
-    "fingerprint": "8314b9d4a2938cc7"
+    "fingerprint": "26a42c640f94eef3"
+  },
+  "ci-gate-ignores-the-cost": {
+    "result": "killed",
+    "fingerprint": "b7f39c20d58bb17b"
   },
   "ci-gate-ignores-the-suite": {
     "result": "killed",
-    "fingerprint": "053d268329297f24"
+    "fingerprint": "c695dfa9e61d5a29"
   },
   "config-fingerprint-not-checked": {
     "result": "killed",
@@ -110,6 +126,18 @@
   "copied-short-values-pass": {
     "result": "killed",
     "fingerprint": "7a52f08795a55b56"
+  },
+  "cost-limit-ignored": {
+    "result": "killed",
+    "fingerprint": "5a7c232eb6625b8d"
+  },
+  "cost-limit-too-loose": {
+    "result": "killed",
+    "fingerprint": "52363acc92384f34"
+  },
+  "cost-unknown-is-free": {
+    "result": "killed",
+    "fingerprint": "0a7bba3daa04cffa"
   },
   "cut-off-every-call-reruns": {
     "result": "killed",
@@ -207,6 +235,10 @@
     "result": "killed",
     "fingerprint": "1c31c0a0cf17ed89"
   },
+  "false-passes-of-all-trials": {
+    "result": "killed",
+    "fingerprint": "fd8cf80085ad3b45"
+  },
   "fence-off-for-a-lease-holder": {
     "result": "killed",
     "fingerprint": "af40fd2a9cadc455"
@@ -295,9 +327,41 @@
     "result": "killed",
     "fingerprint": "6ff7ba26ee9642a3"
   },
+  "golden-byte-of-the-line": {
+    "result": "killed",
+    "fingerprint": "a9a22a9ebbd312c9"
+  },
+  "golden-command-always-ok": {
+    "result": "killed",
+    "fingerprint": "e3958f85262d2538"
+  },
+  "golden-ignores-the-loop": {
+    "result": "killed",
+    "fingerprint": "40d59b7375f5069a"
+  },
+  "golden-ignores-the-order-of-payments": {
+    "result": "killed",
+    "fingerprint": "419672a57f1cfc15"
+  },
+  "golden-ignores-the-request": {
+    "result": "killed",
+    "fingerprint": "28b05f68897e1a9f"
+  },
   "golden-limits-required": {
     "result": "killed",
     "fingerprint": "47d664c359fa31c9"
+  },
+  "golden-pays-the-old-price": {
+    "result": "killed",
+    "fingerprint": "09b7e5499e4175d2"
+  },
+  "golden-serves-the-old-cut": {
+    "result": "killed",
+    "fingerprint": "c36159aa098b339d"
+  },
+  "golden-without-the-call-settings": {
+    "result": "killed",
+    "fingerprint": "2b875c47f1b62d2b"
   },
   "inferroute-the-preset-reports-no-cost": {
     "result": "killed",
@@ -323,6 +387,10 @@
     "result": "killed",
     "fingerprint": "d16143e050a6ecba"
   },
+  "kappa-half-of-chance": {
+    "result": "killed",
+    "fingerprint": "3526f6c48240a51a"
+  },
   "key-escaped-echo-missed": {
     "result": "killed",
     "fingerprint": "29ee2fa73afc10a2"
@@ -346,6 +414,10 @@
   "killed-key-changes-with-the-attempt": {
     "result": "killed",
     "fingerprint": "f1bfa9b28f65c58f"
+  },
+  "labels-of-another-run": {
+    "result": "killed",
+    "fingerprint": "ef0868daa5debc23"
   },
   "limits-the-logged-limits-ignored": {
     "result": "killed",
@@ -491,6 +563,14 @@
     "result": "killed",
     "fingerprint": "d980082da286a90e"
   },
+  "new-case-cannot-be-accepted": {
+    "result": "killed",
+    "fingerprint": "79ed3692056ae6e4"
+  },
+  "new-case-quiet": {
+    "result": "killed",
+    "fingerprint": "0a3818a58b9b211f"
+  },
   "on-event-shown-twice": {
     "result": "killed",
     "fingerprint": "c951182727f0e1dc"
@@ -574,6 +654,22 @@
   "registered-the-cut-leaves-a-start": {
     "result": "killed",
     "fingerprint": "1eada3fbe591f229"
+  },
+  "replay-calls-the-model": {
+    "result": "killed",
+    "fingerprint": "5c87eadbb2eb43b6"
+  },
+  "replay-forgets-a-cancel": {
+    "result": "killed",
+    "fingerprint": "e8b5a3e6a3c55a10"
+  },
+  "replay-loses-a-stored-output": {
+    "result": "killed",
+    "fingerprint": "1f7c2064a5988dff"
+  },
+  "replay-runs-the-tools": {
+    "result": "killed",
+    "fingerprint": "612490b672fba32b"
   },
   "resume-forgets-a-started-call": {
     "result": "killed",

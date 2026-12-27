@@ -12,6 +12,10 @@ function of the request. A call after the script ran out fails the test loudly, 
 also how "resuming a finished run calls nothing" is checked. ``reply``, ``calls`` and
 ``refusal`` build the usual responses.
 
+``FakeLLM.from_records`` takes the script from a stored run's log: the replies its model gave.
+(``meshloop.evals.replay`` goes further: it also answers for the tools and the people of the
+run, and says what today's agent does differently.)
+
 ``FakeLLM`` can also stream (``StreamingProvider``): ``stream`` takes the same next step and
 yields the reply's text a word at a time, then each tool call, then the response.
 """
@@ -22,9 +26,11 @@ import inspect
 import itertools
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from typing import Any
 
+from .errors import ProviderError
+from .events import Event, ModelFailed, ModelRequested, ModelResponded, Record
 from .types import (
     AssistantMessage,
     ModelRequest,
@@ -54,6 +60,15 @@ class FakeLLM:
     def __init__(self, *script: Step) -> None:
         self._script: list[Step] = list(script)
         self.requests: list[ModelRequest] = []
+
+    @classmethod
+    def from_records(cls, records: Iterable[Record]) -> FakeLLM:
+        """The model of a stored run (``await journal.load(run_id)``): it gives the replies, and
+        fails with the errors, that the log holds, in order and for free. Each reply keeps its
+        tokens, its cost and its call ids. A call that a crash cut off left no reply, so it is
+        left out: a new run is not cut off there. It never looks at what it is asked."""
+        steps = recorded_steps(record.event for record in records)
+        return cls(*[step for step in steps if step is not None])
 
     @property
     def calls_made(self) -> int:
@@ -93,6 +108,42 @@ class FakeLLM:
         for index, c in enumerate(response.message.tool_calls):
             yield ToolCallDelta(index=index, id=c.id, name=c.name, arguments=c.arguments)
         yield response
+
+
+def recorded_steps(events: Iterable[Event]) -> list[ModelResponse | ProviderError | None]:
+    """What came back for each model call a log holds, in order: the reply, the provider's
+    failure, or None for a call that was sent and whose reply never reached the log."""
+    steps: list[ModelResponse | ProviderError | None] = []
+    waiting = False  # a request has gone out, and nothing has come back yet
+    for event in events:
+        if isinstance(event, ModelRequested):
+            if waiting:
+                steps.append(None)
+            waiting = True
+        elif isinstance(event, ModelResponded | ModelFailed):
+            steps.append(_as_it_came(event))
+            waiting = False
+    return [*steps, None] if waiting else steps
+
+
+def _as_it_came(event: ModelResponded | ModelFailed) -> ModelResponse | ProviderError:
+    """The provider's answer that the agent wrote down as ``event``. The cost the log holds is
+    given as one the provider reported, so it is not worked out again from today's prices."""
+    if isinstance(event, ModelFailed):
+        return ProviderError(
+            event.error,
+            status=event.status,
+            retryable=event.retryable,
+            lost_attempts=event.lost_attempts,
+        )
+    return ModelResponse(
+        message=event.message,
+        usage=event.usage,
+        finish_reason=event.finish_reason,
+        model=event.model,
+        cost_usd=event.cost_usd,
+        lost_attempts=event.lost_attempts,
+    )
 
 
 def call(
@@ -170,4 +221,13 @@ def refusal(
     )
 
 
-__all__ = ["FakeLLM", "ScriptExhausted", "Step", "call", "calls", "refusal", "reply"]
+__all__ = [
+    "FakeLLM",
+    "ScriptExhausted",
+    "Step",
+    "call",
+    "calls",
+    "recorded_steps",
+    "refusal",
+    "reply",
+]

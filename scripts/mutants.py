@@ -248,8 +248,32 @@ GATE_HONEST = (
     "says it can detect at least 3 times in 4"
 )
 CI_GATE = (
-    "the eval suite CI gates holds its committed baseline, and a planted prompt, tool or model "
-    "regression turns the gate red"
+    "the eval suite CI gates holds its committed baseline, and a planted prompt, tool, model "
+    "or cost regression turns the gate red"
+)
+COST_GATE = (
+    "a gate with a cost limit fails when a trial costs more than the limit allows, and when the "
+    "cost is not known"
+)
+NEW_CASE = (
+    "a new or changed case that passes no trial fails the gate until it is accepted as failing"
+)
+JUDGE_MEASURED = (
+    "a judge's calibration gives the agreement, Cohen's kappa and the false-pass rate of a "
+    "table worked out by hand, and refuses too few labels and labels of other answers"
+)
+REPLAYS = (
+    "a recorded run, whole or cut off after any record, replays with no model call and no tool "
+    "run and comes out as it was recorded, or is refused by name"
+)
+GOLDEN_FAILS = (
+    "a golden case fails when the agent would now send another byte or its loop would decide "
+    "differently, and names the part, the byte and the model calls"
+)
+SETTINGS_SEEN = (
+    "a golden case does not pass in silence when a setting that no log shows changes: side "
+    "effects that no longer take turns, a result now cut shorter and a price that would stop "
+    "the run each fail it"
 )
 INTERVAL = (
     "a pass rate's 95% interval holds the true rate about 95 times in 100, averaged over true "
@@ -291,6 +315,11 @@ MCP_CLIENT = "src/meshloop/mcp/_client.py"
 REPORT = "src/meshloop/evals/report.py"
 STATS = "src/meshloop/evals/stats.py"
 EVALS_GATE = "evals/gate.py"
+SPENDING = "src/meshloop/evals/_spending.py"
+CALIBRATION = "src/meshloop/evals/calibration.py"
+REPLAY = "src/meshloop/evals/replay.py"
+REQUESTS = "src/meshloop/evals/_requests.py"
+EVALS_COMMANDS = "src/meshloop/evals/_commands.py"
 RUNNER = "src/meshloop/evals/runner.py"
 INMEMORY = "src/meshloop/memory/inmemory.py"
 GRAPHITI = "src/meshloop/memory/graphiti.py"
@@ -1783,6 +1812,198 @@ MUTANTS: tuple[Mutant, ...] = (
         "        failed = failed or why is not None",
         "        failed = failed",
         "a gate that stopped catching planted regressions leaves CI green",
+    ),
+    Mutant(
+        "ci-gate-ignores-the-cost",
+        CI_GATE,
+        EVALS_GATE,
+        "exact=True, max_cost_rise=MAX_COST_RISE)",
+        "exact=True, max_cost_rise=None)",
+        "an agent that costs far more for the same answers passes CI",
+    ),
+    Mutant(
+        "cost-limit-too-loose",
+        COST_GATE,
+        SPENDING,
+        "cost.now <= cost.baseline * (1 + limit)",
+        "cost.now <= cost.baseline * (1.01 + limit)",
+        "the limit lets more through than it says",
+    ),
+    Mutant(
+        "cost-unknown-is-free",
+        COST_GATE,
+        SPENDING,
+        "return fmean(known) if known and len(known) == len(values) else None",
+        "return fmean(known) if known else 0.0",
+        "an agent whose model has no price passes every limit",
+    ),
+    Mutant(
+        "cost-limit-ignored",
+        COST_GATE,
+        REPORT,
+        "problems += [] if too_dear is None else [too_dear]",
+        "problems += []",
+        "the cost is printed, and the limit does nothing",
+    ),
+    Mutant(
+        "new-case-quiet",
+        NEW_CASE,
+        REPORT,
+        "        problems += _never_passed([c for c in failing if c.case not in accept_failing])\n",
+        "",
+        "a case that fails from the start enters the baseline, and nobody is told",
+    ),
+    Mutant(
+        "new-case-cannot-be-accepted",
+        NEW_CASE,
+        REPORT,
+        "_never_passed([c for c in failing if c.case not in accept_failing])",
+        "_never_passed(failing)",
+        "a case that is meant to fail for now keeps CI red",
+    ),
+    Mutant(
+        "changed-case-quiet",
+        NEW_CASE,
+        REPORT,
+        "failing = [c for c in (*new, *edited) if c.never_passed]",
+        "failing = [c for c in new if c.never_passed]",
+        "a case that is edited until it fails every trial enters the baseline",
+    ),
+    Mutant(
+        "accepted-change-may-fail",
+        NEW_CASE,
+        REPORT,
+        "if c.case not in accept_failing])",
+        "if c.case not in {*accept, *accept_failing}])",
+        "naming a case as changed also hides that it now passes nothing",
+    ),
+    Mutant(
+        "kappa-half-of-chance",
+        JUDGE_MEASURED,
+        CALIBRATION,
+        "chance = person * judge + (1 - person) * (1 - judge)",
+        "chance = person * judge",
+        "chance agreement on failures is not taken off, so every judge looks better",
+    ),
+    Mutant(
+        "false-passes-of-all-trials",
+        JUDGE_MEASURED,
+        CALIBRATION,
+        "false_pass_rate=false_passes / failed,",
+        "false_pass_rate=false_passes / total,",
+        "the more trials pass, the better the judge looks at catching the bad ones",
+    ),
+    Mutant(
+        "calibration-on-few-failures",
+        JUDGE_MEASURED,
+        CALIBRATION,
+        "        if count < MIN_OF_EACH:",
+        "        if count < 1:",
+        "a false-pass rate is printed from a handful of failures",
+    ),
+    Mutant(
+        "labels-of-another-run",
+        JUDGE_MEASURED,
+        CALIBRATION,
+        "    _refuse_other_answers(trials, labels, accept_unkeyed=accept_unkeyed)\n",
+        "",
+        "a person's labels are put on answers that they never read",
+    ),
+    Mutant(
+        "replay-calls-the-model",
+        REPLAYS,
+        REPLAY,
+        '            "provider": self,',
+        '            "provider": agent.provider,',
+        "a replay in CI sends paid requests",
+    ),
+    Mutant(
+        "replay-runs-the-tools",
+        REPLAYS,
+        REPLAY,
+        '        object.__setattr__(tools, "run", self._run_tool)\n',
+        "",
+        "a replay sends the refund again",
+    ),
+    Mutant(
+        "replay-forgets-a-cancel",
+        REPLAYS,
+        REPLAY,
+        "cancelled = bool(after) and _is_a_cancel(after[0])",
+        "cancelled = False",
+        "a cancelled run replays as one that went on",
+    ),
+    Mutant(
+        "replay-loses-a-stored-output",
+        REPLAYS,
+        REPLAY,
+        "return _finished_from(stored) if found is None and stored is not None else found",
+        "return found",
+        "a run that died between a stored output and its result replays as another run",
+    ),
+    Mutant(
+        "golden-ignores-the-request",
+        GOLDEN_FAILS,
+        REPLAY,
+        "return not self.requests and self.decision is None",
+        "return self.decision is None",
+        "a changed prompt is printed, and the case passes",
+    ),
+    Mutant(
+        "golden-ignores-the-loop",
+        GOLDEN_FAILS,
+        REPLAY,
+        "return not self.requests and self.decision is None",
+        "return not self.requests",
+        "a refund that no longer asks a person is printed, and the case passes",
+    ),
+    Mutant(
+        "golden-ignores-the-order-of-payments",
+        SETTINGS_SEEN,
+        REPLAY,
+        "        if before == now:",
+        "        if True:",
+        "two payments that used to take turns now start together, and the case passes",
+    ),
+    Mutant(
+        "golden-serves-the-old-cut",
+        SETTINGS_SEEN,
+        REPLAY,
+        "cut = cut_as_today(result.output, was, now)",
+        "cut = result.output",
+        "the model would now read 200 characters of a result, and the case shows it 5,000",
+    ),
+    Mutant(
+        "golden-pays-the-old-price",
+        SETTINGS_SEEN,
+        REPLAY,
+        "if self._was is None or self._was.prices == dict(self._agent.prices):",
+        "if True:",
+        "a price that would now stop the run at its budget is not seen",
+    ),
+    Mutant(
+        "golden-without-the-call-settings",
+        GOLDEN_FAILS,
+        REQUESTS,
+        "    return (*rendered, json.dumps({_CALL: settings})) if settings else tuple(rendered)",
+        "    return tuple(rendered)",
+        "a changed temperature is not seen",
+    ),
+    Mutant(
+        "golden-byte-of-the-line",
+        GOLDEN_FAILS,
+        REQUESTS,
+        "byte=None if start is None else start + before,",
+        "byte=None if start is None else before,",
+        "the byte counts from the start of the part, not of the request",
+    ),
+    Mutant(
+        "golden-command-always-ok",
+        GOLDEN_FAILS,
+        EVALS_COMMANDS,
+        "    return 1 if changed and not args.update else 0",
+        "    return 0",
+        "CI prints what changed, and stays green",
     ),
     Mutant(
         "interval-one-sided",

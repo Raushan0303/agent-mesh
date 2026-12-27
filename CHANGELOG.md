@@ -7,6 +7,40 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `meshloop.evals`: a recorded run can be replayed, for free, on the agent of today. `replay(agent,
+  "run-42")` takes the model's replies, the tools' results and the people's answers from the run's
+  log, in any journal; no model is called and no tool runs. It says which part of the request
+  changed, at which byte and in which model calls, and the first step that the loop now decides
+  differently. A golden case (`Golden.record`, `save`, `load`, `replay`) keeps the requests too, and
+  the agent's other settings, so it also names the tool or the setting that changed: side effects
+  that no longer take turns, a shorter `max_output_chars`, a price that would now stop the run at
+  its budget. What it prints is searched for secrets. From a shell: `python -m meshloop.evals
+  replay` and `golden`. It cannot show how a real model reacts to a change, and says so (E3,
+  L-E3; ADR 0005).
+- `evals/golden.py`: CI replays seven recorded runs of the shop's agent, and fails when one comes
+  out differently or when one of four planted changes is not caught. `python -m evals.golden
+  record` makes such cases from a real model (E3).
+- `FakeLLM.from_records(records)`: a scripted model with the replies of a stored run (E3).
+- `Report.compare` prints what a mean trial costs, in dollars, tokens and time, next to the pass
+  rates, and the cases whose cost rose most. `max_cost_rise=0.2` (`--max-cost-rise 0.2`) fails the
+  gate when the cost rose by more than that part, or is unknown. Before, an agent that cost fifty
+  times as much compared as "OK" (EV-N1; ADR 0005).
+- A new or changed eval case that passes no trial fails the gate until `accept_failing=`
+  (`--accept-failing FILE`) names it. `accept=` still accepts a change, and no longer hides that the
+  case now passes nothing. A comparison shows how each new and changed case did, and names the cases
+  that have never passed. **A gate that was green with such a case turns red** (EV-N2; ADR 0005).
+- An eval report names the model, the settings and the dates of the agent and of each judge
+  (`Report.models`), and a comparison warns when a judge's snapshot moved or a judge runs on the
+  model it judges. A meshloop from before this refuses reports and trial stores written from now
+  on; older ones are read as before (E6; ADR 0005).
+- `meshloop.evals.calibration`: a judge against a person's labels. `label-sheet` writes the trials
+  for a person to grade, without the judge's verdict, and `calibrate` prints the agreement, Cohen's
+  kappa and the false-pass rate, each with its interval. It refuses too few labels, and labels of
+  other answers than the report's: each row of the sheet carries a key of the answer it shows (E6;
+  ADR 0005).
+- `python -m meshloop.evals` exits with 2, not 1, when the code it loads or the command itself
+  raises: 1 means that something changed or dropped (E3).
+- README: an Evals section to follow in five minutes without a key, run line by line by a test (E7).
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the
@@ -179,7 +213,7 @@ change is listed under "Unreleased".
 - `meshloop.evals`: two graders. `called_with(tool, arguments)` checks the arguments the model
   sent, and `in_order(*tools)` the order of its calls (E14).
 - CI: the `evals-gate` job gates a scripted suite (`evals/`) against a committed baseline, and
-  fails when a planted prompt, tool or model regression does not turn that gate red (E2, L-E2).
+  fails when a planted prompt, tool, model or cost regression does not turn that gate red (E2, L-E2).
 - `meshloop.evals`: a grader that raises is logged without its traceback, and the secrets of URLs
   in its error, or in the text of an assertion that fails its check, are redacted in the log, the
   trial's record and the report (N5).

@@ -28,6 +28,10 @@
     # In CI, fail when the pass rate drops by more than 5 points against a saved baseline:
     #   python -m meshloop.evals compare eval-report.json baseline.json --max-drop 0.05
 
+    # Free, on every change: a recorded run, replayed on the agent of today (``replay.py``).
+    golden = Golden.record(agent, "run-42", name="refund")      # once; save it, and commit it
+    assert golden.replay(agent).ok                              # the same bytes, the same steps
+
 What it promises (``runner.py`` has the details):
 
 * Every run is journaled under an id derived from the suite, the case and the trial, and
@@ -59,12 +63,24 @@ What it promises (``runner.py`` has the details):
   drops by more than ``max_drop`` and by more than luck explains, when a case goes from
   every trial passing to none, when a case changed or was removed and ``accept=``
   (``--accept FILE``) does not name it, and while either report holds errors, outages or
-  unfinished trials. It prints the smallest drop it could have caught. An agent on a
-  scripted model does not vary: compare its reports with ``exact=True`` (``--exact``).
+  unfinished trials. So does a new or changed case that passed no trial, unless
+  ``accept_failing=`` (``--accept-failing FILE``) names it. It prints
+  the smallest drop it could have caught, and what a mean trial costs in both reports;
+  ``max_cost_rise=`` makes a larger rise fail. An agent on a scripted model does not vary:
+  compare its reports with ``exact=True`` (``--exact``).
+* A report names the model, settings and dates of the agent and of each judge, and
+  ``calibrate`` says how well a judge agrees with a person's labels (``calibration.py``).
+* ``replay`` and ``Golden`` play a recorded run on the agent of today without calling
+  anything, and say what it would now send or do differently (``replay.py``, ``golden.py``).
 * Token counts a provider did not report are never read as zero: ``usage_known`` says
   so, and the table marks such counts as partial.
 """
 
+from ._requests import RequestChange
+from ._spending import Spending
+from ._who import ModelUsed
+from .calibration import Calibration, Label, calibrate, label_sheet, load_labels, read_labels
+from .golden import Golden
 from .graders import (
     FunctionGrader,
     GradeContext,
@@ -86,11 +102,14 @@ from .graders import (
     stopped_with,
 )
 from .judge import Judge, judge, parse_verdict
+from .replay import Divergence, Replay, areplay, replay
 from .report import (
     CaseChange,
     CaseReport,
+    ChangedCase,
     Comparison,
     Grade,
+    NewCase,
     Outcome,
     Report,
     TrialResult,
@@ -105,20 +124,30 @@ from .suite import AgentFactory, Case, Suite, WorldFactory
 
 __all__ = [
     "AgentFactory",
+    "Calibration",
     "Case",
     "CaseChange",
     "CaseReport",
+    "ChangedCase",
     "Comparison",
     "DirectoryStore",
+    "Divergence",
     "FunctionGrader",
+    "Golden",
     "Grade",
     "GradeContext",
     "Grader",
     "Judge",
+    "Label",
     "MemoryStore",
+    "ModelUsed",
+    "NewCase",
     "Outcome",
+    "Replay",
     "Report",
+    "RequestChange",
     "Setup",
+    "Spending",
     "Suite",
     "TrialRecord",
     "TrialResult",
@@ -126,6 +155,8 @@ __all__ = [
     "Unfinished",
     "WorldFactory",
     "approved_before",
+    "areplay",
+    "calibrate",
     "called",
     "called_with",
     "contains",
@@ -135,6 +166,8 @@ __all__ = [
     "in_order",
     "json_schema",
     "judge",
+    "label_sheet",
+    "load_labels",
     "max_calls",
     "max_cost",
     "not_called",
@@ -142,7 +175,9 @@ __all__ = [
     "parse_verdict",
     "pass_at_k",
     "pass_hat_k",
+    "read_labels",
     "regex",
+    "replay",
     "stopped_with",
     "wilson",
 ]
