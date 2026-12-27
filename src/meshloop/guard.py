@@ -62,7 +62,7 @@ import operator
 import re
 import unicodedata
 import urllib.parse
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
@@ -595,10 +595,14 @@ class TaintGate:
 
     # ---- Marking ---------------------------------------------------------------------------
 
-    def mark_messages(self, messages: Sequence[Message]) -> list[Message]:
+    def mark_messages(
+        self, messages: Sequence[Message], *, spoken: Collection[str] = ()
+    ) -> list[Message]:
         """``messages`` as the model should read them: each result of a tool that is not
         trusted is wrapped with ``mark``. The same messages always give the same bytes, so
-        the prompt cache keeps working. Without ``mark_untrusted`` they come back as given."""
+        the prompt cache keeps working. Without ``mark_untrusted`` they come back as given.
+        ``spoken``: ids of calls whose result is a person's own words (a denial with a reason),
+        which the model should follow, so they are not marked."""
         if not self.mark_untrusted:
             return list(messages)
         asked = {
@@ -609,7 +613,7 @@ class TaintGate:
         }
         shown: list[Message] = []
         for message in messages:
-            if isinstance(message, ToolMessage):
+            if isinstance(message, ToolMessage) and message.tool_call_id not in spoken:
                 name = asked.get(message.tool_call_id, "")
                 if name not in self.trusted:
                     marked = mark(message.content, name)

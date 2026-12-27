@@ -1,4 +1,20 @@
 {
+  "again-a-validators-message-is-sent": {
+    "result": "killed",
+    "fingerprint": "2e391a46a8d2031f"
+  },
+  "again-an-unknown-key-is-named": {
+    "result": "killed",
+    "fingerprint": "5c037d9aa36a3355"
+  },
+  "again-once-more-than-allowed": {
+    "result": "killed",
+    "fingerprint": "b5c97a7914a96cee"
+  },
+  "again-without-saying-why": {
+    "result": "killed",
+    "fingerprint": "c903ca7ec585907d"
+  },
   "boxed-a-cancel-stops-the-removal": {
     "result": "killed",
     "fingerprint": "a342433a6eee95de"
@@ -75,6 +91,14 @@
     "result": "killed",
     "fingerprint": "ba04bb93d59bf1a1"
   },
+  "calls-a-looser-agent-drops-the-limit": {
+    "result": "killed",
+    "fingerprint": "c54d4ffad02df06a"
+  },
+  "calls-one-reply-too-many": {
+    "result": "killed",
+    "fingerprint": "5ac41bb18a5b680c"
+  },
   "ci-gate-always-ok": {
     "result": "killed",
     "fingerprint": "e7b6a49c6fcfa737"
@@ -149,11 +173,11 @@
   },
   "decision-a-changed-decision-taken": {
     "result": "killed",
-    "fingerprint": "871c4a5855087b2a"
+    "fingerprint": "277713696a11be2c"
   },
   "decision-a-repeat-is-written-again": {
     "result": "killed",
-    "fingerprint": "5aeff9ed3e812037"
+    "fingerprint": "f378420b829fae80"
   },
   "echo-an-error-vouches": {
     "result": "killed",
@@ -319,6 +343,14 @@
     "result": "killed",
     "fingerprint": "47d664c359fa31c9"
   },
+  "hang-approve-raises-instead-of-pausing": {
+    "result": "killed",
+    "fingerprint": "aa839de6da5eedf3"
+  },
+  "hang-no-time-limit": {
+    "result": "killed",
+    "fingerprint": "6f9def9f20f70461"
+  },
   "inferroute-the-preset-reports-no-cost": {
     "result": "killed",
     "fingerprint": "5964f69ffabc0670"
@@ -342,6 +374,26 @@
   "jsonl-damaged-last-line-dropped": {
     "result": "killed",
     "fingerprint": "d16143e050a6ecba"
+  },
+  "kept-back-a-lookups-stop-is-lost": {
+    "result": "killed",
+    "fingerprint": "5a2a8d8e60c88fc1"
+  },
+  "kept-back-the-bug-is-hidden": {
+    "result": "killed",
+    "fingerprint": "ea2f205ddf510c8c"
+  },
+  "kept-back-the-call-is-left-open": {
+    "result": "killed",
+    "fingerprint": "254e655117f55758"
+  },
+  "kept-back-the-next-side-effect-starts": {
+    "result": "killed",
+    "fingerprint": "d59fc43a0b9ebfca"
+  },
+  "kept-back-the-raw-text-is-stored": {
+    "result": "killed",
+    "fingerprint": "68c00557824c9ec1"
   },
   "key-escaped-echo-missed": {
     "result": "killed",
@@ -369,7 +421,7 @@
   },
   "limits-the-logged-limits-ignored": {
     "result": "killed",
-    "fingerprint": "8421d5d92bb05f7a"
+    "fingerprint": "063781e0825625f9"
   },
   "limits-the-looser-one-wins": {
     "result": "killed",
@@ -511,6 +563,18 @@
     "result": "killed",
     "fingerprint": "d980082da286a90e"
   },
+  "no-the-model-never-reads-why": {
+    "result": "killed",
+    "fingerprint": "1050cd9ce983de67"
+  },
+  "no-try-again-is-lost": {
+    "result": "killed",
+    "fingerprint": "f434c7dc6be30b70"
+  },
+  "no-who-said-it-is-not-stored": {
+    "result": "killed",
+    "fingerprint": "191e6f2ee9382656"
+  },
   "on-event-shown-twice": {
     "result": "killed",
     "fingerprint": "c951182727f0e1dc"
@@ -575,6 +639,18 @@
     "result": "killed",
     "fingerprint": "3a6ecc1351ec60a7"
   },
+  "pause-a-second-one-is-not-written": {
+    "result": "killed",
+    "fingerprint": "28009f94ffb7b7a4"
+  },
+  "pause-each-poll-writes-one-more": {
+    "result": "killed",
+    "fingerprint": "b9d9925431f6bf13"
+  },
+  "pause-the-journal-does-not-know-it": {
+    "result": "killed",
+    "fingerprint": "528c0beddc59d74b"
+  },
   "pinned-fingerprint-changes": {
     "result": "killed",
     "fingerprint": "3d45fb7636e5692e"
@@ -582,6 +658,22 @@
   "pinned-log-without-checksums-refused": {
     "result": "killed",
     "fingerprint": "38f79830ae6528b8"
+  },
+  "raise-a-lower-value-is-taken": {
+    "result": "killed",
+    "fingerprint": "1577be20e136e065"
+  },
+  "raise-an-ended-run-stays-ended": {
+    "result": "killed",
+    "fingerprint": "d7dd8ae50cb9cd7b"
+  },
+  "raise-it-does-not-hold": {
+    "result": "killed",
+    "fingerprint": "07e3a43100a6e5c8"
+  },
+  "raise-too-little-opens-the-run": {
+    "result": "killed",
+    "fingerprint": "e16eda9e09af7243"
   },
   "registered-only-the-plain-form": {
     "result": "killed",
@@ -697,7 +789,39 @@
   },
   "shape-events-after-the-end-taken": {
     "result": "killed",
-    "fingerprint": "a2438ff1e3ef39f6"
+    "fingerprint": "a40680f0f9af6ef8"
+  },
+  "stop-a-tools-stop-is-only-text": {
+    "result": "killed",
+    "fingerprint": "24e03f06f89d7373"
+  },
+  "stop-it-does-not-end-the-run": {
+    "result": "killed",
+    "fingerprint": "036b3d1a468a6d3d"
+  },
+  "stop-lost-when-an-async-cleanup-fails": {
+    "result": "killed",
+    "fingerprint": "0ce9aeff17e90e47"
+  },
+  "stop-lost-when-the-cleanup-fails": {
+    "result": "killed",
+    "fingerprint": "43d3e4259b0fea0f"
+  },
+  "stop-lost-when-the-cleanup-hangs": {
+    "result": "killed",
+    "fingerprint": "e57f54335fcb3f98"
+  },
+  "stop-one-inside-a-result-is-json": {
+    "result": "killed",
+    "fingerprint": "caa6369a418b0e66"
+  },
+  "stop-the-next-side-effect-starts": {
+    "result": "killed",
+    "fingerprint": "69be465716fe44f0"
+  },
+  "stop-the-one-a-generator-yields-is-passed-over": {
+    "result": "killed",
+    "fingerprint": "aa38d0b628c47321"
   },
   "stops-a-cut-off-reply-is-an-answer": {
     "result": "killed",

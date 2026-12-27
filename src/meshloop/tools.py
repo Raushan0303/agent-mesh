@@ -44,9 +44,9 @@ import traceback
 import types
 import typing
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import AsyncGenerator, Callable, Collection, Generator, Iterable, Iterator
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Annotated, Any, Generic, ParamSpec, TypeVar, cast, overload
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, create_model
@@ -57,7 +57,7 @@ from pydantic_core import PydanticCustomError, to_jsonable_python
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from .errors import ConfigError
 from .events import ToolErrorKind
-from .types import ToolCall, ToolSchema, clean_text
+from .types import StopReason, StopRun, ToolCall, ToolSchema, clean_text
 
 logger = logging.getLogger("meshloop.tools")
 
@@ -171,6 +171,9 @@ class ToolOutcome:
     # The whole text (at most ``OFFLOAD_CEILING`` characters) when ``output`` is a result
     # cut at the tool's ``max_output_chars``: an agent that offloads keeps it (ADR 0009).
     full_output: str | None = None
+    # The tool returned StopRun: the run ends with this reason once the result is stored, and
+    # ``output`` says why.
+    stop: StopReason | None = None
 
 
 class Tool:
@@ -583,6 +586,19 @@ class Toolbox:
         return await _invoke(t, t.parse(call.arguments), ctx)
 
 
+class _StopText(str):
+    """The reason of a ``StopRun`` a tool returned, as the call's text. It takes the way of any
+    result, through threads and deadlines, and ``_outcome`` reads the stop off it."""
+
+    stop: StopReason
+
+    @classmethod
+    def of(cls, asked: StopRun) -> _StopText:
+        text = cls(asked.reason)
+        text.stop = asked.stop_reason
+        return text
+
+
 def _one_or_many(
     tools: Tool | Callable[..., Any] | Iterable[Tool | Callable[..., Any]],
 ) -> Iterable[Tool | Callable[..., Any]]:
@@ -610,6 +626,7 @@ def _outcome(
         duration_ms=(time.perf_counter() - start) * 1000,
         unknown=unknown,
         full_output=cap(text, OFFLOAD_CEILING) if cut else None,
+        stop=output.stop if isinstance(output, _StopText) else None,
     )
 
 
@@ -642,6 +659,9 @@ class _Attempt:
     # that job (see _starts_in_its_job). Only such a job, if it never starts, means that
     # nothing of the call ran.
     unstarted: bool = False
+    # The StopRun a generator yielded, from the moment it is read: cleaning up after it can
+    # still outlast the deadline, and the stop must not be lost with it.
+    stop: _StopText | None = None
 
 
 _attempt: contextvars.ContextVar[_Attempt | None] = contextvars.ContextVar(
@@ -698,11 +718,11 @@ async def _as_text(value: Any) -> str:
         if inspect.isawaitable(value):
             value = await value
         elif inspect.isasyncgen(value):
-            value = [item async for item in value]
+            value = await _collected(value)
         elif inspect.isgenerator(value):
             return cast(str, await _in_tool_thread(functools.partial(_text, value)))
         else:
-            return to_text(value)
+            return _text(value)
     return value
 
 
@@ -717,10 +737,105 @@ def _sync_result(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
 
 def _text(value: Any) -> str:
     """``to_text(value)``, a generator drained first: an exception raised inside it is the
-    call's exception, not a repr reported as a success."""
+    call's exception, not a repr reported as a success. A ``StopRun`` that ``_stop_in`` finds
+    is the stop, not JSON the model reads while the next side effect runs."""
     if inspect.isgenerator(value):
-        value = list(value)
-    return to_text(value)
+        value = _drained(value)
+    asked = _stop_in(value)
+    return to_text(value) if asked is None else _StopText.of(asked)
+
+
+def _drained(items: Generator[Any, Any, Any]) -> Any:
+    """What a generator yields, as a list. A ``StopRun`` ends it there, as ``return`` would, and
+    stands for the whole result: nothing of a tool runs once it has stopped the run. One that
+    it returns counts as well; any other value a generator returns is left out."""
+    found: list[Any] = []
+    while True:
+        try:
+            item = next(items)
+        except StopIteration as end:
+            return found if _stop_in(end.value) is None else end.value
+        if _asks_to_stop(item):
+            try:
+                items.close()
+            except BaseException as exc:  # on a tool thread, so it is never someone's cancel
+                _log_cleanup(exc)
+            return item
+        found.append(item)
+
+
+async def _collected(items: AsyncGenerator[Any, Any]) -> Any:
+    """``_drained`` for an async generator, which returns nothing of its own."""
+    found: list[Any] = []
+    async for item in items:
+        if _asks_to_stop(item):
+            try:
+                await items.aclose()
+            except asyncio.CancelledError as exc:
+                if _being_cancelled():  # by the caller, or by the call's deadline
+                    raise
+                _log_cleanup(exc)
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                _log_cleanup(exc)
+            return item
+        found.append(item)
+    return found
+
+
+def _asks_to_stop(item: Any) -> bool:
+    """Whether what a generator yielded holds a ``StopRun``. The attempt keeps it from here on:
+    whatever the generator's cleanup does next, no later call may start."""
+    asked = _stop_in(item)
+    attempt = _attempt.get()
+    if asked is not None and attempt is not None:
+        attempt.stop = _StopText.of(asked)
+    return asked is not None
+
+
+def _log_cleanup(exc: BaseException) -> None:
+    """A generator yielded ``StopRun``, and closing it raised ``exc``. The stop is the call's
+    result all the same, so the log is the only place that says the cleanup failed."""
+    attempt = _attempt.get()
+    name = attempt.tool.name if attempt is not None else "?"
+    message = "tool %r stopped the run, and its cleanup then raised %s"
+    _log_failure(logging.WARNING, message, name, exc=exc)
+
+
+def _stop_in(value: Any) -> StopRun | None:
+    """The first ``StopRun`` in what a tool returned: the value itself, or one inside the
+    lists, dicts, dataclasses and pydantic models it is made of. An iterator is not looked
+    into, since reading it would use it up."""
+    queue = collections.deque([value])
+    seen: dict[int, Any] = {}  # a list can hold itself; kept here, so that no id is used twice
+    while queue:
+        item = queue.popleft()
+        if isinstance(item, StopRun):
+            return item
+        if id(item) not in seen:
+            seen[id(item)] = item
+            queue.extend(part for part in _parts(item) if type(part) not in _NO_PARTS)
+    return None
+
+
+_NO_PARTS = frozenset({str, bytes, int, float, bool, type(None)})  # most items of a long result
+
+
+def _parts(value: Any) -> Collection[Any]:
+    """What ``value`` holds. Nothing when it cannot be read: like ``to_text``, this must not
+    turn a call that worked into one that failed."""
+    try:
+        if isinstance(value, dict):
+            return list(value.values())
+        if isinstance(value, (list, tuple, set, frozenset, collections.deque)):
+            return list(value)
+        if isinstance(value, BaseModel):
+            extra = getattr(value, "__pydantic_extra__", None) or {}  # with extra="allow"
+            return [*vars(value).values(), *extra.values()]
+        if is_dataclass(value) and not isinstance(value, type):
+            return [getattr(value, field.name, None) for field in fields(value)]
+    except Exception:
+        return ()
+    return ()
 
 
 def _being_cancelled() -> bool:
@@ -742,7 +857,8 @@ def _starts_in_its_job(t: Tool) -> bool:
 def _after_deadline(attempt: _Attempt, exc: Exception) -> str:
     """The deadline passed, and ``exc`` came out: the deadline's own TimeoutError, or what
     the tool raised once it was cancelled. Returns the text of a call whose thread finished
-    before the deadline could be handled; raises the call's failure otherwise."""
+    before the deadline could be handled, or the stop of a generator that was still cleaning
+    up after it; raises the call's failure otherwise."""
     t, job = attempt.tool, attempt.job
     if job is not None and job.future.cancel():  # it never started, and now never will
         job.pool.discard(job)
@@ -770,6 +886,15 @@ def _after_deadline(attempt: _Attempt, exc: Exception) -> str:
     _stop_waiting(attempt, f"its timeout of {t.timeout_s:g} s passed")
     if not (isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError)):
         _log_failure(logging.WARNING, "tool %r raised %s once its deadline passed", t.name, exc=exc)
+    # A side effect whose thread runs on is still put to a person; when the thread ends, the
+    # stop is what it is recorded with (_settle_late).
+    if attempt.stop is not None and (job is None or not t.side_effect):
+        logger.warning(
+            "tool %r stopped the run, and its cleanup did not finish within %g s",
+            t.name,
+            t.timeout_s,
+        )
+        return attempt.stop
     message = f"the tool did not finish within {t.timeout_s:g} seconds."
     raise cut_off(t, "timeout", message) from None
 

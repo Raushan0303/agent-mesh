@@ -14,30 +14,37 @@ guarantees that have no proof row yet.
 
 ## The log
 
-Twelve event types (`src/meshloop/events.py`), stored as numbered records
+Sixteen event types (`src/meshloop/events.py`), stored as numbered records
 `{"v": 1, "seq": n, "at": <unix seconds>, "event": {...}}`:
 
 | Event | Written when | Why it exists |
 |---|---|---|
-| `run_started` | first, once | the input, the model, the system prompt, a fingerprint of the configuration, a random nonce, and the limits the run runs under (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`) |
+| `run_started` | first, once | the input, the model, the system prompt, a fingerprint of the configuration, a random nonce, and the limits the run runs under (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`, `max_tool_calls`) |
 | `model_requested` | before each model call is sent | the call's worst-case cost (`reserved_usd`) and a random `attempt_id`: a call whose reply is lost still counts, the breaker can count attempts, and two drivers that reach the same call write different records, so the second write conflicts before its request is sent |
 | `model_responded` | after each model call that got a reply | the reply, tokens, cost, latency, prefix hash, cache safety, and the attempts the provider lost before the reply (`lost_attempts`) |
 | `model_failed` | a model call failed after the provider's own retries | the error, the status, `retryable`, and `lost_attempts`; a retryable failure leaves the run open (`provider_unavailable`) |
 | `tool_started` | right before a side-effecting tool runs, once per attempt | an intent record: a crash after this leaves a trace. Its random `attempt_id` makes two drivers' starts differ, so the journal refuses the second before its tool runs |
-| `tool_finished` | after each tool call, or when a person reports what a cut-off call did | exactly the text the model will read, or an error kind |
+| `tool_finished` | after each tool call, or when a person reports what a cut-off call did | exactly the text the model will read, or an error kind; `stop` when the tool returned `StopRun` |
 | `tool_output_stored` | right before the `tool_finished` of a result too long to show whole (`offload_over_chars`) | the whole text and its handle; `tool_finished` then holds a preview, and `read_result` pages the text back |
-| `approval_requested` | a call needs a person's decision | the run pauses here |
-| `approval_decided` | a person (or the `approve` callback) decided | lives in this run's log only |
-| `outcome_requested` | a cut-off side effect needs a person to say what it did | the run pauses here; its `note` says why, when the pause alone does not |
+| `approval_requested` | a call needs a person's decision | the question, once per call |
+| `approval_decided` | a person (or the `approve` callback) decided | lives in this run's log only; `note` and `retry` say why not, `by` says who |
+| `outcome_requested` | a cut-off side effect needs a person to say what it did | the question, once per call; its `note` says why, when the pause alone does not |
 | `cancel_requested` | a cancel arrives while a cut-off call waits for a person | the run ends `cancelled` once those calls have results, whoever continues it |
-| `run_finished` | last, once | the stop reason; a finished run is never continued |
+| `run_paused` | last, each time the run stops to wait for a person | the calls it waits for, and whether for a decision or for an outcome |
+| `stop_requested` | a `before_tool` hook returned `StopRun` | the run ends with this reason, whoever continues it |
+| `answer_rejected` | an answer did not match `output_type` and may be tried again (`output_retries`) | the message the model reads next, so a resume sends the same one |
+| `limits_raised` | the caller raised limits of the run (`raise_limits=`) | the new limits, which hold from here on. The one event that may follow `run_finished` |
+| `run_finished` | last | the stop reason. A finished run is not continued, unless a limit ended it and the caller raises that limit |
 
 `seq` numbers a run's events from 0 with no gaps. Writing the event already stored at a `seq` again is a
 no-op, so a retried write is safe. A different event at a taken `seq` means two writers raced, and the
 journal raises `LogError`. `v` is the schema version: a log from a newer version is refused, never misread.
 
 The fold (`RunState.apply`) also refuses a log that no run could have written, with `LogError`. That is
-a log that does not start with `run_started`, or has a second one; anything after `run_finished`; a
+a log that does not start with `run_started`, or has a second one; anything after `run_finished` but
+a `limits_raised` that raises the limit that ended the run; a `limits_raised` that raises nothing; a
+`run_paused` for a call that waits for nothing; a second `stop_requested`; an `answer_rejected` for a
+reply that asked for tools; a
 model request or reply for the wrong turn, or one while tool calls still wait for results; a reply
 with a tool call that has no id, uses one id twice, or reuses an id from an earlier turn (the agent
 renames such ids before it stores a reply, since results, approvals and reports are keyed by call
@@ -62,7 +69,7 @@ problem to the model.
 The loop asks one question again and again: *given the log, what happens next?*
 
 ```
-decide(state) -> CallModel | RunTools | AskApproval | AwaitOutcome | Finish
+decide(state) -> CallModel | RunTools | AskApproval | AwaitOutcome | SendBack | Finish
 ```
 
 `decide` is pure: it reads the state and the Agent's fixed settings, nothing else (`agent.py`,
@@ -81,6 +88,11 @@ state by construction: there is no separate replay mode.
 
 1. The model declined (a refusal) or the provider's content filter stopped the reply: stop with
    `refused`. Nothing in the reply runs, its tool calls included.
+   - Just after it comes `send_back` (1b in the code): the reply is an answer that does not match
+     `output_type`, `output_retries` is not used up, and the run may ask the model again. The
+     model is told what is wrong. An answer that was cut off or is empty is not sent back, and
+     neither is one that meets a stop of steps 5 to 7c or the last of `max_turns`: it ends the
+     run at step 2, and its text is kept.
 2. The reply is a final answer: stop with `answer` (or `max_tokens` when it was cut off, or `error`
    when it is empty or does not match `output_type`). It is kept even when its cost is unknown,
    because it is already paid for.
@@ -90,8 +102,8 @@ state by construction: there is no separate replay mode.
    - Just before it comes `finish_stored` (3b in the code): a call whose whole output is stored
      (`tool_output_stored`) but whose result a crash took. The tool returned, so the result is
      written from the log and the tool does not run again.
-   - This comes before the stops of steps 5 to 7 (a budget whose spend is unknown, a cancel, a
-     spent budget), which would end the run and bury a call nobody has checked.
+   - This comes before the stops of steps 5 to 7c (a budget whose spend is unknown, a cancel, a
+     spent budget, a stop from a hook or a tool, too many tool calls), which would end the run and bury a call nobody has checked.
    - When one of those stops is waiting, every cut-off call pauses, an idempotent one too, since
      its re-run would ignore the stop.
    - A waiting cancel is written first, as `cancel_requested`. Once every cut-off call has a
@@ -99,6 +111,10 @@ state by construction: there is no separate replay mode.
 5. A budget is set but a call's cost is unknown: stop with `error`.
 6. The cancel event is set, or the log holds `cancel_requested`: stop with `cancelled`.
 7. The budget is spent: stop with `budget`.
+   - Then `stop_run` (7b): a hook or a tool stopped the run (`StopRun`): stop with its reason.
+   - Then `max_tool_calls` (7c): the model has asked for more tool calls than the run allows: stop
+     with `max_tool_calls`. No call of the reply that passed the limit runs, so a run never does
+     part of what one reply asked for.
 8. The model asks again for a call (same tool, same arguments) whose last `loop_limit` results were
    all the same text: stop with `loop_detected` before it runs.
    - Replies are counted, not calls, so identical calls in one reply (four dice rolled at once)
@@ -144,7 +160,8 @@ state by construction: there is no separate replay mode.
     Side effects run one at a time, in the order asked, and none starts after one whose outcome is
     unknown: a refund never overlaps the charge it undoes, and never follows one nobody can vouch
     for (HN5). Read-only calls next to each other run together, and stay on their side of a side
-    effect. A cancel (`arun(cancel=)`) that comes while one of them runs keeps the next from
+    effect; at most `max_parallel_tools` (16) of them run at the same time, and the others wait for a
+    free place. A cancel (`arun(cancel=)`) that comes while one of them runs keeps the next from
     starting: the running call ends and keeps its result, and the run ends `cancelled`. One that
     comes while the `before_tool` hooks are asked, or during the wait before a cut-off call is tried
     again, keeps that first call from starting too. This step may then record nothing, and the next
@@ -158,14 +175,15 @@ state by construction: there is no separate replay mode.
     own context window: stop with `context_full`, before the request is sent (see
     [The context limit](#the-context-limit)). Otherwise, call the model.
 
-Limits in 5, 7, 8, 11 and 13 are the stricter of those in `run_started` and the Agent's own.
+Limits in 5, 7, 7c, 8, 11 and 13 are the stricter of those in `run_started` and the Agent's own, but
+for a limit the caller raised ([Raising a limit](#raising-a-limit)), which is what the log says.
 
-The order is written once, as `_DECISION_ORDER` in `agent.py` (15 steps: the last is "call the
+The order is written once, as `_DECISION_ORDER` in `agent.py` (18 steps: the last is "call the
 model"), and `_decide` names the step that decided. `tests/sdk/test_decision_order.py` reaches
 every step with a log made for it, so a step added without a test fails CI. It also holds a
-table of every pair of steps (91; "call the model" decides only when nothing else holds): for
-the 70 pairs that can hold at once, a log where both do, which the earlier step must decide;
-for the other 21, the reason they cannot meet (for example, a final reply has no calls, and the
+table of every pair of steps (136; "call the model" decides only when nothing else holds): for
+the 98 pairs that can hold at once, a log where both do, which the earlier step must decide;
+for the other 38, the reason they cannot meet (for example, a final reply has no calls, and the
 log refuses a model request while a call has no result). A pair missing from the table fails
 CI. Among them: a final answer or a refusal before every stop (1 and 2 before 5 to 7), a model
 failure that will not pass before every stop (3 before 5 to 7), a cut-off call before every
@@ -205,7 +223,8 @@ The rules for a resume:
   `ReplayError`. So must the input, when one is passed. Proof: "a run continues only with the
   configuration and input that started it".
 - The limits are the stricter of those `run_started` recorded and the resuming Agent's own: a
-  resume can tighten a limit, never loosen one. Proof: "a resume runs under the stricter of the
+  resume can tighten a limit, never loosen one, unless the caller says so
+  ([Raising a limit](#raising-a-limit)). Proof: "a resume runs under the stricter of the
   logged limits and its own".
 - A run left open by `provider_unavailable` is resumed like any other: `arun(run_id=...)` with no
   input calls the model again. It waits for no person, so call it later, with backoff.
@@ -214,6 +233,32 @@ The rules for a resume:
 - The fingerprint and the prefix hash include the output and tool schemas as pydantic writes them.
   A pydantic upgrade between a pause and its resume can change those bytes, and the resume then
   raises `ReplayError`.
+
+### Raising a limit
+
+A run that `budget_usd`, `max_turns`, `max_context_tokens` or `max_tool_calls` ended has often done
+work that cost money, and an Agent with a higher limit does not bring it back: a resume that says
+nothing never loosens a limit. The caller can say it:
+
+```
+await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=2.0))
+```
+
+- The raise is written to the log (`limits_raised`), and the run is open again. It goes on from its
+  log: a reply is not paid for twice, a call that ran does not run again, and a call that was
+  waiting starts under the idempotency key it always had.
+- The new value is the run's limit from then on, whoever continues it, also when the Agent's own
+  setting is lower. That setting is what ended the run, and after a crash nobody is there to
+  repeat the raise. To tighten such a run again, start a new one.
+- A limit left at None stays as it is, so a number that is missing never takes a budget away.
+- `ValueError`, and nothing written, for a lower value, for a limit the run does not have, for a run
+  that ended another way (`answer`, `cancelled`, a `StopRun`), and when the run would stop again at
+  once: the agent decides once on the log as it would be, so a budget still under what was spent is
+  refused. The same raise sent twice changes nothing.
+- `loop_limit` cannot be raised: the same call with the same result, once more, is not progress.
+
+Proof: "a run that a limit ended goes on only when the caller raises that limit, and repeats
+nothing". (Default taken 2026-12-27, owner to confirm.)
 
 ### Budget reservations and crashes
 
@@ -325,9 +370,8 @@ that somebody, once per call:
   that call has a result or a person is asked what the call did, also when no scan can continue the
   parent; an INFO line names both. A call that a person was asked about never runs again, so from
   then on a scan continues its child as a run of its own, unless a copy of that call still has to
-  run: the copy goes on with that child. A parent whose last record is such a
-  question is not in the scan's list, so meanwhile the children of its other calls are continued
-  too; once a person has answered one of several questions, those are left to the parent again.
+  run: the copy goes on with that child. A run that waits for a person is not continued, but each
+  scan reads its log too, so that the children of its other calls are left to it.
 - The lease of a killed worker can outlive it: always in Postgres, and in SQLite when the dead
   process cannot be seen (Windows, another container). Its two leases were renewed at different
   moments, so the one on the parent can run out first, and the parent's tool would then find the
@@ -402,7 +446,7 @@ no side effect, uses no wrong key, and gives the right answer from a valid log".
 ## Stop reasons and exceptions
 
 Every run ends in exactly one `StopReason`, never in an exception, apart from one known limit (see
-[Tools](#tools)). The stop reasons are `answer`, `max_turns`, `max_tokens`, `budget`,
+[Tools](#tools)). The stop reasons are `answer`, `max_turns`, `max_tokens`, `budget`, `max_tool_calls`,
 `loop_detected`, `cancelled`, `context_full` (the conversation no longer fits, see
 [The context limit](#the-context-limit)), `refused` (the model declined, or the content filter stopped the
 reply), `error`, and three that leave the run open (`result.finished` is false). Those three are
@@ -423,7 +467,8 @@ Apart from that known limit, exceptions are only for misuse, for bugs, and for s
   storage failure raises StorageError, and the run resumes once it is fixed".
 - `ValueError`: a `run_id` that UTF-8 cannot encode, or `arun(run_id=...)` with no input for a run
   that does not exist.
-- `TypeError` or `ValueError`: bad `approvals=` or `outcomes=`.
+- `TypeError` or `ValueError`: bad `approvals=`, `outcomes=` or `raise_limits=`.
+- `TimeoutError`: a hook, `on_event` or `on_delta` did not answer within `hook_timeout_s`.
 - `RuntimeError`: `run()` or `get()` called inside a running event loop (use `arun` or `aget`).
 
 When each one is raised:
@@ -449,14 +494,57 @@ whose outcome is unknown, a cut-off call (see [Tools](#tools)). Two cases do rea
 `BaseException` type that the tool defines itself (see [Tools](#tools) for which ones).
 
 A hook that raises is a bug too, and `arun` raises it. So does an `approve` callback that returns
-anything but `True` or `False`, and an `on_tool_result` hook that returns anything but text or
-`None` (both `TypeError`). An exception from `after_tool`, `on_event` or `on_tool_result` waits
+anything but `True`, `False`, an `Approve` or a `Deny`, and an `on_tool_result` hook that returns anything but text or
+`None` (both `TypeError`). When `on_tool_result` raises for a side effect that ended, the call still
+gets its result: how it ended is known, and only the text is not fit to store. The model reads that
+the call is done and that its output was kept back, so it does not make the call again. Left open,
+the call would look cut off, and a person would be asked what it did (RT-5). A read-only call does
+stay open, and runs again when the run goes on. A call of either kind that returned `StopRun` is
+stored with its stop, and `result.error` names the tool instead of the reason, which the hook never
+cleaned. Once `on_tool_result` has raised, no other call of the reply starts: its result could not be
+cleaned either. The calls that are running end, `arun` raises, and the next `arun` runs the rest. Proof:
+"a bug in on_tool_result never turns a known side effect into an unknown outcome, and no later call
+starts". An exception from `after_tool`, `on_event` or `on_tool_result` waits
 until the turn's other calls have results, so a bug in an observer cuts no side effect off. Every
 observer still sees each event: the first exception is raised, and later ones are logged. A
 `BaseException` stops at once. A journal write that fails ends the `arun` with the journal's error,
 its cause kept. Whether the record landed is unknown, so that call writes nothing more, and the
 next `arun` reads the log back and carries on. All of this holds as well for the outcome of a
 thread left running (see [Tools](#tools)).
+
+### Stopping a run from a hook or a tool
+
+`before_tool` can return a text, which blocks one call, or `StopRun("the desk is closed")`, which ends
+the run: no call of the reply starts. A tool can return `StopRun` too, when it finds that nothing after
+it may happen: its own result is stored, and no later call starts (read-only calls that run beside it
+end and keep their results). A generator can yield it, and ends there, as a function does at its
+`return`: `StopRun` is then the whole result. The generator is closed there, so its `finally` blocks
+run. If one of them raises, yields again or outlasts the call's deadline, the stop still holds and
+the failure is only logged (WARNING). Two cases stay open calls, as for any tool: the caller cancels
+the run during that cleanup, or a side effect's cleanup still runs on its thread at the deadline (a
+person is asked, unless the thread ends first: then its result is the stop). A `StopRun` inside a
+list, a dict, a dataclass or a pydantic model that a tool returns stops the run as well. One inside
+an iterator (a `map`, a generator in a list) or an object of another kind is not found, and does
+not stop the run: return or yield it by itself. The run ends with `cancelled`, or with `budget` or `error` when
+`stop_reason=` says so, and `result.error` is the reason. A hook's stop is a record of its own
+(`stop_requested`) and a tool's is in its `tool_finished`, so a crash before `run_finished` loses
+neither, and an agent without the hook ends the run too. It comes after a cut-off call (step 4): a
+person says first what that call did. `raise_limits=` does not undo it, also when its stop reason is
+`budget`. Proof: "StopRun from a hook or a tool ends the run with its reason, and no later call
+starts", and for the cleanup "a StopRun that a generator yielded stops the run even when its cleanup
+fails, yields again or hangs". (Default taken 2026-12-27, owner to confirm: `cancelled` is the stop
+reason unless another is given.)
+
+### Time limits on hooks
+
+A hook that waits for a service that stopped answering would hold the run, and its lease, for ever.
+So an async hook, `on_event` and `on_delta` have `hook_timeout_s` (600 seconds) to answer. One that is
+cut off counts as one that raised a `TimeoutError`: `arun` raises it, by the rules above, and the run
+can be continued at once. `approve` has the same limit, but no answer is not a no: the run pauses with
+`needs_approval`, with a WARNING, and a person decides later. A hook that is not async runs on the
+event loop, where nothing can cut it off; write one that may wait as `async def`. Proof: "a hook or
+approve() that hangs ends in a clear outcome and lets go of the run's lease". (Default taken
+2026-12-27, owner to confirm.)
 
 ### The context limit
 
@@ -489,8 +577,9 @@ and assigning one raises `AttributeError`.
 A run that is continued keeps some settings from its start. The fingerprint covers the model, the
 system prompt, the tool schemas and their safety flags, `tool_choice`, `parallel_tool_calls`,
 `output_type` and the taint gate's settings (when there is one), so a resume with any of them changed raises `ReplayError`. `run_started` records the
-limits (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`), so a resume runs under the
-stricter of those and its own: it can tighten a limit, never loosen one. It also records `reset_tool_choice`, the rule for
+limits (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`, `max_tool_calls`), so a resume
+runs under the stricter of those and its own: it can tighten a limit, and only `raise_limits=` loosens
+one. It also records `reset_tool_choice`, the rule for
 a forced tool choice: `"required"` or a named tool is sent until a reply has called a tool, then
 `"auto"`, so the model can answer (HN6; `Agent(reset_tool_choice=False)` keeps forcing it, and such
 a run ends only at a limit). The log's value holds on a resume, and a log from before the rule keeps
@@ -504,6 +593,19 @@ A `dict[str, X]` field keeps its rule, and a free-form dict stays open. `strict`
 every object requires all of its properties and allows no others. A model with an optional field is
 sent with `strict=false`; make the field required and nullable to keep strict mode. A reply that
 carries refusal text ends `refused`, whatever its finish_reason.
+
+An answer that does not match ends the run with `error`, and `result.answer` keeps its text. With
+`Agent(output_retries=1)` it first goes back to the model once, with the fields that are wrong and the
+rule each one broke. The message quotes nothing of the answer, which may repeat text from outside, while
+the model trusts a user message. It holds only names the schema declares and pydantic's own words for
+the rule: a key the schema does not name is `*`, or "an unknown field", and a validator of yours is
+"the value does not pass this field's own check", because its message can quote the value. To tell
+the model your rule, write it in the field's `description`, which is in the schema it is sent. That is a model call like any
+other: it counts for `max_turns` and the budget, and is not made when the run may make no other. The
+message is in the log (`answer_rejected`), so a resume sends the same bytes and counts the try. When
+the request with that message is too long for `max_context_tokens`, the run ends `context_full`, and
+the text is in the log only. Proof: "an answer of the wrong shape goes back to the model at most
+output_retries times, and the message quotes none of it". (Off by default; default taken 2026-12-27, owner to confirm.)
 
 ## Streaming
 
@@ -754,8 +856,28 @@ See [Side effects and crashes](#side-effects-and-crashes).
 A tool marked `requires_approval` runs only after a decision. With `Agent(approve=callback)` the
 callback decides. Without one, the run pauses with `needs_approval`, and you continue it with
 `arun(run_id=..., approvals={call_id: True})`. All approvals of a turn are settled before any call of
-that turn runs. A decision must be `True` or `False` (a truthy string must not approve a payment).
-Repeating a decision as it was is a harmless retry, even on a finished run; changing one raises.
+that turn runs. A decision is `True`, `False`, `Approve(by="ana")` or `Deny("the most is $100",
+retry=True, by="ana")`; anything else is a `TypeError` (a truthy string must not approve a payment).
+Repeating a decision as it was is a harmless retry, even on a finished run; changing one raises, and
+so does the same answer with another note or name.
+
+- The model reads the note as part of the call's result. `retry=True` tells it to change the call and
+  ask again, and the changed call is decided on its own: that is how a person approves "with
+  changes". Without it the model is told not to try again, as before.
+- `by` is for an audit: it is in the log, and never sent to the model. meshloop does not check it.
+- With a taint gate, the note is not marked as outside text, since the model is to follow it. It
+  vouches for nothing either: "do not write to eve@..." does not clear eve's address.
+
+Proof: "a person's no reaches the log with its reason and who gave it, and the model reads the
+reason".
+
+Each pause ends the log with one `run_paused`, which names the calls that still wait. A resume that
+settles only some of them writes another, so a reader sees that the run waits again, and a scan is not
+handed it. Asking about a paused run again writes nothing. A log from before this record ends with its
+last question, and is read as it always was; the next `arun` adds the record. Proof: "every pause ends
+the log with one run_paused, also a second pause of the same turn".
+
+(Default taken 2026-12-27, owner to confirm.)
 
 A decision is an event in **that run's** log, so one run's approval can never be used by another run.
 The old platform kept approvals in a process-wide set keyed by tool name, where it could. Here that
@@ -1185,7 +1307,7 @@ one, raises `LogError`. A reader never guesses. So any change to what is stored 
 new optional field, and a newer meshloop keeps reading every older version by converting it as it
 reads.
 
-`tests/sdk/data/golden-v1.jsonl` and the seventeen `golden-v1-shapes-*.jsonl` logs are version 1 logs
+`tests/sdk/data/golden-v1.jsonl` and the twenty-four `golden-v1-shapes-*.jsonl` logs are version 1 logs
 that are never edited. Together they hold the other value of every optional and enum field, in one
 log per way a run ends.
 
@@ -1199,6 +1321,9 @@ log per way a run ends.
 
 - `golden-v1-shapes-tool-choice-reset`, `-context-full`, `-context-window` and `-tool-output-stored`
   hold the shapes of ADR 0009 (`tests/sdk/data/golden_loop_shapes.py` wrote them).
+- `golden-v1-shapes-paused-and-decided`, `-stop-requested`, `-tool-stopped-the-run`,
+  `-rejected-answer`, `-max-tool-calls`, `-limits-raised` and `-defaults-limits-raised` hold the
+  caller's controls (`tests/sdk/data/golden_controls.py` wrote them).
 
 A change that stops one of them loading, or folding, is a breaking change of the log format. Proof:
 "every version 1 golden log still loads and folds". A stop reason or a defaulted field added later
@@ -1234,14 +1359,18 @@ Version 1 has not been released, so fields and events were added to it in place:
 `cancel_requested` events and its `run_started.limits`, `model_responded.lost_attempts`,
 `tool_started.attempt_id` and `outcome_requested.note` fields, with `model_responded.usage` allowed
 to be null, and ADR 0009's `tool_output_stored` event, `context_full` stop reason and
-`run_started.reset_tool_choice` and `limits.max_context_tokens` fields. `record-schema-v1.json` shows them all. After the first release, the same change needs
+`run_started.reset_tool_choice` and `limits.max_context_tokens` fields, and then the caller's controls:
+the `run_paused`, `stop_requested`, `answer_rejected` and `limits_raised` events, the `max_tool_calls`
+stop reason, and the `approval_decided.note`, `retry` and `by`, `tool_finished.stop` and
+`limits.max_tool_calls` fields. `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
 The set of logs the fold accepts can also grow with no change to a record's shape, and an older
 meshloop then refuses a log a newer one wrote. HN1 did that: a copy of an idempotent call may now
 start under the first copy's key, which meshloop before HN1 refuses with a `LogError`, even in
 `aget`. N7 did it again: a copy may be written differently from the first one. ADR 0009's event, stop
-reason and fields do it too. Before the first release a note is enough: do not roll back to an older meshloop over runs
+reason and fields do it too, and so do the caller's controls, above all a log that goes on after a
+`run_finished`. Before the first release a note is enough: do not roll back to an older meshloop over runs
 that are still open (default taken 2026-12-26, owner to confirm). After it, such a change bumps `v`
 like any other.
 
@@ -1521,7 +1650,7 @@ and a model change, which must turn it red.
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
 | 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
-| 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
+| 6 Security | `Hooks.before_tool` (a text blocks a call, `StopRun` ends the run); `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
 | 7 Cost + caching | `Price` and its `tiers`, provider-reported cost, `cost_by_model`, `Usage.cache_read_tokens` and `cache_write_tokens`, `cache_hit_rate`, `prefix_breaks` and `prefix_break_causes`; a provider's `cache_ttl` and `cache_minimum` |
 | 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from, sent again (the same span, with the same ids) by the process that goes on with a run that was cut off or that waited for its provider; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
 
@@ -1573,6 +1702,15 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A resume needs the configuration and input that started the run | a run continues only with the configuration and input that started it |
 | A resume runs under the stricter limits | a resume runs under the stricter of the logged limits and its own |
 | A model call is written down before it is sent ([The loop](#the-loop)) | no model call is sent before the log has stored its request |
+| A run goes on past a limit only when the caller raises it ([Raising a limit](#raising-a-limit)) | a run that a limit ended goes on only when the caller raises that limit, and repeats nothing |
+| No run makes more tool calls than it may ([The decision order](#the-decision-order), step 7c) | no call of a reply that passes max_tool_calls runs, whoever continues the run |
+| `StopRun` ends a run from a hook or a tool ([Stopping a run](#stopping-a-run-from-a-hook-or-a-tool)) | StopRun from a hook or a tool ends the run with its reason, and no later call starts |
+| A generator's `StopRun` outlives its cleanup ([Stopping a run](#stopping-a-run-from-a-hook-or-a-tool)) | a StopRun that a generator yielded stops the run even when its cleanup fails, yields again or hangs |
+| A hook that hangs does not hold a run ([Time limits on hooks](#time-limits-on-hooks)) | a hook or approve() that hangs ends in a clear outcome and lets go of the run's lease |
+| A bug in `on_tool_result` asks nobody what a call did ([Stop reasons](#stop-reasons-and-exceptions)) | a bug in on_tool_result never turns a known side effect into an unknown outcome, and no later call starts |
+| An answer of the wrong shape gets another try ([Settings](#settings-and-the-fingerprint)) | an answer of the wrong shape goes back to the model at most output_retries times, and the message quotes none of it |
+| A person's no carries its reason ([Approvals](#approvals)) | a person's no reaches the log with its reason and who gave it, and the model reads the reason |
+| Every pause is one record ([Approvals](#approvals)) | every pause ends the log with one run_paused, also a second pause of the same turn |
 | A provider outage leaves the run open; the breaker ends a turn after 5 requests | a provider outage leaves the run open; 5 requests for one turn with no reply end it |
 | The decision order ([The decision order](#the-decision-order)) | the decision order is pinned: every step is reached, and where two steps could both decide, the earlier one does |
 | Side effects of one reply never overlap ([The decision order](#the-decision-order), step 10) | the side effects of one reply run one at a time, in the order asked, and none starts after one whose outcome is unknown |
@@ -1646,7 +1784,8 @@ These guarantees have tests, but no proof row yet:
 - the fsync rules, the F_FULLFSYNC default, torn lines and the `.torn` file ([Journals](#journals));
 - the lease rules across processes, forks, NFS and file systems that cannot lock;
 - an Agent's settings and a tool's flags are fixed once made;
-- a decision must be `True` or `False`;
+- a decision must be `True`, `False`, an `Approve` or a `Deny`;
+- at most `max_parallel_tools` read-only calls of a reply run at the same time;
 - the idempotency key stays the same on resume, and a reused run id gets new keys;
 - the rules for threads of sync tools past their timeout;
 - the streaming rules ([Streaming](#streaming));
@@ -1654,6 +1793,41 @@ These guarantees have tests, but no proof row yet:
 - data from the model never makes the fold raise;
 - `aget` makes no writes and no calls;
 - MemoryJournal is safe to share between threads.
+
+## Non-goals
+
+What the loop does not do, why, and what to do instead. The ways round that lean on the loop
+(interrupt, hold, signal, replay) each have a test in `tests/sdk/test_controls.py`. (Default taken 2026-12-27, owner to confirm. meshloop has no queue, no
+timer and no UI either: see [Recovery after a crash](#recovery-after-a-crash).)
+
+- **Interrupting a running model call or tool.** `cancel=` stops a run before its next step and lets
+  what is running end: a side effect that is cut off is one nobody can vouch for. To stop waiting now,
+  put `asyncio.timeout` (or a task you cancel) around `arun`. That leaves the log as a crash does: the
+  lease is free, the lost request stays counted at its reservation, and a side effect that was
+  running is put to a person. `arun(run_id=...)` goes on from there, and with `cancel` already set
+  it ends the run.
+- **Holding a run until later** ("not before nine o'clock"). It would be one more way for a run to
+  be open, which every reader has to know. Raise an exception of your own in `before_tool`: no call
+  of the reply has started, the run stays open, and the next `arun(run_id=...)` asks the hook again.
+  A scan asks it again too, so leave such a run out with `where=` when that costs something.
+- **Signals to a waiting run** (a webhook, a payment that arrives). The one thing a run waits for is
+  a person's answer, and an answer can come from a program as well. Write the wait as a
+  side-effecting tool that raises `OutcomeUnknown`: the run pauses, and the webhook's handler calls
+  `arun(run_id=..., outcomes={call_id: "paid, receipt 81"})`, which the model reads as the result.
+- **Continuing a finished run with a new question** (a session). A run is one question, and its end
+  is final, so that it can be cached, graded and billed. Start a new run and put what it must know
+  in the input: the last question and answer, or what `MemoryContext` recalls from the runs that
+  `remember_run` stored. This costs the prompt cache of the old conversation.
+- **Forking a run from an earlier step.** The copy would hold idempotency keys of the other run, and
+  a refund that is in both histories happened once. Start a new run whose input says what is
+  already done.
+- **Recording and replaying a run's model calls as a mode of the loop.** The log is the recording.
+  To try new code on it without paying, give a new run a `FakeLLM` made from the replies in the log
+  (every `model_responded`, in order), and tools that only pretend.
+- **Editing a call before approving it.** The log would show a call the model did not make, and the
+  model would read a result for arguments it did not write. Send `Deny("...", retry=True)`: the model
+  makes the changed call, and a person approves that.
+- **Raising `loop_limit` of a run that ended.** See [Raising a limit](#raising-a-limit).
 
 ## Prior art
 

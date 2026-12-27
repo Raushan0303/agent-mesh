@@ -141,7 +141,9 @@ from ..events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
+    StopRequested,
     ToolFinished,
 )
 from ..journal import Journal, LeasingJournal
@@ -267,6 +269,8 @@ IN_KEY: Mapping[str, object] = MappingProxyType(
         "sequential_side_effects": True,
         "max_context_tokens": None,
         "offload_over_chars": None,  # the fingerprint sees only that it is on (read_result)
+        "max_tool_calls": None,
+        "output_retries": 0,
     }
 )
 # In the key through the provider the Agent holds, whether it made the provider from the
@@ -277,8 +281,9 @@ IN_KEY: Mapping[str, object] = MappingProxyType(
 THROUGH_PROVIDER: tuple[str, ...] = ("provider", "provider_options")
 # Not in the key. The server's address and key are how the provider the Agent makes reaches
 # the model, whose name is in the fingerprint; the journal is the eval's own; metadata only
-# tags requests in the provider's logs; and hooks and callbacks are code, which has no
-# identity a digest could see (ADR 0005, Limits).
+# tags requests in the provider's logs; hooks and callbacks are code, which has no identity a
+# digest could see (ADR 0005, Limits), nor has how long they may take; and how many read-only
+# calls run at the same time changes when a result is there, not what it says.
 NOT_IN_KEY: tuple[str, ...] = (
     "base_url",
     "api_key",
@@ -287,6 +292,8 @@ NOT_IN_KEY: tuple[str, ...] = (
     "hooks",
     "on_event",
     "on_delta",
+    "hook_timeout_s",
+    "max_parallel_tools",
 )
 # Where each parameter of the ways ``meshloop.tools`` makes a tool stands in an agent's key:
 # ``Tool.__init__``, which every tool goes through, each other Tool class of that module
@@ -1143,7 +1150,8 @@ def _call_failed(events: Sequence[Event]) -> bool:
     error and no reply after its last step (the provider refused the call, or the SDK's
     breaker gave up after ``MODEL_ATTEMPTS`` requests for one turn). A reply that was empty,
     or one that does not fit the output type, is followed by its error and is the model's
-    doing, not the provider's: that run is graded, and so is a refusal."""
+    doing, not the provider's: that run is graded, and so is a refusal, and a run that a hook
+    or a tool of the agent stopped (``StopRun``)."""
     if len(events) < 2:
         return False
     last, before = events[-1], events[-2]
@@ -1151,6 +1159,13 @@ def _call_failed(events: Sequence[Event]) -> bool:
         isinstance(last, RunFinished)
         and last.stop_reason is StopReason.ERROR
         and not isinstance(before, ModelResponded)
+        and not any(map(_stopped_the_run, events))
+    )
+
+
+def _stopped_the_run(event: Event) -> bool:
+    return isinstance(event, StopRequested) or (
+        isinstance(event, ToolFinished) and event.stop is not None
     )
 
 
@@ -1206,6 +1221,8 @@ def _spent_by_lost_attempts(events: Sequence[Event]) -> bool:
     state = RunState.from_events(list(events))
     if budget is None or not state.cost_known or state.reserved_usd <= 0:
         return False
+    if state.stop_request is not None:  # a hook or a tool of the agent said "budget"
+        return False
     # The replies' own sum, added in log order as the fold adds them: cost_usd less
     # reserved_usd can land an ulp under it, and replies that cost exactly the budget
     # spent it (the agent stops at >=), so they must never read as an outage.
@@ -1227,8 +1244,12 @@ def _lost_budget(result: RunResult, runs: int) -> str:
 
 def _outcome_unknown(events: Sequence[Event]) -> bool:
     """Whether the run is paused because a side effect was cut off and nobody knows whether
-    it took effect: its log ends with the request for that outcome."""
-    return bool(events) and isinstance(events[-1], OutcomeRequested)
+    it took effect: its log ends with that pause, or, written before ``run_paused``, with the
+    request for that outcome."""
+    last = events[-1] if events else None
+    if isinstance(last, RunPaused):
+        return last.kind == "outcome"
+    return isinstance(last, OutcomeRequested)
 
 
 def _outcome(grades: tuple[Grade, ...]) -> Outcome:

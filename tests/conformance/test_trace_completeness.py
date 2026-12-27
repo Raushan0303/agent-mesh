@@ -60,6 +60,7 @@ from meshloop import (
     ToolStarted,
     Usage,
 )
+from meshloop.events import RunPaused
 from meshloop.otel import OpenTelemetryHooks, export_run, run_trace_id
 from meshloop.testing import FakeLLM, reply
 from tests.conformance import test_conformance as suite
@@ -119,6 +120,10 @@ def items_in_log(records: Sequence[Record]) -> Items:
             asking = type(event)
             items["question", event.call.id, at] += 1
         else:
+            if isinstance(event, RunPaused) and asking is None:  # a pause that asks nothing new
+                approval = event.kind == "approval"
+                stop = StopReason.NEEDS_APPROVAL if approval else StopReason.OUTCOME_UNKNOWN
+                items["segment", stop.value] += 1
             asking = None
         match event:
             case ModelRequested():

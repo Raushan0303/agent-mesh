@@ -62,17 +62,21 @@ from meshloop import Agent, tool
 from meshloop.context import handle_for
 from meshloop.errors import LogError, RunBusyError, StorageError
 from meshloop.events import (
+    AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
     Event,
+    LimitsRaised,
     ModelFailed,
     ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
+    StopRequested,
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
@@ -106,8 +110,9 @@ SYSTEM = "You buy office supplies."
 # A short run that uses almost every event type, in the order the agent writes them: the
 # model asks for two tools, a person approves the email, both tools start, a crash cuts the
 # email off, the resumed run asks a person what happened, the person reports it, the
-# provider is down for the next call, and a later arun gets the answer. (OTHER_SHAPES has
-# the rest: a cancel that waits for a cut-off call cannot end in an answer.)
+# provider is down for the next call, and a later arun gets the answer. (OTHER_SHAPES has the
+# rest: stops that cannot end in an answer, and the caller's controls. No run_paused is here,
+# as in a log from before it: such a log has the requests alone.)
 RUN_LOG: list[Event] = [
     RunStarted(
         run_id="run-1",
@@ -214,6 +219,29 @@ OTHER_SHAPES = [
         id="tool_finished that failed",
     ),
     pytest.param(ApprovalDecided(call_id="call_2", approved=False), id="approval denied"),
+    pytest.param(
+        ApprovalDecided(call_id="call_2", approved=False, note="too much", retry=True, by="ana"),
+        id="approval denied, with why and by whom",
+    ),
+    pytest.param(
+        RunPaused(turn=1, call_ids=("call_1", "call_2"), kind="approval"), id="run_paused"
+    ),
+    pytest.param(
+        StopRequested(turn=1, stop_reason=StopReason.CANCELLED, reason="the desk is closed"),
+        id="stop_requested",
+    ),
+    pytest.param(
+        ToolFinished(
+            turn=1,
+            call_id="call_9",
+            name="get_price",
+            output="no money left",
+            stop=StopReason.BUDGET,
+        ),
+        id="tool_finished that stopped the run",
+    ),
+    pytest.param(AnswerRejected(turn=3, feedback="Answer with JSON."), id="answer_rejected"),
+    pytest.param(LimitsRaised(limits=RunLimits(budget_usd=2.5)), id="limits_raised"),
     pytest.param(
         ModelRequested(turn=3, reserved_usd=None, attempt_id="c3" * 16),
         id="model_requested whose worst case cannot be bounded",
@@ -463,7 +491,13 @@ async def test_the_test_data_has_one_of_every_event_type():
     union = typing.get_args(Event)[0]  # Event is Annotated[A | B | ..., Field(discriminator=...)]
     tags = {member.model_fields["type"].default for member in typing.get_args(union)}
     assert tags == {case.values[0].type for case in EVENT_CASES}
-    assert tags - {event.type for event in RUN_LOG} == {"cancel_requested"}
+    assert tags - {event.type for event in RUN_LOG} == {
+        "cancel_requested",
+        "run_paused",
+        "stop_requested",
+        "answer_rejected",
+        "limits_raised",
+    }
 
 
 async def test_a_record_is_one_json_envelope_around_its_event():
@@ -486,6 +520,7 @@ async def test_a_record_is_one_json_envelope_around_its_event():
                 "budget_usd": 0.05,
                 "loop_limit": 3,
                 "max_context_tokens": None,
+                "max_tool_calls": None,
             },
             "reset_tool_choice": False,
         },
@@ -3741,6 +3776,14 @@ GOLDEN_ENDINGS = {
     # ADR 0001, amended 2026-12-27; written by tests/sdk/data/golden_cost_shapes.py.
     "golden-v1-shapes-cost-by-model": StopReason.ANSWER,
     "golden-v1-shapes-defaults-cost-by-model": StopReason.ANSWER,
+    # The caller's controls, written by tests/sdk/data/golden_controls.py.
+    "golden-v1-shapes-paused-and-decided": StopReason.ANSWER,
+    "golden-v1-shapes-stop-requested": StopReason.CANCELLED,
+    "golden-v1-shapes-tool-stopped-the-run": StopReason.ERROR,
+    "golden-v1-shapes-rejected-answer": StopReason.ANSWER,
+    "golden-v1-shapes-max-tool-calls": StopReason.MAX_TOOL_CALLS,
+    "golden-v1-shapes-limits-raised": StopReason.ANSWER,
+    "golden-v1-shapes-defaults-limits-raised": StopReason.ANSWER,
 }
 
 
@@ -3835,6 +3878,7 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
         "budget_usd": None,
         "loop_limit": None,
         "max_context_tokens": None,
+        "max_tool_calls": None,
     }
     covers("run_started", "limits", values=[no_limits])
     assert kinds("run_started", "limits", "max_turns") == {"null", "int"}
@@ -3882,6 +3926,18 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
         part for parts in values_at(records, "model_responded", "cost_by_model") for part in parts
     ]
     assert {part["cost_usd"] is None for part in split} == {True, False}
+    # The caller's controls, each added since with a log of its own.
+    covers("run_finished", "stop_reason", values=["max_tool_calls"])
+    assert kinds("run_started", "limits", "max_tool_calls") == {"null", "int"}
+    assert kinds("approval_decided", "note") == {"null", "str"}
+    assert kinds("approval_decided", "by") == {"null", "str"}
+    covers("approval_decided", "retry", values=[True, False])
+    covers("run_paused", "kind", values=["approval", "outcome"])
+    assert all(values_at(records, "stop_requested", "reason"))
+    assert kinds("tool_finished", "stop") == {"null", "str"}
+    assert all(values_at(records, "answer_rejected", "feedback"))
+    for limit in ("budget_usd", "max_turns", "max_context_tokens", "max_tool_calls"):
+        assert kinds("limits_raised", "limits", limit) - {"null"}, limit
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

@@ -72,7 +72,7 @@ from meshloop import (
     tool,
 )
 from meshloop.agent import CANCELLED_INSIDE, MODEL_ATTEMPTS
-from meshloop.events import Event
+from meshloop.events import Event, RunPaused
 from meshloop.otel import (
     DEFAULT_MAX_CONTENT_CHARS,
     DURATION_BUCKETS,
@@ -1094,6 +1094,7 @@ STOP_STATUS: dict[StopReason, str | None] = {
     StopReason.REFUSED: "refused",
     StopReason.PROVIDER_UNAVAILABLE: "provider_unavailable",
     StopReason.CONTEXT_FULL: "context_full",
+    StopReason.MAX_TOOL_CALLS: "max_tool_calls",
 }
 
 # What each event becomes in a trace. Every event type must be here (R4): one added later fails
@@ -1110,6 +1111,10 @@ EVENT_SPANS = {
     "approval_decided": "an event",
     "outcome_requested": "an event; the last of a pause ends the segment",
     "cancel_requested": "an event",
+    "run_paused": "ends the segment, unless the last request of the pause already did",
+    "stop_requested": "nothing of its own: the run_finished after it says why",
+    "answer_rejected": "nothing of its own: the chat span after it shows the message",
+    "limits_raised": "opens a segment, as any record after an end does",
     "run_finished": "ends the last segment, with the stop reason",
 }
 
@@ -1138,6 +1143,26 @@ async def test_every_event_type_is_traced_and_the_golden_logs_hold_them_all(tmp_
     for path in GOLDENS:
         held |= {record.event.type for record in await stored(path, tmp_path)}
     assert held == event_types()
+
+
+@pytest.mark.asyncio
+async def test_a_second_pause_of_a_turn_is_a_segment_of_its_own(tmp_path):
+    """O-5: a person decides one of two calls and the run waits on. The time until the second answer is a pause, not work: run_paused ends the segment that the first answer opened, and a pause whose last request ended its segment already gets no second one."""
+    log = await stored(DATA / "golden-v1-shapes-paused-and-decided.jsonl", tmp_path)
+    kinds = [r.event.kind for r in log if r.event.type == "run_paused"]
+    assert kinds == ["approval", "approval", "outcome"]
+    ended = [op.attributes["meshloop.run.stop_reason"] for op in closes(fold(log))]
+    assert ended == ["needs_approval", "needs_approval", "outcome_unknown", "answer"]
+    # A lookup after the refund: only run_paused says that no further question follows.
+    asks = calls(
+        call("refund", {"order": 1, "amount_usd": 2.0}), call("lookup_order", {"order": 1})
+    )
+    journal = MemoryJournal()
+    agent = Agent(MODEL, provider=FakeLLM(asks), tools=[refund, lookup_order], journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        await agent.arun(QUESTION, run_id="r1")
+    (segment,) = closes(fold(await journal.load("r1")))
+    assert segment.attributes["meshloop.run.stop_reason"] == "needs_approval"
 
 
 @pytest.mark.asyncio
@@ -1431,6 +1456,16 @@ class Sink:
 
 
 @pytest.fixture
+def no_pause_record(monkeypatch):
+    """The agent writes no run_paused: what a log from before that record holds, and what a process leaves that is stopped just before it."""
+
+    async def nothing(self, kind, turn, calls):
+        return None
+
+    monkeypatch.setattr("meshloop.agent._Run.pause", nothing)
+
+
+@pytest.fixture
 def sinks():
     """Makes independent SDK setups: one for live spans, one for an export, and so on."""
     pytest.importorskip("opentelemetry.sdk")
@@ -1587,9 +1622,9 @@ async def test_an_exported_log_gives_the_same_spans_as_the_live_hook_across_proc
 @pytest.mark.asyncio
 @pytest.mark.proof(HEADLINE)
 async def test_a_run_that_comes_back_after_another_process_drove_it_gives_the_export_spans(
-    sinks, tmp_path, caplog
+    sinks, tmp_path, caplog, no_pause_record
 ):
-    """Process A pauses on a refund asked for before a lookup, so A's hook cannot yet tell that the pause is complete and keeps the segment open. Process B resumes the run, which pauses again. When the run comes back to A, A's hook finds that the log went on without it: it ends its open segment at the time of the last record it saw, with the pause's reason, and reads the rest from the journal. Together the two hooks emit exactly the export's spans, and nothing is warned."""
+    """Process A pauses on a refund asked for before a lookup, and writes no run_paused, so A's hook cannot yet tell that the pause is complete and keeps the segment open. Process B resumes the run, which pauses again. When the run comes back to A, A's hook finds that the log went on without it: it ends its open segment at the time of the last record it saw, with the pause's reason, and reads the rest from the journal. Together the two hooks emit exactly the export's spans, and nothing is warned."""
     live, after = sinks(), sinks()
     script = FakeLLM(
         calls(
@@ -1627,7 +1662,7 @@ async def test_a_run_that_comes_back_after_another_process_drove_it_gives_the_ex
 @pytest.mark.proof(HEADLINE)
 @pytest.mark.parametrize("refund_first", [True, False], ids=["refund first", "refund last"])
 async def test_a_pause_resumed_in_the_same_process_gives_the_same_spans_too(sinks, refund_first):
-    """Without journal= the hook keeps a paused run in memory. With the refund asked for last, the request ends the segment at once. Asked for first, the hook cannot tell at the request that the pause is complete (the call after it might need approval too), so the segment ends when the resume arrives. Either way the spans equal the export's."""
+    """Without journal= the hook keeps a paused run in memory. With the refund asked for last, the request ends the segment. Asked for first, the call after it might need approval too, and run_paused says that it does not. Either way the segment is sent while the run waits, it ends at the request, and the spans equal the export's."""
     live, after = sinks(), sinks()
     refund_call = call("refund", {"order": 7, "amount_usd": 25}, id="c2")
     lookup_call = call("lookup_order", {"order": 7}, id="c1")
@@ -1637,9 +1672,12 @@ async def test_a_pause_resumed_in_the_same_process_gives_the_same_spans_too(sink
     agent = refund_agent(script, journal, live.hook())
     async with asyncio.timeout(TIMEOUT_S):
         paused = await agent.arun(QUESTION, run_id="r1")
-        assert len(roots(live.spans())) == (0 if refund_first else 1)  # 0: still open
+        (waiting,) = roots(live.spans())
         done = await agent.arun(run_id="r1", approvals={"c2": True})
-        export_run(await journal.load("r1"), tracer_provider=after.provider)
+        log = await journal.load("r1")
+        export_run(log, tracer_provider=after.provider)
+    (request,) = (r for r in log if isinstance(r.event, ApprovalRequested))
+    assert waiting.end_time == ns(request.at)
     assert paused.paused and done.ok
     assert shape(live.spans()) == shape(after.spans())
     assert [r.attributes["meshloop.run.stop_reason"] for r in roots(live.spans())] == [
@@ -1650,8 +1688,8 @@ async def test_a_pause_resumed_in_the_same_process_gives_the_same_spans_too(sink
 
 @pytest.mark.asyncio
 @pytest.mark.proof(HEADLINE)
-async def test_close_ends_an_open_pause_as_the_export_of_that_log_does(sinks):
-    """A process that stops while such a pause is open calls close(): the segment it ends is exactly the one an export of the log so far gives."""
+async def test_close_ends_an_open_pause_as_the_export_of_that_log_does(sinks, no_pause_record):
+    """A process that stops while a pause is open, before run_paused is written, calls close(): the segment it ends is exactly the one an export of the log so far gives."""
     live, after = sinks(), sinks()
     script = FakeLLM(
         calls(call("refund", {"order": 7}, id="c2"), call("lookup_order", {"order": 7}, id="c1"))
@@ -1689,8 +1727,95 @@ def root_summary(spans: list[Any]) -> list[tuple[Any, Any, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_a_resume_that_decides_only_some_calls_keeps_its_segment_open(sinks):
-    """A known limit, pinned: a resume that decides one of two requested refunds pauses again without writing a record, so the log cannot show that pause. Its segment stays open until the next resume and ends with the run. In one process, live and export still agree."""
+async def test_a_resume_that_decides_only_some_calls_ends_its_segment_when_it_pauses(
+    sinks, tmp_path
+):
+    """O-5: a resume that decides one of two requested refunds pauses again, and run_paused ends its segment there, so the wait for the second answer is in no segment. In one process and in three, live and export agree."""
+    for one_process in (True, False):
+        live, after = sinks(), sinks()
+        script = partial_decisions_script()
+        folder = tmp_path / str(one_process)
+        journal = JsonlJournal(folder)
+        hook = live.hook(journal=journal)
+        async with asyncio.timeout(TIMEOUT_S):
+            await refund_agent(script, journal, hook).arun(QUESTION, run_id="r1")
+            for decision in ({"c2": True}, {"c3": False}):
+                if not one_process:
+                    hook.close()
+                    journal = JsonlJournal(folder)
+                    hook = live.hook(journal=journal)
+                done = await refund_agent(script, journal, hook).arun(
+                    run_id="r1", approvals=decision
+                )
+            log = await journal.load("r1")
+        export_run(log, tracer_provider=after.provider)
+        assert done.ok and shape(live.spans()) == shape(after.spans())
+        assert root_summary(live.spans()) == [
+            (1, None, "needs_approval"),
+            (2, None, "needs_approval"),
+            (3, None, "answer"),
+        ]
+        paused_again = [r for r in log if isinstance(r.event, RunPaused)][1]
+        assert roots(live.spans())[1].end_time == ns(paused_again.at)
+
+
+@pytest.mark.asyncio
+async def test_run_paused_costs_the_hook_no_read_of_the_journal(sinks):
+    """With journal= the hook lets go of a run at a pause's last request. The run_paused that follows holds nothing it needs, so it does not read the log back for it: only the resume does."""
+
+    live, journal = sinks(), MemoryJournal()
+
+    class ReadByTheHook(MemoryJournal):
+        loads = 0
+
+        async def load(self, run_id):
+            self.loads += 1
+            return await journal.load(run_id)
+
+    read_by_hook = ReadByTheHook()
+    agent = refund_agent(refund_script(), journal, live.hook(journal=read_by_hook))
+    async with asyncio.timeout(TIMEOUT_S):
+        assert (await agent.arun(QUESTION, run_id="r1")).paused
+        assert read_by_hook.loads == 0
+        assert (await agent.arun(run_id="r1", approvals={"c2": True})).ok
+    assert read_by_hook.loads == 1
+    assert [stop for _, _, stop in root_summary(live.spans())] == ["needs_approval", "answer"]
+
+
+@pytest.mark.asyncio
+async def test_a_pause_written_down_by_the_next_process_is_no_work_of_its_own(
+    sinks, tmp_path, monkeypatch
+):
+    """A process is killed between a pause's request and run_paused, and the next one, which only asks how the run is, writes that record. It did no work, so it sends no segment; and it sends the run span, which may have died with the first process."""
+    script = FakeLLM(
+        calls(call("refund", {"order": 7}, id="c2"), call("lookup_order", {"order": 7}, id="c1")),
+        reply(ANSWER),
+    )
+    first, live = JsonlJournal(tmp_path), sinks()
+    async with asyncio.timeout(TIMEOUT_S):
+        with monkeypatch.context() as patch:
+
+            async def killed(self, kind, turn, calls):
+                raise RuntimeError("killed")
+
+            patch.setattr("meshloop.agent._Run.pause", killed)
+            with pytest.raises(RuntimeError, match="killed"):
+                await refund_agent(script, first).arun(QUESTION, run_id="r1")
+        second = JsonlJournal(tmp_path)
+        agent = refund_agent(script, second, live.hook(journal=second))
+        assert (await agent.arun(run_id="r1")).paused
+        assert isinstance((await second.load("r1"))[-1].event, RunPaused)
+        assert roots(live.spans()) == [] and len(run_spans(live.spans())) == 1
+        assert (await agent.arun(run_id="r1", approvals={"c2": True})).ok
+    assert root_summary(live.spans()) == [(2, None, "answer")]
+    assert len(run_spans(live.spans())) == 1
+
+
+@pytest.mark.asyncio
+async def test_without_run_paused_a_resume_that_decides_some_calls_keeps_its_segment_open(
+    sinks, no_pause_record
+):
+    """A known limit of older logs, pinned: a resume that decides one of two requested refunds pauses again without writing a record, so the log cannot show that pause. Its segment stays open until the next resume and ends with the run. In one process, live and export still agree."""
     live, after = sinks(), sinks()
     journal = MemoryJournal()
     agent = refund_agent(partial_decisions_script(), journal, live.hook())
@@ -1711,8 +1836,8 @@ async def test_a_resume_that_decides_only_some_calls_keeps_its_segment_open(sink
 
 
 @pytest.mark.asyncio
-async def test_across_processes_a_resume_that_decides_only_some_calls_splits_its_segment(
-    sinks, tmp_path
+async def test_without_run_paused_such_a_resume_splits_its_segment_across_processes(
+    sinks, tmp_path, no_pause_record
 ):
     """The same limit across three processes, each calling close() as it stops. The process that paused again ends its open segment at its last record, with no stop reason (the log shows none), and the next process continues the segment in a new root. The model and tool spans still equal the export's; the roots do not, since the export has one for the whole segment, the wait included."""
     live, after = sinks(), sinks()
@@ -2910,8 +3035,11 @@ def test_a_trace_keeps_its_root_when_the_first_process_is_killed(sinks, tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.proof(KILLED_CLAIM)
-async def test_only_a_run_that_was_cut_off_has_its_root_sent_again(sinks, tmp_path):
-    """Two roots never come from a run that only paused. A run pauses for two approvals, a second process decides one, so the run pauses again without a record of it, and a third decides the other: three processes, one run span, though the log ends in an open segment each time. The same hook that lets go of a working run (max_runs too low) and picks it up again does not send a second one either."""
+@pytest.mark.parametrize("log", ["with run_paused", "from before run_paused"])
+async def test_only_a_run_that_was_cut_off_has_its_root_sent_again(sinks, tmp_path, request, log):
+    """Two roots never come from a run that only paused. A run pauses for two approvals, a second process decides one, so the run pauses again, and a third decides the other: three processes, one run span, also when no record says that the run paused again and the log ends in an open segment. The same hook that lets go of a working run (max_runs too low) and picks it up again does not send a second one either."""
+    if log == "from before run_paused":
+        request.getfixturevalue("no_pause_record")
     live = sinks()
     script = partial_decisions_script()
     async with asyncio.timeout(TIMEOUT_S):
@@ -3054,10 +3182,8 @@ async def test_a_side_effect_cut_off_by_its_timeout_pauses_and_resumes_in_one_tr
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_turn", [True, False], ids=["one at a time", "at once"])
 @pytest.mark.parametrize("email_first", [True, False], ids=["email first", "charge first"])
-async def test_an_outcome_pause_ends_late_only_when_a_later_cut_off_call_will_be_retried(
-    sinks, email_first, in_turn
-):
-    """A known limit, pinned. An email (a side effect) and a charge (an idempotent side effect) both pass their timeouts in one turn. Only the email needs a person; the charge will simply run again. With the charge asked for after the email, the log cannot show at the email's request that no request follows for the charge, so the segment stays open until the person's report, then ends at the request's time. With the charge first, it is sent at the pause. It also is when side effects run one at a time, the default: a charge after the email never starts, so it is not cut off. Either way live and export agree."""
+async def test_an_outcome_pause_is_sent_while_the_run_waits(sinks, email_first, in_turn):
+    """An email (a side effect) and a charge (an idempotent side effect) both pass their timeouts in one turn. Only the email needs a person; the charge will simply run again. With the charge asked for after the email, the log cannot show at the email's request that no request follows for the charge, and run_paused does. In every order the segment is sent at the pause and ends at the request's time, and live and export agree."""
     attempts = 0
 
     @tool(side_effect=True, timeout_s=0.05)
@@ -3094,7 +3220,7 @@ async def test_an_outcome_pause_ends_late_only_when_a_later_cut_off_call_will_be
         log = await journal.load("r1")
     export_run(log, tracer_provider=after.provider)
     assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN and done.ok
-    assert sent_at_pause == (0 if email_first and not in_turn else 1)
+    assert sent_at_pause == 1
     assert shape(live.spans()) == shape(after.spans())
     request = next(r for r in log if isinstance(r.event, OutcomeRequested))
     assert roots(live.spans())[0].end_time == ns(request.at)
@@ -3525,7 +3651,9 @@ async def test_a_run_that_waits_for_its_provider_leaves_nothing_in_memory_with_a
 
 
 @pytest.mark.asyncio
-async def test_the_least_recently_used_run_is_ended_and_dropped_past_max_runs(sinks):
+async def test_the_least_recently_used_run_is_ended_and_dropped_past_max_runs(
+    sinks, no_pause_record
+):
     """With max_runs=1, a second run pushes out the first, whose open pause is ended (at its log's time) so no span is lost."""
     live = sinks()
     hook = live.hook(max_runs=1)
@@ -3632,7 +3760,9 @@ async def test_letting_go_of_a_run_in_flight_warns(sinks, caplog, with_journal):
 
 
 @pytest.mark.asyncio
-async def test_runs_this_hook_cannot_trace_never_push_out_traced_runs(sinks, caplog):
+async def test_runs_this_hook_cannot_trace_never_push_out_traced_runs(
+    sinks, caplog, no_pause_record
+):
     """max_runs=1, and a traced run waits for a person. Another run, begun before the hook existed, is resumed through it without a journal: the hook cannot trace that one, and the note it keeps of it lives apart, so the traced run stays and no segment ends early."""
     live = sinks()
     store = MemoryJournal()

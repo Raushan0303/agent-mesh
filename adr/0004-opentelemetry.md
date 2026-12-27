@@ -125,10 +125,14 @@ about, the request is the last one and the segment ends at once. For an approval
 call can no longer be asked about once it has a result, a request or a decision. For an
 outcome, only a later call that was started and has no result could still be asked about.
 That includes an idempotent call that the agent will simply run again, since the log cannot
-tell it from one that waits for a person. Otherwise the segment ends at the run's next
-record that is not one more request, or at `finish()` or `close()`. It always ends at the
-time of the last request. So its content and times are the same either way. Only the moment
-the span is sent differs. Tests run both orders, for approvals and for outcomes.
+tell it from one that waits for a person. Otherwise the `run_paused` that the agent writes
+last ends the segment, a moment later. Either way it ends at the time of the last request, so
+its content and times are the same. Tests run both orders, for approvals and for outcomes.
+A log from before `run_paused` has no such record: there the segment ends at the run's next
+record that is not one more request, or at `finish()` or `close()`.
+
+A resume that decides only some of the calls asks nothing new, so there `run_paused` itself is
+the end of the segment, and the wait for the next answer is in no segment.
 
 ### Cut-off calls
 
@@ -361,7 +365,7 @@ run context's own ids, so every segment, sent by any process at any time, hangs 
   at the first record that asks about a call the pause should have asked about.
 - **A run that only paused never sends two.** Many runs pause, and after a whole pause the
   resume does not send the run span. The same holds for a run that waits for a person in an
-  open segment (a resume that decided only some calls writes no record of its pause), and for
+  open segment (in an older log, after a resume that decided only some calls), and for
   a run that the same hook let go of and picked up again. One case looks like a kill and is
   not: a process that stops driving a run in the middle of a segment and lives on (its task was
   cancelled, say), when another process then goes on with the run. That process sends one more
@@ -526,20 +530,12 @@ cost key must be in OpenTelemetry's own package.
   But they do not carry the W3C "random" flag. They also do not suit backends that need
   time-based ids, such as AWS X-Ray's own format. Anyone who has the log can compute a
   run's trace id. That is the point, and trace ids are not secrets.
-- **Some pause ends are sent late.** The hook cannot tell at the request that a pause is
-  complete when a later call of the turn could still be asked about. That happens when the
-  model asks for a call that needs no approval after one that does, or, with
-  `sequential_side_effects=False`, for an idempotent call that is cut off after a side effect
-  that needs a person (by default no side effect starts after it). The segment is then sent at
-  the resume, or at `close()`. A process that exits without calling `close()` never sends
-  that segment. Its times are right whenever it is sent.
-- **A resume that decides only some calls pauses again without a record.** The agent
-  writes nothing when it pauses a second time, so the log cannot show that pause. That
-  resume's segment stays open until the next resume and covers the wait. In one process,
-  live and export still agree, and a test pins this. Across processes they do not: the
-  process that paused again ends the segment at `close()`, at its last record, and the
-  process that resumes next continues it in a new root. The fix belongs in the agent: write
-  a record when a resume pauses again (the plan's `run_paused`).
+- **Older logs show some pauses badly.** This is about logs from before `run_paused`. When a
+  later call of the turn could still be asked about, the segment is only known to have ended at
+  the resume. And a resume that decided only some calls left no record that it paused again:
+  its segment covers the wait too, and across processes the one that resumes next continues it in
+  a new root, which the export does not. Tests pin both. The agent now ends every pause with
+  `run_paused`, so logs written from now on have neither (O-5).
 - **A record stored but shown to no hook has no spans.** `Hooks.on_event` is at most once: a
   process that stops between storing a record and showing it to the hooks loses that
   delivery. A resume in the same process notices at the next record and goes on (see above),

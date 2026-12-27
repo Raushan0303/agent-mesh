@@ -3009,6 +3009,7 @@ async def test_a_worker_frozen_past_its_lease_wakes_up_fenced(new_journal, db):
             "model_responded",
             "tool_started",
             "outcome_requested",
+            "run_paused",
         ]
         done = await other.arun(run_id="r", outcomes={"e1": "Sent: the mail server has it."})
         assert done.stop_reason is StopReason.ANSWER

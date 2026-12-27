@@ -35,17 +35,21 @@ from dataclasses import dataclass
 from .agent import Agent
 from .errors import LogError, RunBusyError
 from .events import (
+    AnswerRejected,
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
     Event,
+    LimitsRaised,
     ModelFailed,
     ModelRequested,
     ModelResponded,
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
+    StopRequested,
     ToolFinished,
     ToolOutputStored,
     ToolStarted,
@@ -53,7 +57,7 @@ from .events import (
 from .journal import Journal, LeasingJournal, read_after
 from .testing import FakeLLM, call, calls, reply
 from .tools import tool
-from .types import AssistantMessage, StopReason, ToolCall, Usage
+from .types import AssistantMessage, RunLimits, StopReason, ToolCall, Usage
 
 __all__ = ["CHECKS", "JournalCheck", "JournalKitError", "check_journal"]
 
@@ -128,7 +132,7 @@ async def _holds(journal: Journal, run_id: str, expected: list[Record], when: st
 
 
 def _sample(run_id: str) -> list[Record]:
-    """A log with every kind of event in it, in an order a run could write them."""
+    """A log with every kind of event in it, near the order a run writes them."""
     send = ToolCall(id="c1", name="send", arguments='{"to": "ada"}')
     look = ToolCall(id="c2", name="look", arguments="{}")
     events: list[Event] = [
@@ -148,15 +152,32 @@ def _sample(run_id: str) -> list[Record]:
             cache_safe=True,
         ),
         ApprovalRequested(turn=1, call=send),
-        ApprovalDecided(call_id="c1", approved=True),
+        RunPaused(turn=1, call_ids=("c1",), kind="approval"),
+        ApprovalDecided(call_id="c1", approved=True, by=AWKWARD),
         ToolStarted(turn=1, call_id="c1", name="send", idempotency_key="k1", attempt_id="a3"),
         ToolFinished(turn=1, call_id="c2", name="look", output="", error="exception"),
         OutcomeRequested(turn=1, call=send, note=AWKWARD),
         CancelRequested(),
+        StopRequested(turn=1, stop_reason=StopReason.BUDGET, reason=AWKWARD),
+        RunPaused(turn=1, call_ids=("c1",), kind="outcome"),
         ToolOutputStored(
             turn=1, call_id="c1", name="send", handle="h", text=AWKWARD, duration_ms=1.5
         ),
         ToolFinished(turn=1, call_id="c1", name="send", output=AWKWARD, reported=True),
+        ModelResponded(
+            turn=2,
+            message=AssistantMessage(content="{}"),
+            usage=None,
+            cost_usd=None,
+            finish_reason="stop",
+            model=None,
+            latency_ms=1.5,
+            prefix_hash="p",
+            cache_safe=True,
+        ),
+        AnswerRejected(turn=2, feedback=AWKWARD),
+        RunFinished(stop_reason=StopReason.BUDGET, error=AWKWARD),
+        LimitsRaised(limits=RunLimits(budget_usd=0.1 + 0.2)),
         RunFinished(stop_reason=StopReason.CANCELLED),
     ]
     return [Record(seq=seq, at=1700000000.25 + seq, event=e) for seq, e in enumerate(events)]
@@ -336,7 +357,14 @@ async def _reads_after(open_journal: OpenJournal, run_id: str) -> None:
 
 
 async def _lists_unfinished(open_journal: OpenJournal, run_id: str) -> None:
-    whole = {"open": 5, "waits-for-approval": 6, "waits-for-outcome": 10, "finished": None}
+    # A pause ends with run_paused. A log from before that record ends with its last question.
+    whole = {
+        "open": 5,
+        "paused": 7,
+        "waits-for-approval": 6,
+        "waits-for-outcome": 11,
+        "finished": None,
+    }
     for name, count in whole.items():
         await _written(open_journal(), f"{run_id}-{name}", count)
     unfinished = open_journal().unfinished  # type: ignore[attr-defined]  # see JournalCheck.needs
@@ -348,8 +376,8 @@ async def _lists_unfinished(open_journal: OpenJournal, run_id: str) -> None:
     _need(
         mine(await unfinished()) == ["open"], "unfinished() is not the one run left in the middle"
     )
-    waiting = ["open", "waits-for-approval", "waits-for-outcome"]
-    _need(mine(every) == waiting, "unfinished(paused=True) is not the three open runs, sorted")
+    waiting = ["open", "paused", "waits-for-approval", "waits-for-outcome"]
+    _need(mine(every) == waiting, "unfinished(paused=True) is not the four open runs, sorted")
     _need(await unfinished(1, paused=True) == every[:1], "unfinished(1) is not the first of them")
 
 

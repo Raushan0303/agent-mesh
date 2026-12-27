@@ -77,6 +77,7 @@ from .events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
     RunStarted,
     dump_record,
     load_record,
@@ -140,8 +141,9 @@ _NO_DIRECTORY_SYNC = {
 _CRC_KEY = b',"crc":"'
 _CRC_TAIL = len(_CRC_KEY) + 8 + len(b'"}')
 _BLOCK = 1 << 16  # bytes read from the end of a log to find its last line
-# A run whose last record is one of these waits for a person.
-_PAUSES = (ApprovalRequested, OutcomeRequested)
+# A run whose last record is one of these waits for a person: run_paused, or in a log from before
+# it (or when a crash fell just before it) the last request.
+_PAUSES = (ApprovalRequested, OutcomeRequested, RunPaused)
 # Log files whose sync failed while bytes it covered stayed in them, as (path, device,
 # inode). A failed fsync may have dropped those bytes from the cache and marked them clean,
 # so a later fsync can succeed without writing them (PostgreSQL's "fsyncgate"): nothing in
@@ -344,9 +346,9 @@ class MemoryJournal:
         """The ids of the runs that have not ended (their log has no ``run_finished``), in
         order, at most ``limit`` of them.
 
-        A run whose last record asks a person something (``approval_requested``,
-        ``outcome_requested``) is left out unless ``paused`` is True: nothing but an answer
-        moves it on. A run that some worker is driving right now is in the list, since only
+        A run whose last record says it waits for a person (``run_paused``, or
+        ``approval_requested`` or ``outcome_requested`` in a log from before it) is left out
+        unless ``paused`` is True: nothing but an answer moves it on. A run that some worker is driving right now is in the list, since only
         taking its lease can tell. ``meshloop.recovery.scan`` does that."""
         _check_limit(limit)
         with self._lock:

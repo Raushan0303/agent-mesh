@@ -97,7 +97,7 @@ from meshloop.memory.ingest import QUESTION_CHARS
 from meshloop.memory.tools import SEARCH_OUTPUT_CHARS
 from meshloop.prompt import prefix_hash, render
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
-from meshloop.types import AssistantMessage, ModelRequest, ToolMessage, UserMessage
+from meshloop.types import AssistantMessage, ModelRequest, RunLimits, ToolMessage, UserMessage
 
 pytestmark = pytest.mark.asyncio
 
@@ -1655,6 +1655,10 @@ async def test_text_utf8_cannot_encode_is_escaped_once_and_the_same_question_con
         ({"input": None, "group": "acme"}, "input= is required"),
         ({"input": "hi", "group": None}, "group= is required"),
         ({"input": "hi", "group": "acme", "approvals": {"x": True}}, "no calls to decide"),
+        (
+            {"input": "hi", "group": "acme", "raise_limits": RunLimits(max_turns=5)},
+            "no limits to raise",
+        ),
         ({"input": "hi", "group": "bad group"}, "not a valid group id"),
         ({"input": 5, "group": "acme"}, "input must be a string"),
     ],
@@ -1906,14 +1910,14 @@ async def test_memory_context_hands_every_keyword_on_when_it_continues_a_run():
 
 
 async def test_memory_context_hands_every_keyword_on_when_it_starts_a_run():
-    """For a new run the question arrives behind its memory block, and every other keyword as it was given. approvals= and outcomes= are left out: a new run has no calls to decide, so both are refused before the recall (see test_a_bad_start_raises_before_recalling_or_writing_anything), as Agent.arun refuses them."""
+    """For a new run the question arrives behind its memory block, and every other keyword as it was given. approvals=, outcomes= and raise_limits= are left out: a new run has no calls to decide and no limits to raise, so all three are refused before the recall (see test_a_bad_start_raises_before_recalling_or_writing_anything), as Agent.arun refuses them."""
     memory = Spy(await seeded_memory())
     agent = Forwarding()
     cancel = asyncio.Event()
     others: dict[str, Any] = {
         name: object()
         for name in keyword_only(Agent.arun)
-        if name not in ("run_id", "approvals", "outcomes", "cancel")
+        if name not in ("run_id", "approvals", "outcomes", "raise_limits", "cancel")
     }
     async with asyncio.timeout(TIMEOUT_S):
         result = await MemoryContext(memory).arun(

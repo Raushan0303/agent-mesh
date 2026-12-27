@@ -292,6 +292,14 @@ def _subschemas(schema: dict[str, Any]) -> Iterator[Any]:
             yield from value if isinstance(value, list) else (value,)
 
 
+def property_names(schema: Any) -> frozenset[str]:
+    """The name of every property that ``schema`` declares, at any depth."""
+    if not isinstance(schema, dict):
+        return frozenset()
+    names = frozenset(schema.get("properties", ()))
+    return names.union(*map(property_names, _subschemas(schema)))
+
+
 def _closed(schema: Any) -> Any:
     """``schema`` with ``"additionalProperties": false`` on every object schema that lists
     its properties and does not set it. One that sets it (a ``dict[str, int]`` field) keeps

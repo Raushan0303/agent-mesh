@@ -63,6 +63,7 @@ from meshloop import (
     Usage,
     tool,
 )
+from meshloop._controls import as_decisions
 from meshloop.agent import IDEMPOTENT_ATTEMPTS, MODEL_ATTEMPTS
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
@@ -1174,7 +1175,8 @@ async def test_an_older_logs_approval_for_a_cut_call_still_decides_it(
             waiting = await agent.arun(run_id="r")  # a retry job, say, without the person
             assert waiting.stop_reason is StopReason.NEEDS_APPROVAL
             assert [c.id for c in waiting.pending_approvals] == ["c2"]
-            assert (reports, llm.calls_made, len(waiting.events)) == ([], 0, len(log))
+            assert (reports, llm.calls_made) == ([], 0)
+            assert [e.type for e in waiting.events[len(log) :]] == ["run_paused"]
             done = await agent.arun(run_id="r", approvals=approvals)
         else:
             done = await agent.arun(run_id="r")
@@ -2438,7 +2440,7 @@ async def test_a_decision_the_log_cannot_take_leaves_the_run_readable_and_open()
         paused = await agent.arun("pay 5", run_id="r")
         before = await journal.load("r")
         with pytest.MonkeyPatch.context() as gap:
-            gap.setattr(meshloop.agent._Run, "_check_approvals", lambda run, a: list(a.items()))
+            gap.setattr(meshloop.agent._Run, "_check_approvals", lambda run, a: as_decisions(a))
             with pytest.raises(LogError, match="not a current call"):
                 await agent.arun(run_id="r", approvals={"c9": True})
         after = await journal.load("r")
@@ -2516,7 +2518,7 @@ async def test_settings_that_cannot_work_fail_when_the_agent_is_made(settings, s
 
 
 async def test_approvals_must_be_true_or_false():
-    """approvals={"c1": "yes"} is a TypeError and writes nothing (a truthy string must not approve a payment), and an approve callback that returns something other than a bool stops with TypeError before the call runs."""
+    """approvals={"c1": "yes"} is a TypeError and writes nothing (a truthy string must not approve a payment), and an approve callback that returns something other than a bool, an Approve or a Deny stops with TypeError before the call runs."""
     paid: list[int] = []
     journal = MemoryJournal()
     pay = make_pay(paid, requires_approval=True)
@@ -2535,10 +2537,10 @@ async def test_approvals_must_be_true_or_false():
     async with asyncio.timeout(TIMEOUT_S):
         await agent.arun("pay 5", run_id="r")
         before = await journal.load("r")
-        with pytest.raises(TypeError, match="True or False"):
+        with pytest.raises(TypeError, match=r"must be True, False, Approve\(...\) or Deny\(...\)"):
             await agent.arun(run_id="r", approvals={"c1": "yes"})
         assert await journal.load("r") == before
-        with pytest.raises(TypeError, match="True or False"):
+        with pytest.raises(TypeError, match=r"must be True, False, Approve\(...\) or Deny\(...\)"):
             await sloppy.arun("pay 5")
     assert paid == []
 

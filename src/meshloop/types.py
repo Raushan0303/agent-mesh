@@ -1,6 +1,7 @@
 """Value types shared by every module: messages, tool calls, usage, prices, stop reasons.
 
-Everything here is an immutable pydantic model. That matters because the messages sent to
+Everything here is immutable: a pydantic model, or a frozen dataclass for the few that are never
+stored (``Approve``, ``Deny``, ``StopRun``). That matters because the messages sent to
 the model are rebuilt from the run's event log on every turn (see ``events.py``): frozen
 values guarantee that nothing edits a message after it was recorded.
 """
@@ -8,6 +9,7 @@ values guarantee that nothing edits a message after it was recorded.
 from __future__ import annotations
 
 import itertools
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -47,6 +49,9 @@ class StopReason(StrEnum):
     # Agent(max_context_tokens=...), and was not sent, or the model's own window filled up.
     # Final. A new run with a shorter input can go on; more output tokens cannot help.
     CONTEXT_FULL = "context_full"
+    # the model asked for more tool calls than Agent(max_tool_calls=...) allows in one run; the
+    # calls of the reply that passed the limit did not run.
+    MAX_TOOL_CALLS = "max_tool_calls"
 
 
 def clean_text(text: str) -> str:
@@ -274,6 +279,7 @@ class RunLimits(Frozen):
     budget_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     loop_limit: int | None = Field(default=None, ge=1)
     max_context_tokens: int | None = Field(default=None, ge=1)
+    max_tool_calls: int | None = Field(default=None, ge=1)
 
     def stricter(self, other: RunLimits) -> RunLimits:
         """Each limit at the stricter of the two values; no limit loses to any limit."""
@@ -282,7 +288,13 @@ class RunLimits(Frozen):
             budget_usd=_stricter(self.budget_usd, other.budget_usd),
             loop_limit=_stricter(self.loop_limit, other.loop_limit),
             max_context_tokens=_stricter(self.max_context_tokens, other.max_context_tokens),
+            max_tool_calls=_stricter(self.max_tool_calls, other.max_tool_calls),
         )
+
+    def replaced_by(self, raised: RunLimits) -> RunLimits:
+        """These limits, with each one that ``raised`` names (not None) at its value there."""
+        named = {name: value for name, value in raised if value is not None}
+        return self.model_copy(update=named)
 
 
 def _stricter(a: _N | None, b: _N | None) -> _N | None:
@@ -291,6 +303,68 @@ def _stricter(a: _N | None, b: _N | None) -> _N | None:
     if b is None:
         return a
     return min(a, b)
+
+
+def _text_or_none(owner: str, name: str, value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise TypeError(f"{owner}({name}=...) takes text or None, not {value!r}")
+    if not value.strip():
+        raise ValueError(f"{owner}({name}=...) must not be empty: leave it out instead")
+
+
+@dataclass(frozen=True, slots=True)
+class Approve:
+    """A "yes" for one tool call that says who gave it: ``approvals={call_id: Approve(by=...)}``,
+    or what ``approve()`` returns. ``True`` is the same without a name."""
+
+    by: str | None = None  # stored in the log (approval_decided.by), never sent to the model
+
+    def __post_init__(self) -> None:
+        _text_or_none("Approve", "by", self.by)
+
+
+@dataclass(frozen=True, slots=True)
+class Deny:
+    """A "no" for one tool call, with the reason: ``approvals={call_id: Deny("max is 100")}``,
+    or what ``approve()`` returns. ``False`` is the same without a reason."""
+
+    note: str | None = None  # the reason: stored, and the model reads it
+    # True: "change the call and ask again". False: the model is told not to try it again.
+    retry: bool = field(default=False, kw_only=True)
+    by: str | None = field(default=None, kw_only=True)  # who said no; never sent to the model
+
+    def __post_init__(self) -> None:
+        _text_or_none("Deny", "note", self.note)
+        _text_or_none("Deny", "by", self.by)
+        if not isinstance(self.retry, bool):
+            raise TypeError(f"Deny(retry=...) must be True or False, not {self.retry!r}")
+
+
+# How a hook or a tool may end a run. The other stop reasons name a rule meshloop checks itself.
+STOP_RUN_REASONS = (StopReason.CANCELLED, StopReason.BUDGET, StopReason.ERROR)
+
+
+@dataclass(frozen=True, slots=True)
+class StopRun:
+    """End the run cleanly, with a reason. A ``before_tool`` hook returns it instead of a text:
+    no call of the reply starts. A tool returns it as its result: the call is done and has its
+    result, and no other call starts. A generator can yield it, and ends there; one inside a list or
+    another value counts as well. The run then ends with ``stop_reason``, and ``result.error`` is
+    ``reason``."""
+
+    reason: str
+    stop_reason: StopReason = field(default=StopReason.CANCELLED, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError(f"StopRun needs a reason, as text, not {self.reason!r}")
+        if self.stop_reason not in STOP_RUN_REASONS:
+            raise ValueError(
+                "StopRun(stop_reason=...) must be StopReason.CANCELLED, BUDGET or ERROR, not "
+                f"{self.stop_reason!r}"
+            )
 
 
 class ToolSchema(Frozen):

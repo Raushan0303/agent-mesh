@@ -29,6 +29,40 @@ change is listed under "Unreleased".
 - `benchmarks/anthropic_cache_check.py` compares prompt layouts too: for each, whether the cache is
   read and what it saves. One run answers it all and cannot cost more than $0.05. The numbers wait for
   a paid run: only its dry run and its tests have been run (C-3).
+- A person's no can say why. `approvals={"c1": Deny("the most is 100 USD", retry=True,
+  by="ana@example.com")}`, or `approve()` returning one, stores the reason, the wish for a changed
+  call and who decided in `approval_decided`, and the model reads the reason as the call's result.
+  `Approve(by=...)` says who said yes. `True` and `False` work as before, and `by` is never sent
+  to the model or put in a trace. `Approve` and `Deny` are imported from `meshloop.types` (HL-2).
+- Every pause for a person is one record, `run_paused` (`meshloop.events.RunPaused`), which names
+  the calls that wait and what for. A second pause of the same turn, after one of two calls was
+  decided, had no record, so nothing in the log said that the run was waiting again (O-5, HN7).
+  Older logs fold as they did. `meshloop.otel` ends a segment there: the wait for the second
+  answer is in no segment, and the span of a pause no longer waits for the resume to be sent.
+- `StopRun("the refund desk is closed")`, returned by a `before_tool` hook or by a tool, ends the
+  run with that reason: no later call starts, a call that is running ends first, and one that was
+  cut off is still put to a person. The run ends `cancelled`, or `budget` or `error` with
+  `StopRun(..., stop_reason=...)`. Imported from `meshloop.types`. One that a generator yields or
+  returns, or that is inside a list, a dict, a dataclass or a pydantic model, counts as well. A
+  generator that yielded it keeps its stop when its cleanup then raises, yields again or hangs past
+  the deadline: the call was reported as failed, and the next side effect ran.
+- `Agent(max_tool_calls=...)`: the most tool calls a run may ask for. A reply that passes it ends
+  the run with the new stop reason `max_tool_calls`, and none of its calls runs. Recorded with the
+  run's other limits, so a resume can tighten it and not loosen it. Off by default (HL-4).
+- `arun(run_id=..., raise_limits=RunLimits(budget_usd=2.0))`: a run that ended at its budget,
+  `max_turns`, `max_context_tokens` or `max_tool_calls` goes on when the caller raises that limit.
+  The raise is in the log (`limits_raised`), nothing the run did is done again, and each call
+  keeps its idempotency key. Without `raise_limits=` a resume still never loosens a limit. A raise
+  that would lower a limit, or leave the run to stop again at once, is refused and nothing is
+  written (CTX-N1).
+- `Agent(output_type=..., output_retries=1)`: an answer that does not match goes back to the model
+  with what is wrong with it (`answer_rejected`). Each try is a model call that counts for the
+  budget and `max_turns`. The message quotes nothing of the answer: a key the schema does not
+  declare is not named, and the message of a validator of your own is not sent (put the rule in the
+  field's `description`). Off by default (HL-5).
+- `Agent(hook_timeout_s=...)`, `Agent(max_parallel_tools=...)`: see "Changed".
+- DESIGN.md and README-meshloop.md have a "Non-goals" section: what the loop does not do, why, and
+  what to do instead, with a test for each way round that leans on the loop (HL-6).
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the
@@ -306,6 +340,26 @@ change is listed under "Unreleased".
   (`{"x/dear": ..., "y/dear": ...}`), the reply's cost is unknown, and a run with a budget stops. Before,
   the reply was charged at the sent model's price, which could be a hundred times too low. The warning
   names the prices that differ (COST-N1).
+- A hook, `approve()`, `on_event` or `on_delta` that does not answer within 600 seconds is cut off
+  (`Agent(hook_timeout_s=...)`, None waits for ever). One that hung held the run, and its lease,
+  for ever. A hook that is cut off counts as one that raised `TimeoutError`; an `approve()` that
+  is cut off is no answer, so the run pauses for a person. A hook that is not `async` cannot be
+  cut off (HL-3).
+- At most 16 calls of one reply run at the same time, and the others wait for a free place
+  (`Agent(max_parallel_tools=...)`, None for no cap). A reply that asked for 200 lookups started
+  200 at once (T-19).
+- `recovery.scan` also reads the logs of runs that wait for a person, to tell which parent waits
+  for which child. It never continues them.
+- Runs started from now on record `limits.max_tool_calls`, and a pause writes `run_paused`: an
+  older meshloop refuses such a log. Do not roll back over open runs. Older logs load and fold as
+  they did.
+- A bug in an `on_tool_result` hook no longer turns a side effect that worked into one whose
+  outcome is unknown. The call gets its result, with a text that says that it is done and that its
+  output was kept back, and `arun` then raises the hook's exception. Before, the call stayed open,
+  and a person was asked what a call did that was known to have worked. A read-only call still
+  runs again (RT-5). Once the hook has raised, no other call of the reply starts, also after a
+  read-only call, where the next side effect used to run: the next `arun` runs the rest. When the
+  tool returned `StopRun`, the stop is stored, and `result.error` names the tool, not the reason.
 - `JsonlJournal` on Windows: a write without the run's lease holds `<file>.lock` while it writes, so
   of two writers at one place one is refused with `LogError`. Before, only a size check stood between
   them, and both could be told that their record was stored while the log kept a pair that no reader

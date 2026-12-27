@@ -154,7 +154,7 @@ async def test_a_flipped_bit_never_changes_what_a_log_says(make, tmp_path):
         ("UPDATE records SET at = at + 1 WHERE run_id = 'ada' AND seq = 2", "checksum"),
         (
             "UPDATE records SET event_json = replace(event_json, 'sent', 'lost') "
-            "WHERE run_id = 'ada' AND seq = 6",
+            "WHERE run_id = 'ada' AND seq = 7",
             "checksum",
         ),
         ("UPDATE records SET crc = crc + 1 WHERE run_id = 'ada' AND seq = 2", "checksum"),
