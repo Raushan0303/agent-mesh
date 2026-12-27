@@ -483,17 +483,25 @@
     "result": "killed",
     "fingerprint": "992b0cf71c37e846"
   },
+  "linked-never-looked-up": {
+    "result": "killed",
+    "fingerprint": "899bec4aa2e1a0bc"
+  },
+  "linked-to-the-last-attempt": {
+    "result": "killed",
+    "fingerprint": "4cfbc5abef1c4915"
+  },
   "live-export-close-forgets-open-runs": {
     "result": "killed",
-    "fingerprint": "e894733242dc8b2d"
+    "fingerprint": "8bf8dd63059f2f23"
   },
-  "live-export-gap-leaves-segment-open": {
+  "live-export-gap-not-noticed": {
     "result": "killed",
-    "fingerprint": "683b387a8b4d5f6a"
+    "fingerprint": "a77c1b597070f957"
   },
-  "live-export-history-emitted": {
+  "live-export-history-not-read": {
     "result": "killed",
-    "fingerprint": "d601385086350c82"
+    "fingerprint": "54bbc33854eeb96d"
   },
   "loop-check-off-once-compacted": {
     "result": "killed",
@@ -759,33 +767,13 @@
     "result": "killed",
     "fingerprint": "deb15e41d9054d88"
   },
-  "root-killed-not-sent-after-an-outage": {
-    "result": "killed",
-    "fingerprint": "e6814d37d4d4a657"
-  },
-  "root-killed-not-sent-again": {
-    "result": "killed",
-    "fingerprint": "9687b832932bceac"
-  },
-  "root-killed-own-runs-forgotten": {
-    "result": "killed",
-    "fingerprint": "6beac00b248a4e85"
-  },
-  "root-killed-placed-at-the-resume": {
-    "result": "killed",
-    "fingerprint": "b3d6811533e5f015"
-  },
-  "root-killed-sent-while-a-person-decides": {
-    "result": "killed",
-    "fingerprint": "85e20677b2e50b47"
-  },
   "root-no-run-span": {
     "result": "killed",
-    "fingerprint": "ed8bb92d7428c869"
+    "fingerprint": "0753aaa2a0faad22"
   },
   "root-random-ids": {
     "result": "killed",
-    "fingerprint": "1d0e5ad0c1f29286"
+    "fingerprint": "ead682dd1a293ff8"
   },
   "root-trace-id-called-random": {
     "result": "killed",
@@ -793,7 +781,7 @@
   },
   "root-under-the-callers-span": {
     "result": "killed",
-    "fingerprint": "3743ec2de06836c1"
+    "fingerprint": "68bf7071333f25ff"
   },
   "run-mode-asks-as-value-mode": {
     "result": "killed",
@@ -911,6 +899,26 @@
     "result": "killed",
     "fingerprint": "9bd7e1ceb9d4b40f"
   },
+  "taken-over-calls-sent-again": {
+    "result": "killed",
+    "fingerprint": "c115124b62d26e09"
+  },
+  "taken-over-ids-by-chance": {
+    "result": "killed",
+    "fingerprint": "b2f654af45e029b2"
+  },
+  "taken-over-own-spans-forgotten": {
+    "result": "killed",
+    "fingerprint": "7a37490c125710df"
+  },
+  "taken-over-root-not-sent-again": {
+    "result": "killed",
+    "fingerprint": "9b12b66bc3688cb4"
+  },
+  "taken-over-structure-not-sent-again": {
+    "result": "killed",
+    "fingerprint": "00d4dd14f05d8a4f"
+  },
   "tiers-cached-tokens-do-not-count": {
     "result": "killed",
     "fingerprint": "2c5c0647231e4fba"
@@ -958,6 +966,22 @@
   "trace-complete-outage-ends-no-segment": {
     "result": "killed",
     "fingerprint": "3e6a85bfaf99f84c"
+  },
+  "trace-hangs-each-hang-costs-a-timeout": {
+    "result": "killed",
+    "fingerprint": "0ad8548372bbcfb1"
+  },
+  "trace-hangs-exporter-waited-for-each-time": {
+    "result": "killed",
+    "fingerprint": "3824ad2f4c38af2d"
+  },
+  "trace-hangs-journal-read-by-its-own-load": {
+    "result": "killed",
+    "fingerprint": "c3843262c269b58f"
+  },
+  "trace-hangs-journal-read-with-no-limit": {
+    "result": "killed",
+    "fingerprint": "2ea513b687b824c4"
   },
   "url-secret-a-failure-is-cut-first": {
     "result": "killed",

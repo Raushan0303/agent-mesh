@@ -88,12 +88,39 @@ change is listed under "Unreleased".
   fit the model.
 - `meshloop.otel`: a summary call is a `chat` span with `meshloop.compaction` and
   `meshloop.compaction.through_turn`.
-- `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
-  first spans go out. The process that goes on with the run sees in the log that a segment was cut
-  off in the middle of work or of writing a pause, or ended at a provider outage, and sends the
-  run span again: the same ids, time and attributes. A run that only paused never gets two; a
-  backend may get one more equal copy for each process that takes the run over after a kill or an
-  outage. A kill within the first seconds after a clean pause can still lose it (N3; ADR 0004).
+- `meshloop.otel`: every span's id comes from the run's log. So whatever a killed process had sent,
+  the process that goes on with the run sends the run span and every segment again under the same
+  ids, and no span is left without its parent; and `export_run` of the log sends the calls that were
+  lost without doubling the ones that arrived, in a backend that keeps one span for each id. A
+  segment is never split: `meshloop.run.continued` is gone, and a segment sent before it ended is
+  marked `meshloop.run.in_progress` until the whole one follows. A resume by another process now
+  sends the run span and the past segments after a clean pause too: equal copies, with none of the
+  keys backends read cost from. What a backend does with two copies was not tested (OB-N1, N3;
+  ADR 0004).
+- `meshloop.otel`: a run that another run's tool call started has a span link to that call, and
+  names it (`meshloop.run.parent_id`, `meshloop.run.parent_call_id`); the call's span names the run
+  (`meshloop.tool.child_run_id`). `export_run(log, parent=parent_log)` gives an export the link
+  (OB-N2; ADR 0004).
+- `OpenTelemetryHooks(timeout_s=5.0)`: an exporter or a span processor that hangs inside the hook
+  holds a run that long once, and so does a journal; an exporter that gives up and hangs again costs
+  the run a hundredth of that each time. The hook makes its spans on a thread of its own, so a
+  synchronous exporter no longer blocks the event loop either. It reads a `JsonlJournal`, a
+  `SqliteJournal` or a `MemoryJournal` on a thread that nobody waits for, so a disk that does not
+  answer the hook holds up neither `agent.run` nor `asyncio.run`. This costs more per record than
+  before: ADR 0004 has the numbers (OB-N3).
+- `OpenTelemetryHooks.close()` reads the log of each run it has open, and so does a hook that lets go
+  of a run past `max_runs`. A process that lost its run while it lived used to send its short copy of
+  a segment after the whole one, and a backend that keeps the last copy then showed a finished run as
+  unfinished. `await hook.aclose()` is new: `close()` for a journal that is read on an event loop,
+  such as `PostgresJournal` (ADR 0004).
+- `meshloop.otel`: `meshloop.approval.decided` says when the person asked for a changed call, and,
+  with `capture_content=True` only, who decided and what they wrote, for logs that record it. ADR
+  0004 declares what a trace leaves out: the time to the first token, the provider's id for a reply,
+  and the caller's trace (O-5, O-9).
+- `README-meshloop.md` has a section on tracing, whose examples a test runs against a local collector
+  (O-7). `tests/sdk/test_otel_otlp.py` sends real OTLP requests for a normal, a paused and a killed
+  run, decodes them and checks what a backend would see; `examples/otel_backend_check.py` plays the
+  same runs for a person to look at once in a real backend, which nobody has done yet (N4).
 - `meshloop.otel`: the backends' cost keys, `gen_ai.usage.cost` and `operation.cost`, are on the
   `chat` spans (the generations) and no longer on the segments. Each is what that call cost the
   run, the reservations of its lost attempts included, so they add up to `RunResult.cost_usd` and

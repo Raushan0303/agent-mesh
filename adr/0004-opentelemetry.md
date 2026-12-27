@@ -6,7 +6,9 @@
   on 2026-12-26 the run context is sent as the run span, and the cost goes out under the
   names backends read (see "The run span and the backend cost keys"); later that day the run
   span is sent again after a kill, the backends' cost keys moved from the segments to the
-  model calls, and the names got a version policy and tracing a measured cost
+  model calls, and the names got a version policy and tracing a measured cost; on 2026-12-27
+  every span got an id from the log, so a takeover sends the structure again and an export
+  repairs a trace, a child run links to its parent, and a hang in tracing no longer holds a run
 
 ## Context
 
@@ -34,8 +36,8 @@ The OpenTelemetry API sets limits on what we can do:
 
 - A span lives in the memory of the process that started it. It cannot be ended by
   another process, and an exporter sends it only when it ends.
-- The API cannot choose span ids. The SDK's id generator does. A trace id can only be
-  chosen by giving the first span a parent context that has that id.
+- The API cannot choose span ids. The SDK's id generator does, and it can be wrapped. Without
+  the SDK, a trace id can only be chosen by giving the first span a parent context that has it.
 - Start and end times can be given explicitly, in nanoseconds. Metric points cannot: they
   take the time at which they are recorded.
 
@@ -96,8 +98,9 @@ loses the agent span, the usage totals per stretch, and the stop reason.
   process that resumes a run first folds the earlier records in silence, reading them from
   `journal=`, and then emits only what is new. The headline proof runs this through the
   real OpenTelemetry SDK: a run pauses in one process, a second process with new objects
-  resumes it, and its spans equal the export's, field for field. This holds whenever every
-  record reached a hook. The section on missed records says what happens when one did not.
+  resumes it, and its spans equal the export's, field for field and id for id. This holds
+  whenever every record reached a hook. The section on missed records says what happens when one
+  did not.
 - **Times come from the log.** A `chat` span starts at its `model_requested` record and
   ends at the reply's or the failure's. A log written before requests existed has none, and
   a request may have no time: the span then ends at the reply and lasts `latency_ms`, or,
@@ -222,9 +225,9 @@ The hook compares each record's position with the records it holds for the run:
   log. The hook warns and traces that id no further in this process.
 - **A later one** means the run went on without this hook. Another process drove it, or a
   process stopped between storing a record and showing it to the hooks: `Hooks.on_event` is
-  at most once. The hook ends the segment it holds at the time of the last record it saw,
-  with the pause it was in and its usage so far. Then it reads the rest of the run from
-  `journal=` in silence and goes on. Without a journal it warns and stops tracing the run.
+  at most once. The hook sends the segment it holds as far as it saw it. Then it reads the rest
+  of the run from `journal=` and goes on, as a process that takes a run over does (next section).
+  Without a journal it warns and stops tracing the run.
 
 The agent shows every record to every hook: when one hook raises an exception, the agent
 still calls the others, then raises it; and a record that lands while the task is cancelled
@@ -232,14 +235,12 @@ is shown before the cancellation goes on. So a record reaches this hook unless t
 stops between storing it and showing it, or an earlier hook raises a `BaseException` (a
 crash, `KeyboardInterrupt`), which stops the agent at once.
 
-The hook never sends spans for a record that did not reach it, since another process may
-have sent them, and a duplicate span is worse than a missing one. So when every record
-reached some hook, live and export agree exactly. A test drives one run from process A,
-then B, then A again, with a pause A could not see complete. When a record reached no hook,
-only that record's spans are missing, and its segment has two roots, the second marked
-`meshloop.run.continued`. Tests cover a record stored and shown to no hook (with a journal
-and without one), an earlier hook that raises, a write that lands during a cancel, and a
-record delivered twice.
+The hook never sends a model or tool call for a record that did not reach it: another process
+may have sent it, and a call carries its cost. So when a record reached no hook, only that call's
+span is missing. Its segment is there and whole, since segments are sent again. Tests cover a
+record stored and shown to no hook (with a journal and without one), an earlier hook that raises,
+a write that lands during a cancel, a record delivered twice, and a run driven by process A, then
+B, then A again.
 
 **One hook per journal.** The hook knows a run by its id, and an id is unique only within
 one journal. Two agents with journals of their own may both run "order-7". The hook sees
@@ -248,22 +249,143 @@ than the one it traced, a journal whose log of the run is another run's, or a ru
 appears under the id while the hook reads the journal for another. Then it warns and stops
 tracing that id. Give each journal its own hook.
 
-### A crash in the middle of a segment
+### A killed process, and a process that takes over
 
-The open segment span dies with the process, like any telemetry that was not yet sent. The
-process that resumes the run folds the history, sends the run span again (see "The run span and
-the backend cost keys"), and opens a segment span marked
-`meshloop.run.continued = true` for the rest of that segment. An export of the log gives one
-span for the whole segment instead. The child spans are the same, which a test checks.
+An exporter sends spans in batches, by default every 5 seconds. A process that is killed takes
+with it the span it had open and every span still in the queue. The log shows neither. It does not
+even show that the process was killed: one that paused cleanly and was killed a second later left
+the same log as one that lived on. Before 2026-12-27 a kill could leave spans whose parent never
+came, or no root, and an export could repair neither: its spans had other ids, so they came on top.
+A probe that killed a process at every record of a run but its last, with three choices of what had been sent,
+found orphans in 41 of 90 cases, no root in 1, and a doubled cost after an export in 87. Now it
+finds none of the three.
+
+Those 90 are kills at every record but the last. After `run_finished` nobody goes on with the run,
+so nothing sends its structure again. Killed right there, with 14 choices of what had been sent, 7
+traces had orphans and 1 had no span at all. An export of the log repaired all 14, and a test checks
+that it does. So export the log of a run whose process was killed, also when the run had ended.
+
+**Every span id comes from the log.** It is the first 8 bytes of the SHA-256 of the JSON array
+`["meshloop/otel/span/v1", run_id, nonce, kind, ...key]`, written as the trace id's array is:
+
+| Span | Kind | Key |
+|---|---|---|
+| a segment | `segment` | the `seq` of its first record |
+| a model call | `chat` | the `seq` of its request (of its reply or failure, in a log with no requests) |
+| a tool call | `tool` | the call id and the attempt: 1 for a tool whose starts are not logged, 0 for a call that never ran |
+
+So a span sent by two processes, or by a process and an export, is one span with one id. A test
+pins the recipe, and another checks that no two spans of any golden log share an id.
+
+**The process that goes on with a run sends its structure again**: the run span and every segment
+so far, with the ids, times and attributes the lost ones had. The segment that was cut off goes on
+under its own id, and is sent when it ends, whole. Nothing is left without its parent, whatever was
+lost. It sends *every* earlier segment, not only the last: two processes in a row may have been
+killed, and nothing in the log says what either had sent.
+
+**It does not send model and tool calls again.** They carry the cost. A backend that keeps one span
+for each id would be fine, but one that keeps every copy would count money twice, and we cannot see
+which kind it is. So a call that a kill lost is missing until someone exports the log. An export
+sends every span, each under its own id. The hook logs this, with the line to run, when it takes a
+run over.
+
+**An open segment that must be sent early says so.** When a hook closes in the middle of a segment
+(`close()`, a run let go of, a record it missed), it sends the segment as it is, marked
+`meshloop.run.in_progress = true`, with no stop reason. The whole one follows under the same id. An
+export of a log that stops in the middle of a segment marks its last segment in the same way. This
+is the one case where two copies of a span differ. A backend that keeps the first of them shows the
+short one.
+
+**The short copy should not come last.** A process can lose a run and live on: its lease ran out, or
+its task was cancelled. Another one finishes the run and sends the whole segment, and the first still
+holds the segment as it last saw it. If it sent that when its service stops, a backend that keeps the
+last copy would show a finished run as unfinished. So before a hook lets go of a run (`close()`, or
+past `max_runs`) it reads the run's log again. A segment that ended there is sent as it ended, equal
+to the other process's copy, without that process's calls. The read gets half of `timeout_s` in
+`close()`, and a hundredth of it when a run makes room for another. A test plays this for each way of
+letting go.
+
+Some cases are left, and `export_run` repairs each, because it sends the whole segment once more:
+
+- `close()` cannot read a journal that works on an event loop (`PostgresJournal`, one of your own).
+  `await hook.aclose()` can. Letting go past `max_runs` never reads such a journal.
+- The journal does not answer in time (a warning says so), or the hook has no `journal=`.
+- The other process finishes the run between that read and the moment the short copy arrives. With a
+  `BatchSpanProcessor` that can take its whole delay, 5 seconds by default.
+
+`meshloop.run.continued`, which marked the second half of a split segment, is gone: a
+segment is never split now.
+
+**A hook that is alive sends nothing twice.** It remembers up to 10,000 traces it has sent, and up
+to which record. When it goes on with one of them, it sends only the segments that ended after that.
+
+Copies cost little: a run span and a few segments for each process that takes a run over. A run
+that paused 10 times, each time resumed by a new process, sends its first segment 10 times.
+
+What backends do with two copies of one span is **not tested**: no live backend was contacted.
+OTLP exporters retry, so any backend must expect a span to arrive twice.
+
+Defaults taken 2026-12-27, owner to confirm: a takeover sends the run span and all earlier
+segments, never the calls; a segment sent early is marked and sent again whole; a hook reads the log
+before it lets go of a run; a run that waited once for tracing that hangs waits a hundredth as long
+from then on.
+
+### A run started by another run's tool call
+
+Such a run has a trace of its own: it may outlive its parent, pause by itself and be resumed
+elsewhere. Its run span has a **span link** to the span of the tool call that started it, and names
+the run and the call (`meshloop.run.parent_id`, `meshloop.run.parent_call_id`). The other way
+round, the call's span names the run it started (`meshloop.tool.child_run_id`), when the result
+record says which.
+
+The link needs the parent's trace id, which needs the nonce in the parent's log. The hook knows it
+when it traces the parent too, else it reads it from `journal=`. An export takes the parent's log:
+`export_run(log, parent=parent_log)`. With neither there is no link, and the names stay. The link
+goes to the call's first attempt, which is the one that starts the child.
+
+Default taken 2026-12-27, owner to confirm: two traces and a link, not one shared trace.
+
+### When a journal or an exporter hangs
+
+`on_event` is called while the run waits. A journal read that never came back, or a synchronous
+exporter whose server took the connection and never answered, used to stop the run for ever. Now
+the hook does its work on a thread of its own, and a record waits for it at most `timeout_s`
+(5 seconds by default). Then:
+
+- When a **journal read** hangs, the hook warns and stops tracing that run. The journals of this
+  package that keep logs in files or in memory are read on a daemon thread of the hook's own, which
+  is left behind. Their `load` would not do: cancelled, it waits for its thread all the same (an
+  append must not be left half done), and `asyncio.run`, so `agent.run` too, waits for every task
+  that is left. A disk that hung for 9 seconds held `agent.run` for 9 seconds, whatever `timeout_s`
+  said. With 4 such reads still stuck the hook starts no other, so a dead disk collects no threads.
+- When a **span processor or exporter** hangs, the hook warns and skips every record, at once, until
+  its thread is free again. The next record of each run finds the gap, and the hook goes on from
+  `journal=`.
+- An exporter behind a dead backend **gives up and hangs again**, on one span after another. A run
+  waits `timeout_s` for the first hang, and a hundredth of it for each later one. (A run of 8 tool
+  calls whose exporter took 0.4 s for each span, with `timeout_s=0.3`, waited 9 timeouts before, and
+  1.1 now.) The next run has its own patience, since the backend may be back. The warnings come at
+  the 1st, 2nd, 4th... time.
+- `close()` waits as long, and warns. The thread is a daemon, so it does not keep a process alive.
+  `provider.shutdown()` is the SDK's, with its own time limits.
+
+Work in one thread takes one record at a time, as the lock did before. The event loop first waits
+for it for up to 1 ms without going round, because being woken up later costs more than most
+records do.
 
 ### What a span says
 
 | Span | Kind | Attributes |
 |---|---|---|
-| `run` or `run <agent_name>` (the trace's root, zero-length) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root` |
-| `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason`, `meshloop.usage.cost_usd` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
+| `run` or `run <agent_name>` (the trace's root, zero-length) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root`; for a run that another run's call started, `meshloop.run.parent_id` and `meshloop.run.parent_call_id` |
+| `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason` (or `meshloop.run.in_progress`, when it was sent before it ended), `meshloop.usage.cost_usd` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
 | `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd` (the reply's own cost), `gen_ai.usage.cost` and `operation.cost` (what the call cost the run, its reservations included, on every kind of `chat` span whose cost the log can tell), `meshloop.prompt.cache_safe`, `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
-| `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
+| `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `meshloop.tool.child_run_id` (when the call started a run), `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
+
+The event `meshloop.approval.decided` carries `meshloop.approval.approved`, and, when the log has
+them, `meshloop.approval.retry` (the person said no and asked for a changed call),
+`meshloop.approval.by` and `meshloop.approval.note`. The last two only with `capture_content=True`:
+a name is personal data, and a note is free text (default taken 2026-12-27, owner to confirm).
 
 A run that stops without doing its job (`error`, `max_turns`, `max_tokens`, `budget`,
 `loop_detected`, `refused`) has status ERROR on its last segment, with the stop reason as
@@ -286,13 +408,13 @@ always stays in `gen_ai.tool.name`, cut to 256 characters.
 
 ### Content
 
-Prompts, replies, tool arguments and results, and error texts are recorded only with
-`capture_content=True`, because they may hold personal data. Error texts count as content,
-since they can quote an input. Messages go into `gen_ai.system_instructions`,
-`gen_ai.input.messages` and `gen_ai.output.messages`, as JSON in the GenAI message shapes.
-Tool calls go into `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`, as the exact
-text the model wrote or the tool returned. Each attribute holds at most `max_content_chars`
-characters (default 8192, at least 128).
+Prompts, replies, tool arguments and results, error texts, and who decided on a call and what they
+wrote are recorded only with `capture_content=True`, because they may hold personal data. Error
+texts count as content, since they can quote an input. Messages go into
+`gen_ai.system_instructions`, `gen_ai.input.messages` and `gen_ai.output.messages`, as JSON in the
+GenAI message shapes. Tool calls go into `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`,
+as the exact text the model wrote or the tool returned. Each attribute holds at most
+`max_content_chars` characters (default 8192, at least 128).
 
 The message attributes stay valid JSON. A long conversation keeps its newest messages whole
 and drops the oldest, because the newest are what the call added and the older ones are in
@@ -342,43 +464,21 @@ run context's own ids, so every segment, sent by any process at any time, hangs 
   `gen_ai.conversation.id`), with `gen_ai.operation.name`, the provider and model, and
   `langsmith.is_root = true`, the attribute LangSmith names for a root. It carries no
   content.
-- **The process that sees the run begin sends it.** An export of a whole log sends exactly
-  one.
-- **It is sent again when the log shows that a process was cut off.** Until 2026-12-26 nobody
-  sent it twice, and a run whose first process was killed before the batch processor's first
-  batch went out (5 seconds, by the SDK's default) had no root, for ever. Now, when a process
-  takes over a run whose last segment stopped in the middle of work, it sends the run span
-  before its own segment. It cannot know whether an earlier one arrived, so a backend may get
-  one more equal copy for each process that takes the run over after a kill or an outage. All
-  the copies are one span: the same trace id, span id, time, name and attributes, since all of
-  them come from the log (and from the settings, so give every process the same ones). A backend
-  that keys spans by id keeps one. OTLP exporters retry, so a backend must expect a span to
-  arrive twice anyway; but this was not tested against a live backend.
-- **It is sent again after a provider outage too**, when another process goes on with the run.
-  The log cannot tell a worker that stopped cleanly after `provider_unavailable` from one that
-  was killed before its spans went out. Outages are rare, and equal copies, which carry no cost,
-  do less harm than a trace with no root. The copies do add up: a run that meets four outages,
-  each retried in a new process, and is then answered sends its run span five times. A process
-  that lives on and retries the run with the same hook sends no copy.
-- **A pause cut off between two of its requests counts as a kill.** The next process sees it at
-  the pause's next request: at once, or, when a person had answered the first request by then,
-  at the first record that asks about a call the pause should have asked about.
-- **A run that only paused never sends two.** Many runs pause, and after a whole pause the
-  resume does not send the run span. The same holds for a run that waits for a person in an
-  open segment (in an older log, after a resume that decided only some calls), and for
-  a run that the same hook let go of and picked up again. One case looks like a kill and is
-  not: a process that stops driving a run in the middle of a segment and lives on (its task was
-  cancelled, say), when another process then goes on with the run. That process sends one more
-  copy, equal as above.
+- **The process that sees the run begin sends it, and so does each process that takes the run
+  over** (see "A killed process, and a process that takes over"). An export of a log sends exactly
+  one. All the copies are one span: the same trace id, span id, time, name and attributes, since all
+  of them come from the log (and from the settings, so give every process the same ones).
+  Until 2026-12-27 a resume after a clean pause did not send it, to spare most runs a copy. A
+  process killed in the first seconds after such a pause then left a trace with no root.
 - **How it gets the run context's ids.** The OpenTelemetry API cannot start a span with ids
   of the caller's choosing. The SDK's tracer draws a root span's ids from its
   `id_generator`, so meshloop wraps the generator of its own tracer (scope `meshloop`) once,
-  in `_PlantedIds`: the thread that sends a run span plants the run's two ids for that one
-  call, and every other call, on any thread, gets the generator's own ids. The span starts
-  under an empty context, never under the caller's current span. A tracer that is not the
-  SDK's has no generator to wrap, and one that ignores its generator gives other ids: then
-  no run span is sent, rather than a root in a trace of its own, and the segments hang from
-  the run context as before.
+  in `_PlantedIds`: the thread that starts a span plants its ids for that one call, and every
+  other call, on any thread, gets the generator's own ids. The run span starts under an empty
+  context, never under the caller's current span. A tracer that is not the SDK's has no
+  generator to wrap, and one that ignores its generator gives other ids: then no run span is
+  sent, rather than a root in a trace of its own, the segments hang from the run context as
+  before, and the other spans have ids of chance, so an export cannot repair them.
 
 The cost goes out again under the names backends read money from: `gen_ai.usage.cost`
 (Langfuse) and `operation.cost` (Logfire), on the **`chat` spans only**. They were on the
@@ -408,11 +508,9 @@ whose cost the log cannot tell must carry no key. Its totals line says how many 
 and how many of those cost more than 0. No live backend was contacted: which keys Langfuse,
 Logfire and LangSmith read is what their documentation says, not what was seen in them.
 
-Defaults taken 2026-12-26, owner to confirm: the run span is zero-length and named for the
-run (`run`, or `run <agent_name>`), and is sent again only after a segment or a pause that was
-cut off, or after a provider outage, one more equal copy for each process that takes the run
-over after one; the cost keys are `gen_ai.usage.cost` and `operation.cost`, always sent, on
-`chat` spans only.
+Defaults taken 2026-12-26, owner to confirm: the run span is zero-length and named for the run
+(`run`, or `run <agent_name>`); the cost keys are `gen_ai.usage.cost` and `operation.cost`, always
+sent, on `chat` spans only.
 
 ### Is a trace complete?
 
@@ -445,10 +543,12 @@ taken 2026-12-26, owner to confirm):
 - **The backends' keys** (`gen_ai.usage.cost`, `operation.cost`, `langsmith.is_root`) are in no
   standard. They follow what each backend documents, and a change to one is a CHANGELOG entry.
   If the conventions get a name for cost, it is added next to them.
-- **The trace id recipe never changes** within its version string (`meshloop/otel/trace/v1`).
+- **The id recipes never change** within their version strings (`meshloop/otel/trace/v1` and
+  `meshloop/otel/span/v1`).
 
 Before the first release (0.1.0) nothing is promised yet, so names may still change with a
-CHANGELOG entry alone, as the cost keys did. Tests hold the list: a name added, renamed or
+CHANGELOG entry alone, as the cost keys did, and as `meshloop.run.continued` was dropped on
+2026-12-27. Tests hold the list: a name added, renamed or
 dropped anywhere in the module's source, or another `SCHEMA_URL`, fails until it is placed; the
 spans of every golden log carry only listed names; and every `gen_ai.*` name but the
 cost key must be in OpenTelemetry's own package.
@@ -460,8 +560,8 @@ cost key must be in OpenTelemetry's own package.
 ## Consequences
 
 - `OpenTelemetryHooks(tracer_provider=, meter_provider=, journal=, capture_content=,
-  max_content_chars=, agent_name=, provider_name=, max_runs=)` and
-  `export_run(records, ...)` live in `meshloop.otel`, which imports without OpenTelemetry.
+  max_content_chars=, agent_name=, provider_name=, max_runs=, timeout_s=)` and
+  `export_run(records, parent=, ...)` live in `meshloop.otel`, which imports without OpenTelemetry.
   Making either one without `opentelemetry-api` raises `ConfigError` naming
   `pip install 'meshloop[otel]'`. `run_trace_id(run_id, nonce)` needs no package.
 - `run_trace_id` has no default nonce. Every run the agent starts has a random one, so an
@@ -483,16 +583,15 @@ cost key must be in OpenTelemetry's own package.
   `max_runs` is reached (a test checks a run that waits for its provider both ways). Past
   `max_runs`, the hook first lets go of a run whose segment is complete (a complete pause,
   or an outage), then of one that waits for a person, and only then of a run in flight.
-  That ends its segment early, so it warns, at the 1st, 2nd, 4th... time with a count, so
-  a low setting cannot flood the log. The hook also keeps a short note (a position and an
+  That sends its segment before it ended, so it warns, at the 1st, 2nd, 4th... time with a
+  count, so a low setting cannot flood the log. The hook also keeps a short note (a position and an
   event) of up to `max_runs` runs it let go of, and of up to `max_runs` runs it does not
   trace. A note recognises repeats and makes the hook warn once per run, and it never
   pushes out a traced run.
 - One hook can serve many agents and threads, as long as they share one journal (see "One
-  hook per journal"). A lock makes it handle one record at a time, and the lock is never
-  held across an `await`. A test drives 8 threads through a hook with `max_runs=2` and a
-  span processor that gives up the GIL inside every span: no record fails, and every run's
-  model and tool spans equal its export's.
+  hook per journal"). It handles one record at a time, on its own thread. A test drives 8 threads
+  through a hook with `max_runs=2` and a span processor that gives up the GIL inside every span:
+  no record fails, and every run's model and tool spans equal its export's.
 - Call `close()` when the process stops: from `atexit`, after the event loop ends, or from a
   `signal.signal` handler. A signal can land while the same thread is handling a record. A
   close that waited for the lock would then wait for itself, so it is done as soon as that
@@ -512,47 +611,31 @@ cost key must be in OpenTelemetry's own package.
 
 ## Limits
 
-- **A run span needs the SDK's tracer.** Without a tracer whose ids can be chosen (see "The
-  run span and the backend cost keys") no run span is sent, and the trace has no root, as
-  before 2026-12-26. A run that began without a hook and paused before one was added has no run
-  span live; its export has one.
-- **A kill just after a pause can still lose the root.** A process that is killed within the
-  batch processor's delay of a clean pause, in the first seconds of a run, takes the run span
-  and the whole first segment with it. The log shows a complete pause, as it does when all went
-  well, so the resume does not send the root again: doing so would send two roots for most runs
-  that pause. A process that may be killed while it waits should call its tracer provider's
-  `force_flush()` once `arun` returns, on a worker thread. `export_run` of the log repairs such
-  a trace's root and segments at any time, but the other spans that did arrive are then there
-  twice, under other span ids, and their cost counts twice. The same is true of a pause that was
-  cut off when nothing in the log shows it: the calls it never asked about were decided without
-  being asked about, or the run ended first.
+- **A run span and fixed ids need the SDK's tracer.** Without a tracer whose ids can be chosen (see
+  "The run span and the backend cost keys") no run span is sent, and the trace has no root, as
+  before 2026-12-26. A run that began without a hook and paused before one was added gets its run
+  span from the first hook that sees it.
+- **A kill loses model and tool calls until the log is exported.** The live trace then has its whole
+  structure and less than the run's cost in its calls. Nothing exports it by itself: run
+  `export_run` for runs that were taken over, or for all runs of a day. A backend that keeps every
+  copy of a span will then count the calls it already had twice.
+- **A run that nobody goes on with stays as the kill left it**, until its log is exported.
 - **The trace ids are not random.** They are hashes, spread evenly, so ratio sampling works.
   But they do not carry the W3C "random" flag. They also do not suit backends that need
   time-based ids, such as AWS X-Ray's own format. Anyone who has the log can compute a
   run's trace id. That is the point, and trace ids are not secrets.
 - **Older logs show some pauses badly.** This is about logs from before `run_paused`. When a
   later call of the turn could still be asked about, the segment is only known to have ended at
-  the resume. And a resume that decided only some calls left no record that it paused again:
-  its segment covers the wait too, and across processes the one that resumes next continues it in
-  a new root, which the export does not. Tests pin both. The agent now ends every pause with
-  `run_paused`, so logs written from now on have neither (O-5).
-- **A record stored but shown to no hook has no spans.** `Hooks.on_event` is at most once: a
-  process that stops between storing a record and showing it to the hooks loses that
-  delivery. A resume in the same process notices at the next record and goes on (see above),
-  but it does not send the missed record's spans, and the money of that record is on no
-  live segment. An export of the log has both. (An earlier hook that raises, or a cancel
-  while a record is written, no longer keeps a record from the hooks: the agent was fixed.)
-- **A crash loses the open segment span.** The resumed process opens a continued one.
-- **A continued segment counts money from its first record.** When a call was in the air at
-  that point, the fold had already counted its reservation, in the segment the crash lost. So
-  a continued segment can show less than its calls cost, even a negative amount, and the
-  live segments of such a run do not add up to `RunResult.cost_usd`. The export's segments
-  do. The `chat` spans have no such gap: each carries its own call's whole cost, whichever
-  process sent it.
-- **Letting go of a run in the middle of writing a pause splits that pause.** If every other
-  run is in flight, the hook may let go of a run between two requests of one pause. Its
-  pause is then two segments: one ends at the first request, and a continued one holds the
-  rest. The hook lets go of complete pauses first, so this needs `max_runs` to be too low.
+  the resume, so it is sent then, or at `close()`, with the right times. And a resume that decided
+  only some calls left no record that it paused again: its segment covers the wait too. The span is
+  the same live and exported, whichever processes drove the run, and tests pin this. The agent now
+  ends every pause with `run_paused`, so logs written from now on have neither (O-5).
+- **A model or tool call whose record was stored but shown to no hook has no live span.**
+  `Hooks.on_event` is at most once: a process that stops between storing a record and showing it
+  to the hooks loses that delivery. An export of the log has the span.
+- **Metrics are not repaired.** A duration or token point that a killed process had not sent is lost.
+  Each process records the duration of the part of a segment that it did itself, so a segment that
+  two processes shared is two points.
 - **Tail sampling sees segments apart.** A tail-sampling collector decides about the spans
   that arrive within its wait. The segments of a run that paused for an hour arrive an hour
   apart, so they are decided apart. Head sampling on the trace id, as above, keeps or drops
@@ -576,9 +659,9 @@ cost key must be in OpenTelemetry's own package.
   model's price. The log keeps only the sum and the cost, so the `chat` span shows those and
   the model that answered. Showing each model's tokens needs them in the log: a change of the
   log's shape, with new golden logs (rule R3), which is not this module's to make.
-- **The lock is held while span processors run.** A slow synchronous exporter (a
-  `SimpleSpanProcessor` that sends over the network) makes threads take turns. Use a
-  `BatchSpanProcessor`.
+- **One thread sends for all runs of a hook.** A slow synchronous exporter (a `SimpleSpanProcessor`
+  that sends over the network) makes runs take turns, and past `timeout_s` the hook skips records.
+  Use a `BatchSpanProcessor`.
 - **The conventions keep moving.** The names are those of semantic conventions 1.41.0,
   stated as the instrumentation scope's `schema_url`. The GenAI conventions are still in
   development and have moved to their own repository. Its first release, v0.1.0, renames
@@ -586,7 +669,49 @@ cost key must be in OpenTelemetry's own package.
   client metrics. "The names and their versions" says when meshloop follows.
 - **No context from the caller.** The segments hang from the run context, never from a span
   that is current where `arun` is called. A run that should show up inside a web request's
-  trace needs a span link, which is not built.
+  trace needs a span link, which is not built, and a `traceparent` the caller sends is not read.
+
+- **A journal of your own can still hold `agent.run`.** The hook can only cancel its `load`. One that
+  goes on when cancelled, or that reads with `asyncio.to_thread`, whose threads `asyncio.run` waits
+  for, keeps `agent.run` and `asyncio.run` from returning until it is done, though the run has its
+  result (`arun` returned) after one timeout. One that blocks the event loop holds the run itself.
+
+## Not recorded, on purpose
+
+Declared 2026-12-27 (default taken, owner to confirm). A trace holds what the log holds, or live and
+export would differ. These are not in the log:
+
+- **The time to the first token.** A reply is one record, written when it is whole. `on_delta` sees
+  the first piece, so an application that streams can measure it there.
+- **The provider's id for a reply** (`gen_ai.response.id`). It helps when a provider's support asks
+  which call failed. It needs a new optional field in `ModelResponse`, every provider and
+  `model_responded`; the trace would then carry it. Nobody has asked for it yet.
+- **The caller's trace** (`traceparent`), as said above.
+
+## Check it once in a real backend
+
+No trace of meshloop has been seen in a real backend. What is tested: three kinds of run (normal,
+paused, killed) send real OTLP requests, protobuf over HTTP, to a receiver on the same machine, which
+decodes them with OpenTelemetry's own classes and checks the ids, the tree, the times, the statuses,
+the link and the cost (`tests/sdk/test_otel_otlp.py`). What that cannot show is what a product does
+with two copies of one span, and how it draws a link. To look, once for each backend you support:
+
+1. Start one that takes OTLP over HTTP. A local one: `docker run --rm -p 16686:16686 -p 4318:4318
+   jaegertracing/jaeger:latest`, whose page is `http://localhost:16686`.
+2. In a checkout, with an empty folder for the runs:
+   `pip install -e ".[otel]" --group otel-test`, then
+   `export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. A hosted backend also needs
+   `OTEL_EXPORTER_OTLP_HEADERS` with its key, set in your shell and never in a file of the repo.
+3. `python examples/otel_backend_check.py runs`. It needs no model key. It plays a normal run, a run
+   that pauses and goes on in another process, and a run whose process is killed with SIGKILL and
+   goes on in another. It prints each trace id, how many spans the trace should have, how many are
+   sent twice, and what the run cost.
+4. Open each trace by its id. Expect one root named `run check`, no span marked as having a missing
+   parent, and the number of spans printed. More spans than that means the backend keeps copies.
+   In the killed run some calls are missing: the script says how many.
+5. `python examples/otel_backend_check.py runs --export` sends the stored logs. Open the three traces
+   again. Expect the full number of spans, and in a backend that shows cost, the cost printed.
+   A backend that shows more than that keeps copies: write it here, by name and version.
 
 ## Measurements
 
@@ -602,17 +727,19 @@ percentile in brackets, and "added" compares runs of the same round.
 
 | Arm | Run, wall ms | Added, wall ms | Added, CPU ms | Added per record, wall µs |
 |---|---|---|---|---|
-| off | 8.810 (8.410 to 10.203) | - | - | - |
-| off again | 8.784 (8.411 to 10.086) | -0.003 (-0.743 to 0.490) | -0.007 (-0.518 to 0.479) | 0.0 |
-| live | 11.476 (10.900 to 13.263) | 2.614 (2.041 to 3.509) | 2.632 (2.172 to 3.328) | 40.8 |
-| live, content | 13.037 (12.401 to 15.034) | 4.187 (3.632 to 5.378) | 4.173 (3.742 to 5.187) | 65.4 |
+| off | 9.403 (8.908 to 10.419) | - | - | - |
+| off again | 9.415 (8.877 to 10.617) | -0.006 (-0.754 to 0.871) | 0.007 (-0.641 to 0.731) | -0.1 |
+| live | 13.566 (12.778 to 15.244) | 4.133 (3.200 to 5.367) | 4.201 (3.512 to 5.316) | 64.6 |
+| live, content | 15.197 (14.395 to 17.335) | 5.740 (4.972 to 7.403) | 5.907 (5.165 to 7.409) | 89.7 |
 
 "off again" is a second arm with no hook: its spread is the noise of the machine, so a
 difference that small means nothing. The machine: Darwin arm64, 12 CPUs, Python 3.14.6, the
-OpenTelemetry SDK 1.46.2, shared with other work (load averages 6.2, 4.7, 7.5). Every number
+OpenTelemetry SDK 1.46.2, shared with other work (load averages 4.7, 9.7, 17.3). Every number
 is in `benchmarks/results/otel-overhead-20turns.json`, and a test holds this table to it. So
 the hook adds a few milliseconds to a run of 21 model calls. A real model call takes far
-longer than that.
+longer than that. The version before 2026-12-27, which made its spans on the event loop's own thread,
+added 2.8 ms and not 4.1, measured with the same script on the same machine a minute later (150
+rounds). The rest is the price of the hand-over to the hook's thread, and of an id for each span.
 
 ### The fold and the export
 

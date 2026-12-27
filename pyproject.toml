@@ -69,13 +69,14 @@ interop = [
     "mcp>=2.3",
     "uvicorn>=0.31.1",
 ]
-# The OpenTelemetry SDK, for the tests of meshloop.otel (the otel CI job, and the proofs step of
-# the package job). Kept out of dev, so no other test job has the SDK, and the test legs with no
-# extra (`. --group dev`) have no OpenTelemetry package at all: they prove that meshloop works
-# without it.
+# The OpenTelemetry SDK and its OTLP exporter, for the tests of meshloop.otel (the otel CI job,
+# and the proofs step of the package job). Kept out of dev, so no other test job has the SDK, and
+# the test legs with no extra (`. --group dev`) have no OpenTelemetry package at all: they prove
+# that meshloop works without it.
 otel-test = [
     "opentelemetry-api>=1.30",
     "opentelemetry-sdk>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
 ]
 
 [tool.setuptools.packages.find]

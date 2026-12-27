@@ -5,9 +5,10 @@ Needs the OpenTelemetry API and SDK, and nothing else (no API key, no network):
     pip install 'meshloop[otel]' opentelemetry-sdk
     python examples/otel_trace.py
 
-It prints the spans twice: as the live hook sent them, and as ``export_run`` rebuilds them
-from the stored log. The two are the same, field for field, in one trace whose id comes from
-the run.
+It prints the spans twice: as the live hooks sent them, and as ``export_run`` rebuilds them
+from the stored log. The two are the same, field for field and id for id, in one trace. The
+second process sends the run span and the first segment again, since it cannot know that the
+first process got them out: equal copies under the same ids, which this example counts once.
 
 The agent is given its model with ``provider=``, so it sends the model string as written.
 The log cannot show that, so the hook and the export are told with ``provider_name=``, and
@@ -98,19 +99,25 @@ def tree(spans) -> list[str]:
     return lines
 
 
+def by_id(spans) -> list:
+    """One span for each id: the last copy that arrived."""
+    return list({s.context.span_id: s for s in spans}.values())
+
+
 def fields(spans) -> list[tuple]:
-    """What a span says, apart from its random span id: for comparing two sets of spans."""
+    """What a span says, for comparing two sets of spans."""
     return sorted(
         (
             s.name,
             s.kind.name,
             s.context.trace_id,
+            s.context.span_id,
+            s.parent.span_id if s.parent is not None else None,
             s.start_time,
             s.end_time,
             sorted(s.attributes.items()),
             [(e.name, e.timestamp, sorted(e.attributes.items())) for e in s.events],
             s.status.status_code.name,
-            s.parent.span_id if s.parent is not None and s.name.startswith("invoke") else None,
         )
         for s in spans
     )
@@ -142,14 +149,13 @@ async def main() -> None:
     replay.add_span_processor(SimpleSpanProcessor(exported))
     trace_id = export_run(log, tracer_provider=replay, **SETTINGS)
 
+    sent, rebuilt = by_id(live.get_finished_spans()), exported.get_finished_spans()
     print(f"\ntrace {trace_id} (run_trace_id gives {run_trace_id('order-7', log[0].event.nonce)})")
     print("\nlive:")
-    print("\n".join(tree(live.get_finished_spans())))
+    print("\n".join(tree(sent)))
     print("\nexported from the log:")
-    print("\n".join(tree(exported.get_finished_spans())))
-    same = fields(live.get_finished_spans()) == fields(exported.get_finished_spans())
-    same = same and tree(live.get_finished_spans()) == tree(exported.get_finished_spans())
-    print("\nthe same spans:", same)
+    print("\n".join(tree(rebuilt)))
+    print("\nthe same spans:", fields(sent) == fields(rebuilt) and tree(sent) == tree(rebuilt))
     provider.shutdown()
     replay.shutdown()
 
