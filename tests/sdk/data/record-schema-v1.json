@@ -104,6 +104,40 @@
    },
    "type": "object"
   },
+  "ModelCost": {
+   "additionalProperties": false,
+   "properties": {
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "model": {
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "model",
+    "usage",
+    "cost_usd"
+   ],
+   "type": "object"
+  },
   "ModelFailed": {
    "additionalProperties": false,
    "properties": {
@@ -185,6 +219,13 @@
     "cache_safe": {
      "type": "boolean"
     },
+    "cost_by_model": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/ModelCost"
+     },
+     "type": "array"
+    },
     "cost_usd": {
      "anyOf": [
       {
@@ -225,6 +266,23 @@
        "type": "null"
       }
      ]
+    },
+    "prefix_break": {
+     "anyOf": [
+      {
+       "enum": [
+        "system",
+        "tools",
+        "settings",
+        "history"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     },
     "prefix_hash": {
      "type": "string"

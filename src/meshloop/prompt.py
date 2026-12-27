@@ -26,7 +26,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel, PydanticUserError
 
@@ -34,6 +34,7 @@ from .errors import ConfigError
 from .types import (
     Message,
     ModelRequest,
+    PrefixPart,
     ReasoningEffort,
     ResponseFormat,
     SystemMessage,
@@ -131,17 +132,22 @@ def _settings(request: ModelRequest) -> dict[str, Any]:
     }
 
 
-def _static_lines(request: ModelRequest) -> list[str]:
-    lines = [
-        _sent_json(m.model_dump(mode="json"))
-        for m in request.messages
-        if isinstance(m, SystemMessage)
-    ]
-    lines += [_sent_json(t.model_dump(mode="json")) for t in request.tools]
+def _static_parts(request: ModelRequest) -> dict[PrefixPart, list[str]]:
+    """The lines of each part that must not change during a run, in reading order."""
     settings = _settings(request)
-    if settings:
-        lines.append(_sent_json({"settings": settings}))
-    return lines
+    return {
+        "system": [
+            _sent_json(m.model_dump(mode="json"))
+            for m in request.messages
+            if isinstance(m, SystemMessage)
+        ],
+        "tools": [_sent_json(t.model_dump(mode="json")) for t in request.tools],
+        "settings": [_sent_json({"settings": settings})] if settings else [],
+    }
+
+
+def _static_lines(request: ModelRequest) -> list[str]:
+    return [line for lines in _static_parts(request).values() for line in lines]
 
 
 def render(request: ModelRequest) -> bytes:
@@ -165,6 +171,31 @@ def prefix_hash(request: ModelRequest) -> str:
 def is_cache_safe(previous: bytes | None, current: bytes) -> bool:
     """True when ``current`` repeats ``previous`` exactly and only adds to the end."""
     return previous is None or current.startswith(previous)
+
+
+def prefix_break_cause(previous: ModelRequest, current: ModelRequest) -> PrefixPart | None:
+    """The first part of ``current``, in reading order, that does not repeat ``previous``:
+    ``"system"``, ``"tools"``, ``"settings"`` (those that shape the reply) or ``"history"``
+    (the messages). None when ``current`` only adds to the end, so nothing broke."""
+    if is_cache_safe(render(previous), render(current)):
+        return None
+    before, now = _static_parts(previous), _static_parts(current)
+    return next((part for part in before if before[part] != now[part]), "history")
+
+
+def _rewritten_part(sent_hash: str, rebuilt: ModelRequest) -> PrefixPart | None:
+    """What differs between the fixed part that was sent (all that is left of it is
+    ``sent_hash``, its ``prefix_hash``) and ``rebuilt``, the same request built again by the
+    agent that goes on with the run. None when that cannot be told.
+
+    Both agents have the same fingerprint, so only two things can: the reasoning effort,
+    which is no part of it, and how a schema is written (its keys in another order). Each
+    effort is tried, since there are few; no other one matching leaves the schemas. An output
+    schema is one of the settings, so with one it cannot be told from the tools."""
+    for effort in (None, *get_args(ReasoningEffort)):
+        if prefix_hash(rebuilt.model_copy(update={"reasoning_effort": effort})) == sent_hash:
+            return "settings"
+    return "tools" if rebuilt.response_format is None and rebuilt.tools else None
 
 
 def fingerprint(

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .events import Event, ModelResponded, ToolFinished
-from .types import Frozen, Message, StopReason, ToolCall, Usage
+from .events import Event, ModelResponded, RunStarted, ToolFinished
+from .types import Frozen, Message, ModelCost, PrefixPart, StopReason, ToolCall, Usage
 
 
 class RunResult(Frozen):
@@ -29,6 +29,7 @@ class RunResult(Frozen):
     reservation of every model call whose reply never reached the log (ADR 0007).
     ``prefix_breaks`` counts calls whose request did not start with the previous request
     byte for byte: each one forced the provider to recompute part of the prompt cache.
+    ``prefix_break_causes`` says which calls, and what changed.
     ``pending_approvals``: the calls a paused run waits for a decision on (``approvals=``).
     ``unknown_outcomes``: calls that change the outside world, started, and have no result.
     With ``stop_reason="outcome_unknown"`` a person must say what each one did
@@ -61,7 +62,61 @@ class RunResult(Frozen):
         return tuple(e for e in self.events if isinstance(e, ModelResponded | ToolFinished))
 
     @property
+    def cache_hit_rate(self) -> float | None:
+        """The share of the run's prompt tokens that the provider read from its cache, 0 to 1.
+        None when ``usage`` is unknown or holds no prompt. The first call has nothing to read,
+        so a run of one call that shares no prefix with another run is at 0. A server that
+        reports no cache counts gives 0 as well."""
+        if self.usage is None or self.usage.input_tokens == 0:
+            return None
+        return self.usage.cache_read_tokens / self.usage.input_tokens
+
+    @property
+    def prefix_break_causes(self) -> dict[int, PrefixPart | None]:
+        """For each call ``prefix_breaks`` counts, by its number (from 1): the first part of
+        its request that changed. None: a log written before the cause was kept, or a cause
+        that a resumed run cannot tell."""
+        return {
+            event.turn: event.prefix_break
+            for event in self.events
+            if isinstance(event, ModelResponded) and not event.cache_safe
+        }
+
+    @property
+    def cost_by_model(self) -> tuple[ModelCost, ...]:
+        """What each model used and cost in this run's replies, in the order they first
+        answered. A model's cost is None when one of its calls has no known cost.
+
+        They are the replies' costs. ``cost_usd`` also counts each attempt whose reply was
+        lost, in a call that was answered in the end too, and those are in no model's part:
+        nobody knows which model served them. Without lost attempts, the parts add up to it."""
+        return _cost_by_model(self.events)
+
+    @property
     def paused(self) -> bool:
         """True when the run waits for a person: decisions (``approvals=``) or the outcome of
         a call that was cut off (``outcomes=``)."""
         return self.stop_reason in (StopReason.NEEDS_APPROVAL, StopReason.OUTCOME_UNKNOWN)
+
+
+def _cost_by_model(events: tuple[Event, ...]) -> tuple[ModelCost, ...]:
+    asked = next((e.model for e in events if isinstance(e, RunStarted)), "")
+    totals: dict[str, ModelCost] = {}
+    for event in events:
+        if not isinstance(event, ModelResponded):
+            continue
+        alone = ModelCost(model=event.model or asked, usage=event.usage, cost_usd=event.cost_usd)
+        for part in event.cost_by_model or (alone,):
+            total = totals.get(part.model)
+            totals[part.model] = part if total is None else _add(total, part)
+    return tuple(totals.values())
+
+
+def _add(a: ModelCost, b: ModelCost) -> ModelCost:
+    """Both parts of one model; what either does not know, the sum does not know."""
+    known = a.cost_usd is not None and b.cost_usd is not None
+    return ModelCost(
+        model=a.model,
+        usage=a.usage + b.usage if a.usage is not None and b.usage is not None else None,
+        cost_usd=(a.cost_usd or 0.0) + (b.cost_usd or 0.0) if known else None,
+    )

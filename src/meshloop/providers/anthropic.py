@@ -24,9 +24,8 @@ Choices, and why:
   caches the tools and the system prompt, and the top-level automatic one, which moves
   with the conversation. Both have the same lifetime (``cache_ttl``), so price cache writes
   at that lifetime's rate (``Price.cache_write``: for Claude Opus 5.5, $5 per million tokens
-  for ``"5m"`` and $8 for ``"1h"``). A later call of a conversation that reads nothing from
-  the cache, though its tools and system prompt are long enough to be cached, logs one
-  warning per model: something in them changes between calls, or the entry expired.
+  for ``"5m"`` and $8 for ``"1h"``). The agent warns when a later call of a run reads nothing
+  from the cache, by this provider's ``cache_ttl`` and ``cache_minimum``.
 * No error message holds a credential: the key, a sign-in token (``ant auth login``, a
   ``credentials=`` provider), which only the failed request itself carries, or a password
   in a URL. No SDK exception is chained to a ``ProviderError``, so a traceback that shows
@@ -160,8 +159,6 @@ _CACHE_MINIMUM = {
     **dict.fromkeys(("claude-opus-4-6", "claude-opus-4-5", "claude-haiku-4-5"), 4096),
 }
 _DATED = re.compile(r"[-@]\d{8}$")  # claude-sonnet-4-5-20250929, claude-haiku-4-5@20251001
-# The size of the tools and the system prompt, in tokens, is estimated from their length.
-_CHARS_PER_TOKEN = 4
 
 logger = logging.getLogger(__name__)
 
@@ -278,8 +275,7 @@ class AnthropicProvider:
         self.max_retry_after_s = _seconds_setting("max_retry_after_s", max_retry_after_s)
         self._sleep = sleep
         self._rng = rng or random.Random()
-        self._cache_warned: set[str] = set()  # models already warned about a cache miss
-        self._cache_warned_lock = threading.Lock()
+        self._unforced_lock = threading.Lock()
         self._unforced: set[str] = set()  # models already warned about a forced tool_choice
 
         _sdk()  # a missing package is a ConfigError, before anything else is made
@@ -347,6 +343,12 @@ class AnthropicProvider:
         cache-write price it was given (1.25x input for ``"5m"``, 2x for ``"1h"``)."""
         return None if self.cache == "off" else self.cache
 
+    def cache_minimum(self, model: str) -> int | None:
+        """The shortest prompt ``model`` caches, in tokens, or None when it is not known. The
+        agent reads it to tell a prompt too short to cache from one that should have been
+        read back."""
+        return _CACHE_MINIMUM.get(_DATED.sub("", model))
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
         """The reply to ``request``. It is streamed too (see the module docstring), but
         nothing is shown, so a reply that breaks off halfway can still be tried again."""
@@ -413,7 +415,6 @@ class AnthropicProvider:
             if failure is None:
                 if reply.finished:
                     response = reply.response(lost)
-                    self._check_cache(request, params, response)
                     yield response
                     return
                 failure = _Failure(
@@ -506,48 +507,6 @@ class AnthropicProvider:
         # message, the attempt may be billed.
         text = f"the Anthropic SDK failed ({type(exc).__name__}): {exc}"
         return _Failure(ProviderError(self._safe(text, sent)), lost=reply.started)
-
-    def _check_cache(
-        self, request: ModelRequest, params: dict[str, Any], response: ModelResponse
-    ) -> None:
-        """Warn, once per model, when a later call of a conversation read nothing from the
-        cache although its tools and system prompt are long enough to be cached: the call
-        before wrote them, so a change in them (a date, an id, a list in another order) or
-        an expired entry made this call pay for them again. A prefix below the model's
-        minimum is never cached, so it is no reason to warn; nor is a reply that another
-        model wrote (a fallback), whose cache is that model's own."""
-        usage = response.usage
-        if self.cache == "off" or usage is None or usage.cache_read_tokens > 0:
-            return
-        if not any(isinstance(m, AssistantMessage) for m in request.messages):
-            return  # the first call of a conversation: nothing could be cached for it yet
-        if any(part.model != request.model for part in response.usage_by_model):
-            return
-        minimum = _CACHE_MINIMUM.get(_DATED.sub("", request.model))
-        if minimum is None or usage.input_tokens < minimum:
-            return
-        size = sum(len(block["text"]) for block in params.get("system", ()))
-        if "tools" in params:
-            size += len(json.dumps(params["tools"], ensure_ascii=False))
-        tokens = size // _CHARS_PER_TOKEN
-        if tokens < minimum:
-            return
-        with self._cache_warned_lock:
-            if request.model in self._cache_warned:
-                return
-            self._cache_warned.add(request.model)
-        logger.warning(
-            "prompt cache: a later call of a conversation with model %r read nothing from the "
-            "cache (cache_read_input_tokens 0). Its tools and system prompt, about %d tokens "
-            "by their length, are above the model's minimum of %d, so the call before cached "
-            "them: something in them changes between calls (a date, an id, a list in another "
-            "order), or the entry expired (cache=%r) between the calls. This call paid for "
-            "them in full again. Shown once per model.",
-            request.model,
-            tokens,
-            minimum,
-            self.cache,
-        )
 
     def _wait(self, attempt: int, failure: _Failure) -> float | None:
         """Seconds to wait before the next attempt, or None when there is none."""
@@ -684,7 +643,7 @@ class AnthropicProvider:
         sent as it is, the run would fail at its first call. The API reference advises
         auto, with the prompt steering the model to the tool. Warned once per model, so at
         most once in a run (default taken 2026-12-26, owner to confirm)."""
-        with self._cache_warned_lock:
+        with self._unforced_lock:
             first = model not in self._unforced
             self._unforced.add(model)
         if first:

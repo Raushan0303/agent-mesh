@@ -219,23 +219,26 @@ The rules for a resume:
 
 A model call lost in a crash was paid for, and its reply never recorded. So before a request is
 sent, the agent appends `model_requested` with the call's worst case, its reservation: the prompt
-tokens it can hold, at the dearer of the input and cache-write prices, and `max_output_tokens` at the
-output price. When the request only adds to the last one, and the model that answered that one is the
-model this one is sent to, its prompt is at most the tokens the provider counted then, plus one for
-each new UTF-8 byte (a token is at least one byte) and 2,048 of slack (L-C16). Otherwise it is the
-whole request's size in bytes, plus the output schema and the slack.
+tokens it can hold, at the dearer of the input and cache-write prices, and `max_output_tokens` at
+the output price. With a price that has steps (`Price(tiers=...)`), it is the most that any prompt
+up to that size can cost, so a call that may pass a step is reserved at the rates above it. When the
+request only adds to the last one, and the model that answered that one is the model this one is
+sent to, its prompt is at most the tokens the provider counted then, plus one for each new UTF-8
+byte (a token is at least one byte) and 2,048 of slack (L-C16). Otherwise it is the whole request's
+size in bytes, plus the output schema and the slack.
 
-With server-side fallbacks on (`AnthropicProvider(fallbacks=...)`), one call can bill several models:
-one that declines part way through its reply is billed for its prompt and for what it wrote, and the
-next one for the prompt, that text and its own reply. So the reservation adds up the worst case of
-every model that may serve the call, each at its own price, and a lost attempt is charged the same
-(C-7). ADR 0009 first said "the dearest of them"; that is no bound when two are billed. With
-`fallbacks="default"` the API picks the model, so the dearest other model in `prices=` stands for it.
-A fallback with no price makes the reservation unknown, and the Agent warns about it when a budget is
-set. `provider.fallbacks` is read once, when the Agent is made. Any list of strings is read as model
-names. A value that is neither a list of strings nor `"default"` (a provider of your own may use the
-name for something else) is not used, and an Agent with prices warns that each call is reserved at
-the main model's price alone (default taken 2026-12-26, owner to confirm). The
+With server-side fallbacks on (`AnthropicProvider(fallbacks=...)`), one call can bill several
+models: one that declines part way through its reply is billed for its prompt and for what it wrote,
+and the next one for the prompt, that text and its own reply. So the reservation adds up the worst
+case of every model that may serve the call, each at its own price, and a lost attempt is charged
+the same (C-7). ADR 0009 first said "the dearest of them"; that is no bound when two are billed.
+With `fallbacks="default"` the API picks the model, so the dearest other model in `prices=` stands
+for it. The agent's own model under a dated name is no other model, so its price does not stand for
+a fallback's. A fallback with no price makes the reservation unknown, and the Agent warns about it
+when a budget is set. `provider.fallbacks` is read once, when the Agent is made. Any list of strings
+is read as model names. A value that is neither a list of strings nor `"default"` (a provider of
+your own may use the name for something else) is not used, and an Agent with prices warns that each
+call is reserved at the main model's price alone (default taken 2026-12-26, owner to confirm). The
 run counts that reservation as spent until the call's next record replaces it: a reply, with the
 reply's own cost, or `model_failed`, with the cost of its lost attempts alone. A request that never
 gets either stays counted at its reservation. Attempts a provider reports as lost (`lost_attempts`:
@@ -545,6 +548,13 @@ messages. So (`prompt.py`):
    order, or another `reasoning_effort`. So call N must also have the prefix hash the log recorded
    for call N-1. `result.prefix_breaks` counts the calls that were not cache-safe. Proof: "each
    request starts with the previous one byte for byte, and each break is counted".
+4. Each break says what it was (C-12). `model_responded.prefix_break` keeps the first part of the
+   request that changed (`system`, `tools`, `settings` or `history`),
+   `result.prefix_break_causes` gives it by call number, and the agent logs one warning per break,
+   except for the forced `tool_choice` of rule 1, which is its own doing. After a resume, the part is
+   found by hashing: a rebuilt prefix that matches the log's hash under another `reasoning_effort`
+   is a settings change; if none does, the way a tool's schema is written changed. With an output
+   schema the two kinds of schema cannot be told apart, and the part is `None`.
 
 The check renders keys in the order they are sent, not sorted. The provider receives keys in
 insertion order, so a sorted rendering would check a different byte string from the one that
@@ -913,34 +923,72 @@ Likewise, a failed call's status that is not a three-digit HTTP status is record
 custom provider cannot make the log unreadable. `ModelFailed.status` and `ProviderError.status` are
 the HTTP status of the failed attempt, when it had one.
 
-A call's cost is what the provider reported, or else priced from its tokens with `Price(input, output,
-cache_read=None, cache_write=None)`, in USD per million tokens. A read with no read price is billed as
-fresh input, which can only overcount. A write with no write price makes the cost unknown (`None`),
-because a write can cost more than fresh input and any default could undercount. A reported cost that
-is negative, infinite or NaN is unknown too. A run's cost is unknown as soon as one call's is, and
-with `budget_usd` set an unknown cost stops the run with `error`, except that a final answer is kept.
-A spend that reaches the budget exactly stops the run (the check is `>=`). Proof: "a run that
-spends exactly its budget stops at it, before the tools its last reply asked for".
+A call's cost is what the provider reported, or else priced from its tokens with `Price(input,
+output, cache_read=None, cache_write=None, tiers=None)`, in USD per million tokens. A read with no
+read price is billed as fresh input, which can only overcount. A write with no write price makes the
+cost unknown (`None`), because a write can cost more than fresh input and any default could
+undercount. A reported cost that is negative, infinite or NaN is unknown too. A run's cost is
+unknown as soon as one call's is, and with `budget_usd` set an unknown cost stops the run with
+`error`, except that a final answer is kept. A spend that reaches the budget exactly stops the run
+(the check is `>=`). Proof: "a run that spends exactly its budget stops at it, before the tools its
+last reply asked for".
 
-A `Price` is flat, so two prices the agent computes are known to be low, and it warns once about
-each (L-K2a); the cost stays what `prices=` says. A reply whose model is not the one sent (a
-router, a gateway's fallback) and has no price of its own is priced at the sent model's price: the
-agent warns once per pair of models. Only a snapshot of the sent model is the same model: a date
-(`claude-haiku-5-5-20261101`, `gpt-5-2025-08-07`, `@20261101`) and then Bedrock's `-v1:0`,
-under a router's `openai/` or Bedrock's `anthropic.` or `us.anthropic.` prefix. A
-version number is not a date: `claude-opus-4-5` answering for `claude-opus-4` warns. A prompt past a known price tier priced below the rate above it: Claude Haiku
-5.5 costs $0.10 / $0.50 per million tokens up to 100K prompt tokens and $0.50 / $2.50 above
-(the Claude API reference, read 2026-12-26), and the agent warns once per model when a reply's
-prompt passes 100K tokens at a lower price. Tiered prices in `Price` itself wait for evidence that
-they are needed (cost.md C-5).
+Some models charge more for a longer prompt. Claude Haiku 5.5 costs $0.10 / $0.50 per million
+tokens (input / output) for a prompt of 100,000 tokens or fewer, and $0.50 / $2.50 above (the Claude
+API reference, read 2026-12-27). `Price(tiers=(PriceTier(above_input_tokens=100_000, ...),))` says so
+(C-5). The size of the whole prompt, cached tokens included, picks the rates of the whole call, its
+reply too; the call's cost and its reservation use the same steps. A price without tiers works as
+before. Proof: "a price with steps by prompt size charges and reserves each call at the rate of its
+own prompt, so the budget holds past a step".
+
+meshloop never fills in a price that nobody gave (default taken 2026-12-27, owner to confirm). A tier
+with no `cache_write` makes the cost of a cache write above the step unknown, whatever the rate below
+it. A price that leaves out a step the agent knows of (the one above), or gives any rate above it too
+low, a cache rate included, is still used as given, so calls past the step are priced low. The agent
+says so when it is made with a `budget_usd`, before any money is spent, unless `max_context_tokens`
+keeps prompts under the step, and once more when a reply passes it. The first check looks at the
+prices of the models its calls may reach, the server-side fallbacks included, and not at others in a
+shared `prices=`.
+
+A model that a provider names is priced by its own name in `prices=`, or else as the model it is a
+snapshot of: a date (`claude-haiku-5-5-20261101`, `gpt-5-2025-08-07`, `@20261101`) and then
+Bedrock's `-v1:0`, under a router's `openai/` or Bedrock's `anthropic.` or `us.anthropic.` prefix.
+The rule is the same for a whole reply and for one model's part of it (COST-N1). A version number is
+not a date: `claude-opus-4-5` is not `claude-opus-4`. When two such names have different prices, the
+price is unknown, and so is the cost of what that model answered, whatever the sent model's price.
+The check that an eval's budget can be measured finds a price the same way. A reply whose model is
+not the one sent (a router, a gateway's fallback) and has no price is priced at the sent model's
+price, and the agent warns once per pair of models (L-K2a).
+
+When several models served one call (server-side fallbacks), `model_responded.cost_by_model` keeps
+what each one used and cost, and `result.cost_by_model` adds them up over the run's replies (C-11).
+An attempt whose reply was lost, in a call that was answered in the end too, is in `cost_usd` and in
+no model's part: nobody knows who served it. When the provider reports one cost for the whole call,
+the parts have tokens and no cost.
 
 AnthropicProvider caches with one lifetime for every breakpoint (`cache="5m"` by default, or `"1h"`;
 `"off"` sends none), so `Price.cache_write` is that lifetime's write price. For Claude Opus 5.5 ($4
 input, $20 output, $0.20 cache read, per million tokens), it is $5 per million tokens for "5m" and
 $8 for "1h". The Agent warns, when it is made, if a model's `cache_write` fits the other lifetime's
-rate (1.25x input for "5m", 2x for "1h"); the provider warns once per model when a later call of a
-conversation reads nothing from the cache although its tools and system prompt are above the
-model's minimum cacheable size. Anthropic reports tokens and no price (`reports_cost = False`), so a
+rate (1.25x input for "5m", 2x for "1h").
+
+`result.cache_hit_rate` is the share of the run's prompt tokens read from the cache. The agent, not
+the provider, checks that the cache works (C-1), so the check is the same for every provider: it
+logs one warning per model when calls that repeat the whole call before them read nothing back,
+though that prompt was long enough to be cached. A provider that writes the cache entries itself
+(`cache_ttl`) is told at the first such call. A server that caches on its own may miss now and then,
+so there it takes three in a row. A call that several models served proves nothing, since each has a
+cache of its own; one that a single model ran in parts counts with its longest prompt, not with
+their sum. The shortest prompt a cache keeps comes from the provider (`cache_minimum(model)`), or is
+taken as 4,096 tokens (thresholds: default taken 2026-12-27, owner to confirm). A provider with
+`cache_ttl = None` caches nothing and is never warned about. Proof: "calls that repeat a prompt long
+enough to cache and read none of it back log one warning per model, with any provider, and none when
+nothing could have been read".
+
+Three things are left out on purpose: a budget across runs, a built-in price table and a semantic
+cache. [ADR 0001](adr/0001-usage-and-cost.md#non-goals) says why, and what to do instead.
+
+Anthropic reports tokens and no price (`reports_cost = False`), so a
 budget with this provider needs `prices=`.
 
 Whether a provider reports each reply's cost decides what a budget needs (`reports_cost`). The
@@ -1474,7 +1522,7 @@ and a model change, which must turn it red.
 | 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
-| 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
+| 7 Cost + caching | `Price` and its `tiers`, provider-reported cost, `cost_by_model`, `Usage.cache_read_tokens` and `cache_write_tokens`, `cache_hit_rate`, `prefix_breaks` and `prefix_break_causes`; a provider's `cache_ttl` and `cache_minimum` |
 | 8 Observability | `Hooks.on_event` / `on_event`: every event, in order, at most once. A crash between storing an event and calling `on_event` loses that call, and a resume does not repeat it: dedupe on `(run_id, seq)` and read the journal to catch up. Every observer sees each event, even when one raises. The JSONL journal is the run log: read it with `JsonlJournal.load`, since each line ends with a `crc` key that `load_record` alone refuses. `meshloop.otel` (`pip install 'meshloop[otel]'`): `OpenTelemetryHooks` traces a run live and `export_run` traces its stored log, through the same fold, one trace per run, whose one root is a zero-length run span that every other span hangs from, sent again (the same span, with the same ids) by the process that goes on with a run that was cut off or that waited for its provider; each model call's span carries what the call cost under `gen_ai.usage.cost` and `operation.cost`, so a backend's sum over a trace is the run's cost (ADR 0004, which says when the live spans can differ from the export's) |
 
 Proof for layer 8: "on_event is called at most once per event, even across a crash".
@@ -1575,6 +1623,8 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | Every pass rate has an honest interval ([Evals](#evals)) | a pass rate's 95% interval holds the true rate about 95 times in 100, averaged over true rates from 5% to 95% and counted exactly for 3, 5, 10 and 200 trials |
 | CI gates an eval suite, and tests the gate itself ([Evals](#evals)) | the eval suite CI gates holds its committed baseline, and a planted prompt, tool or model regression turns the gate red |
 | Spending exactly the budget stops the run ([Usage and cost](#usage-and-cost)) | a run that spends exactly its budget stops at it, before the tools its last reply asked for |
+| A model that charges more for longer prompts is priced and reserved at its steps ([Usage and cost](#usage-and-cost)) | a price with steps by prompt size charges and reserves each call at the rate of its own prompt, so the budget holds past a step |
+| A prompt cache that reads nothing back is said aloud ([Usage and cost](#usage-and-cost)) | calls that repeat a prompt long enough to cache and read none of it back log one warning per model, with any provider, and none when nothing could have been read |
 | A run that meshloop f4814ea paused (the products' pin) continues today ([Schema policy](#schema-policy)) | a run that meshloop f4814ea paused, today's meshloop continues to its end |
 | Recalled facts enter through the log, so a resumed run sends the same bytes ([Memory](#memory)) | a run started with recalled facts recalls once: resumed in a new process after memory changed, it reads its facts back from the log and sends byte-identical requests |
 | A keyed memory write is stored once ([Memory](#memory)) | a keyed memory write is stored once, however many times it is retried |

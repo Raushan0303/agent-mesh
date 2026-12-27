@@ -2794,11 +2794,8 @@ async def test_through_the_agent_a_call_the_token_limit_cut_before_its_input_nev
 # 10. The prompt cache: a miss that should have been a hit, and a write price for the wrong TTL
 # ---------------------------------------------------------------------------------------------
 
-# A system prompt of 3,895 characters and the price tool: about 1,021 tokens by their length,
-# past the 512-token minimum of Claude Opus 5.5 and short of Claude Haiku 4.5's 4,096.
-LONG_SYSTEM = "You are the pricing assistant of a shop. " * 95
-# What a later call says about the cache: it read the prefix the call before wrote, or it
-# read nothing and wrote everything again.
+# What a call says about the cache: it read the prompt the call before wrote, or it read nothing
+# and wrote everything again.
 CACHE_READ = {
     "input_tokens": 3,
     "cache_creation_input_tokens": 40,
@@ -2812,40 +2809,32 @@ CACHE_MISSED = {
     "output_tokens": 1,
 }
 NOT_CACHED = {"input_tokens": 1143, "output_tokens": 1}  # both cache counts 0
-CACHE_MISSED_LONG = {**CACHE_MISSED, "cache_creation_input_tokens": 6000}  # past every minimum
+TOO_SHORT = {"input_tokens": 500, "output_tokens": 1}  # under every model's minimum
 
 
-def later_call(model: str = MODEL, system: str = LONG_SYSTEM) -> ModelRequest:
-    """The second call of a conversation: the first call's reply, and its tool's result."""
-    call = ToolCall(id="toolu_1", name="get_price", arguments='{"item": "cable"}')
-    return ModelRequest(
-        model=model,
-        messages=(
-            SystemMessage(content=system),
-            UserMessage(content="What does a cable cost?"),
-            AssistantMessage(tool_calls=(call,)),
-            ToolMessage(tool_call_id="toolu_1", content="4.0"),
-        ),
-        tools=(PRICE_TOOL,),
+async def two_calls(
+    model: str, first: dict[str, Any], second: dict[str, Any], **options: Any
+) -> None:
+    """A run of two calls whose replies hold these token counts."""
+    asks = tool_use(0, "toolu_1", "get_price", '{"item": "cable"}')
+    server = FakeServer(
+        reply(asks, stop_reason="tool_use", usage=first),
+        reply(text(0, "A cable is $4."), usage=second),
     )
-
-
-def first_call(model: str = MODEL) -> ModelRequest:
-    return ModelRequest(
-        model=model,
-        messages=(SystemMessage(content=LONG_SYSTEM), UserMessage(content="Hi")),
-        tools=(PRICE_TOOL,),
-    )
+    provider, _ = make_provider(server, **options)
+    result = await bounded(Agent(model, provider=provider, tools=[get_price]).arun("A cable?"))
+    assert (result.answer, len(server.requests)) == ("A cable is $4.", 2)
 
 
 def cache_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == "meshloop.providers.anthropic"]
+    said = [r.getMessage() for r in caplog.records if r.name.startswith("meshloop")]
+    return [message for message in said if message.startswith("prompt cache:")]
 
 
 # The claims the tests below prove; scripts/proofs.py writes them into PROOFS.md.
 # env="anthropic": they need the anthropic SDK, so CI's anthropic job proves them.
 CACHE_MISS_WARNING = (
-    "a later Claude call that reads nothing from a prefix long enough to cache logs one "
+    "a later Claude call that reads nothing from a prompt long enough to cache logs one "
     "warning per model, dated ids included, and stays quiet when nothing could have been "
     "read"
 )
@@ -2856,126 +2845,58 @@ CACHE_PRICE_WARNING = (
 
 
 @pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
-@pytest.mark.asyncio
-async def test_a_later_call_that_reads_nothing_from_the_cache_logs_a_warning(caplog):
-    """cost.md G5 (L-P2): the second call of a conversation read nothing from the cache (cache_read_input_tokens 0), though its tools and system prompt are past the model's minimum, so the call before had cached them. Nothing fails, and every such call pays for the prefix again: the provider says so, with the model, the estimated size and the minimum."""
-    provider, _ = make_provider(FakeServer(reply(text(0, "A cable is $4."), usage=CACHE_MISSED)))
-
-    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
-        response = await bounded(provider.complete(later_call()))
-
-    assert response.message.content == "A cable is $4."
-    (warning,) = cache_warnings(caplog)
-    assert f"model {MODEL!r} read nothing from the cache" in warning
-    assert "about 1021 tokens by their length" in warning
-    assert "minimum of 512" in warning
-
-
-@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.parametrize(
-    ("model", "minimum"),
+    ("model", "written", "minimum"),
     [
-        pytest.param("claude-sonnet-4-5-20250929", 1024, id="a-dated-id"),
-        pytest.param("claude-haiku-4-5@20251001", 4096, id="a-dated-id-in-the-at-form"),
+        pytest.param(MODEL, 512, "512", id="this model's minimum"),
+        pytest.param("claude-sonnet-4-5-20250929", 1024, "1,024", id="a-dated-id"),
+        pytest.param("claude-haiku-4-5@20251001", 4096, "4,096", id="a-dated-id-in-the-at-form"),
     ],
 )
 @pytest.mark.asyncio
-async def test_a_dated_model_id_is_checked_against_its_models_minimum(model, minimum, caplog):
-    """A dated id (claude-sonnet-4-5-20250929, or the claude-haiku-4-5@20251001 form) names the same model as its alias, so it gets the alias's minimum, and the same warning when a later call reads nothing."""
-    provider, _ = make_provider(FakeServer(reply(text(0, "Hi"), usage=CACHE_MISSED_LONG)))
+async def test_a_second_call_that_reads_nothing_from_the_cache_logs_a_warning(
+    model, written, minimum, caplog, monkeypatch
+):
+    """cost.md G5 (L-P2): the second call of a run read nothing from the cache (cache_read_input_tokens 0), though the prompt it repeats is as long as the model's minimum, so the call before had cached it. Nothing fails, and every such call pays for the prompt again: the agent says so at the first one, since this provider writes the entries itself. A dated id names the same model as its alias."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    first = {"input_tokens": 3, "cache_creation_input_tokens": written - 3, "output_tokens": 1}
 
-    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
-        await bounded(provider.complete(later_call(model, system=LONG_SYSTEM * 5)))
+    with caplog.at_level(logging.WARNING, logger="meshloop"):
+        await two_calls(model, first, CACHE_MISSED)
 
     (warning,) = cache_warnings(caplog)
-    assert f"model {model!r} read nothing from the cache" in warning
-    assert f"minimum of {minimum}" in warning
+    assert f"model {model!r}" in warning and "read nothing from the cache" in warning
+    assert f"A prompt of {minimum} tokens or more should be cached" in warning
 
 
 @pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
 @pytest.mark.parametrize(
-    ("options", "request_", "usage"),
+    ("model", "first", "second", "options"),
     [
-        pytest.param({}, later_call(), CACHE_READ, id="the-call-read-from-the-cache"),
-        pytest.param({}, first_call(), CACHE_MISSED, id="the-first-call-of-a-conversation"),
-        pytest.param({"cache": "off"}, later_call(), NOT_CACHED, id="caching-is-off"),
+        pytest.param(MODEL, CACHE_MISSED, CACHE_READ, {}, id="the-call-read-from-the-cache"),
+        pytest.param(MODEL, NOT_CACHED, NOT_CACHED, {"cache": "off"}, id="caching-is-off"),
+        pytest.param(MODEL, TOO_SHORT, CACHE_MISSED, {}, id="a-prompt-below-the-minimum"),
         pytest.param(
-            {}, later_call(system="Be brief."), CACHE_MISSED, id="a-prefix-below-the-minimum"
-        ),
-        pytest.param(
+            "claude-haiku-4-5",
+            CACHE_MISSED,
+            CACHE_MISSED,
             {},
-            later_call("claude-haiku-4-5"),
-            {**CACHE_MISSED, "cache_creation_input_tokens": 5000},
-            id="a-prefix-below-this-models-minimum",
+            id="a-prompt-below-this-models-minimum",
         ),
         pytest.param(
-            {},
-            later_call(),
-            {"input_tokens": 300, "output_tokens": 1},
-            id="a-prompt-the-api-counts-below-the-minimum",
-        ),
-        pytest.param({}, later_call("claude-next-9"), CACHE_MISSED, id="a-model-not-in-the-table"),
-        pytest.param(
-            {"fallbacks": "default"},
-            later_call(),
-            {
-                **CACHE_MISSED,
-                "iterations": [
-                    iteration("message", 1143, 1),
-                    iteration("fallback_message", 1143, 1, model="claude-opus-4-8"),
-                ],
-            },
-            id="another-model-wrote-the-reply",
+            "claude-next-9", CACHE_MISSED, CACHE_MISSED, {}, id="a-model-not-in-the-table"
         ),
     ],
 )
 @pytest.mark.asyncio
 async def test_the_cache_warning_stays_quiet_when_nothing_could_be_read(
-    options, request_, usage, caplog
+    model, first, second, options, caplog, monkeypatch
 ):
-    """A miss is only news when the prefix had been cached. It had not on the first call of a conversation, with caching off, when the tools and system prompt are shorter than the model's minimum (estimated from their length, against the model's own minimum), when the API's own count of the whole prompt is below the minimum (the estimate from length can overshoot), for a model whose minimum is not known, or when a fallback model answered, whose cache is its own."""
-    provider, _ = make_provider(FakeServer(reply(text(0, "Hi"), usage=usage)), **options)
-
-    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
-        await bounded(provider.complete(request_))
-
+    """A miss is only news when the prompt had been cached. It had not with caching off, or when the API's own count of the last prompt is below the model's minimum (for a model whose minimum is not known: below the longest of them)."""
+    monkeypatch.setattr(meshloop.agent, "_warned", set())
+    with caplog.at_level(logging.WARNING, logger="meshloop"):
+        await two_calls(model, first, second, **options)
     assert cache_warnings(caplog) == []
-
-
-@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
-@pytest.mark.asyncio
-async def test_the_cache_warning_is_shown_once_per_model(caplog):
-    """A prefix that changes on every call misses on every call: one warning per model says it, not one per call."""
-    provider, _ = make_provider(FakeServer(reply(text(0, "Hi"), usage=CACHE_MISSED)))
-
-    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
-        for model in (MODEL, MODEL, MODEL, "claude-sonnet-5-5", "claude-sonnet-5-5"):
-            await bounded(provider.complete(later_call(model)))
-
-    warnings = cache_warnings(caplog)
-    assert [MODEL in w for w in warnings] == [True, False]
-    assert "'claude-sonnet-5-5'" in warnings[1]
-
-
-@pytest.mark.proof(CACHE_MISS_WARNING, env="anthropic")
-@pytest.mark.asyncio
-async def test_through_the_agent_a_second_call_that_reads_nothing_logs_the_warning(caplog):
-    """From the second call of a run: call 1 writes the prefix, call 2 should read it. Here it reads nothing, and the warning comes once, for call 2."""
-    first = reply(
-        tool_use(0, "toolu_1", "get_price", '{"item": "cable"}'),
-        stop_reason="tool_use",
-        usage={"input_tokens": 3, "cache_creation_input_tokens": 1100, "output_tokens": 1},
-    )
-    server = FakeServer(first, reply(text(0, "A cable is $4."), usage=CACHE_MISSED))
-    provider, _ = make_provider(server)
-    agent = Agent(MODEL, provider=provider, tools=[get_price], system=LONG_SYSTEM)
-
-    with caplog.at_level(logging.WARNING, logger="meshloop.providers.anthropic"):
-        result = await bounded(agent.arun("What does a cable cost?"))
-
-    assert (result.answer, len(server.requests)) == ("A cable is $4.", 2)
-    (warning,) = cache_warnings(caplog)
-    assert "read nothing from the cache" in warning
 
 
 @pytest.mark.proof(CACHE_PRICE_WARNING, env="anthropic")

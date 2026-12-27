@@ -1870,6 +1870,30 @@ async def test_an_agent_priced_under_the_name_its_provider_is_sent_passes_the_bu
     assert made[-1].requests[0].model == "llama-x"
 
 
+@pytest.mark.parametrize("who", ["agent", "judge"])
+async def test_an_eval_budget_takes_a_price_under_a_dated_name_as_the_agent_does(who):
+    """COST-N1: the agent prices "fake" with the price of "fake-20261101", and the eval refused to start for want of one."""
+    counted = Usage(input_tokens=1000)
+    price = Price(input=1.0, output=1.0)
+
+    def make(setup: Setup) -> Agent:
+        if who == "judge":
+            llm = FakeLLM(reply("Order 1 shipped.", usage=counted, cost_usd=COST))
+            return Agent("fake", provider=llm, journal=setup.journal)
+        llm = CostUnreported(reply("Order 1 shipped.", usage=counted))
+        prices = {"fake-20261101": price}
+        return Agent("fake", provider=llm, prices=prices, journal=setup.journal)
+
+    expect: list[Any] = [contains("shipped")]
+    if who == "judge":
+        llm = CostUnreported(verdict(9, cost=None))
+        prices = {"judge-v1-20261101": price}
+        expect.append(judge(POLITE, model="judge-v1", provider=llm, prices=prices))
+    suite = Suite("s", [Case("c", "Where is order 1?", expect=expect)], agent=make)
+    report = await run(suite, budget_usd=1.0)
+    assert report.passed == 1 and report.cost_usd is not None
+
+
 async def test_with_a_budget_a_call_whose_cost_is_unknown_stops_the_eval():
     """An unknown cost means the budget can no longer be enforced, so the eval stops, as the agent itself does. Without a budget the same run is fine, and its cost is reported as unknown, never as $0."""
     script = Script("Order 1 shipped.", cost=None)

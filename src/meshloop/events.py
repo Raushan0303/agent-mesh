@@ -23,7 +23,16 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .errors import LogError
-from .types import AssistantMessage, Frozen, RunLimits, StopReason, ToolCall, Usage
+from .types import (
+    AssistantMessage,
+    Frozen,
+    ModelCost,
+    PrefixPart,
+    RunLimits,
+    StopReason,
+    ToolCall,
+    Usage,
+)
 
 SCHEMA_VERSION = 1
 
@@ -90,6 +99,13 @@ class ModelResponded(Frozen):
     # Attempts within the call, before the one that answered, that may have been billed
     # (``ModelResponse.lost_attempts``). Each counts at the call's reservation.
     lost_attempts: int = Field(default=0, ge=0)
+    # With ``cache_safe`` False: the first part of the request that changed. None when nothing
+    # did, when it cannot be told, and in logs written before it (ADR 0001).
+    prefix_break: PrefixPart | None = None
+    # When more than one model served the call (a server-side fallback): what each attempt
+    # used and cost, in the order they ran. Empty when ``model`` served it alone, and in logs
+    # written before it. ``cost_usd`` is their sum, or None when one of them is unknown.
+    cost_by_model: tuple[ModelCost, ...] = ()
 
 
 class ModelFailed(Frozen):

@@ -131,7 +131,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from ..agent import Agent
+from ..agent import Agent, _priced_as
 from ..errors import ConfigError, LogError, MeshloopError, ReplayError, RunBusyError
 from ..events import (
     Event,
@@ -366,9 +366,11 @@ def _same(value: object, left_out: object) -> bool:
 
 
 def _unpriced(prices: Mapping[str, Price], names: Sequence[str], provider: object) -> bool:
-    """Whether no call to the model could ever have a known cost: no price under any of its
-    names, and a provider that says it reports none (``reports_cost`` False, ADR 0007)."""
-    priced = any(name in prices for name in names)
+    """Whether no call to the model could ever have a known cost: no price the agent would find
+    for it, and a provider that says it reports none (``reports_cost`` False, ADR 0007).
+    ``names``: the one the agent was given, then the one it sends."""
+    given = tuple(reversed(names))
+    priced = _priced_as(prices, given[0], given) is not None
     return not priced and getattr(provider, "reports_cost", None) is False
 
 
@@ -591,7 +593,7 @@ class Runner:
                     )
 
     def _check_agent_prices(self, case: Case, agent: Agent) -> None:
-        """The same for the agent: its own model's price, under either of its names."""
+        """The same for the agent: its own model's price, found as the agent finds it."""
         if self.settings.budget_usd is None:
             return
         names = (agent.model, getattr(agent, "_wire_model", agent.model))

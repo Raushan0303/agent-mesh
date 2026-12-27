@@ -48,7 +48,7 @@ jobs:
       - run: ruff check src tests/sdk tests/conformance tests/chaos tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py benchmarks/otel_overhead.py scripts/smoke_inferroute.py
       - run: ruff format --check src tests/sdk tests/conformance tests/chaos tests/nonet.py tests/throwaway_postgres.py examples scripts/proofs.py scripts/mutants.py benchmarks/anthropic_cache_check.py benchmarks/otel_overhead.py scripts/smoke_inferroute.py
       - run: mypy  # strict, settings in pyproject.toml
-      - run: MYPYPATH=src mypy examples/evals_example.py examples/mcp_agent.py examples/tiny_mcp_server.py examples/mcp_inspect.py examples/mcp_overhead_bench.py  # the examples users copy, as strict as the package
+      - run: MYPYPATH=src mypy examples/evals_example.py examples/mcp_agent.py examples/tiny_mcp_server.py examples/mcp_inspect.py examples/mcp_overhead_bench.py examples/budget_across_runs.py  # the examples users copy, as strict as the package
       # R9: the SQLite journal's bench, at a tiny size, so the example keeps working.
       - run: python examples/journal_sqlite_bench.py --records 50 --runs 2
 

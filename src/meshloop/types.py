@@ -7,6 +7,7 @@ values guarantee that nothing edits a message after it was recorded.
 
 from __future__ import annotations
 
+import itertools
 from enum import StrEnum
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -164,22 +165,16 @@ class Usage(Frozen):
         )
 
 
-class Price(Frozen):
-    """What a model costs, in USD per million tokens (ADR 0001).
-
-    ``cache_read``: a prompt token read from the cache. None charges the input price, which
-    can only overcount. ``cache_write``: a prompt token written to the cache (Anthropic
-    charges 1.25x input for a 5-minute write). None means unknown: a call that wrote to the
-    cache then has no cost (None), rather than a guessed one.
-    """
+class _Rates(Frozen):
+    """USD per million tokens, by kind of token (ADR 0001). See ``Price``."""
 
     input: float = Field(ge=0, allow_inf_nan=False)
     output: float = Field(ge=0, allow_inf_nan=False)
     cache_read: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     cache_write: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
-    def cost(self, usage: Usage) -> float | None:
-        """USD for one call, or None when this price cannot tell."""
+    def _charge(self, usage: Usage) -> float | None:
+        """USD for one call at these rates, or None when they cannot tell."""
         if usage.cache_write_tokens and self.cache_write is None:
             return None
         read_rate = self.input if self.cache_read is None else self.cache_read
@@ -191,15 +186,80 @@ class Price(Frozen):
         )
         return total / 1_000_000
 
+    def _most(self, input_tokens: int, output_tokens: int) -> float:
+        """The most a call of this many tokens can cost at these rates: every prompt token at
+        the dearest rate it could be charged at."""
+        input_rate = max(self.input, self.cache_read or 0.0, self.cache_write or 0.0)
+        return (input_tokens * input_rate + output_tokens * self.output) / 1_000_000
+
+
+class PriceTier(_Rates):
+    """The rates of a call whose prompt holds more than ``above_input_tokens`` tokens, the
+    cached ones included. They apply to the whole call, its reply too, not only to the tokens
+    past the step. A rate left out means here what it means in ``Price``; it is never taken
+    from the price below the step."""
+
+    above_input_tokens: int = Field(ge=1)
+
+
+class Price(_Rates):
+    """What a model costs, in USD per million tokens (ADR 0001).
+
+    ``cache_read``: a prompt token read from the cache. None charges the input price, which
+    can only overcount. ``cache_write``: a prompt token written to the cache (Anthropic
+    charges 1.25x input for a 5-minute write). None means unknown: a call that wrote to the
+    cache then has no cost (None), rather than a guessed one.
+
+    ``tiers``: the rates for longer prompts, for a model that charges by prompt size, in
+    rising order. Claude Haiku 5.5 costs five times more once a prompt passes 100,000 tokens::
+
+        Price(
+            input=0.10,
+            output=0.50,
+            tiers=(PriceTier(above_input_tokens=100_000, input=0.50, output=2.50),),
+        )
+
+    None: one price for every prompt. (``PriceTier`` is imported from ``meshloop.types``.)
+    """
+
+    tiers: tuple[PriceTier, ...] | None = None
+
+    @model_validator(mode="after")
+    def _tiers_rise(self) -> Price:
+        steps = [tier.above_input_tokens for tier in self.tiers or ()]
+        if any(low >= high for low, high in itertools.pairwise(steps)):
+            raise ValueError(f"tiers must have rising above_input_tokens, not {steps}")
+        return self
+
+    def rates(self, input_tokens: int) -> Price | PriceTier:
+        """The rates a call is charged at when its whole prompt holds ``input_tokens``."""
+        reached = [t for t in self.tiers or () if input_tokens > t.above_input_tokens]
+        return reached[-1] if reached else self
+
+    def cost(self, usage: Usage) -> float | None:
+        """USD for one call, or None when this price cannot tell. ``usage`` is one call's: a
+        sum over calls says nothing about how long each prompt was."""
+        return self.rates(usage.input_tokens)._charge(usage)
+
     def ceiling(self, input_tokens: int, output_tokens: int) -> float:
         """The most one call can cost with at most this many tokens in and out: every input
-        token at the dearer of the input and cache-write prices, since a cache write can
-        cost more than a fresh token. The agent reserves this before each model call
-        (``model_requested``, ADR 0007)."""
+        token at the dearest rate it could have, since a cache write can cost more than a
+        fresh token, on the dearest tier a prompt of up to that size can reach. The agent
+        reserves this before each model call (``model_requested``, ADR 0007)."""
         if input_tokens < 0 or output_tokens < 0:
             raise ValueError("token counts cannot be negative")
-        input_rate = max(self.input, self.cache_write or 0.0)
-        return (input_tokens * input_rate + output_tokens * self.output) / 1_000_000
+        reached: list[_Rates] = [self]
+        longest: list[int] = []  # the longest prompt each of them can be charged for
+        for tier in self.tiers or ():
+            if input_tokens <= tier.above_input_tokens:
+                break
+            reached.append(tier)
+            longest.append(tier.above_input_tokens)
+        longest.append(input_tokens)
+        return max(
+            rates._most(tokens, output_tokens)
+            for rates, tokens in zip(reached, longest, strict=True)
+        )
 
 
 class RunLimits(Frozen):
@@ -295,6 +355,21 @@ class ModelUsage(Frozen):
 
     model: str
     usage: Usage
+
+
+class ModelCost(Frozen):
+    """What one model used and cost: its part of a call that more than one model served
+    (``ModelResponded.cost_by_model``), or of a whole run (``RunResult.cost_by_model``).
+    None: not known, never zero."""
+
+    model: str
+    usage: Usage | None
+    cost_usd: float | None
+
+
+# The parts of a request in the order the model reads them. ``ModelResponded.prefix_break``
+# names the first one that no longer repeated the last request.
+PrefixPart = Literal["system", "tools", "settings", "history"]
 
 
 class ModelResponse(Frozen):

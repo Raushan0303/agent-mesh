@@ -7,6 +7,28 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `Price(tiers=...)`, for a model that charges more for longer prompts, such as Claude Haiku 5.5
+  above 100,000 prompt tokens. A call's cost and its reservation both use the rates of the prompt's
+  size, so a budget holds past the step; with one flat price, a run could spend five times what it
+  counted. A price without tiers works as before. When a known step is missing from `prices=`, or one of
+  its rates is too low (a cache rate too), an agent with a budget says so when it is made, for the
+  models its calls may reach. `PriceTier` is imported from `meshloop.types` (C-5, ADR 0001).
+- `RunResult.cache_hit_rate`: the share of the run's prompt tokens read from the provider's cache
+  (C-1).
+- `RunResult.prefix_break_causes`: for each call that `prefix_breaks` counts, whether the system
+  prompt, the tools, the settings or the history changed. Each break is also logged as a warning
+  with the number of the call, except the one a forced `tool_choice` always makes (C-12).
+- `RunResult.cost_by_model`: what each model used and cost. After a reply that several models served
+  (server-side fallbacks), only the sum was kept (C-11).
+- `model_responded` records two new fields, `prefix_break` and `cost_by_model`. Older logs load and
+  fold as they did. The other way round does not work: every reply is recorded with them from now
+  on, so an older meshloop refuses the log. Do not roll back over open runs (ADR 0001).
+- `examples/budget_across_runs.py`: an allowance per user and day over many runs, and one answer for
+  a question asked twice. ADR 0001 says why a budget across runs, a price table and a semantic cache
+  are not part of meshloop, and what to do instead (C-10).
+- `benchmarks/anthropic_cache_check.py` compares prompt layouts too: for each, whether the cache is
+  read and what it saves. One run answers it all and cannot cost more than $0.05. The numbers wait for
+  a paid run: only its dry run and its tests have been run (C-3).
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the
@@ -270,6 +292,20 @@ change is listed under "Unreleased".
 
 ### Changed
 
+- The warning that the prompt cache reads nothing back comes from the agent, for every provider, and
+  no longer from `AnthropicProvider`, which only knew its own. It names the call and the run. Code that
+  uses `AnthropicProvider` without an `Agent` no longer gets it. A provider may offer
+  `cache_minimum(model)`, the shortest prompt it caches (C-1).
+- A model name with a date (`claude-haiku-5-5-20261101`) is priced as its model wherever a name is
+  priced. In one model's part of a reply it had no price, so the cost was unknown and a run with a
+  budget ended in `error`. A router's dated answer now gets its own model's price instead of the
+  sent model's. The evals' check that a budget can be measured finds a price the same way. Beside
+  `fallbacks="default"`, the agent's own price under a dated name is not taken for the fallback's
+  (COST-N1).
+- When `prices=` has several prices for the model that answered and they differ
+  (`{"x/dear": ..., "y/dear": ...}`), the reply's cost is unknown, and a run with a budget stops. Before,
+  the reply was charged at the sent model's price, which could be a hundred times too low. The warning
+  names the prices that differ (COST-N1).
 - `JsonlJournal` on Windows: a write without the run's lease holds `<file>.lock` while it writes, so
   of two writers at one place one is refused with `LogError`. Before, only a size check stood between
   them, and both could be told that their record was stored while the log kept a pair that no reader
