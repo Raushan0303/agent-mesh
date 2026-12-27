@@ -44,7 +44,15 @@ import traceback
 import types
 import typing
 import weakref
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Iterable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+)
 from concurrent.futures import Future
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Annotated, Any, Generic, ParamSpec, TypeVar, cast, overload
@@ -58,6 +66,7 @@ from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from .errors import ConfigError
 from .events import ToolErrorKind
 from .types import StopReason, StopRun, ToolCall, ToolSchema, clean_text
+from .verify import Verdict, Verifier, run_verifier, still_unknown
 
 logger = logging.getLogger("meshloop.tools")
 
@@ -180,7 +189,7 @@ class Tool:
     """Something the model can call. ``FunctionTool`` (from ``@tool``) is the usual kind;
     subclass this for tools defined by a schema, such as tools from an MCP server.
 
-    ``requires_approval``, ``side_effect`` and ``idempotent`` are fixed when the tool is
+    ``requires_approval``, ``side_effect``, ``idempotent`` and ``verify`` are fixed when the tool is
     made: pass them to ``__init__``. An agent records them in each run's fingerprint and
     acts on them at every step, so a flag that changed later would make it act against the
     record. Assigning one raises ``AttributeError``.
@@ -197,6 +206,7 @@ class Tool:
         idempotent: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+        verify: Verifier | None = None,
     ) -> None:
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ConfigError(f"tool name {name!r} must be 1-64 letters, digits, '_' or '-'")
@@ -216,6 +226,7 @@ class Tool:
         self._idempotent = bool(idempotent)
         self.timeout_s = _positive_seconds(name, timeout_s)
         self.max_output_chars = _positive_count(name, max_output_chars)
+        self._verify = _checked_verifier(name, verify, self.side_effect)
 
     @property
     def requires_approval(self) -> bool:
@@ -233,6 +244,13 @@ class Tool:
         """The outside system drops a repeat of the same ``ctx.idempotency_key`` (as Stripe
         and Resend do), so a call that was cut off can safely run again."""
         return self._idempotent
+
+    @property
+    def verify(self) -> Verifier | None:
+        """The tool's check (``meshloop.verify``): a function that asks the outside system
+        whether a call happened. Not part of a run's fingerprint: it only answers a question
+        that a person would answer without it."""
+        return self._verify
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in _FLAGS:
@@ -257,6 +275,21 @@ class Tool:
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.name}>"
+
+
+def _checked_verifier(
+    name: str, verify: Verifier | None, side_effect: bool | None
+) -> Verifier | None:
+    if verify is None:
+        return None
+    if not callable(verify):
+        raise ConfigError(f"tool {name!r}: verify must be a function, not {verify!r}")
+    if not side_effect:
+        raise ConfigError(
+            f"tool {name!r} has a check (verify) and no side effect: a call that only reads is "
+            "simply made again. Mark the tool side_effect=True, or drop the check."
+        )
+    return verify
 
 
 def _check_flags_are_set_here(cls: type[Tool], name: str) -> None:
@@ -363,6 +396,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
         idempotent: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+        verify: Verifier | None = None,
     ) -> None:
         target = _function_of(fn)
         # Copy the function's name, docstring and signature (through __wrapped__), never its
@@ -393,6 +427,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
             idempotent=idempotent,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
+            verify=verify,
         )
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -461,6 +496,7 @@ def tool(
     idempotent: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    verify: Verifier | None = None,
 ) -> Callable[[Callable[_P, _R]], FunctionTool[_P, _R]]: ...
 
 
@@ -475,6 +511,7 @@ def tool(
     idempotent: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    verify: Verifier | None = None,
 ) -> FunctionTool[_P, _R] | Callable[[Callable[_P, _R]], FunctionTool[_P, _R]]:
     """Turn a function into a tool. Use as ``@tool`` or ``@tool(requires_approval=True)``.
 
@@ -503,6 +540,9 @@ def tool(
       returns, and the process cannot exit before then. Write network calls as async tools,
       so that a timeout can cancel them.
     * ``max_output_chars``: a longer result is cut, with a note that says so.
+    * ``verify``: for a side effect, a function ``(arguments, ctx)`` that asks the outside
+      system whether the call happened, and returns a verdict of ``meshloop.verify``. It is
+      asked after the call, and before a person is asked about one that was cut off.
 
     The settings are fixed once the tool is made. Calling the tool still calls the
     function, and type checkers see the function's own signature.
@@ -518,6 +558,7 @@ def tool(
             idempotent=idempotent,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
+            verify=verify,
         )
 
     return wrap(fn) if fn is not None else wrap
@@ -527,15 +568,35 @@ class Toolbox:
     """The tools of one agent, by name. Every call goes through ``run``."""
 
     def __init__(
-        self, tools: Tool | Callable[..., Any] | Iterable[Tool | Callable[..., Any]] = ()
+        self,
+        tools: Tool | Callable[..., Any] | Iterable[Tool | Callable[..., Any]] = (),
+        *,
+        verifiers: Mapping[str, Verifier] | None = None,
     ) -> None:
-        """``tools``: tools and plain functions (each wrapped with ``@tool``), or just one."""
+        """``tools``: tools and plain functions (each wrapped with ``@tool``), or just one.
+        ``verifiers``: checks by tool name, for side effects that other code made and that have
+        none of their own, such as an MCP server's tools (see ``tool(verify=...)``)."""
         self._tools: dict[str, Tool] = {}
         for item in _one_or_many(tools):
             t = item if isinstance(item, Tool) else tool(item)
             if t.name in self._tools:
                 raise ConfigError(f"two tools are named {t.name!r}")
             self._tools[t.name] = t
+        self._verifiers = self._checked_verifiers(verifiers or {})
+
+    def _checked_verifiers(self, given: Mapping[str, Verifier]) -> dict[str, Verifier]:
+        """Every tool's check by name: its own, and the ones ``given`` to the toolbox."""
+        found = {name: t.verify for name, t in self._tools.items() if t.verify is not None}
+        for name, verify in given.items():
+            t = self._tools.get(name)
+            if t is None:
+                raise ConfigError(f"verifiers names {name!r}, but there is no tool of that name")
+            if name in found:
+                raise ConfigError(f"tool {name!r} has a check of its own (verify) already")
+            checked = _checked_verifier(name, verify, t.side_effect)
+            if checked is not None:
+                found[name] = checked
+        return found
 
     def __contains__(self, name: object) -> bool:
         return name in self._tools
@@ -549,6 +610,22 @@ class Toolbox:
     def schemas(self) -> tuple[ToolSchema, ...]:
         """Sorted by name, so the tool list is byte-identical on every call (cache-safe)."""
         return tuple(self._tools[n].schema for n in sorted(self._tools))
+
+    def verifier(self, name: str) -> Verifier | None:
+        """The check of the tool of that name: its own (``Tool.verify``) or the toolbox's."""
+        return self._verifiers.get(name)
+
+    async def verify(self, call: ToolCall, ctx: ToolContext) -> Verdict | None:
+        """What the tool's check says of ``call``, under the tool's timeout, or None when it has
+        no check. Never raises, except on a cancel (see ``verify.run_verifier``)."""
+        t, verifier = self._tools.get(call.name), self.verifier(call.name)
+        if t is None or verifier is None:
+            return None
+        try:
+            arguments = t.parse(call.arguments)
+        except ToolFailure as exc:  # the call started, so today's code parses it differently
+            return still_unknown(f"its arguments cannot be read any more: {exc}")
+        return await run_verifier(verifier, arguments, ctx, timeout_s=t.timeout_s)
 
     async def run(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:
         """Run one call and report how it ended. Never raises, except when the task running

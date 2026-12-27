@@ -78,12 +78,14 @@ from meshloop.events import (
     Record,
     RunFinished,
     RunPaused,
+    RunPickedUp,
     RunStarted,
     StopRequested,
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
     ToolStarted,
+    VerdictKind,
     dump_record,
     load_record,
 )
@@ -332,6 +334,22 @@ OTHER_SHAPES = [
     ),
     pytest.param(CancelRequested(), id="cancel_requested"),
     pytest.param(
+        RunPickedUp(pickups=2, child_records=7, attempt_id="b7" * 16),
+        id="run_picked_up for the second time in a row",
+    ),
+    pytest.param(
+        ToolFinished(
+            turn=1,
+            call_id="call_2",
+            name="send_email",
+            output="Error (did_not_happen): the mail server refused it",
+            error="did_not_happen",
+            verdict="did_not_happen",
+            verified=True,
+        ),
+        id="tool_finished whose result the tool's check gave",
+    ),
+    pytest.param(
         OutcomeRequested(turn=1, call=EMAIL, note="it passed its 30 s timeout"),
         id="outcome_requested with a note",
     ),
@@ -557,6 +575,7 @@ async def test_the_test_data_has_one_of_every_event_type():
         "stop_requested",
         "answer_rejected",
         "limits_raised",
+        "run_picked_up",
     }
 
 
@@ -3848,6 +3867,10 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-compaction": StopReason.ANSWER,
     "golden-v1-shapes-defaults-compaction": StopReason.ANSWER,
     "golden-v1-shapes-too-long": StopReason.CONTEXT_FULL,
+    # Written by tests/sdk/data/golden_recovery_shapes.py.
+    "golden-v1-shapes-verified": StopReason.ANSWER,
+    "golden-v1-shapes-picked-up": StopReason.ANSWER,
+    "golden-v1-shapes-stored-verdict": StopReason.ANSWER,
 }
 
 
@@ -4018,6 +4041,14 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     covers("context_compacted", "lost_attempts", values=[0, 1])
     actions = values_at(records, "context_compacted", "actions")
     assert {bool(lines) for lines in actions} == {True, False}
+    # A tool's check, and a recovery scan's pickups.
+    covers("tool_finished", "verdict", values=[None, *typing.get_args(VerdictKind)])
+    covers("tool_finished", "verified", values=[True, False])
+    assert kinds("tool_finished", "verdict_note") == {"null", "str"}
+    covers("tool_output_stored", "verdict", values=[None, "happened", "still_unknown"])
+    covers("tool_output_stored", "verified", values=[True, False])
+    assert kinds("tool_output_stored", "verdict_note") == {"null", "str"}
+    covers("run_picked_up", "pickups", values=[0, 1, 2])
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

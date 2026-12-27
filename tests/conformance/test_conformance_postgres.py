@@ -118,6 +118,25 @@ test_one_run_that_fails_never_stops_the_others = (
 test_a_run_left_open_by_an_outage_is_continued = (
     recovery.test_a_run_left_open_by_an_outage_is_continued
 )
+test_the_runs_that_may_be_to_blame_go_on_last_and_alone = (
+    recovery.test_the_runs_that_may_be_to_blame_go_on_last_and_alone
+)
+test_any_record_starts_the_count_again = recovery.test_any_record_starts_the_count_again
+test_a_run_that_is_set_aside_can_still_be_driven_by_hand = (
+    recovery.test_a_run_that_is_set_aside_can_still_be_driven_by_hand
+)
+test_an_outage_of_something_a_hook_needs_sets_no_run_aside = (
+    recovery.test_an_outage_of_something_a_hook_needs_sets_no_run_aside
+)
+test_scans_that_are_cancelled_set_no_run_aside = (
+    recovery.test_scans_that_are_cancelled_set_no_run_aside
+)
+test_try_again_changes_only_a_run_that_was_picked_up_last = (
+    recovery.test_try_again_changes_only_a_run_that_was_picked_up_last
+)
+test_scans_at_the_same_moment_count_one_pickup = (
+    recovery.test_scans_at_the_same_moment_count_one_pickup
+)
 test_a_child_run_is_continued_by_its_parents_tool = (
     recovery.test_a_child_run_is_continued_by_its_parents_tool
 )

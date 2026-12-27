@@ -114,7 +114,9 @@ from meshloop.guard import TaintGate
 from meshloop.providers import OpenAICompatible
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
+from meshloop.tools import Toolbox
 from meshloop.types import AssistantMessage, ModelRequest, ModelResponse, StopRun
+from meshloop.verify import happened, still_unknown
 
 pytestmark = pytest.mark.asyncio
 
@@ -2636,7 +2638,11 @@ TOOL_FINGERPRINT_SAMPLES: dict[str, Any] = {
     "side_effect": True,
     "idempotent": True,
 }
-TOOL_KEY_SAMPLES: dict[str, Any] = {"timeout_s": 5.0, "max_output_chars": 100}
+TOOL_KEY_SAMPLES: dict[str, Any] = {
+    "timeout_s": 5.0,
+    "max_output_chars": 100,
+    "verify": lambda arguments, ctx: still_unknown(),
+}
 TOOL_LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], Tool]] = {
     "fn": lambda: meshloop.tools.FunctionTool(lookup_elsewhere, name=lookup.name),
 }
@@ -2660,7 +2666,7 @@ async def test_every_tool_setting_is_placed_in_the_fingerprint_the_key_or_left_o
     gone = [p for p in placed if p not in seen]
     assert not gone, f"the lists name tool settings that no way of making a tool has: {gone}"
     toolbox = inspect.signature(meshloop.tools.Toolbox.__init__).parameters
-    own = [p for p in toolbox if p not in ("self", "tools")]
+    own = [p for p in toolbox if p not in ("self", "tools", "verifiers")]  # TOOL_IN_KEY: verify
     assert not own, f"Toolbox settings of its own, which an agent's key does not place: {own}"
     assert TOOL_FINGERPRINT_SAMPLES.keys() == set(TOOL_IN_FINGERPRINT)
     assert TOOL_KEY_SAMPLES.keys() == set(TOOL_IN_KEY)
@@ -2676,8 +2682,17 @@ async def test_each_tool_setting_in_the_fingerprint_or_the_key_changes_it_and_on
         other = agent_with(tools=[Tool(**{**LOOKUP_SCHEMA, name: value})])
         assert other.fingerprint != base.fingerprint and agent_key(other) != key, name
     for name, value in TOOL_KEY_SAMPLES.items():
-        other = agent_with(tools=[Tool(**LOOKUP_SCHEMA, **{name: value})])
-        assert other.fingerprint == base.fingerprint and agent_key(other) != key, name
+        rules = {**LOOKUP_SCHEMA, "side_effect": name == "verify"}  # only those can have a check
+        plain, other = (
+            agent_with(tools=[Tool(**rules)]),
+            agent_with(tools=[Tool(**rules, **{name: value})]),
+        )
+        assert other.fingerprint == plain.fingerprint and agent_key(other) != agent_key(plain), name
+    # A check counts wherever it was given, and which code it is does not.
+    acts = {**LOOKUP_SCHEMA, "side_effect": True}
+    own = Tool(**acts, verify=TOOL_KEY_SAMPLES["verify"])
+    given = Toolbox([Tool(**acts)], verifiers={lookup.name: lambda arguments, ctx: happened("yes")})
+    assert agent_key(agent_with(tools=given)) == agent_key(agent_with(tools=[own]))
     for name, made in TOOL_LEFT_OUT_SAMPLES.items():
         assert agent_key(agent_with(tools=[made()])) == key, name
 
@@ -2904,7 +2919,7 @@ async def test_the_key_format_is_frozen():
                 "max_tool_calls": None,
                 "output_retries": 0,
             },
-            "tool": {"timeout_s": 30.0, "max_output_chars": 20_000},
+            "tool": {"timeout_s": 30.0, "max_output_chars": 20_000, "verify": None},
             "provider": {
                 OPENAI_COMPATIBLE: {"max_tokens_param": "max_tokens", "extra_body": {}},
                 ANTHROPIC: {

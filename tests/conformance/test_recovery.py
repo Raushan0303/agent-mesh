@@ -25,6 +25,7 @@ import pytest
 from meshloop import (
     Agent,
     ConfigError,
+    Hooks,
     JsonlJournal,
     LogError,
     MemoryJournal,
@@ -34,10 +35,11 @@ from meshloop import (
     RunBusyError,
     StopReason,
     StorageError,
+    ToolCall,
     ToolContext,
     tool,
 )
-from meshloop.agent import MODEL_ATTEMPTS
+from meshloop.agent import MODEL_ATTEMPTS, _Run
 from meshloop.events import (
     CancelRequested,
     Event,
@@ -48,13 +50,24 @@ from meshloop.events import (
     Record,
     RunFinished,
     RunPaused,
+    RunPickedUp,
     RunStarted,
     ToolFinished,
     ToolStarted,
 )
 from meshloop.journal import LeasingJournal
 from meshloop.journal_sqlite import SqliteJournal
-from meshloop.recovery import deploy_check, scan
+from meshloop.recovery import (
+    PICKUP_LIMIT,
+    SetAside,
+    _continue,
+    _Pickup,
+    deploy_check,
+    scan,
+    set_aside,
+    try_again,
+)
+from meshloop.state import RunState
 from meshloop.testing import call, calls, reply
 from meshloop.tools import idempotency_key
 
@@ -107,6 +120,9 @@ class Model:
             return reply(f"did: {task}")
         name, _, to = task.partition(" ")
         return calls(call(name, {"to": to}, id="c1"))
+
+
+HANG_S = 30.0  # nothing here takes long; a wait this long means that it never comes
 
 
 def make_agent(journal: LeasingJournal | None = None, system: str = "v1", **options) -> Agent:
@@ -320,6 +336,449 @@ async def test_one_run_that_fails_never_stops_the_others(open_journal, caplog):
     failures = [r for r in caplog.records if "was not continued" in r.getMessage()]
     assert [(r.name, r.levelname) for r in failures] == [("meshloop.recovery", "WARNING")] * 2
     assert await open_journal().unfinished() == ["run-b", "run-c"]
+
+
+# ---- a run that kills its process ----------------------------------------------------------------
+
+POISON = (
+    "a run that kills its process stops the recovery of no other run, and is set aside after 3 "
+    "pickups in a row with nothing done"
+)
+
+DEADLY = """
+import asyncio, os, signal, sys
+from pathlib import Path
+from tests.conformance.test_recovery import *
+
+@tool
+async def parse(to: str) -> str:
+    \"\"\"Read a file, with a library that crashes on one of them.\"\"\"
+    with open(Path(sys.argv[2]) / "parsed", "a") as book:
+        book.write(to + "\\n")
+    if to == "bad":
+        os.kill(os.getpid(), signal.SIGKILL)  # as the out-of-memory killer does
+    await asyncio.sleep(0.05)  # still at work when a tool beside it kills the process
+    return "read"
+
+async def main(kind, folder, at_once):
+    journal = JsonlJournal(folder) if kind == "jsonl" else SqliteJournal(folder / "runs.db")
+    agent = Agent("m", provider=Model(), tools=[parse], journal=journal)
+    for result in await scan(journal, [agent], at_once=at_once):
+        print(result.run_id, flush=True)
+
+asyncio.run(main(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])))
+"""
+
+
+@tool
+async def parse(to: str) -> str:
+    """Read a file, with a library that crashes on one of them."""
+    return "read"
+
+
+@pytest.mark.proof(POISON)
+@pytest.mark.skipif(sys.platform == "win32", reason="a killed worker's lease ends with it on POSIX")
+@pytest.mark.parametrize("at_once", [1, 4])
+@pytest.mark.parametrize("kind", ["jsonl", "sqlite"])
+async def test_a_run_that_kills_its_process_does_not_stop_the_others(
+    kind, at_once, tmp_path, caplog
+):
+    """Four runs were cut off in a plain tool, which leaves no tool_started. In one of them the
+    tool kills the process with SIGKILL, every time, and that run sorts first. Before, every scan
+    died and no run was ever finished. Now a worker restarted after each death finishes the
+    healthy ones, stops dying, and names the bad one, which goes on once its tool is mended."""
+
+    def journal() -> LeasingJournal:
+        if kind == "jsonl":
+            return JsonlJournal(tmp_path)
+        return SqliteJournal(tmp_path / "runs.db")
+
+    names = {"a-bad": "bad", "b": "one", "c": "two", "d": "three"}
+    for run_id, name in names.items():
+        memory = MemoryJournal()
+        agent = Agent("m", provider=Model(), tools=[parse], journal=memory)
+        await agent.arun(f"parse {name}", run_id=run_id)
+        for record in (await memory.load(run_id))[:ANSWERED]:
+            await journal().append(run_id, record)
+
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), str(ROOT)])}
+    deaths = 0
+    while deaths <= 2 * PICKUP_LIMIT:
+        worker = await asyncio.create_subprocess_exec(
+            *(sys.executable, "-c", DEADLY, kind, str(tmp_path), str(at_once)),
+            cwd=ROOT,
+            env=environment,
+            stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+        )
+        if await worker.wait() == 0:
+            break
+        assert worker.returncode == -9
+        deaths += 1
+    assert deaths == PICKUP_LIMIT
+    assert await journal().unfinished() == ["a-bad"]
+    parsed = (tmp_path / "parsed").read_text().splitlines()
+    assert parsed.count("bad") == PICKUP_LIMIT
+    assert {parsed.count(name) for name in ("one", "two", "three")} <= {1, 2}  # a plain tool
+
+    # It is visible, a scan leaves it alone, and it can be tried again.
+    opened = journal()
+    (found,) = await set_aside(opened)
+    assert (found.run_id, found.pickups) == ("a-bad", PICKUP_LIMIT) and found.last_at is not None
+    mended = Agent("m", provider=Model(), tools=[parse], journal=opened)
+    with caplog.at_level(logging.WARNING, logger="meshloop.recovery"):
+        assert await scan(opened, [mended]) == []
+    assert "run 'a-bad' is set aside" in caplog.text and "try_again" in caplog.text
+    await try_again(opened, "a-bad")
+    assert await set_aside(opened) == []
+    (result,) = await scan(opened, [mended])
+    assert (result.run_id, result.stop_reason) == ("a-bad", StopReason.ANSWER)
+
+
+async def picked_up(journal: LeasingJournal, run_id: str, times: int) -> None:
+    """Leave the log as ``times`` scans that were killed at once leave it."""
+    for _ in range(times):
+        records = await journal.load(run_id)
+        event = RunPickedUp(
+            pickups=RunState.from_events([r.event for r in records]).pickups + 1,
+            child_records=0,
+            attempt_id=f"scan-{len(records)}",
+        )
+        await journal.append(run_id, Record(seq=len(records), at=1.0, event=event))
+
+
+@pytest.mark.proof(POISON)
+async def test_the_runs_that_may_be_to_blame_go_on_last_and_alone(open_journal):
+    """Fresh runs first, together. Then the others, one at a time: were two of them at work when
+    the process died, nobody could say which one had killed it."""
+    for name, times in {"a": 2, "b": 0, "c": 1, "d": 0, "e": 1}.items():
+        await crashed(open_journal(), name, f"email {name}", ASKED)
+        await picked_up(open_journal(), name, times)
+    order: list[str] = []
+    at_work: list[int] = []
+    now = 0
+    both = asyncio.Barrier(2)  # the fresh runs meet at their first request, however slow the disk
+
+    class Watched(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            nonlocal now
+            now += 1
+            answer = await super().complete(request)
+            order.append(self.asked[-1])
+            if order[-1] in ("email b", "email d") and order.count(order[-1]) == 1:
+                async with asyncio.timeout(HANG_S):
+                    await both.wait()
+            else:
+                await asyncio.sleep(0.02)
+            at_work.append(now)
+            now -= 1
+            return answer
+
+    journal = open_journal()
+    results = await scan(journal, [make_agent(journal, provider=Watched())])
+    assert [result.run_id for result in results] == ["a", "b", "c", "d", "e"]
+    assert set(order[:4]) == {"email b", "email d"} and at_work[0] == 2
+    assert order[4:] == [f"email {n}" for n in ("c", "c", "e", "e", "a", "a")]
+    assert at_work[4:] == [1] * 6
+
+
+@pytest.mark.proof(POISON)
+async def test_any_record_starts_the_count_again(open_journal):
+    """A long run that a deploy stops every day gets a little further each time. It has been
+    picked up often, and never three times in a row with nothing done."""
+    journal = open_journal()
+    await crashed(journal, "run-1", "email ada", ASKED)
+    await picked_up(journal, "run-1", PICKUP_LIMIT - 1)
+    assert await set_aside(journal) == []
+    # This pickup is the third, and the model is asked again before the scan is stopped.
+    slow = make_agent(journal, provider=Stuck())
+    stopped_scan = asyncio.create_task(scan(journal, [slow]))
+    await slow.provider.asked_once.wait()  # type: ignore[attr-defined]
+    stopped_scan.cancel()
+    await asyncio.gather(stopped_scan, return_exceptions=True)
+    log = [record.event.type for record in await journal.load("run-1")]
+    assert log[-2:] == ["run_picked_up", "model_requested"]
+    assert await set_aside(journal) == []
+    (result,) = await scan(journal, [make_agent(journal)])
+    assert (result.stop_reason, sent) == (StopReason.ANSWER, ["ada"])
+
+
+class Stuck(Model):
+    """Never answers, and says when it was asked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked_once = asyncio.Event()
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        self.asked_once.set()
+        await asyncio.sleep(3600)
+        raise AssertionError("cancelled above")
+
+
+class Mortal(MemoryJournal):
+    """A journal in memory whose worker can be killed: a dead process writes nothing more."""
+
+    dead = False
+
+    async def append(self, run_id: str, record: Record) -> None:
+        if self.dead:
+            raise StorageError("this process was killed")
+        await super().append(run_id, record)
+
+
+async def stopped_in_a_tool(journal: LeasingJournal) -> None:
+    """Start run-1, or scan, and stop the worker as a deploy does while a tool that only reads
+    is at work: the log cannot show progress."""
+    at_work = asyncio.Event()
+
+    @tool
+    async def look(to: str) -> str:
+        """Look somebody up."""
+        at_work.set()
+        await asyncio.sleep(3600)
+        return "never"
+
+    agent = Agent("m", provider=Model(), tools=[look], journal=journal)
+    if not await journal.load("run-1"):
+        worker: asyncio.Task[object] = asyncio.create_task(agent.arun("look ada", run_id="run-1"))
+    else:
+        worker = asyncio.create_task(scan(journal, [agent]))
+    await at_work.wait()
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+
+
+async def counted(journal: LeasingJournal, run_id: str = "run-1") -> int:
+    """How many pickups in a row the run's log holds."""
+    return RunState.from_events([r.event for r in await journal.load(run_id)]).pickups
+
+
+@pytest.mark.proof(POISON)
+async def test_an_outage_of_something_a_hook_needs_sets_no_run_aside(open_journal):
+    """The audit service is down for more scans than the limit, and every continuation raises
+    before it stores anything. Nothing killed the process, so once the service is back the next
+    scan finishes every run and nobody has to put one back."""
+    down = True
+
+    class Audit(Hooks):
+        def before_tool(self, call: ToolCall, ctx: ToolContext) -> str | None:
+            if down:
+                raise ConnectionError("the audit service is down")
+            return None
+
+    journal = open_journal()
+    names = ("a", "b", "c")
+    for name in names:
+        await crashed(journal, name, f"email {name}", ANSWERED)
+    agent = make_agent(journal, hooks=[Audit()])
+    for _ in range(PICKUP_LIMIT + 1):
+        assert await scan(journal, [agent]) == []
+    assert await set_aside(journal, pickup_limit=1) == []
+    down = False
+    assert [result.run_id for result in await scan(journal, [agent])] == list(names)
+    assert sorted(sent) == list(names)
+
+
+@pytest.mark.proof(POISON)
+async def test_scans_that_are_cancelled_set_no_run_aside(open_journal):
+    """Deploys that stop the worker in the middle of one slow tool that only reads."""
+    journal = open_journal()
+    for _ in range(PICKUP_LIMIT + 2):
+        await stopped_in_a_tool(journal)
+        assert await counted(journal) == 0
+    log = [record.event for record in await journal.load("run-1")]
+    assert [e.pickups for e in log if isinstance(e, RunPickedUp)] == [1, 0] * (PICKUP_LIMIT + 1)
+
+
+@pytest.mark.proof(POISON)
+async def test_a_pickup_that_is_taken_back_hides_no_crash(open_journal):
+    """Two scans died in this run, and the third one only raised. The two still count, so one
+    more death sets it aside. A run that stored something has no count to take back."""
+    broken = True
+
+    class Buggy(Hooks):
+        def before_tool(self, call: ToolCall, ctx: ToolContext) -> str | None:
+            if broken:
+                raise RuntimeError("a bug")
+            return None
+
+        def after_tool(self, call: ToolCall, result: ToolFinished, ctx: ToolContext) -> None:
+            raise RuntimeError("a bug")
+
+    journal = open_journal()
+    await crashed(journal, "run-1", "email ada", ANSWERED)
+    await picked_up(journal, "run-1", PICKUP_LIMIT - 1)
+    agent = make_agent(journal, hooks=[Buggy()])
+    assert await scan(journal, [agent]) == []
+    assert await counted(journal) == PICKUP_LIMIT - 1
+    broken = False
+    assert await scan(journal, [agent]) == []  # it raises, once the email's result is stored
+    assert (await journal.load("run-1"))[-1].event.type == "tool_finished"
+    await picked_up(journal, "run-1", PICKUP_LIMIT)
+    assert [found.run_id for found in await set_aside(journal)] == ["run-1"]
+
+
+async def test_a_run_that_ends_its_process_politely_counts_like_one_that_kills_it():
+    """``sys.exit()`` in the application's code ends the worker: the scan does not survive it."""
+
+    class Exits(Hooks):
+        def before_tool(self, call: ToolCall, ctx: ToolContext) -> str | None:
+            raise SystemExit(3)
+
+    journal = MemoryJournal()
+    await crashed(journal, "run-1", "email ada", ANSWERED)
+    agent = make_agent(journal, hooks=[Exits()])
+    # Not through scan(): asyncio lets a SystemExit in a task end the whole test process.
+    with pytest.raises(SystemExit):
+        await _continue(journal, [agent], "run-1", None, 0.0, PICKUP_LIMIT)
+    assert await counted(journal) == 1
+
+
+async def test_a_pickup_that_cannot_be_taken_back_counts_and_stops_nobody(caplog):
+    """The disk fills up between the two records, or another worker takes the run at once."""
+    journal = Mortal()
+
+    class FillsTheDisk(Hooks):
+        def before_tool(self, call: ToolCall, ctx: ToolContext) -> str | None:
+            journal.dead = True
+            raise RuntimeError("a bug")
+
+    await crashed(journal, "run-1", "email ada", ANSWERED)
+    with caplog.at_level(logging.WARNING, logger="meshloop.recovery"):
+        assert await scan(journal, [make_agent(journal, hooks=[FillsTheDisk()])]) == []
+    assert "the pickup of run 'run-1' counts" in caplog.text
+    assert "'run-1' was not continued: RuntimeError: a bug" in caplog.text
+    journal.dead = False
+    assert await counted(journal) == 1
+    # Another worker holds the run, or has moved it on: its log is not this scan's to change.
+    pickup = _Pickup(PICKUP_LIMIT, 0)
+    async with journal.lease("run-1"):
+        run = await _Run.open(make_agent(journal), "run-1")
+        await pickup.count(run)
+        await pickup.take_back(journal, "run-1")
+    assert await counted(journal) == 2
+    await picked_up(journal, "run-1", 1)
+    await pickup.take_back(journal, "run-1")
+    assert await counted(journal) == 3
+
+
+@pytest.mark.proof(POISON)
+async def test_a_child_run_that_gets_further_is_progress_of_its_parent():
+    """The parent's log cannot grow while its tool waits for the child agent. Three deploys in a
+    row killed the worker there, and each time the child had got further. A parent whose child
+    stands still is set aside, and the child stays with it."""
+    journal = Mortal()
+    before = Family(journal, kind=PLAIN, stuck=True)
+    await stopped(before.parent, before)
+    child = await key_of_the_cut_off_call(journal, "zz-parent")
+
+    async def killed_scan() -> int:
+        family = Family(journal, kind=PLAIN, stuck=True)
+        worker = asyncio.create_task(scan(journal, [family.parent, family.child]))
+        await family.child_asked.wait()
+        journal.dead = True
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        journal.dead = False
+        log = await journal.load("zz-parent")
+        assert isinstance(log[-1].event, RunPickedUp)
+        return log[-1].event.pickups
+
+    # Each scan asks the child's model once more, which is a record in the child's log.
+    assert [await killed_scan() for _ in range(3)] == [1, 1, 1]
+    assert await set_aside(journal) == []
+    # Now the child stands still: as if its own work killed each scan before it wrote anything.
+    records = len([r for r in await journal.load(child) if not isinstance(r.event, RunPickedUp)])
+    for pickups in range(1, PICKUP_LIMIT + 1):
+        event = RunPickedUp(pickups=pickups, child_records=records, attempt_id=f"scan-{pickups}")
+        await add(journal, event)
+    (found,) = await set_aside(journal)
+    assert (found.run_id, found.pickups) == ("zz-parent", PICKUP_LIMIT)
+    family = Family(journal, kind=PLAIN)
+    assert await scan(journal, [family.parent, family.child]) == []
+    assert not family.child_asked.is_set()
+
+
+async def test_a_run_that_is_set_aside_can_still_be_driven_by_hand(open_journal):
+    """``arun`` never asks for the count: a person who drives the run knows what they do."""
+    journal = open_journal()
+    await crashed(journal, "run-1", "email ada", ASKED)
+    await picked_up(journal, "run-1", PICKUP_LIMIT)
+    assert await set_aside(journal) == [SetAside("run-1", PICKUP_LIMIT, 1.0)]
+    assert await scan(journal, [make_agent(journal)]) == []
+    result = await make_agent(journal).arun(run_id="run-1")
+    assert (result.stop_reason, sent) == (StopReason.ANSWER, ["ada"])
+    assert await set_aside(journal) == []
+
+
+async def test_the_limit_of_pickups_can_be_changed_or_switched_off():
+    journal = MemoryJournal()
+    for name, times in {"one": 1, "five": 5}.items():
+        await crashed(journal, name, f"email {name}", ASKED)
+        await picked_up(journal, name, times)
+    assert [found.run_id for found in await set_aside(journal, pickup_limit=1)] == ["five", "one"]
+    assert [found.run_id for found in await set_aside(journal, pickup_limit=6)] == []
+    agent = make_agent(journal)
+    assert await scan(journal, [agent], pickup_limit=1) == []
+    assert [r.run_id for r in await scan(journal, [agent], pickup_limit=2)] == ["one"]
+    assert [r.run_id for r in await scan(journal, [agent], pickup_limit=None)] == ["five"]
+    for limit in (0, -1, True, 1.5):
+        with pytest.raises(ConfigError, match="pickup_limit"):
+            await scan(journal, [], pickup_limit=limit)  # type: ignore[arg-type]
+        with pytest.raises(ConfigError, match="pickup_limit"):
+            await set_aside(journal, pickup_limit=limit)  # type: ignore[arg-type]
+
+
+async def test_try_again_changes_only_a_run_that_was_picked_up_last(open_journal):
+    journal = open_journal()
+    await crashed(journal, "run-1", "email ada", ASKED)
+    await try_again(journal, "run-1")
+    assert len(await journal.load("run-1")) == ASKED
+    await picked_up(journal, "run-1", 2)
+    async with open_journal().lease("run-1"):
+        with pytest.raises(RunBusyError):
+            await try_again(open_journal(), "run-1")
+    await try_again(journal, "run-1")
+    last = (await journal.load("run-1"))[-1].event
+    assert isinstance(last, RunPickedUp) and last.pickups == 0
+    with pytest.raises(ValueError, match="'nobody' does not exist"):
+        await try_again(journal, "nobody")
+    with pytest.raises(ConfigError, match=r"NoLease has no lease\(\)"):
+        await try_again(NoLease(), "run-1")
+
+
+async def test_scans_at_the_same_moment_count_one_pickup(open_journal):
+    """The count is read and written under the run's lease. Counted before it, the scans of
+    three workers that restart together would set a healthy run aside."""
+    await crashed(open_journal(), "run-1", "email ada", ASKED)
+    journals = [open_journal() for _ in range(3)]
+    await asyncio.gather(*(scan(journal, [make_agent(journal)]) for journal in journals))
+    log = [record.event for record in await open_journal().load("run-1")]
+    assert [e.pickups for e in log if isinstance(e, RunPickedUp)] == [1]
+    assert sent == ["ada"]
+
+
+async def test_a_run_picked_up_and_cut_off_during_an_outage_still_waits(monkeypatch):
+    """The wait after an outage counts from the failure, though a pickup is the last record."""
+    clock, journal = Clock(monkeypatch), MemoryJournal()
+    await make_agent(journal, provider=Down()).arun("email ada", run_id="run-1")
+    await picked_up(journal, "run-1", 1)
+    assert await scan(journal, [make_agent(journal)]) == []
+    clock.now += 61
+    (result,) = await scan(journal, [make_agent(journal)])
+    assert result.stop_reason is StopReason.ANSWER
+
+
+async def test_a_log_whose_pickups_do_not_count_up_is_refused():
+    """A count that jumps was not written by a scan: an edit, or another program's records."""
+    journal = MemoryJournal()
+    await crashed(journal, "run-1", "email ada", ASKED)
+    jump = RunPickedUp(pickups=2, child_records=0, attempt_id="x")
+    events = [record.event for record in await journal.load("run-1")]
+    with pytest.raises(LogError, match="run_picked_up counts 2 after 0"):
+        RunState.from_events([*events, jump])
 
 
 # ---- an outage of the model's provider --------------------------------------------------------

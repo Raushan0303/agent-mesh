@@ -82,6 +82,8 @@ resume until a pause, a provider outage, or the finish. The `chat` and `execute_
 of that stretch hang under it. The pause and the resume are span events on the segment spans:
 `meshloop.approval.requested`, `meshloop.approval.decided`, `meshloop.outcome.requested` and
 `meshloop.outcome.reported`, and so is a cancel that must wait, `meshloop.cancel.requested`.
+(Added 2026-12-27: `meshloop.outcome.verified`, when the tool's own check, not a person, said
+what a cut-off call did.)
 All segments share the run's trace, through A.
 
 **iii. Flat.** Only `chat` and `execute_tool` spans, straight under the run context. This

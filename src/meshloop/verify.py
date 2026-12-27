@@ -6,9 +6,27 @@ is asked what it did, the call's tool can answer with a verifier: a function tha
 outside system "did this call happen?" and gives one of three verdicts:
 
 * ``happened(output)``: it took effect; ``output`` becomes the call's result.
-* ``did_not_happen(reason)``: it certainly did not; the model reads it as a known failure
-  and decides what to do (the agent never runs the call again by itself).
+* ``did_not_happen(reason)``: it certainly did not, and no longer can; the model reads it as a
+  known failure and decides what to do (the agent never runs the call again by itself).
 * ``still_unknown(note)``: the verifier cannot tell; a person is asked, and reads the note.
+
+Give one to a tool with ``tool(verify=...)``, or to a tool somebody else made with
+``Toolbox(verifiers={name: ...})``. The agent also asks it right after each call, and keeps the
+verdict with the result (``tool_finished.verdict``), so a tool's word is never the only witness.
+What each verdict makes of the call's result is in ``meshloop._verdicts``. The words of a verdict
+go through the agent's ``on_tool_result`` hooks before they are stored. A run that is killed while
+the check looks asks it again, so a check must only read, and should be quick.
+
+    def check_charge(arguments, ctx):
+        charge = bank.find(key=ctx.idempotency_key)
+        if charge is None:
+            return still_unknown("the bank shows no charge with this key yet")
+        if charge.failed:
+            return did_not_happen(f"the bank refused it: {charge.reason}")
+        return happened(f"charged, receipt {charge.id}")
+
+"Not found" is not "did not happen": a request that timed out may still be on its way, and the
+check runs moments later. Say ``did_not_happen`` only when the outside system rules it out.
 
 ``run_verifier`` calls one under a time limit and never raises for what the verifier does:
 an exception, a timeout or a value that is not a ``Verdict`` is ``still_unknown``, with a
@@ -96,9 +114,10 @@ def happened(output: str) -> Verdict:
 
 
 def did_not_happen(reason: str) -> Verdict:
-    """The call certainly did not take effect. The model reads
-    ``Error (did_not_happen): <reason>`` and decides whether to try again. ``reason`` must
-    not be empty (ValueError): the model has to know what was checked."""
+    """The call certainly did not take effect, and no longer can: a request that may still be
+    on its way is ``still_unknown``. The model reads ``Error (did_not_happen): <reason>`` and
+    decides whether to try again. ``reason`` must not be empty (ValueError): the model has to
+    know what was checked."""
     return Verdict(kind="did_not_happen", text=reason)
 
 

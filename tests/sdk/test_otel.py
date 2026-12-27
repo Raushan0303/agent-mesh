@@ -1286,7 +1286,7 @@ EVENT_SPANS = {
     "context_compacted": "that chat span, with the turns the summary replaces in the prompt",
     "compaction_failed": "that chat span in error; one that may pass ends the segment",
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
-    "tool_finished": "an execute_tool span, or a reported outcome on the segment",
+    "tool_finished": "an execute_tool span, or a reported or verified outcome on the segment",
     "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
     "approval_requested": "an event; the last of a pause ends the segment",
     "approval_decided": "an event",
@@ -1296,6 +1296,7 @@ EVENT_SPANS = {
     "stop_requested": "nothing of its own: the run_finished after it says why",
     "answer_rejected": "nothing of its own: the chat span after it shows the message",
     "limits_raised": "opens a segment, as any record after an end does",
+    "run_picked_up": "opens a segment, or goes on with the one a crash cut off",
     "run_finished": "ends the last segment, with the stop reason",
 }
 
@@ -2671,6 +2672,7 @@ OWN_NAMES = {
     "meshloop.model.retryable",
     "meshloop.outcome.reported",
     "meshloop.outcome.requested",
+    "meshloop.outcome.verified",
     "meshloop.prompt.cache_safe",
     "meshloop.run.id",
     "meshloop.run.in_progress",

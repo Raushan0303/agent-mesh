@@ -129,6 +129,12 @@ turn without a reply. So `scan` spreads them out: it leaves such a run alone for
 first failure, then for 6, 36 and 216 minutes. `scan(..., outage_wait=0)` asks again at once, for
 when you know that the provider is back.
 
+A run whose tool kills the process would kill every `scan` that continues it. So `scan` takes the
+runs it may be last, one at a time, and after 3 pickups with nothing done it sets the run aside.
+`await meshloop.recovery.set_aside(journal)` lists such runs, and `try_again(journal, run_id)` puts
+one back once its cause is fixed. Look at that list: nobody else will. A run that only raises an
+exception, during an outage say, is never set aside: each scan tries it again.
+
 ```python
 import asyncio
 
@@ -145,6 +151,12 @@ A run goes on only with the settings it started with, so before a release that c
 or a tool, `await meshloop.recovery.deploy_check(journal, new_agents)` lists the open runs that it
 would strand; give it every agent, the ones that a tool runs included.
 [examples/recovery.py](examples/recovery.py) kills a worker and shows both.
+
+[examples/worker.py](examples/worker.py) is a whole worker process to copy: it takes new work,
+continues old work, and on SIGTERM finishes what it has.
+
+meshloop never deletes a log. Before you do, read
+[Deleting old runs](DESIGN.md#deleting-old-runs): a run id whose log is gone does its work again.
 
 `SqliteJournal` (one file for all the runs of a machine) and `PostgresJournal` (many machines) do
 the same. To keep the logs in a store of your own, write a class with `load` and `append`, and run
@@ -240,6 +252,34 @@ async def send_email(to: str, subject: str, ctx: ToolContext) -> str:
 ```
 
 The agent fills in `ctx`; the model never sees it.
+
+When the outside system can be asked, give the tool a check. It runs after the call, and for a call
+that was cut off it runs before a person is asked, so most of those runs go on by themselves:
+
+```python
+from meshloop import ToolContext, tool
+from meshloop.verify import Verdict, happened, still_unknown
+
+charges: dict[str, str] = {}  # stands in for the payment service: key -> receipt
+
+
+def find_charge(arguments: dict, ctx: ToolContext) -> Verdict:
+    """Ask the payment service about this call's key."""
+    receipt = charges.get(ctx.idempotency_key)
+    if receipt is None:
+        return still_unknown("no charge under this key yet; it may still arrive")
+    return happened(f"charged, receipt {receipt}")
+
+
+@tool(side_effect=True, verify=find_charge)
+def charge(order_id: str, ctx: ToolContext) -> str:
+    """Charge the card of an order."""
+    charges[ctx.idempotency_key] = f"r-{order_id}"
+    return f"charged, receipt r-{order_id}"
+```
+
+Say `did_not_happen` only when you know that the call can no longer take effect, for example because
+the service refused it. "I did not find it" is not that, and the model would do it a second time.
 
 ## Tools from an MCP server
 

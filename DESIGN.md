@@ -14,7 +14,7 @@ guarantees that have no proof row yet.
 
 ## The log
 
-Nineteen event types (`src/meshloop/events.py`), stored as numbered records
+Twenty event types (`src/meshloop/events.py`), stored as numbered records
 `{"v": 1, "seq": n, "at": <unix seconds>, "event": {...}}`:
 
 | Event | Written when | Why it exists |
@@ -101,7 +101,9 @@ state by construction: there is no separate replay mode.
    because it is already paid for.
 3. The last model call failed in a way that will not pass (a rejected key, a request the server
    refuses): stop with `error`.
-4. A call was cut off and only a person can say what it did: pause with `outcome_unknown`.
+4. A call was cut off and only a person can say what it did: pause with `outcome_unknown`. A tool
+   with a check (`tool(verify=...)`) is asked first, and its verdict may be the call's result (see
+   [A check for a side effect](#a-check-for-a-side-effect)).
    - Just before it comes `finish_stored` (3b in the code): a call whose whole output is stored
      (`tool_output_stored`) but whose result a crash took. The tool returned, so the result is
      written from the log and the tool does not run again.
@@ -393,6 +395,34 @@ that somebody, once per call:
   child run with an id of its own, and an `arun` by hand does not look: after a kill, wait
   `lease_ttl` (30 s) before you resume such a parent, and answer a paused one (`outcomes=`) when no
   scan is driving a child of it.
+- A run can kill whatever process drives it: a tool that crashes the interpreter, or one that needs
+  more memory than there is. No code of meshloop runs after that, and before this rule every scan
+  died in the same run and the runs after it were never finished. So a scan writes `run_picked_up`
+  to a run's log before it goes on with it, with the number of pickups in a row. Any other record
+  starts the count again, and so does a record in a child run that the run waits for. Two things
+  follow:
+  - Runs whose last pickup came to nothing go on after all the others, one at a time, the fewest
+    pickups first. So a run that kills takes no healthy run down with it a second time.
+  - After `PICKUP_LIMIT` (3) pickups in a row a run is **set aside**: no scan picks it up, and each
+    scan names it in a WARNING. `set_aside(journal)` lists these runs with their count and the time
+    of the last pickup, `try_again(journal, run_id)` puts one back, and `arun(run_id=...)` drives
+    one at any time. `scan(..., pickup_limit=)` changes the limit, and None switches it off (default
+    taken 2026-12-27, owner to confirm).
+
+  Only a pickup that nobody came back from counts. When the run raises (a bug in a hook, a service
+  that a hook needs is down) or the scan is cancelled, the process is alive, so the run did not kill
+  it, and the scan takes the pickup back: it writes `run_picked_up` once more, with the count from
+  before. So an outage of any length sets no run aside, and the first scan after it goes on. The
+  price is two records in the log of such a run for each scan. What the log cannot tell apart is a
+  crash and a deploy that kills the process (SIGKILL): three of those in the middle of one slow
+  read-only tool set a healthy run aside. It is only delayed: nothing in it is lost or ended. (A
+  model call and a side effect write a record before they start, and have limits of their own: 5
+  requests, and 3 starts of an idempotent call.) When the disk is too full to take a pickup back, it
+  counts, and a WARNING says so. The count covers what a scan does. A program that calls `arun` in a
+  loop of its own must count for itself, or leave every run that has a log to the scan, as
+  `examples/worker.py` does. A log too large to load into memory kills the scan before the pickup is
+  written, and is not covered. Proof: "a run that kills its process stops the recovery of no other
+  run, and is set aside after 3 pickups in a row with nothing done".
 - A run whose log could not be read is not continued by that scan, even if a second read would
   work, because the scan does not know which of the other runs are its children.
 - `deploy_check(journal, agents)` lists the open runs that none of the new release's agents could
@@ -410,12 +440,27 @@ lists that run too: a line whose checksum does not match says nothing.)
 
 A scan refuses a journal without a lease, because it could then drive a run that another worker is
 driving. Proof: "after a crash, one scan continues every open run once, and two scans never drive
-one twice". `examples/recovery.py` shows all of it.
+one twice". `examples/recovery.py` shows all of it, and `examples/worker.py` is a whole worker to
+copy: it takes new work from a table, scans when it starts and every minute beside that work, names
+the runs that need a person, and on SIGTERM finishes the runs it has. A task leaves the table only
+once its answer is stored, so a worker that dies between a run's end and that loses no answer (the
+answer can be stored twice, so store it under the run's id), and a task whose log cannot be read stops
+none behind it. Its tests kill it with a real SIGKILL.
 
 What meshloop is not: it has no queue, no timer and no UI, and none is planned (default taken
 2026-12-26, owner to confirm). It is a durable log, with resume and this scan. When to call the
 scan, how a new task reaches a worker, what wakes a run up at a given time, and what a person sees
 belong to the application: a web framework, cron, a queue you already run, or a workflow engine.
+
+Two things other durable engines have are not built either (default taken 2026-12-27, owner to
+confirm), so here is what to do instead:
+
+- **A message to a run that waits** (a signal). A paused run takes the decision or the report it
+  waits for, and no free text. Put the text in that report, or let the run end and start the next
+  one with it.
+- **A fork from step N of an old run.** A log belongs to one run id, and its keys come from that id,
+  so a copy under another id is refused. Start a new run whose input holds what the old one had
+  found out. Its side effects are new ones, with new keys.
 
 ### The random-kill suite
 
@@ -451,6 +496,53 @@ minute in all; the nightly `chaos` job runs 2,000 from a new seed. Postgres gets
 random runs, and its crash points at night only, since each kill there waits for a lease to run out.
 Proof: "an agent killed with SIGKILL at any crash point, or at a random moment, and resumed repeats
 no side effect, uses no wrong key, and gives the right answer from a valid log".
+
+### What each protection is for
+
+The suite above says that the whole holds. It does not say which part does the work. So
+`tests/chaos/ablation.py` switches off one protection at a time, in a copy of the source, and runs
+the crash points again on `JsonlJournal` and `SqliteJournal`. A run went wrong when the check above
+finds anything. Run on 2026-12-27 on a busy laptop (macOS, Python 3.14, 8 minutes) with
+`python -m tests.chaos.ablation`; where two processes race, the counts differ a little each time:
+
+| Switched off | Runs that went wrong | What went wrong (runs) | A person was asked |
+|---|:-:|---|:-:|
+| nothing | 0 of 208 | nothing | 32 |
+| nothing, with two processes on one run | 0 of 208 | nothing | 32 |
+| a side effect's start is logged before it runs (`tool_started`) | 170 of 170 | a side effect the log does not know about (170); a side effect happened twice (16) | 0 |
+| a cut-off side effect waits for a person | 16 of 208 | a side effect happened twice (16) | 0 |
+| a call that starts again keeps its idempotency key | 48 of 208 | a run could not be finished (48) | 32 |
+| two copies of one idempotent call share a key | 210 of 210 | a charge went out under a wrong key, or two (210) | 32 |
+| a model call is logged before it is sent (`model_requested`) | 190 of 190 | a model call the log does not know about (190) | 32 |
+| the lease, with two processes on one run | 202 of 208 | a worker stopped with an error (202) | 32 |
+| the journal's rule of one event per place, with two processes on one run | 0 of 208 | nothing | 32 |
+| both: the lease and that rule, with two processes on one run | 202 of 208 | a worker stopped with an error (104); an acknowledged record was lost (89); a run could not be finished (80); a model call the log does not know about (78); a side effect the log does not know about (73); a side effect happened twice (68) | 38 |
+| nothing, with a check for each side effect (`verify=`) | 0 of 248 | nothing | 0 |
+| the check is asked before a person is | 0 of 248 | nothing | 48 |
+| nothing, with a run that kills every scan | 0 of 8 | nothing | 0 |
+| a scan sets a run aside after 3 pickups | 2 of 8 | every scan was killed (2) | 0 |
+| a scan drives the runs that may be to blame last | 0 of 8 | nothing | 0 |
+| both: a scan drives the runs in order and sets none aside | 8 of 8 | a healthy run was never finished (6); every scan was killed (2) | 0 |
+| a record is synced to the disk before it counts (`fsync`) | 0 of 208 | nothing | 32 |
+
+How to read it:
+
+- With everything on, no run goes wrong, and a person is asked about the emails and refunds that a
+  kill cut off. With a check for each tool, nobody is asked.
+- A changed key never reaches the payment service: the fold refuses a log in which a call starts
+  again under another key. So those runs stop, and nothing is charged under a wrong key.
+- The lease and the journal's own rule (one event for each place in the log) guard the same thing.
+  Without the lease the second worker's write is refused, so it stops with an error and no harm is
+  done. With the lease the rule has nothing to do. Without both, side effects happen twice.
+- A scan's two rules for a run that kills are a pair as well. Without the limit the healthy runs still
+  end, since they go first, but no scan ever survives. Without the order the limit alone saves them,
+  after 3 deaths. Without both, no healthy run after the bad one is ever finished.
+- The last row shows a limit of the suite: a killed process loses nothing that it had
+  handed to the operating system, so no kill can show what `fsync` is for. It is for a power cut (see
+  [Writes and syncs](#writes-and-syncs)).
+
+A test checks on every pull request that each edit still fits the source and that each row is in this
+table; the numbers are from the run above.
 
 ## Stop reasons and exceptions
 
@@ -1033,6 +1125,56 @@ when it is made, so an agent always acts on the rules its fingerprint records.
 The receiving system is the last line of defence. When it honours the idempotency key, even a
 retried send is delivered once.
 
+### A check for a side effect
+
+Often the outside system can answer what a person would look up: is there a message with this key, a
+charge for this order? `tool(verify=check)` takes that question as a function (`meshloop.verify`): it
+gets the call's arguments and context and says `happened(text)`, `did_not_happen(text)` or
+`still_unknown(text)`. The agent asks it at two moments, and stores what it said with the call:
+
+| The tool | The check says | What the call's result is |
+|---|---|---|
+| returned | happened, or still unknown | the tool's result, with the verdict beside it |
+| returned | did not happen | none: they disagree, so a person is asked, and told what both said |
+| failed | happened | the check's text: the model must not do it again |
+| failed | did not happen, or still unknown | the tool's error, with the verdict beside it |
+| was cut off | happened | the check's text |
+| was cut off | did not happen | `Error (did_not_happen): ...`, so the model may ask for it again |
+| was cut off | still unknown | none: a person is asked, and told what the check saw |
+
+- A verdict is stored in the same record as the result (`tool_finished.verdict`, `verdict_note`, and
+  `verified` when the text is the check's and not the tool's), and a check that cannot tell in the
+  person's question. So a resume never asks the check again about a call that has an answer. A result
+  kept whole (`tool_output_stored`) carries the verdict too, so a crash between its two records loses
+  nothing.
+- No check is asked while an attempt of the call still runs in this process (a sync tool that ran
+  past its timeout: Python cannot stop its thread). "No charge yet" would make the model charge
+  again, beside a thread that is about to. The run pauses instead, also when a hook blocks the retry.
+  Once the thread has ended, its own outcome is the result, and the check is asked about that.
+- The check's words can quote what the tool's result quotes. So they go through the `on_tool_result`
+  hooks as well before they are stored, as the result, beside it or in a question to a person. For a
+  tool with a check such a hook is therefore called twice. When it raises on the check's words, the
+  verdict is stored without them.
+- A run that is cancelled while the check looks still stores what the tool returned, with the verdict
+  `still_unknown`. After a failure it stores nothing, and the next worker asks the check. A process
+  that is killed during the check stores nothing in either case: the call is then a cut-off one, the
+  check is asked again, and when it cannot tell, a person is asked who does not read that the tool
+  had returned. So keep a check short (it may take as long as the tool's timeout), and let it only
+  read, since it can be asked twice.
+- "I did not find it" is not "it did not happen". A message can still be on its way. A check that
+  says `did_not_happen` too early makes the model send it twice, and no code here can see that. Say
+  it only when the outside system refused the call, or when it can no longer arrive.
+- A check that raises, or runs past the tool's timeout, has said `still_unknown`. It never fails a run.
+- An idempotent tool that was cut off is still run again under its key, as before. Its check is asked
+  once that attempt ends, or when its starts are used up.
+- It costs one lookup for each side effect. The check is not part of the fingerprint: adding one
+  helps the runs that are already open.
+
+Proofs: "a side effect whose tool has a check is checked after it ran and before a person is asked,
+and a call whose verdict is in the log is never checked or run again", and "a check is never asked
+while an attempt of its call still runs in this process, and where a tool and its check disagree a
+person decides".
+
 ## MCP
 
 `meshloop.mcp.MCPClient` turns the tools of any MCP server into meshloop tools, over stdio or
@@ -1380,6 +1522,84 @@ journal that breaks its rule. The kit cannot see whether a record survives a cra
 for that, as `tests/chaos` does. The optional methods (`lease`, `load_after`, `unfinished`) are found
 by name, so a journal that wraps another must pass them on.
 
+### Deleting old runs
+
+meshloop deletes no log, and has no function that does: how long to keep one is your rule (a law, a
+disk, a customer who asks), and on Postgres the application's role may not delete at all, by design.
+So here is what is safe, and a recipe for each journal; a test runs each of them as it is written
+here (default taken 2026-12-27, owner to confirm).
+
+- **Only a run that has ended.** An open log is the only record of what the run already did. To get
+  rid of an open run, end it first: continue it with `arun(run_id=..., cancel=event)`, with the
+  event set.
+- **Not while a caller may still use its id.** The log is what makes a run id work once: the same id
+  after its log was deleted is a new run, with new idempotency keys, and it does every side effect
+  again. Keep a log longer than any queue, webhook or user can send its id again.
+- **Not while its parent is open.** A tool that runs another agent reads the child's answer from the
+  child's log. A child ends after its parent began, so the recipes keep every run that ended after
+  the oldest open run began. One run that nobody ends therefore keeps them all: `set_aside`, and
+  `unfinished(paused=True)`, show it.
+- Keep the lease rows, and the empty `.lock` files. They hold no text of a run, and a lease row holds
+  the number that shuts out a worker that wakes up late.
+
+The recipes delete what ended more than 90 days ago. To archive first, copy: `VACUUM INTO
+'runs-2026.db'` in SQLite makes a journal that `SqliteJournal` opens, a JSON lines log can be moved to
+another folder, which is a journal too, and Postgres has `pg_dump`.
+
+SQLite, with the `sqlite3` tool, also while workers run:
+
+```sql
+-- retention: sqlite
+DELETE FROM records WHERE run_id IN (
+    SELECT run_id FROM records
+    WHERE substr(event_json, 1, 22) = '{"type":"run_finished"'
+      AND at < unixepoch() - 90 * 86400
+      AND at < (
+          SELECT coalesce(min(coalesce(at, 0)), 1e18) FROM records
+          WHERE seq = 0 AND run_id NOT IN (
+              SELECT run_id FROM records WHERE substr(event_json, 1, 22) = '{"type":"run_finished"'
+          )
+      )
+);
+```
+
+The text stays in the file's free pages until SQLite uses them again. When it must be gone, run
+`VACUUM` and then `PRAGMA wal_checkpoint(TRUNCATE)` while no worker runs.
+
+JSON lines, from Python (a log that cannot be read stops it, before anything is deleted):
+
+```python
+# retention: jsonl
+async def delete_old_runs(journal: JsonlJournal, older_than_s: float = 90 * 86400) -> None:
+    waiting = await journal.unfinished(paused=True)
+    began = [(await journal.load(run_id))[0].at or 0 for run_id in waiting]
+    before = min([time.time() - older_than_s, *began])
+    keep = {journal.path(run_id) for run_id in waiting}
+    for log in journal.directory.glob("*.jsonl"):
+        if log not in keep and log.stat().st_mtime < before:  # nothing writes to an ended run
+            Path(f"{log}.torn").unlink(missing_ok=True)
+            log.unlink()
+```
+
+Postgres, as a role made for this: it needs `USAGE` on the schema, `SELECT` and `DELETE` on
+`records`, and `BYPASSRLS`, since the policies let no role delete. Never give it to the application.
+
+```sql
+-- retention: postgres
+WITH ended AS (
+    SELECT tenant, run_id, written_at FROM meshloop.records
+    WHERE record ~ '^\{"v":[0-9]+,"seq":[0-9]+,"at":[^,]+,"event":\{"type":"run_finished"'
+), oldest_open AS (
+    SELECT coalesce(min(written_at), 'infinity') AS began FROM meshloop.records r
+    WHERE seq = 0 AND NOT EXISTS (
+        SELECT FROM ended e WHERE e.tenant = r.tenant AND e.run_id = r.run_id
+    )
+)
+DELETE FROM meshloop.records r USING ended e, oldest_open o
+WHERE r.tenant = e.tenant AND r.run_id = e.run_id
+  AND e.written_at < now() - interval '90 days' AND e.written_at < o.began;
+```
+
 ### Schema policy
 
 Records are read strictly: a field this version does not know, or any `v` other than the current
@@ -1387,7 +1607,7 @@ one, raises `LogError`. A reader never guesses. So any change to what is stored 
 new optional field, and a newer meshloop keeps reading every older version by converting it as it
 reads.
 
-`tests/sdk/data/golden-v1.jsonl` and the twenty-nine `golden-v1-shapes-*.jsonl` logs are version 1 logs
+`tests/sdk/data/golden-v1.jsonl` and the thirty-two `golden-v1-shapes-*.jsonl` logs are version 1 logs
 that are never edited. Together they hold the other value of every optional and enum field, in one
 log per way a run ends.
 
@@ -1731,7 +1951,7 @@ and a model change, which must turn it red.
 | Layer | Extension point |
 |---|---|
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
-| 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
+| 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); `tool(verify=...)`, a check of a side effect against the outside system (`meshloop.verify`) |
 | 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); `Agent(compaction=...)` replaces old turns by a summary in the prompt (ADR 0011); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool` (a text blocks a call, `StopRun` ends the run); `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
@@ -1830,6 +2050,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A flipped bit never changes what a JSONL or SQLite log says ([Reading](#reading-torn-lines-and-checksums)) | a flipped bit in a JSONL or SQLite log gives the log as it was, a clean prefix or a LogError, never a changed log |
 | `kill -9` at any moment, and a resume, repeat no side effect ([The random-kill suite](#the-random-kill-suite)) | an agent killed with SIGKILL at any crash point, or at a random moment, and resumed repeats no side effect, uses no wrong key, and gives the right answer from a valid log |
 | A scan continues every open run once ([Recovery](#recovery-after-a-crash)) | after a crash, one scan continues every open run once, and two scans never drive one twice |
+| A run that kills its process cannot stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | a run that kills its process stops the recovery of no other run, and is set aside after 3 pickups in a row with nothing done |
+| A side effect can be checked against the outside system ([A check for a side effect](#a-check-for-a-side-effect)) | a side effect whose tool has a check is checked after it ran and before a person is asked, and a call whose verdict is in the log is never checked or run again |
+| A check cannot cause a second side effect by being asked too early here, nor be overruled in silence ([A check for a side effect](#a-check-for-a-side-effect)) | a check is never asked while an attempt of its call still runs in this process, and where a tool and its check disagree a person decides |
 | A storage failure is a `StorageError`, and the run resumes | a storage failure raises StorageError, and the run resumes once it is fixed |
 | Every golden log still loads and folds ([Schema policy](#schema-policy)) | every version 1 golden log still loads and folds |
 | `on_event` is called at most once per event | on_event is called at most once per event, even across a crash |

@@ -139,10 +139,11 @@ def items_in_log(records: Sequence[Record]) -> Items:
             case OutcomeRequested():
                 cut_off(event.call.id)
             case ToolFinished():
-                if event.reported or event.error in ("denied", "blocked"):
+                told = event.reported or event.verified  # by a person, or by the tool's check
+                if told or event.error in ("denied", "blocked"):
                     cut_off(event.call_id)  # not the result of the attempt that started
                 running.pop(event.call_id, None)
-                if not event.reported:  # a person's report is no run of the tool
+                if not told:  # what somebody else said of the call is no run of the tool
                     items["tool call", event.call_id, at] += 1
             case RunFinished():
                 for call_id in list(running):

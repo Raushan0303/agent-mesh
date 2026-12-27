@@ -41,6 +41,7 @@ from .events import (
     OutcomeRequested,
     RunFinished,
     RunPaused,
+    RunPickedUp,
     RunStarted,
     StopRequested,
     ToolFinished,
@@ -341,6 +342,8 @@ class RunState:
             case LimitsRaised():
                 self.raised = self.raised.replaced_by(event.limits)
                 self.finished = None
+            case RunPickedUp():
+                pass  # ``pickups`` reads it
             case RunFinished():
                 self.finished = event
 
@@ -466,6 +469,9 @@ class RunState:
                     raise LogError(f"the answer of turn {event.turn} was rejected twice")
             case LimitsRaised():
                 self._check_raise(event)
+            case RunPickedUp():
+                if event.pickups > self.pickups + 1:
+                    raise LogError(f"run_picked_up counts {event.pickups} after {self.pickups}")
 
     def _check_pause(self, event: RunPaused) -> None:
         """A pause names calls of the current turn that really wait for what it says."""
@@ -572,6 +578,13 @@ class RunState:
                 f"tool_started for {event.call_id!r} has an idempotency key this run does not "
                 "give that call"
             )
+
+    @property
+    def pickups(self) -> int:
+        """How many times in a row a recovery scan picked the run up and nothing came of it: 0
+        as soon as any other record follows."""
+        last = self.events[-1] if self.events else None
+        return last.pickups if isinstance(last, RunPickedUp) else 0
 
     @property
     def last_turn(self) -> Turn | None:
