@@ -19,6 +19,7 @@ import smtplib
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -34,7 +35,7 @@ from pydantic import AfterValidator, Field
 
 import meshloop.agent
 from meshloop import Agent, ConfigError, OutcomeUnknown, StopReason, Tool, Toolbox, ToolCall, tool
-from meshloop._first_checks import did_nothing_yet, first_checks
+from meshloop._first_checks import _is_one_act, did_nothing_yet, first_checks
 from meshloop._outcomes import did_nothing, may_have_acted, refused
 from meshloop.errors import MCPConnectionError, MCPRemoteError, MCPTimeoutError
 from meshloop.events import OutcomeRequested, ToolFinished
@@ -546,7 +547,8 @@ async def test_a_bank_that_refuses_at_each_of_its_addresses_was_not_asked(monkey
 
     with pytest.raises(OSError if how == "asyncio" else httpx.ConnectError) as caught:
         await send_to_the_bank()
-    assert "ultiple" in str(caught.value) or "All" in str(caught.value)  # both were tried
+    if sys.platform != "win32":  # there both errors read the same, and only one is raised
+        assert "ultiple" in str(caught.value) or "All" in str(caught.value)  # both were tried
     assert did_nothing(caught.value) and not may_have_acted(caught.value)
 
 
@@ -1178,7 +1180,7 @@ def checks_a_property_through_a_module(path: str, text: str) -> str:
 
 
 def writes_under_a_folder(path: str, text: str) -> str:
-    (FOLDER / path[1:]).write_text(text, encoding="utf-8")
+    (FOLDER / path[-1:]).write_text(text, encoding="utf-8")
     return "saved"
 
 
@@ -1190,6 +1192,26 @@ def runs_a_program_with_settings(path: str, text: str) -> str:
 def makes_folders(path: str, text: str) -> str:
     Path(path, "a", "b").mkdir(parents=True)
     return "made"
+
+
+def test_two_functions_of_one_name_are_one_act_and_the_same_one_twice_is_not():
+    """Python 3.13 writes a text through two functions named write_text, and a tool that had written nothing asked a person. ``mkdir(parents=True)`` calls itself, and may have made some of the parents."""
+    library: dict[str, Any] = {"__name__": "pathlib._local", "frames": []}
+    exec(
+        "import sys\n"
+        "def base():\n    frames[:] = [sys._getframe(1), sys._getframe(0)]\n"
+        "def write_text(): base()\n"
+        "def mkdir(n):\n"
+        "    if n: mkdir(n - 1)\n"
+        "    else: frames[:] = [sys._getframe(1), sys._getframe(0)]\n",
+        library,
+    )
+    library["base"].__code__ = library["base"].__code__.replace(co_name="write_text")
+    library["write_text"]()
+    assert [f.f_code.co_name for f in library["frames"]] == ["write_text", "write_text"]
+    assert _is_one_act(library["frames"])
+    library["mkdir"](1)
+    assert not _is_one_act(library["frames"])
 
 
 @pytest.mark.parametrize(

@@ -294,11 +294,12 @@ def _steps(exc: BaseException) -> Iterator[types.TracebackType]:
 
 def _is_one_act(below: list[FrameType]) -> bool:
     """Whether the error came from the one operation that the tool's line names: straight from
-    the system, or through pathlib or subprocess. A name that comes twice is
-    ``Path.mkdir(parents=True)``, which had perhaps made some of the parents."""
-    names = [frame.f_code.co_name for frame in below]
+    the system, or through pathlib or subprocess. A function that comes twice is
+    ``Path.mkdir(parents=True)``, which had perhaps made some of the parents. (Two functions of
+    one name are not: Python 3.13 has a ``write_text`` that calls its base class's.)"""
+    functions = [frame.f_code for frame in below]
     modules = {str(frame.f_globals.get("__name__", "")).partition(".")[0] for frame in below}
-    return modules <= {"pathlib", "subprocess"} and len(set(names)) == len(names)
+    return modules <= {"pathlib", "subprocess"} and len(set(functions)) == len(functions)
 
 
 def _names_at_the_start(

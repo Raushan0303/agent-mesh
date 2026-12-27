@@ -4,6 +4,7 @@ right."""
 
 import asyncio
 import importlib.util
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,8 @@ from meshloop.testing import FakeLLM, call, calls, reply
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "examples" / "budget_across_runs.py"
 TIMEOUT_S = 5.0
+# Without it, Windows loads no sockets, and asyncio cannot be imported.
+WINDOWS = {k: v for k, v in os.environ.items() if k.upper() == "SYSTEMROOT"}
 TODAY = date(2026, 12, 27)
 EACH = Usage(input_tokens=1_000, output_tokens=200)  # $0.0014
 
@@ -56,7 +59,7 @@ async def ask(agent: Agent, allowance: Any, run_id: str, user: str = "ada", **mo
 def test_it_runs_as_a_reader_runs_it():
     done = subprocess.run(
         [sys.executable, str(SCRIPT)], capture_output=True, text=True, timeout=60, cwd=ROOT,
-        env={"PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**WINDOWS, "PYTHONPATH": str(ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"},
     )  # fmt: skip
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines() == [
