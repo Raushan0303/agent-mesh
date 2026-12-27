@@ -5,6 +5,45 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: long runs that compact, and runs that ended `context_full`
+
+(Defaults taken 2026-12-27, owner to confirm; ADR 0011, points 4, 7, 9, 13 and 14.)
+
+- A side effect that a summary took out of the conversation is not done again in ignorance. Before, a model that
+  asked again for a refund it could no longer see made it again, under a new idempotency key. Now the first such
+  call gets the earlier result and does not run; asked for once more, it runs. A call is the same unless it gives an
+  argument another value: one left out, added, null or spelled out makes no difference. `tool_finished` has a new
+  field for it, `repeats`, stored only when it is set (CTX-N4, CTX-R1). Runs without `compaction=` do not change.
+  **A recorded run that did a hidden side effect again now replays as changed**, at that call: record such a case
+  again (CTX-R6).
+- What the model is told in the place of such a call says how the earlier one ended: done, failed half way, or cut
+  off with what a person reported (CTX-R5). A long earlier result is cut to its two ends, so the next ask can run,
+  and `loop_limit` replies in a row that only ask for what is held back end the run as a loop (CTX-R3).
+- The list of side effects beside a summary also names those before the last 20, with their arguments, while it takes no
+  more than half of a summary's room. Before, they were only counted (CTX-N4).
+- A run that ended `context_full` can go on: `raise_limits=RunLimits(max_context_tokens=...)` is taken also when the
+  run had no such limit, and with the same number when the agent now has `compaction=`. Before, both were refused,
+  so a run whose server said "too long" was lost with all it had paid for (CTX-N5). The raise also gives the turn
+  its tries for a summary back, so a run whose summaries were cut off or refused goes on with a larger
+  `max_summary_tokens`, or once the server is put right (CTX-R2). A refused request is sent once more for an agent
+  that compacts too, when no summary can be asked for (CTX-R4). `compaction_failed` has a new field, `request_hash`:
+  the same raise sent twice does not pay twice for a summary that was no use.
+- A run that compacts no longer ends because one tool result is longer than the window, or because its reasoning is
+  signed and its server refused a request: the call for the summary shows the last results cut to their two ends
+  (CTX-N5).
+- The first call after a summary is not warned of as a broken prompt cache, and is not in
+  `RunResult.prefix_break_causes` (COST-N6).
+- `Compaction(policy="rent_or_buy")` counts what a summary really costs an agent with an `output_type` or a forced
+  tool choice: its call cannot read the prompt cache on Claude's API (COST-N7).
+- `count_tokens` has 30 seconds, or `hook_timeout_s` when that is shorter. One that hung held the run and its lease;
+  now the size is estimated, with a WARNING (CTX-N8).
+- Behind a router, whose replies name another model than the one asked for, the size of a request comes from the
+  last two counts and a margin of a quarter. Before, every byte was estimated, and a run stopped at about a third of
+  `max_context_tokens` (CTX-N7).
+- Tests: four tests of an eval's time limit gave a run 0.2 s of real time to reach the part that hangs, and failed on a
+  busy machine. The part that hangs now moves the clock itself. Two tests of the agent no longer measure how busy the
+  machine is either: one waits for its two calls to meet, and one counts processor time.
+
 ### Changed: a failed side effect
 
 - A side effect that fails is an ordinary error only when its failure proves that nothing was done.

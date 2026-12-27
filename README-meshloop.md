@@ -598,6 +598,10 @@ print(result.answer)
 journal.close()
 ```
 
+A run that ended `context_full` goes on the same way. Give its agent `compaction=Compaction()`
+([Long runs](#long-runs)) and pass `raise_limits=RunLimits(max_context_tokens=...)` with the size of the model's
+window, also when the run had no such limit or already had this one.
+
 A tool that spends money says so, and its cost counts too. The agent learns of it after it is
 spent, so it can add the cost of the tools that were running to what the run goes over by. A sync
 tool that timed out goes on in its thread: what it spends counts from the run's next step, and after
@@ -827,16 +831,26 @@ agent = Agent(
 
 Compaction shortens the prompt and never the log: `result.messages` is the whole conversation, and
 `result.compactions` holds the summaries. The task and the side effects already done are kept beside each
-summary. The model reads again what it still needs and no longer sees, and that is no loop for `loop_limit`;
-a side effect asked for again counts, however many summaries lie between. A summary is a paid call, counted in `result.cost_usd` and in `budget_usd`. It can leave out
-something the model needs later, so try it on your own task before you rely on it.
+summary, the oldest side effects only as a count. When the model asks again for a side effect that a summary
+took out of its sight, the call does not run: the model gets the earlier result, and is told that asking once
+more runs it. So work that is meant to be done twice still is, and a refund is not made again because it was
+forgotten. Two calls are the same unless they give an argument two different values: a refund whose `note` is
+worded in another way is another call, so a tool that must never act twice should check for itself or have
+`requires_approval`. Reading something again after a summary is no loop for `loop_limit`. A summary is a paid
+call, counted in `result.cost_usd` and in `budget_usd`. It can leave out something the model needs later, so try
+it on your own task before you rely on it.
 
 The conversation has the window less `max_output_tokens` and a margin of 2,048 tokens. A summary may be an
 eighth of that long, at most 4,000 tokens; `Compaction(max_summary_tokens=)` sets another size, such as a larger
 one for a model that thinks before it writes. The defaults work in windows from about 8,000 tokens up when
 `max_output_tokens` is at most half of the window. In less room, keep the reply and the tool results short. A
 setting that leaves no room for a summary is a `ConfigError`, and a run that still ends `context_full` says why
-no summary made room. See
+no summary made room.
+
+The size of a request is what the provider counted last and an estimate of what is new. Behind a router that
+answers with changing models, or on a server that reports no usage, the estimate is rougher, and a run may
+stop or compact early: `OpenAICompatible(token_counter=)` takes a function that counts exactly. With an `output_type`, a summary call
+cannot read Claude's prompt cache, so each summary costs one full prompt. See
 [Compaction in DESIGN.md](DESIGN.md#compaction).
 
 ## Tracing
@@ -937,7 +951,7 @@ tools: see [Tools in DESIGN.md](DESIGN.md#tools). The stop reasons are:
 | `answer` | the model gave its final answer |
 | `max_tokens` | the final answer was cut off by the output-token limit |
 | `max_turns` | the run made `max_turns` model calls |
-| `context_full` | the conversation no longer fits: the next request and its reply could pass `max_context_tokens`, the server called it too long, or the model's context window filled up |
+| `context_full` | the conversation no longer fits: the next request and its reply could pass `max_context_tokens`, the server called it too long, or the model's context window filled up. It can go on: see [Long runs](#long-runs) and `raise_limits=` |
 | `budget` | the spend reached `budget_usd` |
 | `max_tool_calls` | the model asked for more tool calls than `max_tool_calls`; none of that reply's calls ran |
 | `loop_detected` | the model kept asking for a call whose result had stopped changing |

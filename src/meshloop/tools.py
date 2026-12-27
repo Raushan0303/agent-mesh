@@ -632,6 +632,12 @@ class FunctionTool(Tool, Generic[_P, _R]):
         return self.fn(*args, **kwargs)
 
     def parse(self, arguments: str) -> dict[str, Any]:
+        validated = self._validated(arguments)
+        # Parameter name -> validated value; nested models stay models.
+        return {self._names.get(field, field): value for field, value in dict(validated).items()}
+
+    def _validated(self, arguments: str) -> BaseModel:
+        """The arguments as a model, which knows which of them were sent. Raises as ``parse``."""
         data = _json_object(arguments)
         try:
             # JSON mode, as the model wrote JSON: a strict model or field accepts an ISO
@@ -641,11 +647,9 @@ class FunctionTool(Tool, Generic[_P, _R]):
         except RecursionError:
             raise ToolFailure("bad_arguments", _TOO_DEEP) from None
         try:
-            validated = self._model.model_validate_json(text)
+            return self._model.model_validate_json(text)
         except ValidationError as exc:
             raise ToolFailure("bad_arguments", _explain(exc)) from None
-        # Parameter name -> validated value; nested models stay models.
-        return {self._names.get(field, field): value for field, value in dict(validated).items()}
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
         kwargs = dict(args)

@@ -42,7 +42,15 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,7 +59,15 @@ from typing import Any, Concatenate, Literal, ParamSpec, TypeVar, get_args
 
 from pydantic import BaseModel, ValidationError
 
-from ._compaction import WORTH, Compact, actions_done, next_compaction, why_unusable
+from ._compaction import (
+    WORTH,
+    Compact,
+    actions_done,
+    call_hash,
+    cut_last_results,
+    next_compaction,
+    why_unusable,
+)
 from ._controls import (
     STOP_WITHHELD,
     WITHHELD,
@@ -71,6 +87,7 @@ from ._costs import RunCosts, ToolCost, costs_of, log_unstored
 from ._offload import OFFLOAD_LEAST, ReadResult
 from ._outside import as_started, outside_tools
 from ._redact import mask_known
+from ._repeats import held_back, out_of_view
 from ._subagent import AgentTool, NoBudgetLeft
 from ._verdicts import (
     Checked,
@@ -90,6 +107,7 @@ from .context import (
     TokenEstimate,
     _estimate,
     _last_call,
+    _summary_rereads,
     careful_tokens,
     estimate_tokens,
     handle_for,
@@ -216,7 +234,9 @@ _WINDOW = "context_window"  # the finish_reason of a reply that filled the model
 # What helps a run whose conversation no longer fits the model.
 _ROOM_ADVICE = (
     "Set max_context_tokens to the size of the model's window, so a run stops, or compacts "
-    "(compaction=), before that; offload_over_chars keeps long tool results out of the prompt"
+    "(compaction=), before that; offload_over_chars keeps long tool results out of the prompt. "
+    "This run goes on with an agent that has both, called with "
+    "raise_limits=RunLimits(max_context_tokens=...)"
 )
 _NO_GATE = TaintGate()  # what counts as outside text for an agent without a gate
 _TOOL_CHOICES = ("auto", "none", "required")
@@ -253,6 +273,13 @@ _sleep = asyncio.sleep  # how the agent waits between attempts; tests replace it
 # The generous defaults of two limits that used not to exist: long enough for a hook that asks a
 # slow service or a person at their desk, and as many calls as most APIs take from one client.
 HOOK_TIMEOUT_S = 600.0
+# How long the provider may take to count a request (``count_tokens``), or ``hook_timeout_s`` when
+# that is shorter. Short, since the careful estimate can always stand in for the count.
+COUNT_TIMEOUT_S = 30.0
+# Behind a router: how many of the last replies must hold a count, so that two models that take
+# turns are both in it, and how much is added for a third (``Agent._counted_by_others``).
+_ROUTER_REPLIES = 2
+_ROUTER_MARGIN = 1.25
 MAX_PARALLEL_TOOLS = 16
 _STILL_RUNNING = (
     "still running in this process: it passed its timeout, and Python cannot stop a thread, "
@@ -1473,13 +1500,24 @@ class Agent:
         count: a summary costs money and detail, and the count is free. The choice is
         then on record (``compaction_requested``), so a resumed run builds on the same one."""
         refused = _no_room(state)
+        step = self._with_room(state, limits, counted, refused)
+        if step[0] == "context_full" and refused is not None and _given_more_room(state):
+            # The caller says that the window is larger: the server may say so too.
+            return self._with_room(state, limits, counted, None)
+        return step
+
+    def _with_room(
+        self, state: RunState, limits: RunLimits, counted: _Counted | None, refused: str | None
+    ) -> tuple[_DecisionStep, Action]:
+        """``_next_call``, when the model said that it has no room (``refused``: how) or did
+        not."""
         limit = limits.max_context_tokens
         if limit is None:
             if refused is not None:
                 return "context_full", Finish(StopReason.CONTEXT_FULL, error=refused)
             return "call_model", CallModel()
         measured = self._measured(state, self._request(state), None)
-        fits, tokens = self._fits(measured, limit, room=self._reply_room)
+        fits, tokens = self._fits(state, measured, limit, room=self._reply_room)
         exact = counted.tokens if counted is not None else None
         if exact is not None:
             tokens = exact + self._reply_room
@@ -1507,15 +1545,55 @@ class Agent:
         then not known here."""
         return self.max_output_tokens or 0
 
-    def _fits(self, measured: _Measured, limit: int, *, room: int) -> tuple[bool, int]:
+    def _fits(
+        self,
+        state: RunState,
+        measured: _Measured,
+        limit: int,
+        *,
+        room: int,
+        turn: int | None = None,
+    ) -> tuple[bool, int]:
         """Whether a request surely fits ``limit`` with ``room`` for its reply, at one token
         per byte that nobody counted yet; and its size with that room, the careful estimate's
-        when it does not surely fit."""
+        when it does not surely fit. ``turn``: as for ``_measured``."""
         request, previous, usage = measured
         most = estimate_tokens(request, previous=previous, usage=usage).most + room
         if most <= limit:
             return True, most
-        return False, careful_tokens(request, previous=previous, usage=usage) + room
+        careful = careful_tokens(request, previous=previous, usage=usage)
+        if previous is None:
+            careful = min(careful, self._counted_by_others(state, request, turn) or careful)
+        return False, careful + room
+
+    def _counted_by_others(
+        self, state: RunState, request: ModelRequest, turn: int | None
+    ) -> int | None:
+        """The size of ``request`` by the counts of the models behind a router, or None when the
+        last two replies hold no such counts. They answer under names of their own, and a count
+        by one tokenizer proves nothing for the next. But the two that answered last are the
+        best guess of what comes next, so the larger of their counts, a quarter more, and a
+        careful size for what is new is an estimate, as good as one from the bytes alone, and
+        the agent warns of it the same way (CTX-N7)."""
+        turns = state.turns[:turn]
+        if len(turns) < _ROUTER_REPLIES:
+            return None
+        sizes: list[int] = []
+        for end in range(len(turns) - _ROUTER_REPLIES + 1, len(turns) + 1):
+            asked, previous, usage = self._from_reply(state, request, turns[:end])
+            if previous is None or usage is None:
+                return None
+            sizes.append(careful_tokens(asked, previous=previous, usage=usage))
+        return math.ceil(max(sizes) * _ROUTER_MARGIN)
+
+    def _room_for_a_repeat(self, state: RunState) -> int | None:
+        """How many tokens an earlier result may take when it stands in for a call that is held
+        back: all of a reply's together at most half of the conversation's room. One that filled
+        it would be summarized away again before the model could ask once more."""
+        limit, turn = self._limits(state).max_context_tokens, state.last_turn
+        if limit is None or turn is None:
+            return None
+        return max(0, limit - self._reply_room) // (2 * max(1, len(turn.calls)))
 
     def _next_compaction(
         self,
@@ -1540,15 +1618,23 @@ class Agent:
                 max_context_tokens=max(1, limit - self._reply_room),
                 summary_tokens=most,
                 price=self._price(self._wire_model),
+                summary_rereads=_summary_rereads(measured[0]),
             )
 
-        def ask(through: int) -> Compact | None:
-            asked = self._summary_request(state, settings, through)
+        def ask(through: int, cut: bool) -> Compact | None:
+            asked = self._summary_request(state, settings, through, cut=cut)
+            if asked is None:
+                return None
             size = self._measured(state, asked, through + 1)
-            surely, tokens = self._fits(size, limit, room=most)
+            surely, tokens = self._fits(state, size, limit, room=most, turn=through + 1)
+            if cut and refused and size[2] is not None:
+                # The server has shown where its window ends, and it counted what it puts around
+                # a prompt with the last call. With the margin for that once more, not even a
+                # request it took would seem to fit.
+                tokens -= _MARGIN_TOKENS
             if tokens > limit:
                 return None
-            return Compact(through, estimate=None if surely else tokens)
+            return Compact(through, estimate=None if surely else tokens, cut=cut)
 
         return next_compaction(
             settings,
@@ -1631,6 +1717,7 @@ class Agent:
             for c in turn.pending
             if c.id != cut
             and c.id not in state.decisions
+            and out_of_view(state, c, self.toolbox) is None  # nor does this one
             and (
                 self._needs_approval(c)
                 or c.id in state.requested
@@ -1767,18 +1854,31 @@ class Agent:
             return None
         return lambda text, compacted: guard.mark_summary(state, compacted, text)
 
-    def _summary_request(self, state: RunState, settings: Compaction, through: int) -> ModelRequest:
+    def _summary_request(
+        self, state: RunState, settings: Compaction, through: int, *, cut: bool
+    ) -> ModelRequest | None:
         """The call that asks for a summary of turns 1 to ``through``: the request that turn
         ``through + 1`` answered or will, with the instruction behind it. Same system prompt,
         tools and messages, so it reads the provider's cache; the turns that are kept anyway
-        are not sent. It asks for free text: no output schema, and no forced tool call."""
+        are not sent. It asks for free text: no output schema, and no forced tool call. A server
+        that writes the schema into the prompt then reads nothing from its cache (ADR 0011, 7).
+
+        ``cut``: with the last results cut to their ends; None when that makes no room: they are
+        short, or the reply before them filled the window by itself."""
         request = self._request(state, through=through)
+        messages: Sequence[Message] = request.messages
+        if cut:
+            shorter = cut_last_results(messages)
+            filled = state.turns[through - 1].response.finish_reason == _WINDOW
+            if shorter is None or filled:
+                return None
+            messages = shorter
         limit = self._limits(state).max_context_tokens
         assert limit is not None  # compaction= needs one, and a resume can only tighten it
         choice = "auto" if self._forces_a_call() else request.tool_choice
         return request.model_copy(
             update={
-                "messages": (*request.messages, UserMessage(content=settings.instruction)),
+                "messages": (*messages, UserMessage(content=settings.instruction)),
                 "max_output_tokens": settings.summary_tokens(limit - self._reply_room),
                 "response_format": None,
                 "tool_choice": choice,
@@ -1788,11 +1888,20 @@ class Agent:
     async def _count(self, state: RunState) -> _Counted:
         """Ask the provider how many tokens the next request holds. It costs nothing and changes
         nothing, so it is not in the log; a resumed run asks again. No answer is no reason to
-        stop: the careful estimate decides then."""
+        stop: the careful estimate decides then. Nor is one that takes too long: a count that
+        hangs would hold the run and its lease (CTX-N8)."""
         provider = self.provider
         assert isinstance(provider, CountingProvider)  # _can_count
+        most = min(COUNT_TIMEOUT_S, self.hook_timeout_s or COUNT_TIMEOUT_S)
         try:
-            tokens = await provider.count_tokens(self._request(state))
+            async with asyncio.timeout(most) as clock:
+                tokens = await provider.count_tokens(self._request(state))
+        except TimeoutError as exc:
+            late = f"no answer in {most:g} s" if clock.expired() else _describe(exc)
+            logger.warning(
+                "the provider could not count the next request, so its size is estimated: %s", late
+            )
+            return _Counted(None)
         except Exception as exc:
             _log_failure(
                 logging.WARNING,
@@ -1815,7 +1924,9 @@ class Agent:
         state, settings = run.state, self.compaction
         assert settings is not None  # nothing decides to compact without it
         turn = len(state.turns) + 1
-        request = self._summary_request(state, settings, action.through)
+        request = self._summary_request(state, settings, action.through, cut=action.cut)
+        assert request is not None and request.max_output_tokens is not None  # it was decided on
+        request_hash = call_hash(request)
         await run.append(
             CompactionRequested(
                 turn=turn,
@@ -1840,6 +1951,7 @@ class Agent:
                     usage=None,
                     cost_usd=None,
                     model=None,
+                    request_hash=request_hash,
                 )
             )
             return
@@ -1858,6 +1970,7 @@ class Agent:
                     usage=usage,
                     cost_usd=cost,
                     model=_clean_or_none(response.model),
+                    request_hash=request_hash,
                 )
             )
             return
@@ -1866,7 +1979,12 @@ class Agent:
                 turn=turn,
                 through_turn=action.through,
                 summary=(_clean_message(response.message).content or "").strip(),
-                actions=actions_done(state, action.through, self.toolbox),
+                actions=actions_done(
+                    state,
+                    action.through,
+                    self.toolbox,
+                    summary_tokens=request.max_output_tokens,
+                ),
                 usage=usage,
                 cost_usd=cost,
                 model=_clean_or_none(response.model),
@@ -1874,6 +1992,15 @@ class Agent:
                 lost_attempts=min(response.lost_attempts, _MAX_COUNT),
             )
         )
+
+    def _paid_for_nothing(self, state: RunState, action: Compact) -> bool:
+        """Whether the call for this summary is, to the letter, the one whose reply was paid for
+        and not usable. One that got no reply cost nothing, and its server may be put right."""
+        failure, settings = state.failed_summary, self.compaction
+        if failure is None or not failure.replied or settings is None:
+            return False
+        request = self._summary_request(state, settings, action.through, cut=action.cut)
+        return request is not None and failure.request_hash == call_hash(request)
 
     def _forces_a_call(self) -> bool:
         return self.tool_choice == "required" or isinstance(self.tool_choice, NamedToolChoice)
@@ -2029,6 +2156,12 @@ class Agent:
         counted_by = last.response.model
         if counted_by is not None and not _same_model(counted_by, self._wire_model):
             return request, None, None
+        return self._from_reply(state, request, turns)
+
+    def _from_reply(self, state: RunState, request: ModelRequest, turns: list[Turn]) -> _Measured:
+        """``request`` measured from what was counted for the last of ``turns``, whoever answered
+        it (see ``_measured``)."""
+        last = turns[-1]
         sent = self._tool_choice_after(state, turns[:-1])
         request = request.model_copy(
             update={"tool_choice": sent, "response_format": self._response_format}
@@ -2423,7 +2556,7 @@ class Agent:
 
     async def _run_tools(self, run: _Run, action: RunTools, cancel: asyncio.Event | None) -> None:
         turn = action.turn
-        # 1. Everything that needs no tool comes first: denials, then every hook. No call
+        # 1. Everything that needs no tool comes first: denials, repeats, then every hook. No call
         #    is marked as started until all of it has passed, so a hook that raises leaves
         #    no call looking cut off.
         ready: list[ToolCall] = []
@@ -2439,6 +2572,11 @@ class Agent:
                 finish_reason = run.state.turns[turn - 1].response.finish_reason
                 why = CUT_BY_WINDOW if finish_reason == _WINDOW else CUT_BY_LIMIT
                 skipped.append(_tool_result(turn, call, why, "bad_arguments"))
+                continue
+            earlier = out_of_view(run.state, call, self.toolbox)
+            if earlier is not None:  # a summary hid that it was done: say so, and do not do it
+                share = self._room_for_a_repeat(run.state)
+                skipped.append(held_back(turn, call, earlier, room=share))
                 continue
             reason = await self._blocked(call, run.context(call, turn))
             if isinstance(reason, StopRun):  # nothing of the turn has started or been written
@@ -3177,7 +3315,9 @@ class _Run:
         state, agent, finished = self.state, self.agent, self.state.finished
         if not state.events:
             raise ValueError("a new run has no limits to raise: set them on the Agent")
-        new = raised_limits(asked, agent._limits(state))
+        full = finished is not None and finished.stop_reason is StopReason.CONTEXT_FULL
+        now, compacts = agent._limits(state), agent.compaction is not None
+        new = raised_limits(asked, now, full=full, compacts=compacts)
         if new is None:
             return None
         event = LimitsRaised(limits=new)
@@ -3194,7 +3334,13 @@ class _Run:
                 f"run {self.run_id!r} ended with {finished.stop_reason}: only a higher {limit} "
                 "lets it go on"
             )
-        next_step = agent._decide(RunState.from_events([*state.events, event]), cancelled=False)
+        opened = RunState.from_events([*state.events, event])
+        next_step = agent._decide(opened, cancelled=False)
+        if state.raised.replaced_by(new) == state.raised and (
+            isinstance(next_step, Finish)
+            or (isinstance(next_step, Compact) and agent._paid_for_nothing(state, next_step))
+        ):
+            return None  # said before, and it changes nothing now either
         if isinstance(next_step, Finish):
             raise ValueError(
                 f"run {self.run_id!r} would stop again at once with these limits, so nothing was "
@@ -3666,6 +3812,21 @@ def _no_room(state: RunState) -> str | None:
     return _window_note("the next request")
 
 
+def _given_more_room(state: RunState) -> bool:
+    """Whether the caller has set ``max_context_tokens`` since the server refused the request as
+    too long: a server can be started again with a larger window. The request is then sent once
+    more, which costs nothing if it is refused again. Not so for a reply that filled the window:
+    that is the model's own size, and the call would be paid for."""
+    if state.model_failure is None:
+        return False
+    for event in reversed(state.events):
+        if event is state.model_failure:
+            return False
+        if isinstance(event, LimitsRaised) and event.limits.max_context_tokens is not None:
+            return True
+    return False
+
+
 def _over_limit(tokens: int, room: int, limit: int) -> str:
     """Why a request that was not sent does not fit."""
     reply = f", {room:,} of them for its reply" if room else ""
@@ -4120,10 +4281,13 @@ def _what_broke(run: _Run, request: ModelRequest, rendered: bytes) -> PrefixPart
 def _warn_of_break(run: _Run, request: ModelRequest) -> None:
     """Say which call broke the prompt cache, and what changed, when the last reply's call did.
     A forced ``tool_choice`` that lets go is counted, but it is the agent's own doing (ADR
-    0009, 5), so it is no news."""
+    0009, 5), so it is no news. Nor is the first call after a compaction."""
     last, previous = run.state.turns[-1], run.previous_request
     if last.response.cache_safe:
         return
+    planned = run.state.is_planned_break(last.number)
+    if planned and last.response.prefix_break in ("history", None):
+        return  # the summary took the place of old messages, as it was asked to
     if last.response.prefix_break == "settings" and previous is not None:
         let_go = previous.model_copy(update={"tool_choice": request.tool_choice})
         changed = previous.tool_choice != request.tool_choice

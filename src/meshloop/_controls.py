@@ -18,7 +18,7 @@ from pydantic_core import ErrorDetails
 from .events import ApprovalDecided
 from .prompt import property_names
 from .state import LIMIT_BEHIND, RunState
-from .types import Approve, Deny, RunLimits, clean_text
+from .types import Approve, Deny, RunLimits, StopReason, clean_text
 
 T = TypeVar("T")
 
@@ -133,23 +133,33 @@ def explained_by_a_person(state: RunState) -> frozenset[str]:
 # ---- raising a limit ----------------------------------------------------------------------
 
 
-def raised_limits(asked: RunLimits, now: RunLimits) -> RunLimits | None:
+_WINDOW = LIMIT_BEHIND[StopReason.CONTEXT_FULL]
+
+
+def raised_limits(
+    asked: RunLimits, now: RunLimits, *, full: bool = False, compacts: bool = False
+) -> RunLimits | None:
     """Which limits ``asked`` really raises over ``now``, the ones the run is under. None when
     it raises nothing new: the same raise sent twice is a harmless repeat. A limit left at None
-    in ``asked`` stays as it is, so a missing number can never take a budget away."""
+    in ``asked`` stays as it is, so a missing number can never take a budget away.
+
+    ``full``: the run ended with ``context_full``. What it lacked is room, which a larger number
+    is only one way to make. So it takes a ``max_context_tokens`` when it had none (its server
+    refused the request), and the one it has when the agent now ``compacts``."""
     named = {name: value for name, value in asked if value is not None}
     if not named:
         raise ValueError("raise_limits= names no limit: pass RunLimits(budget_usd=2.0), say")
     raises: dict[str, float] = {}
     for name, value in named.items():
         current = getattr(now, name)
-        if value == current:
+        makes_room = full and name == _WINDOW
+        if value == current and not (makes_room and compacts):
             continue
         if name not in LIMIT_BEHIND.values():
             raise ValueError(f"raise_limits= cannot change {name}, only {_raisable()}")
-        if current is None:
+        if current is None and not makes_room:
             raise ValueError(f"raise_limits= sets {name}, but the run has no such limit")
-        if value < current:
+        if current is not None and value < current:
             raise ValueError(
                 f"raise_limits= sets {name} to {value}, which is under the {current} the run "
                 "has: this can only raise a limit"

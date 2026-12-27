@@ -198,6 +198,13 @@ def _schema_extra(request: ModelRequest) -> int:
     return len(json.dumps(schema.json_schema).encode()) if schema is not None else 0
 
 
+def _summary_rereads(request: ModelRequest) -> bool:
+    """Whether a summary call made in the place of ``request`` can read the run's cached prompt.
+    It asks for free text, so it leaves out an output schema and a forced tool choice, and a
+    provider that writes those into the prompt (Claude's API, for one) starts its cache over."""
+    return request.response_format is None and request.tool_choice in (None, "auto", "none")
+
+
 def _last_call(
     state: RunState,
     request: ModelRequest,
@@ -454,8 +461,9 @@ class Compaction(Frozen):
             size is the prompt of the call after the last of them, minus ``start``;
           - rent: for every logged reply, its ``cache_read_tokens`` beyond ``start``, at
             most the old turns' size, at the cache-read price;
-          - the price of compacting: the summary call (the last prompt read from the cache,
-            the rest of this request written, ``summary_tokens`` of output) plus
+          - the price of compacting: the summary call (the last prompt read from the cache, or
+            written again when the run has an output schema or a forced tool choice, which that
+            call leaves out; the rest of this request written; ``summary_tokens`` of output) plus
             writing the summary and the kept turns into the cache on the next call. What is
             new since the last reply is priced at ``most``, one token per byte: never fewer
             tokens than the provider will count, so compacting never looks cheaper than it
@@ -484,6 +492,7 @@ class Compaction(Frozen):
             max_context_tokens=max_context_tokens,
             summary_tokens=self.summary_tokens(max_context_tokens),
             price=price,
+            summary_rereads=_summary_rereads(request),
         )
 
     def _fires(
@@ -494,9 +503,11 @@ class Compaction(Frozen):
         max_context_tokens: int,
         summary_tokens: int,
         price: Price | None,
+        summary_rereads: bool,
     ) -> bool:
         """``fires``, for a request whose size (``_estimate``) is already worked out: the agent
-        measures it once, the way it was sent, for this and for the limit."""
+        measures it once, the way it was sent, for this and for the limit. ``summary_rereads``:
+        the summary call reads the conversation from the cache (``_summary_rereads``)."""
         estimate, counted = size
         # Exact, with the share read as the decimal it was written as: in floats,
         # 0.07 * 100_000 is a little over 7,000, and an estimate of 7,000 would not fire.
@@ -507,18 +518,27 @@ class Compaction(Frozen):
         # The money rule prices the new part at its most (one token per byte), not at the
         # four-bytes-per-token guess: text such as CJK or emoji makes more tokens than the
         # guess, which would make compacting look cheaper than it is and fire too early.
-        rent, buy = self._rent_and_buy(state, estimate.most, counted, price, summary_tokens)
+        rent, buy = self._rent_and_buy(
+            state, estimate.most, counted, price, summary_tokens, rereads=summary_rereads
+        )
         return rent > 0 and rent >= buy
 
     def _rent_and_buy(
-        self, state: RunState, prompt: int, last: Usage | None, price: Price, summary: int
+        self,
+        state: RunState,
+        prompt: int,
+        last: Usage | None,
+        price: Price,
+        summary: int,
+        *,
+        rereads: bool,
     ) -> tuple[float, float]:
         """``fires``'s two sums for ``"rent_or_buy"``, in USD per million: what re-reading
         the old turns has cost, and what compacting now would cost. ``prompt`` is this
         request's size in tokens at its most (``TokenEstimate.most``), counted from
         ``last``: the last reply's count, when the log vouches that this request continues
         the call it answered (``_last_call``) and ``prompt`` was counted from it. ``summary``:
-        the most tokens a summary may have."""
+        the most tokens a summary may have. ``rereads``: whether its call reads the cache."""
         read = price.input if price.cache_read is None else price.cache_read
         write = max(price.input, price.cache_write or 0.0)  # the dearer, as Price.ceiling
         turns = state.turns
@@ -556,7 +576,7 @@ class Compaction(Frozen):
         rent = read * sum(reread if old is None else (min(tokens, old) for tokens in reread))
         cached = last.input_tokens  # prompt counts from it, so it is never above prompt
         buy = (
-            read * cached
+            (read if rereads else write) * cached
             + write * (prompt - cached)
             + price.output * summary
             + write * (summary + kept)
