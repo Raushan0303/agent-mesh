@@ -98,6 +98,7 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     CompactionFailed,
     CompactionRequested,
     ContextCompacted,
@@ -115,11 +116,12 @@ from .events import (
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
 )
 from .journal import Journal
 from .providers import PRESETS
-from .state import RunState
+from .state import RunState, waiting_reason
 from .types import (
     AssistantMessage,
     Message,
@@ -1130,6 +1132,8 @@ class _Trace:
                 if self._all_outcomes_asked(event.call.id):
                     return self._close(StopReason.OUTCOME_UNKNOWN)
                 self.phase, self.pause = "pausing", StopReason.OUTCOME_UNKNOWN
+            case ChildrenWaiting():  # one record for the whole pause
+                return self._close(waiting_reason(event.children))
         return []
 
     def _outage(self, event: _Failure) -> bool:
@@ -1282,6 +1286,10 @@ class _Trace:
                 pass  # what follows shows it: another model call, or a new segment
             case RunPickedUp():
                 pass  # the segment it begins is what a trace shows of it
+            case ToolSpent():
+                pass  # money only: the segment's cost holds it, read from the fold
+            case ChildrenWaiting():
+                pass  # the segment ends here, with the reason (see _maybe_end)
             case _:
                 assert_never(event)
         return ops

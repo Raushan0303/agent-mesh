@@ -36,10 +36,17 @@ from meshloop import (
     tool,
 )
 from meshloop._verdicts import NOTE_CHARS
-from meshloop.events import OutcomeRequested
+from meshloop.events import OutcomeRequested, ToolSpent
 from meshloop.recovery import scan
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.tools import StopRun, Toolbox, ToolOutcome, idempotency_key, in_flight
+from meshloop.tools import (
+    StopRun,
+    Toolbox,
+    ToolOutcome,
+    ToolResult,
+    idempotency_key,
+    in_flight,
+)
 from meshloop.verify import Verdict, did_not_happen, happened, still_unknown
 
 pytestmark = pytest.mark.asyncio
@@ -414,6 +421,22 @@ async def test_a_tool_that_stops_the_run_stops_it_whatever_its_check_says(verdic
     [done] = results(result)
     assert (done.verdict, done.verified, done.stop) == (verdict.kind, False, StopReason.ERROR)
     assert questions(result) == [] and llm.calls_made == 1 and len(bank.asked) == 1
+
+
+async def test_what_a_disputed_call_spent_is_in_the_log_before_a_person_is_asked():
+    """The tool reports what it spent, says it succeeded, and its check says that nothing happened. The call has no result to carry the cost, so it is stored on its own: the money is gone whatever the person answers."""
+    bank = Bank("returns", REFUSED)
+
+    @tool(verify=bank.check, side_effect=True)
+    async def pay(cents: int) -> ToolResult:
+        """Charge the card."""
+        return ToolResult("paid", cost_usd=0.25)
+
+    result = await drive(Agent("fake", provider=model(), tools=[pay]), "Pay.")
+    assert result.stop_reason is StopReason.OUTCOME_UNKNOWN and len(questions(result)) == 1
+    [spent] = [e for e in result.events if isinstance(e, ToolSpent)]
+    assert spent.cost_usd == 0.25
+    assert result.events.index(spent) < result.events.index(questions(result)[0])
 
 
 # ---- 3. After a cut-off -------------------------------------------------------------------------

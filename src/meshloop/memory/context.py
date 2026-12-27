@@ -44,7 +44,9 @@ from .._controls import Decision
 from ..agent import Agent
 from ..errors import ConfigError, ReplayError
 from ..events import RunStarted
+from ..guard import MEMORY_SOURCE, Outside, RunInput, split_outside
 from ..result import RunResult
+from ..tools import ToolContext
 from ..types import RunLimits, clean_text
 from .base import (
     MAX_FACT_CHARS,
@@ -192,7 +194,7 @@ class MemoryContext:
     async def arun(
         self,
         agent: Agent,
-        input: str | None = None,
+        input: RunInput | None = None,
         *,
         group: str | None = None,
         query: str | None = None,
@@ -201,6 +203,7 @@ class MemoryContext:
         outcomes: Mapping[str, str] | None = None,
         cancel: asyncio.Event | None = None,
         raise_limits: RunLimits | None = None,
+        parent: ToolContext | None = None,
     ) -> RunResult:
         """Start a run with recalled facts, or continue one, as ``Agent.arun`` does.
 
@@ -219,15 +222,16 @@ class MemoryContext:
         Bad arguments raise before the recall, and the recall happens before the run's first
         event is written, so a mistake, or a failed recall with ``strict=True``, leaves no log.
         """
-        if input is not None:
-            _check_input(input)
+        question = "" if input is None else split_outside(input)[0]  # refuses what is no input
+        if run_id is None and parent is not None:
+            run_id = parent.idempotency_key  # as Agent.arun does
         if run_id is not None:
             existing = await agent.aget(run_id)
             if existing is not None:
                 if input is not None:
                     started = existing.events[0]
                     assert isinstance(started, RunStarted)  # the fold refuses any other start
-                    if split_input(started.input)[1] != clean_text(input):
+                    if split_input(started.input)[1] != question:
                         raise ReplayError(
                             f"run {run_id!r} already exists with a different question"
                         )
@@ -237,6 +241,7 @@ class MemoryContext:
                     outcomes=outcomes,
                     cancel=cancel,
                     raise_limits=raise_limits,
+                    parent=parent,
                 )
         if input is None:
             raise ValueError("input= is required to start a new run")
@@ -249,8 +254,13 @@ class MemoryContext:
             )
         if raise_limits is not None:
             raise ValueError("a new run has no limits to raise: set them on the Agent")
-        composed = await self.compose(input, group=group, query=query, cancel=cancel)
-        return await agent.arun(composed, run_id=run_id, cancel=cancel)
+        composed = await self.compose(question, group=group, query=query, cancel=cancel)
+        asked: RunInput = composed
+        if _taints(parent) or not isinstance(input, str):  # each part keeps its own source
+            block = composed[: len(composed) - len(question)]
+            asked = [_recalled(block) if _taints(parent) else block]
+            asked += [input] if isinstance(input, str | Outside) else input
+        return await agent.arun(asked, run_id=run_id, cancel=cancel, parent=parent)
 
     async def _recall(
         self, query: str, group: str, cancel: asyncio.Event | None
@@ -299,6 +309,19 @@ class MemoryContext:
         logger.warning(
             "memory recall for group %r failed: %s; the run starts without memory", group, detail
         )
+
+
+def _taints(parent: ToolContext | None) -> bool:
+    """Whether all plain text of the input counts as outside text (see ``guard.Outside``)."""
+    return isinstance(parent, ToolContext) and parent.read_outside
+
+
+def _recalled(block: str) -> str | Outside:
+    """``block`` marked as what memory recalled, for an input whose plain text counts as the
+    parent agent's: a gate that trusts such tasks (``trusted_sources=["parent"]``) has not said
+    that it trusts memory. A block that recalled nothing has no fact in it to mark."""
+    empty = block in (context_block([]), unavailable_block())
+    return block if empty else Outside(block, MEMORY_SOURCE)
 
 
 def _check_input(input: object) -> str:

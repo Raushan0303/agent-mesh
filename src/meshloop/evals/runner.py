@@ -135,6 +135,7 @@ from ..agent import Agent, _priced_as
 from ..context import Compaction
 from ..errors import ConfigError, LogError, MeshloopError, ReplayError, RunBusyError
 from ..events import (
+    ChildrenWaiting,
     CompactionFailed,
     CompactionRequested,
     ContextCompacted,
@@ -152,7 +153,7 @@ from ..events import (
 )
 from ..journal import Journal, LeasingJournal
 from ..result import RunResult
-from ..state import RunState
+from ..state import RunState, waiting_reason
 from ..tools import _log_failure
 from ..types import Price, StopReason, Usage, clean_text
 from ._util import being_cancelled, describe, digest, maybe_await, provider_settings
@@ -428,7 +429,9 @@ class _TrialJournal:
     The spend is the SDK's own count (``RunState``, the one money rule): each run's log is
     folded as it is written, so the spend holds every reply's cost, the reservation of a
     call in flight, and each lost attempt at its call's reservation, exactly as the run's
-    own ``cost_usd`` does."""
+    own ``cost_usd`` does. An agent that the agent runs as a tool costs what its own log
+    says when it writes that through this journal too, and what its caller's log says when it
+    does not; never both."""
 
     def __init__(self, inner: Journal, spend: _Spend, leased: set[str], *, world: bool) -> None:
         self.inner = inner
@@ -448,7 +451,15 @@ class _TrialJournal:
         state = RunState.from_events([r.event for r in records])
         self._runs[run_id] = state
         # What the store held of the run was counted when the eval read the store.
-        self._counted.setdefault(run_id, state.cost_usd)
+        own, children = _own_cost(state), state.child_costs
+        if run_id not in self._counted:
+            self._counted[run_id] = own
+            for child, cost in children.items():
+                self._counted.setdefault(child, cost or 0.0)
+        else:  # counted as another run's child so far, its own children included
+            for child in children.keys() - self._counted.keys():
+                self._counted[child] = children[child] or 0.0
+                self._counted[run_id] -= self._counted[child]
         return state
 
     async def append(self, run_id: str, record: Record) -> None:
@@ -477,7 +488,12 @@ class _TrialJournal:
         if unknown and self.spend.limit is not None:
             model = event.model if isinstance(event, ModelResponded) else None
             raise _CostUnknown(run_id, model)
-        cost = state.cost_usd
+        self._count(run_id, _own_cost(state))
+        for child, cost in state.child_costs.items():
+            if child not in self._runs:  # one whose log is written here is counted from it
+                self._count(child, cost or 0.0)
+
+    def _count(self, run_id: str, cost: float) -> None:
         self.spend.spent += cost - self._counted.get(run_id, 0.0)
         self._counted[run_id] = cost
 
@@ -1186,6 +1202,11 @@ def _open_failure(events: Sequence[Event]) -> ModelFailed | CompactionFailed | N
     """The failed model call a run's log ends with, open: the provider could not serve it
     for now (``provider_unavailable``), and the next ``arun`` asks again. None otherwise."""
     last = events[-1] if events else None
+    if isinstance(last, ChildrenWaiting):  # the failed call is in the log of an agent it runs
+        if waiting_reason(last.children) is not StopReason.PROVIDER_UNAVAILABLE:
+            return None
+        note = next(c.note for c in last.children if c.stop_reason is not None)
+        return ModelFailed(turn=last.turn, error=note or "no reason given", retryable=True)
     return last if isinstance(last, ModelFailed | CompactionFailed) else None
 
 
@@ -1245,7 +1266,7 @@ def _spent_by_lost_attempts(events: Sequence[Event]) -> bool:
         if isinstance(e, ModelResponded | ContextCompacted | CompactionFailed)
         and e.cost_usd is not None
     )
-    return replies < budget
+    return replies + state.tool_cost_usd < budget
 
 
 def _lost_budget(result: RunResult, runs: int) -> str:
@@ -1261,11 +1282,18 @@ def _lost_budget(result: RunResult, runs: int) -> str:
 def _outcome_unknown(events: Sequence[Event]) -> bool:
     """Whether the run is paused because a side effect was cut off and nobody knows whether
     it took effect: its log ends with that pause, or, written before ``run_paused``, with the
-    request for that outcome."""
+    request for that outcome; or with a wait for an agent it runs, which is paused in that way."""
     last = events[-1] if events else None
     if isinstance(last, RunPaused):
         return last.kind == "outcome"
+    if isinstance(last, ChildrenWaiting):
+        return waiting_reason(last.children) is StopReason.OUTCOME_UNKNOWN
     return isinstance(last, OutcomeRequested)
+
+
+def _own_cost(state: RunState) -> float:
+    """What a run spent itself, without the runs its tools started."""
+    return state.cost_usd - sum(cost or 0.0 for cost in state.child_costs.values())
 
 
 def _outcome(grades: tuple[Grade, ...]) -> Outcome:

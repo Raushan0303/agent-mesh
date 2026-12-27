@@ -66,6 +66,7 @@ from meshloop.events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     CompactionFailed,
     CompactionRequested,
     ContextCompacted,
@@ -84,8 +85,10 @@ from meshloop.events import (
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
     VerdictKind,
+    WaitingChild,
     dump_record,
     load_record,
 )
@@ -94,7 +97,14 @@ from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls
 from meshloop.tools import idempotency_key
-from meshloop.types import AssistantMessage, RunLimits, StopReason, ToolCall, Usage
+from meshloop.types import (
+    AssistantMessage,
+    OutsideSpan,
+    RunLimits,
+    StopReason,
+    ToolCall,
+    Usage,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -350,6 +360,54 @@ OTHER_SHAPES = [
         id="tool_finished whose result the tool's check gave",
     ),
     pytest.param(
+        ToolSpent(turn=1, call_id="call_2", cost_usd=0.002, child_run_id=None),
+        id="tool_spent by an attempt that was cut off",
+    ),
+    pytest.param(
+        ToolSpent(turn=1, call_id="call_2", cost_usd=None, child_run_id="run-2"),
+        id="tool_spent, an unknown amount, by a run it started",
+    ),
+    pytest.param(
+        ChildrenWaiting(
+            turn=1,
+            children=(
+                WaitingChild(
+                    call_id="call_1",
+                    run_id="run-2",
+                    stop_reason=StopReason.NEEDS_APPROVAL,
+                    note=None,
+                ),
+                WaitingChild(call_id="call_2", run_id="run-3", stop_reason=None, note="busy"),
+            ),
+        ),
+        id="children_waiting",
+    ),
+    pytest.param(
+        ToolFinished(
+            turn=1,
+            call_id="call_2",
+            name="billing",
+            output="Error (exception): the agent ended with budget and no answer.",
+            error="exception",
+            cost_usd=None,
+            child_run_id="run-2",
+            partly_done=True,
+        ),
+        id="tool_finished of an agent that failed after it had acted",
+    ),
+    pytest.param(
+        RunStarted(
+            run_id="run-2",
+            input="Handle this: hello",
+            model="fake",
+            fingerprint="3f" * 32,
+            parent_run_id="run-1",
+            parent_call_id="call_2",
+            outside=(OutsideSpan(start=13, end=18, source="email"),),
+        ),
+        id="run_started by a call of another run, with outside text",
+    ),
+    pytest.param(
         OutcomeRequested(turn=1, call=EMAIL, note="it passed its 30 s timeout"),
         id="outcome_requested with a note",
     ),
@@ -576,6 +634,8 @@ async def test_the_test_data_has_one_of_every_event_type():
         "answer_rejected",
         "limits_raised",
         "run_picked_up",
+        "tool_spent",
+        "children_waiting",
     }
 
 
@@ -602,6 +662,9 @@ async def test_a_record_is_one_json_envelope_around_its_event():
                 "max_tool_calls": None,
             },
             "reset_tool_choice": False,
+            "parent_run_id": None,
+            "parent_call_id": None,
+            "outside": [],
         },
     }
 
@@ -3871,6 +3934,9 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-verified": StopReason.ANSWER,
     "golden-v1-shapes-picked-up": StopReason.ANSWER,
     "golden-v1-shapes-stored-verdict": StopReason.ANSWER,
+    # Agents called by agents, a tool's cost and outside input: golden_agent_shapes.py.
+    "golden-v1-shapes-tool-costs": StopReason.ANSWER,
+    "golden-v1-shapes-child-run": StopReason.ANSWER,
 }
 
 
@@ -4049,6 +4115,17 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     covers("tool_output_stored", "verified", values=[True, False])
     assert kinds("tool_output_stored", "verdict_note") == {"null", "str"}
     covers("run_picked_up", "pickups", values=[0, 1, 2])
+    # Agents called by agents, what tools spend, and outside text in the input.
+    assert kinds("run_started", "parent_run_id") == {"null", "str"}
+    assert kinds("run_started", "parent_call_id") == {"null", "str"}
+    covers("run_started", "outside", values=[[], [{"start": 22, "end": 43, "source": "email"}]])
+    assert kinds("tool_finished", "cost_usd") == {"null", "float"}
+    assert kinds("tool_finished", "child_run_id") == {"null", "str"}
+    covers("tool_finished", "partly_done", values=[True, False])
+    covers("tool_output_stored", "cost_usd", values=[0.005])
+    assert values_at(records, "tool_spent", "child_run_id")
+    waiting = [c for found in values_at(records, "children_waiting", "children") for c in found]
+    assert [c["stop_reason"] for c in waiting] == ["needs_approval", None]
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

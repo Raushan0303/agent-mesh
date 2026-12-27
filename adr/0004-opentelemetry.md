@@ -496,6 +496,10 @@ checks that neither key is in OpenTelemetry's semantic-conventions package.
 - The **segments carry neither key**. A backend that sums a key over all the spans of a trace,
   whatever their kind, gets the run's cost as well, and counts no call twice. What a segment
   cost stays under `meshloop.usage.cost_usd`, which no backend adds up by itself.
+- What **tools** report that they spent (added 2026-12-27, owner to confirm) is in the segment's
+  `meshloop.usage.cost_usd` and in `RunResult.cost_usd`, and on no span under the backends' keys. So
+  for such a run the keys add up to the cost of its model calls. An agent run as a tool has a trace
+  of its own, whose keys hold its calls: on the parent's tool span they would count twice.
 - A call whose cost the log cannot tell (a reply with no price, or a lost attempt with no
   reservation) has neither key: absent means unknown, and 0 would mean free. A backend may then
   show its own estimate for that call.

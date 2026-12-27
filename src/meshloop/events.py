@@ -35,6 +35,7 @@ from .types import (
     AssistantMessage,
     Frozen,
     ModelCost,
+    OutsideSpan,
     PrefixPart,
     RunLimits,
     StopReason,
@@ -75,6 +76,25 @@ class RunStarted(Frozen):
     # 0009). Kept here, so whoever continues the run sends what it would have sent. False in
     # logs written before the rule: those runs keep their forced choice.
     reset_tool_choice: bool = False
+    # The run and the tool call that started this one (``arun(parent=...)``), or neither.
+    parent_run_id: str | None = Field(default=None, min_length=1)
+    parent_call_id: str | None = Field(default=None, min_length=1)
+    # The parts of ``input`` the caller marked as text from outside, in order. The taint gate
+    # reads them; the model reads ``input`` as it is.
+    outside: tuple[OutsideSpan, ...] = ()
+
+    @model_validator(mode="after")
+    def _the_parent_and_the_outside_parts_make_sense(self) -> RunStarted:
+        if (self.parent_run_id is None) != (self.parent_call_id is None):
+            raise ValueError("parent_run_id and parent_call_id are set together or not at all")
+        if self.parent_run_id == self.run_id:
+            raise ValueError("a run cannot be its own parent")
+        at = 0
+        for span in self.outside:
+            if span.start < at or span.end > len(self.input):
+                raise ValueError("the outside parts of the input overlap, or end after it")
+            at = span.end
+        return self
 
 
 class ModelRequested(Frozen):
@@ -261,6 +281,14 @@ class ToolFinished(Frozen):
     # True: the check gave this output. The call was cut off, or its tool failed although the
     # action took effect; the tool itself never returned this output.
     verified: bool = False
+    # What the call says it spent, in USD, beyond any ``tool_spent`` before it. None: an amount
+    # it does not know, which makes the run's cost unknown. 0.0: nothing, or it did not say.
+    # With ``child_run_id``, a run the call started or continued, it is all that run has cost.
+    cost_usd: float | None = Field(default=0.0, ge=0, allow_inf_nan=False)
+    child_run_id: str | None = Field(default=None, min_length=1)
+    # True: the call failed after it had changed the outside world (an agent that paid, then
+    # ran out of budget), so asking for it again could do that twice.
+    partly_done: bool = False
 
 
 class ToolOutputStored(Frozen):
@@ -282,6 +310,46 @@ class ToolOutputStored(Frozen):
     verdict: VerdictKind | None = None
     verdict_note: str | None = None
     verified: bool = False
+    cost_usd: float | None = Field(default=0.0, ge=0, allow_inf_nan=False)  # as there
+    child_run_id: str | None = Field(default=None, min_length=1)
+
+
+class ToolSpent(Frozen):
+    """Money a tool call spent that no result of it holds: its attempt was cut off, or the agent
+    it runs waits, or it spent on more than one thing, or a hook spent it. Written as soon as the
+    agent hears of it, so the budget counts it whatever becomes of the call. That can be in a
+    later turn, when a thread that passed its timeout goes on.
+
+    ``cost_usd`` is added to what the run has spent. With ``child_run_id`` it is all that run
+    has cost so far, and replaces what was counted for it before. None: an unknown amount."""
+
+    type: Literal["tool_spent"] = "tool_spent"
+    turn: int
+    call_id: str
+    cost_usd: float | None = Field(ge=0, allow_inf_nan=False)
+    child_run_id: str | None = Field(min_length=1)
+
+
+class WaitingChild(Frozen):
+    """A run that a tool call started (``Agent.as_tool``) and that is not over. ``stop_reason``
+    is why it waits, as its own ``RunResult`` says: ``needs_approval``, ``outcome_unknown``,
+    ``provider_unavailable``. None: nobody knows, since another caller is driving it or going on
+    with it raised an exception, and ``note`` says which."""
+
+    call_id: str  # the call, in this run
+    run_id: str = Field(min_length=1)  # the run it started
+    stop_reason: StopReason | None
+    note: str | None
+
+
+class ChildrenWaiting(Frozen):
+    """The run paused because agents that its tool calls run (``Agent.as_tool``) are waiting.
+    Continue each child, then this run: the calls run again, and each one reads how its child
+    ended. One record for all of them, and none when a later ``arun`` finds nothing changed."""
+
+    type: Literal["children_waiting"] = "children_waiting"
+    turn: int
+    children: tuple[WaitingChild, ...] = Field(min_length=1)
 
 
 class ApprovalRequested(Frozen):
@@ -423,6 +491,8 @@ Event = Annotated[
     | ToolStarted
     | ToolFinished
     | ToolOutputStored
+    | ToolSpent
+    | ChildrenWaiting
     | ApprovalRequested
     | ApprovalDecided
     | OutcomeRequested
@@ -489,6 +559,7 @@ __all__ = [
     "ApprovalDecided",
     "ApprovalRequested",
     "CancelRequested",
+    "ChildrenWaiting",
     "CompactionFailed",
     "CompactionRequested",
     "ContextCompacted",
@@ -507,8 +578,10 @@ __all__ = [
     "ToolErrorKind",
     "ToolFinished",
     "ToolOutputStored",
+    "ToolSpent",
     "ToolStarted",
     "VerdictKind",
+    "WaitingChild",
     "dump_record",
     "load_record",
 ]

@@ -17,7 +17,8 @@ unless the old configuration stays available until those runs have ended.
 
     stranded = await recovery.deploy_check(journal, new_agents)  # [] means go ahead
 
-Give ``deploy_check`` every agent of the release, those that a tool runs included.
+Give ``deploy_check`` every agent of the release. It finds those behind ``Agent.as_tool`` by
+itself; an agent that a tool of your own runs must be in the list.
 
 A run whose own work kills the process (a segmentation fault, the out-of-memory killer) would
 kill every scan that picks it up. So ``scan`` counts its pickups in the run's log, drives the
@@ -58,11 +59,13 @@ from .events import (
     Record,
     RunPickedUp,
     RunStarted,
+    WaitingChild,
 )
 from .journal import Journal, LeasingJournal
 from .result import RunResult
 from .state import RunState
 from .tools import _exception_text, _redact_urls, idempotency_key
+from .types import StopReason
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,7 @@ _TAKE_BACK_S = 5.0
 # more than four hours after the first.
 _WAIT_GROWTH = 6
 
+_FOR_A_PERSON = (StopReason.NEEDS_APPROVAL, StopReason.OUTCOME_UNKNOWN)
 _NOT_CONTINUED = "run %r was not continued: %s"  # the run id, what went wrong
 
 
@@ -141,6 +145,10 @@ async def scan(
     call its tool again does not wait: one whose tool is a side effect and not idempotent
     pauses at once, to ask a person what the call did. From then on the child is continued as
     a run of its own.
+
+    A run that paused because an agent it runs (``Agent.as_tool``) waits is continued once that
+    child's log says that it no longer does: a person decided and the child went on, or the
+    ``outage_wait`` of the child's own failures is over.
 
     Each run is continued by the agent whose fingerprint is the one its log stores, under the
     run's lease. So two scans at the same moment, or a scan beside a worker that is still
@@ -292,13 +300,14 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
     deploy of these agents would strand. Runs that wait for a person count too, since the
     answer may come after the deploy, and so does a run whose log cannot be read.
 
-    Pass every agent of the release, also one that only a tool of another agent runs: a child
-    run it cannot continue would fail inside its parent's tool. Make the agents as the new
-    release will (they need no ``journal=``) and run this against the live journal before the
-    release. When it lists runs, let them finish on the old version first, or give the new
-    release an agent with the old configuration as well. It only reads, so a run that starts
-    after it is not covered: start none on the old version once you have checked."""
-    known = {agent.fingerprint for agent in agents}
+    Pass every agent of the release, also one that only a tool of your own runs: a child run it
+    cannot continue would fail inside its parent's tool. (The agents behind ``Agent.as_tool`` are
+    found through the agents that have them.) Make the agents as the new release will (they need
+    no ``journal=``) and run this against the live journal before the release. When it lists
+    runs, let them finish on the old version first, or give the new release an agent with the old
+    configuration as well. It only reads, so a run that starts after it is not covered: start
+    none on the old version once you have checked."""
+    known = {agent.fingerprint for agent in _with_their_agents(agents)}
     stranded = []
     for run_id in await _unfinished(journal)(paused=True):
         try:
@@ -315,6 +324,14 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
 def _check_pickup_limit(limit: int) -> None:
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ConfigError(f"pickup_limit must be a whole number, 1 or more, not {limit!r}")
+
+
+def _with_their_agents(agents: Sequence[Agent]) -> list[Agent]:
+    """``agents``, and every agent behind a tool of one of them, however deep."""
+    found = list(agents)
+    for agent in found:  # it grows while it is read; an agent cannot be a tool of itself
+        found += [tool.agent for tool in agent._agent_tools()]
+    return found
 
 
 def _unfinished(journal: Journal) -> _Unfinished:
@@ -422,8 +439,10 @@ class _Pickup:
     async def count(self, run: _Run) -> None:
         """Count this pickup in the run's log, before anything else happens. Called under the
         run's lease, so no two scans count at the same moment, and none passes the limit."""
-        if run.state.finished is not None or run.result().paused:
+        if run.state.finished is not None:
             return  # another worker drove it that far since this scan read it: nothing goes on
+        if run.result().paused and not run.state.child_waits:
+            return  # the same. (A run that waits for its agents goes on: it asks them again.)
         pickups = _in_a_row(run.state.events[-1], self.child_records)
         if self.limit is not None and pickups >= self.limit:
             raise _IsSetAside(pickups)
@@ -508,6 +527,29 @@ def _outage_left(records: Sequence[Record], outage_wait: float) -> float:
     return max(0.0, outage_wait * _WAIT_GROWTH ** (requests - 1) - elapsed)
 
 
+async def _children_left(journal: Journal, state: RunState, outage_wait: float) -> float:
+    """How many seconds a run that waits for its agents must still be left alone: until the
+    first of them may go on, by its own log. 0: go on now. Infinite: they all wait for a person."""
+    if not state.child_waits:
+        return 0.0
+    return min([await _child_left(journal, w, outage_wait) for w in state.child_waits.values()])
+
+
+async def _child_left(journal: Journal, child: WaitingChild, outage_wait: float) -> float:
+    records = await journal.load(child.run_id)
+    if not records:  # in a journal of its own: only what the parent last heard is known here
+        return math.inf if child.stop_reason in _FOR_A_PERSON else 0.0
+    state = _state(records)
+    if state.finished is not None:
+        return 0.0
+    if state.child_waits:
+        return await _children_left(journal, state, outage_wait)
+    undecided = any(call_id not in state.decisions for call_id in state.requested)
+    if undecided or any(c.id in state.outcome_requests for c in state.cut_off_calls()):
+        return math.inf
+    return _outage_left(records, outage_wait)
+
+
 def _warn(message: str, run_id: str, exc: BaseException) -> None:
     """Log what went wrong with a run, under this module's name. The secrets of a URL in the
     error are redacted, and the traceback, redacted too, goes out at DEBUG only: Python prints
@@ -541,19 +583,28 @@ async def _continue(
                 len(agents),
             )
             return None
-        if (left := _outage_left(records, outage_wait)) > 0:
+        state = _state(records)
+        if (left := await _children_left(journal, state, outage_wait)) == math.inf:
+            return None  # an agent it runs waits for a person
+        if (left := max(left, _outage_left(records, outage_wait))) > 0:
             logger.info("run %r waits %.0f s more after an outage of its model", run_id, left)
             return None
         # Its last record need not be the pause: another call of the turn may have ended after
         # it, or a person may have decided only some of the calls.
         found = await agent.aget(run_id)
-        if found is None or found.paused or found.finished:
+        waits = found is not None and found.paused and not state.child_waits
+        if found is None or waits or found.finished:
             return None  # finished: by another worker, since this scan listed it
         if _calls_to_repeat(records, agents):
             await _check_free(journal, agents, run_id)
         pickup = _Pickup(pickup_limit, await _child_records(journal, records))
         try:
-            return await agent._drive(run_id, opened=pickup.count)
+            result = await agent._drive(run_id, opened=pickup.count)
+            if pickup.written is not None and result.events[-1] == pickup.written:
+                # It came back and found nothing new, as when an agent it runs, with a journal
+                # of its own, still waits for its provider: no reason to set it aside.
+                await pickup.take_back(journal, run_id)
+            return result
         except (Exception, asyncio.CancelledError):
             # This process is alive, so the run did not kill it. (A SystemExit is not caught:
             # it is about to end the process, like a crash.)

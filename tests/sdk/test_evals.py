@@ -110,11 +110,12 @@ from meshloop.evals.runner import (
     TOOL_NOT_IN_KEY,
     agent_key,
 )
+from meshloop.events import CancelRequested
 from meshloop.guard import TaintGate
 from meshloop.providers import OpenAICompatible
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
-from meshloop.tools import Toolbox
+from meshloop.tools import Toolbox, ToolResult
 from meshloop.types import AssistantMessage, ModelRequest, ModelResponse, StopRun
 from meshloop.verify import happened, still_unknown
 
@@ -1496,6 +1497,116 @@ async def test_a_run_that_spent_its_own_budget_on_replies_is_still_a_failure(
     result = (await run(suite, store=tmp_path)).cases[0].results[0]
     assert result.stop_reason is StopReason.BUDGET
     assert result.outcome is Outcome.FAILED
+
+
+def with_a_child(child: Script, script: Script, **settings: Any) -> Any:
+    """An agent factory whose agent asks another one (``as_tool``). Both write to the eval's
+    journal, as both must to survive a crash."""
+
+    def make(setup: Setup) -> Agent:
+        clerk = Agent("fake", provider=child.llm(), tools=[lookup], journal=setup.journal)
+        return Agent(
+            "fake",
+            provider=script.llm(),
+            tools=[clerk.as_tool("clerk", "Looks up orders.")],
+            journal=setup.journal,
+            **settings,
+        )
+
+    return make
+
+
+ASKS_CLERK = calls(call("clerk", {"input": "Order 1?"}, id="k1"), cost_usd=COST)
+
+
+@pytest.mark.parametrize("budget", [None, 1.0])
+async def test_an_agent_run_as_a_tool_costs_a_trial_once(tmp_path, budget):
+    """The child's cost is in its own log and in the log of the run that called it, and both are written through the trial's journal. The report and the suite's budget count it once: two replies each, four in all, stored or live."""
+    child, script = Script(lookup_order_in_task, "shipped"), Script(ASKS_CLERK, "Order 1 shipped.")
+    suite = Suite("s", [a_case()], agent=with_a_child(child, script))
+    report = await run(suite, store=tmp_path, budget_usd=budget)
+    assert report.cases[0].results[0].outcome is Outcome.PASSED
+    assert report.cost_usd == pytest.approx(4 * COST)
+    again = await run(suite, store=tmp_path, budget_usd=budget)
+    assert again.cost_usd == pytest.approx(4 * COST) and child.calls == script.calls == 2
+
+
+async def test_the_suites_budget_counts_an_agent_run_as_a_tool_once():
+    """Two trials of four replies each cost $0.008, just under the budget. Counted in the child's log and again in its caller's, the first trial would have cost $0.006, and the second would have been stopped."""
+    child, script = Script(lookup_order_in_task, "shipped"), Script(ASKS_CLERK, "Order 1 shipped.")
+    suite = Suite("s", [a_case()], agent=with_a_child(child, script))
+    report = await run(suite, trials=2, concurrency=1, budget_usd=8.5 * COST)
+    assert not report.unfinished and child.calls == script.calls == 4
+
+
+async def test_a_childs_live_cost_is_not_set_back_by_what_its_caller_last_heard():
+    """The caller heard of $0.001 when the child's provider went down. The child has spent more since, so a later record of the caller must not set the suite's spend back to that."""
+    from meshloop.evals.runner import _Spend, _TrialJournal
+
+    spend = _Spend(limit=1.0)
+    journal = _TrialJournal(MemoryJournal(), spend, set(), world=False)
+    down = ProviderError("overloaded", status=503, retryable=True)
+    looks = calls(call("lookup", {"order": "1"}), cost_usd=COST)
+    replies = [looks, down, reply("shipped", cost_usd=COST)]
+    settings: dict[str, Any] = {"journal": journal, "prices": PRICED["prices"]}
+    child = Agent("fake", provider=FakeLLM(*replies), tools=[lookup], **settings)
+    tools = [child.as_tool("clerk", "Looks up orders.")]
+    boss = Agent("fake", provider=FakeLLM(ASKS_CLERK), tools=tools, **settings)
+    async with asyncio.timeout(TIMEOUT_S):
+        waits = await boss.arun("Order 1?", run_id="b")
+        assert spend.spent == pytest.approx(2 * COST)
+        (waiting,) = waits.waiting_children
+        assert (await child.arun(run_id=waiting.run_id)).ok
+        await journal.append("b", Record(seq=len(waits.events), event=CancelRequested()))
+    assert spend.spent == pytest.approx(3 * COST)
+
+
+async def test_a_suite_budget_stops_a_trial_inside_an_agent_it_runs(tmp_path):
+    """The first reply of the child spends what the suite had left. The trial stops there, and the next eval goes on with both runs: no reply is paid twice."""
+    child, script = Script(lookup_order_in_task, "shipped"), Script(ASKS_CLERK, "Order 1 shipped.")
+    suite = Suite("s", [a_case()], agent=with_a_child(child, script))
+    stopped = await run(suite, store=tmp_path, budget_usd=2 * COST)
+    assert [(u.trial, u.reason) for u in stopped.unfinished] == [(0, "budget")]
+    assert (script.calls, child.calls) == (1, 1)
+    done = await run(suite, store=tmp_path, budget_usd=1.0)
+    assert done.cases[0].results[0].outcome is Outcome.PASSED
+    assert (script.calls, child.calls) == (2, 2)
+    assert done.cost_usd == pytest.approx(4 * COST)
+
+
+async def test_an_outage_inside_an_agent_it_runs_is_an_outage_of_the_trial(tmp_path):
+    """The provider of the child is down, so the parent's run waits for it, open. That is an error to run again, never a failure of the agent, and the next eval goes on with the same runs."""
+    provider = {"up": False}
+
+    def answer(_request: ModelRequest) -> str:
+        if not provider["up"]:
+            raise ProviderError("overloaded", status=503, retryable=True)
+        return "shipped"
+
+    child = Script(answer)
+    suite = Suite(
+        "s", [a_case()], agent=with_a_child(child, Script(ASKS_CLERK, "Shipped: shipped"))
+    )
+    first = (await run(suite, store=tmp_path)).cases[0].results[0]
+    assert first.outcome is Outcome.ERROR and first.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert "overloaded" in (first.error or "")
+    provider["up"] = True
+    second = (await run(suite, store=tmp_path)).cases[0].results[0]
+    assert second.outcome is Outcome.PASSED and second.run_id == first.run_id
+
+
+async def test_what_a_tool_spent_is_the_agents_own_spending(tmp_path):
+    """The run's budget went on a paid tool, not on lost attempts: that is a failure of the agent, though a lost attempt is in the log too."""
+
+    @tool
+    def lookup(order: str) -> ToolResult:
+        """Look up an order, for a fee."""
+        return ToolResult("shipped", cost_usd=0.01)
+
+    script = Script(lookup_order_in_task, "Order 1 shipped.", lost=1)
+    agent = agent_from(script, tools=[lookup], budget_usd=0.01, **PRICED)
+    result = (await run(Suite("s", [a_case()], agent=agent), store=tmp_path)).cases[0].results[0]
+    assert result.stop_reason is StopReason.BUDGET and result.outcome is Outcome.FAILED
 
 
 def slow_sender(inbox: list[str], slow: dict[str, bool]) -> Any:

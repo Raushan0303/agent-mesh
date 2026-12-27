@@ -1,0 +1,1143 @@
+"""An agent as a tool of another agent (``Agent.as_tool``): one run per call, whatever happens to
+either of them.
+
+Each section is one promise. Most tests use a payment: the billing agent pays, and then something
+goes wrong with it, while the agent that called it has a model that asks again whenever it does not
+read that the bill is paid, as real models do. FakeLLM plays the models; nothing here uses a network
+or waits on a clock.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+import pytest
+
+from meshloop import (
+    Agent,
+    ConfigError,
+    Hooks,
+    JsonlJournal,
+    MemoryJournal,
+    ModelRequest,
+    ModelResponse,
+    Price,
+    ProviderError,
+    ReplayError,
+    RunBusyError,
+    RunResult,
+    StopReason,
+    StorageError,
+    ToolContext,
+    ToolFinished,
+    ToolStarted,
+    Usage,
+    tool,
+)
+from meshloop.events import ChildrenWaiting, OutcomeRequested, RunStarted, ToolSpent
+from meshloop.recovery import deploy_check, scan, set_aside
+from meshloop.testing import FakeLLM, call, calls, refusal, reply
+from meshloop.types import StopRun
+
+pytestmark = pytest.mark.asyncio
+
+T = TypeVar("T")
+
+ONE_PAYMENT = (
+    "an agent run as a tool does its work once: a pause, an outage, a crash or a failure of its "
+    "run never starts a second one"
+)
+CHILD_SPEND = (
+    "what an agent run as a tool spends counts in the budget of the run that called it, however "
+    "its run ends"
+)
+
+OUTAGE = ProviderError("overloaded", status=503, retryable=True)
+FREE = Price(input=0, output=0)  # only what the script says a reply cost
+BROKEN = ProviderError("bad request", status=400, retryable=False)
+
+
+async def bounded(awaitable: Awaitable[T], seconds: float = 10.0) -> T:
+    async with asyncio.timeout(seconds):
+        return await awaitable
+
+
+class Insists:
+    """A model that wants one bill paid. It asks the billing agent, and asks again, in new words,
+    until it reads that the bill is paid or has asked six times."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+        self.read: list[str] = []
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        last = request.messages[-1]
+        if last.role == "tool":
+            self.read.append(str(last.content))
+        if (self.read and "bill is paid" in self.read[-1]) or self.asked == 6:
+            return reply("done", cost_usd=0.0)
+        self.asked += 1
+        task = {"input": f"Pay bill b1, please (request {self.asked})."}
+        return calls(call("billing", task, id=f"ask{self.asked}"), cost_usd=0.0)
+
+
+class Desk:
+    """A billing agent that pays, and the agent that calls it. ``after``: what the billing agent's
+    model does once it has paid. Each ``billing()`` and ``boss()`` is a new object, as after a
+    restart; the script of the billing model and the insisting model go on."""
+
+    def __init__(
+        self,
+        *after: Any,
+        journal: Any = None,
+        pay: Callable[..., Any] | None = None,
+        idempotent: bool = True,
+        requires_approval: bool = False,
+        **settings: Any,
+    ) -> None:
+        self.payments: list[str] = []
+        self.journal = journal or MemoryJournal()
+        self.llm = FakeLLM(calls(call("pay", {"bill": "b1"}, id="p1")), *after)
+        self.model = Insists()
+        self.settings = settings
+
+        async def paying(bill: str, ctx: ToolContext) -> str:
+            self.payments.append(ctx.idempotency_key)
+            return "paid"
+
+        self.pay = tool(
+            pay or paying,
+            name="pay",
+            description="Pay a bill.",
+            idempotent=idempotent,
+            side_effect=True,
+            requires_approval=requires_approval,
+        )
+
+    def billing(self) -> Agent:
+        return Agent(
+            "billing", provider=self.llm, tools=[self.pay], journal=self.journal, **self.settings
+        )
+
+    def boss(self, **settings: Any) -> Agent:
+        return Agent(
+            "boss",
+            provider=self.model,
+            tools=[self.billing().as_tool("billing", "Pays bills.")],
+            journal=self.journal,
+            loop_limit=None,
+            **settings,
+        )
+
+    async def run(self, **more: Any) -> RunResult:
+        given = {} if "again" in more else {"input": "Pay my bill once."}
+        more.pop("again", None)
+        return await bounded(self.boss().arun(**given, run_id="boss", **more))
+
+    async def again(self, **more: Any) -> RunResult:
+        return await self.run(again=True, **more)
+
+
+class Hangs:
+    """A step of a model's script that never answers. ``reached`` is set once it is asked."""
+
+    def __init__(self) -> None:
+        self.reached = asyncio.Event()
+
+    async def __call__(self, _request: ModelRequest) -> ModelResponse:
+        self.reached.set()
+        await asyncio.Event().wait()
+        raise AssertionError("it was never to answer")
+
+
+async def killed(running: Awaitable[RunResult], hangs: Hangs) -> None:
+    """Drive a run until ``hangs`` is asked, and stop it there, as when its process dies."""
+    task = asyncio.ensure_future(running)
+    await bounded(hangs.reached.wait())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def logs_in(folder: Path) -> int:
+    return len(list(folder.glob("*.jsonl")))
+
+
+def child_of(result: RunResult) -> str:
+    (child,) = result.waiting_children
+    return child.run_id
+
+
+def events_of(result: RunResult, kind: type[T]) -> list[T]:
+    return [event for event in result.events if isinstance(event, kind)]
+
+
+# ---- 1. One run per call (R-1) ----------------------------------------------------------------
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_slow_agent_is_waited_for():
+    """The default 30 s timeout of a hand-written tool cut a slow agent off after it had paid, and the model asked for the payment again. as_tool has no timeout of its own."""
+    asked, late = asyncio.Event(), asyncio.Event()
+
+    async def slow(_request: ModelRequest) -> ModelResponse:
+        asked.set()
+        await late.wait()
+        return reply("The bill is paid.")
+
+    desk = Desk(slow)
+    assert desk.boss().toolbox.get("billing").timeout_s == float("inf")
+    running = asyncio.create_task(desk.run())
+    await bounded(asked.wait())
+    late.set()
+    result = await running
+    assert result.ok and len(desk.payments) == 1 and desk.model.asked == 1
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_an_outage_of_the_agents_model_pauses_the_caller_and_costs_no_second_payment():
+    """The billing agent pays, and its provider goes down. By hand, its None answer became 'null', the model asked again, and a new run paid again. Now the caller stops provider_unavailable as well, names the run it waits for, and the next arun goes on with that run."""
+    desk = Desk(OUTAGE, OUTAGE, reply("The bill is paid."))
+    down = await desk.run()
+    assert down.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert not down.finished and not down.paused and "overloaded" in down.error
+
+    still = await desk.again()
+    assert still.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert child_of(still) == child_of(down)
+
+    up = await desk.again()
+    assert up.ok and up.waiting_children == ()
+    assert len(desk.payments) == 1 and desk.model.read == ["The bill is paid."]
+    assert len(events_of(up, ToolStarted)) == 1  # polls are no attempts
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_an_approval_inside_the_agent_pauses_the_caller():
+    """The billing agent's tool needs a person. By hand the parent answered 'I refunded you' over a child that waited forever. Now the caller needs approval too, and once the child was approved and has ended, the caller reads its answer."""
+    desk = Desk(reply("The bill is paid."), requires_approval=True)
+    paused = await desk.run()
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL and paused.paused
+    assert paused.pending_approvals == ()  # nothing of its own to decide
+    assert desk.payments == [] and desk.model.read == []
+
+    child = child_of(paused)
+    waiting = await desk.billing().aget(child)
+    assert [c.id for c in waiting.pending_approvals] == ["p1"]
+    assert (await bounded(desk.billing().arun(run_id=child, approvals={"p1": True}))).ok
+    done = await desk.again()
+    assert done.ok and len(desk.payments) == 1 and desk.model.asked == 1
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_payment_whose_outcome_is_unknown_pauses_the_caller():
+    """x4: the payment call timed out, so nobody knows whether it went through. By hand the parent read 'null' and a second child charged again. Now the caller pauses with the child's question, and reads the answer after a person told the child what happened."""
+    charged: list[str] = []
+
+    async def pay(bill: str) -> str:
+        charged.append(bill)
+        raise httpx.ReadTimeout("no answer")
+
+    desk = Desk(reply("The bill is paid."), pay=pay, idempotent=False)
+    paused = await desk.run()
+    assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN and paused.paused
+    assert paused.unknown_outcomes == ()  # the question is the child's
+    child = child_of(paused)
+    told = await bounded(desk.billing().arun(run_id=child, outcomes={"p1": "Paid: receipt 7."}))
+    assert told.ok
+    assert (await desk.again()).ok
+    assert charged == ["b1"] and desk.model.asked == 1
+
+
+ENDS = {
+    "its budget": ((), {"budget_usd": 0.001, "prices": {"billing": FREE}}, StopReason.BUDGET),
+    "its turns": ((), {"max_turns": 1}, StopReason.MAX_TURNS),
+    "an error": ((BROKEN,), {}, StopReason.ERROR),
+    "a refusal": ((refusal(),), {}, StopReason.REFUSED),
+    "a cut-off reply": ((reply(None, finish_reason="length"),), {}, StopReason.MAX_TOKENS),
+}
+
+
+@pytest.mark.parametrize("ending", ENDS)
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_an_agent_that_fails_after_it_paid_is_an_error_and_a_person_decides_on_another_try(
+    ending: str,
+):
+    """The billing agent pays, and then ends without an answer. The model reads an error that says what was already done, and asks again all the same. That second call waits for a person; denied, nothing more is paid."""
+    after, settings, reason = ENDS[ending]
+    paid: list[str] = []
+
+    async def pay(bill: str, ctx: ToolContext) -> str:
+        paid.append(ctx.idempotency_key)
+        ctx.report_cost(0.002)  # the bank's fee, which is more than the budget in the first case
+        return "paid"
+
+    desk = Desk(*after, pay=pay, **settings)
+    asks = await desk.run()
+
+    assert asks.stop_reason is StopReason.NEEDS_APPROVAL
+    assert [c.id for c in asks.pending_approvals] == ["ask2"]
+    (read,) = desk.model.read
+    assert read.startswith(f"Error (exception): the agent ended with {reason.value} and no answer")
+    assert 'already done this: pay({"bill": "b1"}) -> paid' in read
+    assert "Do not ask for any of it again" in read
+    assert len(paid) == 1
+
+    asks = await desk.again(approvals={"ask2": False})
+    assert asks.stop_reason is StopReason.NEEDS_APPROVAL  # it insists: each new call is decided
+    assert len(paid) == 1
+
+
+async def test_a_person_may_let_the_agent_try_again():
+    """The decision is a real one: approved, the second call starts a run of its own, under a key of its own."""
+    desk = Desk(BROKEN)
+    asks = await desk.run()
+    desk.llm.extend(calls(call("pay", {"bill": "b1"}, id="p1")), reply("The bill is paid."))
+    done = await desk.again(approvals={"ask2": True})
+    assert asks.stop_reason is StopReason.NEEDS_APPROVAL and done.ok
+    assert len(set(desk.payments)) == 2
+
+
+async def test_an_agent_that_fails_before_it_acted_may_simply_be_asked_again():
+    """Nothing was done, and the error says so, so the model may try again without a person."""
+    desk = Desk()
+    desk.llm = FakeLLM(
+        BROKEN, calls(call("pay", {"bill": "b1"}, id="p1")), reply("The bill is paid.")
+    )
+    result = await desk.run()
+    assert result.ok and len(desk.payments) == 1 and desk.model.asked == 2
+    assert "It had changed nothing in the outside world" in desk.model.read[0]
+    assert [e.partly_done for e in events_of(result, ToolFinished)] == [False, False]
+
+
+async def test_an_agent_that_only_reads_is_no_side_effect():
+    """An agent without side effects can run beside others, start again after a crash, and be asked again after an error, so its tool is read-only, and no tool_started is written for it."""
+
+    @tool
+    def look(at: str) -> str:
+        """Look at something."""
+        return "seen"
+
+    reader = Agent("r", provider=FakeLLM(BROKEN, reply("found")), tools=[look])
+    ask = [calls(call("reader", {"input": "look"}, id=f"c{n}")) for n in (1, 2)]
+    boss = Agent(
+        "b", provider=FakeLLM(*ask, reply("done")), tools=[reader.as_tool("reader", "Reads.")]
+    )
+    result = await bounded(boss.arun("go"))
+    assert result.ok and not events_of(result, ToolStarted)
+    ended = [(e.error, e.output) for e in events_of(result, ToolFinished)]
+    assert ended[0][0] == "exception" and ended[1] == (None, "found")
+    assert not reader.as_tool("reader", "Reads.").side_effect
+    # An agent of an agent that acts is one that acts.
+    acts = Desk().billing().as_tool("billing", "Pays.")
+    middle = Agent("m", provider=FakeLLM(), tools=[acts]).as_tool("middle", "Hands on.")
+    assert acts.side_effect and acts.idempotent and middle.side_effect
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_busy_agent_is_no_error_for_the_model():
+    """Somebody else drives the child's run (a second worker). Told to the model as an error, it would ask for the payment again. The caller's arun raises RunBusyError instead, both runs stay open, and the next arun reads the child's answer."""
+    desk = Desk(OUTAGE, reply("The bill is paid."))
+    child = child_of(await desk.run())
+    async with desk.journal.lease(child):
+        with pytest.raises(RunBusyError):
+            await desk.again()
+    left = await desk.boss().aget("boss")
+    assert left.stop_reason is None and "RunBusyError" in left.error
+    assert (await desk.again()).ok
+    assert len(desk.payments) == 1 and desk.model.read == ["The bill is paid."]
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_crash_while_the_agent_runs_goes_on_with_its_run(tmp_path: Path):
+    """The process dies after the payment, while the billing agent's model writes. A new process, with new agents over the same files, goes on with both runs: one payment, one child run."""
+
+    hangs = Hangs()
+    desk = Desk(hangs, reply("The bill is paid."), journal=JsonlJournal(tmp_path))
+    await killed(desk.run(), hangs)
+    desk.journal = JsonlJournal(tmp_path)
+    result = await desk.again()
+    assert result.ok and len(desk.payments) == 1 and desk.model.asked == 1
+    assert logs_in(tmp_path) == 2
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_the_log_of_a_child_that_is_gone_is_a_question_for_a_person():
+    """The caller's log says that the call's run was there, and the journal no longer has it. Started again, it would pay again, so a person is asked, and their report is the result."""
+    desk = Desk(OUTAGE)
+    child = child_of(await desk.run())
+    del desk.journal._runs[child]
+    asks = await desk.again()
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert [c.id for c in asks.unknown_outcomes] == ["ask1"]
+    assert f"the log of the run it started, {child}, is gone" in asks.error
+    done = await desk.again(outcomes={"ask1": "The bill is paid."})
+    assert done.ok and len(desk.payments) == 1
+
+
+async def _nap(_seconds: float) -> None:
+    return None
+
+
+async def cut_off_three_times(desk: Desk, hangs: list[Hangs], patch: pytest.MonkeyPatch) -> str:
+    """The caller's process dies each time while the billing agent's model is asked."""
+    patch.setattr("meshloop.agent._sleep", _nap)
+    for hang in hangs:
+        await killed(desk.run(), hang)
+    return (await desk.again()).error or ""
+
+
+async def blocked_by_a_hook(desk: Desk, hangs: list[Hangs], _patch: pytest.MonkeyPatch) -> str:
+    """The process dies once, and then a hook forbids running the call again."""
+
+    class Closed(Hooks):
+        def before_tool(self, call: Any, ctx: ToolContext) -> str | None:
+            return "maintenance"
+
+    await killed(desk.run(), hangs[0])
+    return (await bounded(desk.boss(hooks=[Closed()]).arun(run_id="boss"))).error or ""
+
+
+@pytest.mark.parametrize("ask", [cut_off_three_times, blocked_by_a_hook])
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_report_cannot_replace_a_run_that_is_still_open(
+    ask: Any, monkeypatch: pytest.MonkeyPatch
+):
+    """The caller was cut off before the billing agent paid, and a person is asked about the call. 'It did not pay' is true at that moment. Taken as the result, it made the model ask again, and a scan then went on with the first run too: two payments. Now the report is refused and names the run, and the caller reads how that run ended."""
+    hangs = [Hangs() for _ in range(3 if ask is cut_off_three_times else 1)]
+    desk = Desk()
+    pays = calls(call("pay", {"bill": "b1"}, id="p1"))
+    desk.llm = FakeLLM(*hangs, pays, reply("The bill is paid."))
+    question = await ask(desk, hangs, monkeypatch)
+    asked = await desk.boss().aget("boss")
+    child = events_of(asked, ToolStarted)[0].idempotency_key
+    assert asked.stop_reason is StopReason.OUTCOME_UNKNOWN and f"as run {child}" in question
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match=f"run '{child}', which is still open"):
+            await desk.again(outcomes={"ask1": "It did not pay."})
+    assert (await desk.boss().aget("boss")).events == asked.events  # nothing was written
+
+    (went_on,) = await bounded(scan(desk.journal, workers(desk), outage_wait=0))
+    assert went_on.run_id == child and went_on.ok
+    done = await desk.again()
+    assert done.ok and desk.model.read == ["The bill is paid."]
+    assert await bounded(scan(desk.journal, workers(desk), outage_wait=0)) == []
+    assert len(desk.payments) == 1
+
+
+async def test_a_report_waits_until_the_childs_log_can_be_read(monkeypatch: pytest.MonkeyPatch):
+    """Whether the child's run is open cannot be told, so the report is not taken: arun raises what reading the log raised, and writes nothing."""
+    hangs = [Hangs() for _ in range(3)]
+    desk = Desk()
+    desk.llm = FakeLLM(*hangs)
+    await cut_off_three_times(desk, hangs, monkeypatch)
+    before = await desk.boss().aget("boss")
+    load = desk.journal.load
+
+    async def fails(run_id: str) -> Any:
+        if run_id != "boss":
+            raise StorageError("disk")
+        return await load(run_id)
+
+    monkeypatch.setattr(desk.journal, "load", fails)
+    with pytest.raises(StorageError, match="disk"):
+        await desk.again(outcomes={"ask1": "It did not pay."})
+    assert (await desk.boss().aget("boss")).events == before.events
+
+
+async def test_a_report_on_a_tool_of_your_own_says_which_run_it_leaves_open(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Only that tool knows what it makes of the run it started, so the report counts. The WARNING names the run that may still act."""
+    desk = Desk()
+    hangs = Hangs()
+    desk.llm = FakeLLM(hangs)
+
+    @tool(side_effect=True)
+    async def billing(input: str, ctx: ToolContext) -> str:
+        """Pays bills."""
+        return (await desk.billing().arun(input, parent=ctx)).answer or ""
+
+    def boss() -> Agent:
+        return Agent("boss", provider=desk.model, tools=[billing], journal=desk.journal)
+
+    await killed(boss().arun("Pay my bill.", run_id="boss"), hangs)
+    asks = await bounded(boss().arun(run_id="boss"))
+    child = events_of(asks, ToolStarted)[0].idempotency_key
+    done = await bounded(boss().arun(run_id="boss", outcomes={"ask1": "The bill is paid."}))
+    assert done.ok and f"run '{child}', which it started, is still open" in caplog.text
+
+
+@pytest.mark.parametrize("names_the_run", [True, False])
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_failed_tool_of_the_agents_own_may_have_acted(names_the_run: bool):
+    """The billing agent pays through a tool of its own, which runs a third agent, reports what that run cost, and raises because it did not answer. That run had paid. Naming the run beside its cost was read as 'it changed nothing', so the model asked again and paid four times. Only an agent run as a tool can say that it did nothing."""
+    desk = Desk(BROKEN)
+    payer = desk.billing()
+
+    @tool(idempotent=True)
+    async def hand_on(task: str, ctx: ToolContext) -> str:
+        """Pay through another agent."""
+        result = await payer.arun(task, parent=ctx)
+        ctx.report_cost(result.cost_usd, child_run_id=result.run_id if names_the_run else None)
+        raise RuntimeError(f"it ended with {result.stop_reason}")
+
+    middle = Agent(
+        "middle",
+        provider=FakeLLM(calls(call("hand_on", {"task": "b1"}, id="m1")), BROKEN),
+        tools=[hand_on],
+        journal=desk.journal,
+    )
+    boss = Agent(
+        "boss",
+        provider=desk.model,
+        tools=[middle.as_tool("billing", "Pays bills.")],
+        journal=desk.journal,
+        loop_limit=None,
+    )
+    asks = await bounded(boss.arun("Pay my bill once.", run_id="boss"))
+    assert asks.stop_reason is StopReason.NEEDS_APPROVAL and len(desk.payments) == 1
+    assert "had already done this: hand_on" in desk.model.read[0]
+
+
+async def test_an_agent_between_passes_on_that_nothing_was_done():
+    """The third agent failed before it acted, and its own log says so. The agent between tells its caller the same, and nobody is asked."""
+    desk = Desk()
+    desk.llm = FakeLLM(BROKEN)
+    middle = Agent(
+        "middle",
+        provider=FakeLLM(calls(call("pay_it", {"input": "b1"}, id="m1")), BROKEN),
+        tools=[desk.billing().as_tool("pay_it", "Pays.")],
+        journal=desk.journal,
+    )
+    boss = Agent(
+        "boss",
+        provider=FakeLLM(calls(call("billing", {"input": "b1"}, id="b1")), reply("It failed.")),
+        tools=[middle.as_tool("billing", "Pays bills.")],
+        journal=desk.journal,
+    )
+    result = await bounded(boss.arun("Pay my bill once."))
+    (ended,) = events_of(result, ToolFinished)
+    assert result.ok and "It had changed nothing" in ended.output and not ended.partly_done
+
+
+async def test_a_run_that_waits_writes_nothing_when_nothing_changed(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A worker may poll a waiting run every second for a week. A poll that finds the child as it was writes no record: not a start, not a cost, not a wait. Nor does it warn of a cost that the log is missing."""
+    desk = Desk(requires_approval=True)
+    first = await desk.run()
+    for _ in range(3):
+        again = await desk.again()
+        assert again.stop_reason is StopReason.NEEDS_APPROVAL
+    assert again.events == first.events
+    assert len(events_of(again, ChildrenWaiting)) == 1
+    assert "before its log held" not in caplog.text
+
+
+def pressed() -> asyncio.Event:
+    stop = asyncio.Event()
+    stop.set()
+    return stop
+
+
+async def test_a_cancel_of_a_run_that_waits_ends_the_child_too():
+    """A person gives up on a run whose child waits for its provider. Both end cancelled, no model is called, and the result says what the child had done. Nobody is asked anything."""
+    desk = Desk(OUTAGE)
+    child = child_of(await desk.run())
+    ended = await desk.again(cancel=pressed())
+    assert ended.stop_reason is StopReason.CANCELLED and ended.finished
+    (result,) = events_of(ended, ToolFinished)
+    assert "ended with cancelled" in result.output and "-> paid" in result.output
+    left = await desk.billing().aget(child)
+    assert left is not None and left.stop_reason is StopReason.CANCELLED
+    assert desk.llm.calls_made == 2 and len(desk.payments) == 1
+
+
+async def test_a_cancel_reaches_a_child_that_is_running():
+    """as_tool has no timeout, so a cancel that waited for the child's whole run could wait for hours. It stops the child between two of its steps."""
+    stop = asyncio.Event()
+
+    async def pay(bill: str) -> str:
+        stop.set()
+        return "paid"
+
+    desk = Desk(reply("never read"), pay=pay)
+    ended = await desk.run(cancel=stop)
+    assert ended.stop_reason is StopReason.CANCELLED and desk.llm.calls_made == 1
+    assert "-> paid" in events_of(ended, ToolFinished)[0].output
+
+
+async def test_a_cancel_buries_no_open_question_of_the_child_and_its_end_beats_a_report():
+    """The child's payment was cut off, so the cancel cannot end it: the caller asks, and names the child's run. A person tells the child what happened. The caller then reads that from the child's log, and a wrong report made to the caller is left out."""
+
+    async def pay(bill: str) -> str:
+        raise httpx.ReadTimeout("no answer")
+
+    desk = Desk(pay=pay, idempotent=False)
+    child = child_of(await desk.run())
+    asks = await desk.again(cancel=pressed())
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert [c.id for c in asks.unknown_outcomes] == ["ask1"] and child in asks.error
+    told = await bounded(desk.billing().arun(run_id=child, outcomes={"p1": "Paid: receipt 7."}))
+    assert told.stop_reason is StopReason.CANCELLED
+    ended = await desk.again(outcomes={"ask1": "It did not pay."})
+    assert ended.stop_reason is StopReason.CANCELLED
+    (result,) = events_of(ended, ToolFinished)
+    assert "Paid: receipt 7." in result.output and not result.reported
+
+
+async def test_a_cancel_that_cannot_reach_the_child_is_logged_and_asked_about(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Another worker drives the child, so it cannot be stopped from here. The caller asks a person, and the log says why."""
+    desk = Desk(OUTAGE)
+    child = child_of(await desk.run())
+    async with desk.journal.lease(child):
+        asks = await desk.again(cancel=pressed())
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert f"did not reach run '{child}'" in caplog.text
+    assert (await desk.again()).stop_reason is StopReason.CANCELLED  # it is free now
+
+
+async def test_two_children_side_by_side_are_both_named_and_both_finish():
+    """Two agents that only read run together. Of two whose provider is down, both are named, and the run goes on once both have ended, however many polls that takes."""
+    readers = [Agent("r", provider=FakeLLM(OUTAGE), journal=MemoryJournal()) for _ in range(2)]
+    asked = calls(call("one", {"input": "x"}, id="c1"), call("two", {"input": "x"}, id="c2"))
+    boss = Agent(
+        "b",
+        provider=FakeLLM(asked, reply("done")),
+        tools=[r.as_tool(name, "Reads.") for r, name in zip(readers, ("one", "two"), strict=True)],
+    )
+    paused = await bounded(boss.arun("go", run_id="b"))
+    assert [c.call_id for c in paused.waiting_children] == ["c1", "c2"]
+    readers[0].provider.extend(reply("found"))  # type: ignore[attr-defined]
+    readers[1].provider.extend(OUTAGE, reply("found"))  # type: ignore[attr-defined]
+    paused = await bounded(boss.arun(run_id="b"))
+    assert [c.call_id for c in paused.waiting_children] == ["c2"]
+    assert (await bounded(boss.arun(run_id="b"))).ok
+
+
+@pytest.mark.parametrize("acts", [True, False], ids=["it pays", "it only reads"])
+async def test_a_call_after_an_agent_that_waits_does_not_start(acts: bool):
+    """The email 'your bill is paid' comes after the payment in one reply. While the agent that pays waits, the email does not go out; nor does it while an agent that only looks the bill up waits."""
+    desk = Desk(OUTAGE, reply("The bill is paid."))
+    child = desk.billing()
+    if not acts:
+        child = Agent("r", provider=FakeLLM(OUTAGE, reply("found")), journal=desk.journal)
+    sent: list[str] = []
+
+    @tool(side_effect=True)
+    def email(text: str) -> str:
+        """Send an email."""
+        sent.append(text)
+        return "sent"
+
+    asked = calls(
+        call("billing", {"input": "Pay b1."}, id="c1"), call("email", {"text": "paid"}, id="c2")
+    )
+    boss = Agent(
+        "b",
+        provider=FakeLLM(asked, reply("done")),
+        tools=[child.as_tool("billing", "Pays."), email],
+        journal=desk.journal,
+    )
+    assert (await bounded(boss.arun("go", run_id="b"))).waiting_children and sent == []
+    assert (await bounded(boss.arun(run_id="b"))).ok and sent == ["paid"]
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_a_pause_goes_up_through_an_agent_between():
+    """A boss, a clerk and the billing agent. The payment's approval pauses all three; decided on the billing run, the boss alone is continued, and goes on with the clerk."""
+    desk = Desk(reply("The bill is paid."), requires_approval=True)
+    clerk = Agent(
+        "clerk",
+        provider=FakeLLM(
+            calls(call("billing", {"input": "Pay b1."}, id="k1")), reply("The bill is paid.")
+        ),
+        tools=[desk.billing().as_tool("billing", "Pays.")],
+        journal=desk.journal,
+    )
+    boss = Agent(
+        "boss",
+        provider=desk.model,
+        tools=[clerk.as_tool("billing", "Has bills paid.")],
+        journal=desk.journal,
+    )
+    paused = await bounded(boss.arun("Pay.", run_id="boss"))
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    billing = child_of(await clerk.aget(child_of(paused)))
+    await bounded(desk.billing().arun(run_id=billing, approvals={"p1": True}))
+    done = await bounded(boss.arun(run_id="boss"))
+    assert done.ok and len(desk.payments) == 1 and desk.model.asked == 1
+
+
+async def test_an_approval_of_the_hand_over_itself_comes_before_the_agent_starts():
+    """as_tool(requires_approval=True): a person decides on the task first. Denied, no run exists."""
+    desk = Desk(reply("The bill is paid."))
+    boss = Agent(
+        "b",
+        provider=FakeLLM(calls(call("billing", {"input": "Pay."}, id="c1")), reply("ok")),
+        tools=[desk.billing().as_tool("billing", "Pays.", requires_approval=True)],
+        journal=desk.journal,
+    )
+    paused = await bounded(boss.arun("go", run_id="b"))
+    assert [c.id for c in paused.pending_approvals] == ["c1"] and not paused.waiting_children
+    assert desk.llm.calls_made == 0
+    denied = await bounded(boss.arun(run_id="b", approvals={"c1": False}))
+    assert denied.ok and desk.llm.calls_made == 0 and len(desk.journal._runs) == 1
+
+
+@pytest.mark.parametrize("args", [{}, {"input": "  "}, {"input": 3}, {"input": "x", "to": "y"}])
+async def test_a_malformed_task_starts_no_run(args: dict[str, Any]):
+    """The model reads what is wrong with its arguments, and nothing starts."""
+    desk = Desk()
+    boss = Agent(
+        "b",
+        provider=FakeLLM(calls(call("billing", args)), reply("ok")),
+        tools=[desk.billing().as_tool("billing", "Pays.")],
+        journal=desk.journal,
+    )
+    result = await bounded(boss.arun("go"))
+    (ended,) = events_of(result, ToolFinished)
+    assert ended.error == "bad_arguments" and desk.llm.calls_made == 0
+
+
+async def test_a_storage_failure_of_the_childs_journal_is_raised_and_nothing_is_lost():
+    """The child's log cannot be written after the payment started. The caller's arun raises, as for its own journal, and the next one goes on with the child's run."""
+
+    class Full(MemoryJournal):
+        full = False
+
+        async def append(self, run_id: str, record: Any) -> None:
+            if self.full and isinstance(record.event, ToolFinished):
+                raise StorageError("no space left")
+            await super().append(run_id, record)
+
+    disk = Full()
+    disk.full = True
+    desk = Desk(reply("The bill is paid."), journal=disk)
+    with pytest.raises(StorageError):
+        await desk.run()
+    disk.full = False
+    result = await desk.again()
+    assert result.ok and desk.model.asked == 1
+    assert len(set(desk.payments)) == 1  # the bank sees one key, however often it is asked
+
+
+@pytest.mark.parametrize("acts", [True, False], ids=["it acts", "it only reads"])
+async def test_a_child_whose_first_record_was_not_stored_is_simply_started_again(acts: bool):
+    """One failed write, and the child never began. The caller's log used to say that it waits for that run, so the next arun found its log 'gone' and asked a person about work nobody had done. Now it starts the run."""
+
+    class Blip(MemoryJournal):
+        failed = False
+
+        async def append(self, run_id: str, record: Any) -> None:
+            if run_id != "boss" and not self.failed:
+                self.failed = True
+                raise StorageError("a short outage")
+            await super().append(run_id, record)
+
+    desk = Desk(reply("The bill is paid."), journal=Blip())
+    if not acts:
+
+        async def pay(bill: str) -> str:
+            """Look a bill up."""
+            return "paid"
+
+        desk.pay = tool(pay)
+    with pytest.raises(StorageError):
+        await desk.run()
+    left = await desk.boss().aget("boss")
+    assert left.waiting_children == () and events_of(left, ChildrenWaiting) == []
+    result = await desk.again()
+    assert result.ok and desk.model.asked == 1 and desk.model.read == ["The bill is paid."]
+    assert len(desk.payments) == acts and len(desk.journal._runs) == 2
+
+
+async def test_a_child_whose_journal_cannot_answer_is_still_waited_for():
+    """The write failed, and so does reading whether the run is there. It may be, so the caller's log says that it waits for it: if the child's log is then gone, a person is asked, as after any other wait."""
+
+    class Down(MemoryJournal):
+        down = False
+
+        async def append(self, run_id: str, record: Any) -> None:
+            if self.down and run_id != "boss":
+                raise StorageError("down")
+            await super().append(run_id, record)
+
+        async def load(self, run_id: str) -> Any:
+            if self.down and run_id != "boss":
+                raise StorageError("down")
+            return await super().load(run_id)
+
+    disk = Down()
+    disk.down = True
+    desk = Desk(reply("The bill is paid."), journal=disk)
+    with pytest.raises(StorageError):
+        await desk.run()
+    assert len((await desk.boss().aget("boss")).waiting_children) == 1
+
+
+# ---- 2. Money (HL-1, C-9) ---------------------------------------------------------------------
+
+PRICES = {"billing": Price(input=1, output=1), "boss": Price(input=1, output=1)}
+
+
+def researcher(cost: float, **settings: Any) -> Agent:
+    async def answer(_request: ModelRequest) -> ModelResponse:
+        return reply("found", cost_usd=cost)
+
+    return Agent("r", provider=FakeLLM(*[answer] * 9), journal=MemoryJournal(), **settings)
+
+
+def asking(times: int, cost: float = 0.0, together: int = 1) -> FakeLLM:
+    turns = [
+        calls(
+            *(call("research", {"input": f"{t}.{n}"}, id=f"c{t}{n}") for n in range(together)),
+            cost_usd=cost,
+        )
+        for t in range(times)
+    ]
+    return FakeLLM(*turns, reply("done", cost_usd=cost))
+
+
+@pytest.mark.proof(CHILD_SPEND)
+async def test_an_agents_spend_counts_in_the_callers_budget():
+    """h1: with a budget of $0.05, a parent called a $5 child eight times and reported $0.009. Now the first child's cost ends the run."""
+    child = researcher(5.0)
+    boss = Agent(
+        "b",
+        provider=asking(8, cost=0.001),
+        tools=[child.as_tool("research", "Looks things up.")],
+        budget_usd=0.05,
+        prices={"b": FREE},
+        max_output_tokens=10,
+    )
+    result = await bounded(boss.arun("go"))
+    assert result.stop_reason is StopReason.BUDGET
+    assert result.cost_usd == pytest.approx(5.001)
+    assert child.provider.calls_made == 1  # type: ignore[attr-defined]
+
+
+@pytest.mark.proof(CHILD_SPEND)
+async def test_an_agents_budget_is_what_its_caller_has_left():
+    """The child's own budget is $10, the caller has $0.09 left: the child's run gets $0.09, and its log says so. Without any budget of the caller, the child's own holds."""
+    for budget, own, given in ((0.1, 10.0, 0.09), (0.1, 0.02, 0.02), (None, 0.5, 0.5)):
+        child = researcher(0.0, budget_usd=own, prices={"r": FREE})
+        boss = Agent(
+            "b",
+            provider=asking(1, cost=0.01),
+            tools=[child.as_tool("research", "Looks things up.")],
+            budget_usd=budget,
+            prices={"b": FREE},
+        )
+        result = await bounded(boss.arun("go"))
+        (ended,) = events_of(result, ToolFinished)
+        started = (await child.aget(ended.child_run_id)).events[0]
+        assert isinstance(started, RunStarted)
+        assert started.limits.budget_usd == pytest.approx(given)
+        assert (started.parent_run_id, started.parent_call_id) == (result.run_id, "c00")
+
+
+@pytest.mark.proof(CHILD_SPEND)
+async def test_agents_side_by_side_share_what_is_left():
+    """Four agents that read run together. Each one given all that was left could spend it four times over; each gets a quarter."""
+    child = researcher(0.0, prices={"r": FREE})
+    boss = Agent(
+        "b",
+        provider=asking(1, together=4),
+        tools=[child.as_tool("research", "Looks things up.")],
+        budget_usd=0.2,
+        prices={"b": FREE},
+    )
+    result = await bounded(boss.arun("go"))
+    runs = [e.child_run_id for e in events_of(result, ToolFinished)]
+    budgets = [(await child.aget(run)).events[0].limits.budget_usd for run in runs]
+    assert budgets == [pytest.approx(0.05)] * 4
+
+
+@pytest.mark.proof(CHILD_SPEND)
+async def test_the_cost_of_an_agent_that_waits_is_counted_once():
+    """The child spent $0.02 before its provider went down. That is in the caller's cost at once, and after the child ended the caller holds the child's total: no part of it twice."""
+    desk = Desk(prices={"billing": FREE})
+    desk.llm = FakeLLM(
+        calls(call("pay", {"bill": "b1"}, id="p1"), cost_usd=0.02),
+        OUTAGE,
+        reply("The bill is paid.", cost_usd=0.03),
+    )
+    down = await desk.run()
+    assert down.cost_usd == pytest.approx(0.02)
+    assert [e.cost_usd for e in events_of(down, ToolSpent)] == [pytest.approx(0.02)]
+    up = await desk.again()
+    child = await desk.billing().aget(events_of(up, ToolFinished)[0].child_run_id)
+    assert up.cost_usd == pytest.approx(0.05) == child.cost_usd
+
+
+@pytest.mark.proof(CHILD_SPEND)
+async def test_an_agent_that_fails_still_costs():
+    """The child's run ended in an error, after a paid reply. By hand its cost was in no log but its own."""
+    desk = Desk(prices={"billing": FREE})
+    desk.llm = FakeLLM(calls(call("pay", {"bill": "b1"}, id="p1"), cost_usd=0.02), BROKEN)
+    result = await desk.run()
+    (ended,) = events_of(result, ToolFinished)
+    assert ended.error == "exception" and ended.cost_usd == pytest.approx(0.02)
+    assert result.cost_usd == pytest.approx(0.02)
+
+
+async def test_no_agent_starts_once_the_budget_is_spent():
+    """Three agents that act, asked for in one reply: the first spends the budget, and the other two never start."""
+    desk = Desk()
+    desk.llm = FakeLLM(
+        calls(call("pay", {"bill": "b1"}, id="p1"), cost_usd=0.06),
+        reply("The bill is paid.", cost_usd=0.06),
+    )
+    asked = calls(*(call("billing", {"input": f"Pay {n}."}, id=f"c{n}") for n in range(3)))
+    boss = Agent(
+        "boss",
+        provider=FakeLLM(asked),
+        tools=[desk.billing().as_tool("billing", "Pays.")],
+        journal=desk.journal,
+        budget_usd=0.1,
+        prices=PRICES,
+        max_output_tokens=10,
+    )
+    result = await bounded(boss.arun("go"))
+    assert result.stop_reason is StopReason.BUDGET and len(desk.payments) == 1
+    assert [e.call_id for e in events_of(result, ToolStarted)] == ["c0"]
+
+
+async def test_an_agent_with_nothing_left_to_spend_is_not_started():
+    """arun(parent=...) for a caller with no budget left raises ValueError and writes nothing."""
+    child = researcher(1.0)
+    ctx = ToolContext(run_id="p", call_id="c", turn=1, idempotency_key="k", budget_left_usd=0.0)
+    with pytest.raises(ValueError, match="no budget left"):
+        await child.arun("go", parent=ctx)
+    assert await child.aget("k") is None
+
+
+async def test_a_child_whose_cost_is_unknown_makes_the_callers_cost_unknown():
+    """The child's model has no price and reports no cost, and the caller has a budget. The run ends, and says why, instead of going on as if the child were free."""
+
+    class Silent(FakeLLM):
+        reports_cost = None  # it may say what a call cost, or not
+
+    async def answer(_request: ModelRequest) -> ModelResponse:
+        return reply("found", usage=Usage(input_tokens=9, output_tokens=9))
+
+    child = Agent("r", provider=Silent(answer), journal=MemoryJournal())
+    boss = Agent(
+        "b",
+        provider=asking(2, cost=0.001),
+        tools=[child.as_tool("research", "Looks things up.")],
+        budget_usd=1.0,
+        prices={"b": FREE},
+    )
+    result = await bounded(boss.arun("go"))
+    assert result.stop_reason is StopReason.ERROR and result.cost_usd is None
+    assert "a tool reported that it, or a run it started, spent an amount" in (result.error or "")
+    assert child.provider.calls_made == 1  # type: ignore[attr-defined]
+
+
+# ---- 3. What the two agents are to each other --------------------------------------------------
+
+
+async def test_the_childs_run_belongs_to_one_call():
+    """The child's log names the run and the call that started it. Another call cannot go on with it."""
+    child = researcher(0.0)
+    ctx = ToolContext(run_id="p", call_id="c", turn=1, idempotency_key="k")
+    first = await bounded(child.arun("go", parent=ctx))
+    started = first.events[0]
+    assert (first.run_id, started.parent_run_id, started.parent_call_id) == ("k", "p", "c")
+    other = ToolContext(run_id="q", call_id="c", turn=1, idempotency_key="k")
+    with pytest.raises(ReplayError, match="belongs to call 'c' of run 'p'"):
+        await child.arun("go", parent=other)
+
+
+async def test_a_child_that_forgets_its_runs_is_refused_when_the_caller_keeps_its_own(
+    tmp_path: Path,
+):
+    """The caller's log is on disk and the child's in memory: after a crash the child would pay again. That is a ConfigError when the agent is made."""
+    child = Desk().billing()
+    with pytest.raises(ConfigError, match="keeps its runs in memory"):
+        Agent(
+            "b",
+            provider=FakeLLM(),
+            tools=[child.as_tool("billing", "Pays.")],
+            journal=JsonlJournal(tmp_path),
+        )
+
+
+async def test_a_change_of_the_child_under_an_open_run_is_raised():
+    """A deploy changed the billing agent while its run was open. The caller's arun raises ReplayError, as the child's own would; the old version finishes both."""
+    desk = Desk(OUTAGE, reply("The bill is paid."))
+    await desk.run()
+    desk.settings = {"system": "You pay bills."}
+    with pytest.raises(ReplayError):
+        await desk.again()
+    desk.settings = {}
+    assert (await desk.again()).ok and len(desk.payments) == 1
+
+
+async def test_a_hook_of_the_child_that_raises_is_the_callers_exception():
+    """A bug in a hook surfaces from arun, one agent up as well, and never as a result the model reads."""
+
+    class Buggy(Hooks):
+        fails = True
+
+        async def on_event(self, run_id: str, record: Any) -> None:
+            if self.fails and isinstance(record.event, ToolFinished):
+                raise RuntimeError("bug")
+
+    hook = Buggy()
+    desk = Desk(reply("The bill is paid."), hooks=[hook])
+    with pytest.raises(RuntimeError, match="bug"):
+        await desk.run()
+    hook.fails = False
+    assert (await desk.again()).ok and len(desk.payments) == 1
+
+
+async def test_run_closes_the_providers_of_the_agents_it_runs():
+    """run() starts and ends an event loop of its own. The HTTP client of a child belongs to that loop as well, so a second run() must not find it."""
+
+    class Closes(FakeLLM):
+        closed = 0
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    llm = Closes(reply("a"), reply("b"))
+    child = Agent("r", provider=llm, journal=MemoryJournal())
+    object.__setattr__(child, "_owns_provider", True)  # as if it had made the client itself
+    boss = Agent(
+        "b",
+        provider=FakeLLM(
+            calls(call("ask", {"input": "1"})),
+            reply("x"),
+            calls(call("ask", {"input": "2"})),
+            reply("y"),
+        ),
+        tools=[child.as_tool("ask", "Answers.")],
+    )
+    for question in ("1", "2"):
+        assert (await asyncio.to_thread(boss.run, question)).ok
+    assert llm.closed == 2
+
+
+async def test_a_tool_result_too_long_for_the_model_is_cut_like_any_other():
+    child = Agent("r", provider=FakeLLM(reply("x" * 5000)), journal=MemoryJournal())
+    boss = Agent(
+        "b",
+        provider=FakeLLM(calls(call("ask", {"input": "1"})), reply("ok")),
+        tools=[child.as_tool("ask", "Answers.", max_output_chars=100)],
+    )
+    (ended,) = events_of(await bounded(boss.arun("go")), ToolFinished)
+    assert 0 < len(ended.output) < 300
+
+
+# ---- 4. The recovery scan -----------------------------------------------------------------------
+
+
+def workers(desk: Desk) -> list[Agent]:
+    return [desk.boss(), desk.billing()]
+
+
+async def test_a_scan_continues_the_caller_once_its_child_no_longer_waits_for_a_person():
+    """A person approved the child, whose worker then finished it. Nobody continues the caller: the scan does, and until then it leaves it alone."""
+    desk = Desk(reply("The bill is paid."), requires_approval=True)
+    child = child_of(await desk.run())
+    assert await bounded(scan(desk.journal, workers(desk))) == []
+    await bounded(desk.billing().arun(run_id=child, approvals={"p1": True}))
+    (done,) = await bounded(scan(desk.journal, workers(desk)))
+    assert done.run_id == "boss" and done.ok and len(desk.payments) == 1
+
+
+async def test_a_scan_does_not_use_up_a_childs_tries_during_an_outage():
+    """The child's provider is down. A scan every minute must not spend the child's model attempts: it waits as long for the caller as it does for the child."""
+    desk = Desk(OUTAGE)
+    await desk.run()
+    for _ in range(5):
+        assert await bounded(scan(desk.journal, workers(desk), outage_wait=3600)) == []
+    assert desk.llm.calls_made == 2
+    desk.llm.extend(reply("The bill is paid."))
+    done = await bounded(scan(desk.journal, workers(desk), outage_wait=0))
+    assert all(result.ok for result in done) and len(desk.payments) == 1
+    assert (await desk.again()).ok
+
+
+def helper_and_boss(*helped: Any, tools: Any = (), asks: Any = None) -> tuple[Agent, Agent]:
+    """An agent that only reads, with a journal of its own, and the one that asks it."""
+    helper = Agent("helper", provider=FakeLLM(*helped), journal=MemoryJournal())
+    ask = call("helper", {"input": "Look it up."}, id="h1")
+    boss = Agent(
+        "boss",
+        provider=FakeLLM(asks or calls(ask), reply("done")),
+        tools=[helper.as_tool("helper", "Looks things up."), *tools],
+        journal=MemoryJournal(),
+    )
+    return helper, boss
+
+
+async def test_a_scan_does_not_set_a_caller_aside_for_an_outage_of_its_child():
+    """The child keeps its log in a journal of its own, so the caller's journal shows no progress: each scan asks the child, hears that its provider is still down, and stores nothing new. The process survived each time, so none of those pickups counts, and the scan that finds the provider back finishes the run."""
+    _helper, boss = helper_and_boss(OUTAGE, OUTAGE, OUTAGE, OUTAGE, reply("It is 7."))
+    assert (await bounded(boss.arun("go", run_id="boss"))).stop_reason is (
+        StopReason.PROVIDER_UNAVAILABLE
+    )
+    for _ in range(3):
+        (still,) = await bounded(scan(boss.journal, [boss], outage_wait=0))
+        assert still.stop_reason is StopReason.PROVIDER_UNAVAILABLE
+    assert await set_aside(boss.journal) == []
+    (done,) = await bounded(scan(boss.journal, [boss], outage_wait=0))
+    assert done.ok and done.answer == "done"
+
+
+async def test_a_stop_ends_the_run_although_an_agent_it_runs_still_waits():
+    """The model asked an agent and another tool side by side. The agent waits for its provider, and the other tool stops the run. The stop counts at once, as it would in a run that is continued later, instead of a pause for an answer nobody will read."""
+
+    @tool
+    async def desk() -> StopRun:
+        """Ask the desk."""
+        return StopRun("the desk is closed", stop_reason=StopReason.ERROR)
+
+    both = calls(call("helper", {"input": "Look it up."}, id="h1"), call("desk", id="d1"))
+    _helper, boss = helper_and_boss(OUTAGE, tools=[desk], asks=both)
+    result = await bounded(boss.arun("go", run_id="boss"))
+    assert (result.stop_reason, result.finished) == (StopReason.ERROR, True)
+    assert "the desk is closed" in str(result.error)
+
+
+async def test_deploy_check_knows_the_agents_behind_the_tools():
+    """The release passes only the boss. The billing agent's open run can go on through it, so it is not stranded; a boss with another billing agent strands both."""
+    desk = Desk(OUTAGE)
+    await desk.run()
+    assert await deploy_check(desk.journal, [desk.boss()]) == []
+    desk.settings = {"system": "changed"}
+    assert len(await deploy_check(desk.journal, [desk.boss()])) == 1
+
+
+async def test_a_person_asked_by_hand_is_told_which_run_to_look_at():
+    """A caller cut off three times asks a person, as for any idempotent side effect. The question names the child's run, and once that has ended nobody has to answer it."""
+
+    hangs = [Hangs() for _ in range(3)]
+    desk = Desk(*hangs, reply("The bill is paid."))
+
+    async def quick(_seconds: float) -> None:
+        return None
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("meshloop.agent._sleep", quick)
+        for hang in hangs:
+            await killed(desk.run(), hang)
+        asks = await desk.again()
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    (asked,) = events_of(asks, OutcomeRequested)
+    (started, *_) = events_of(asks, ToolStarted)
+    assert f"as run {started.idempotency_key}" in (asked.note or "")
+    assert (await bounded(desk.billing().arun(run_id=started.idempotency_key))).ok
+    assert (await desk.again()).ok and len(desk.payments) == 1

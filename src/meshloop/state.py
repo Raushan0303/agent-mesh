@@ -20,8 +20,9 @@ from __future__ import annotations
 import itertools
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from .context import COMPACTION_ATTEMPTS, handle_for, with_summary
 from .errors import LogError
@@ -30,6 +31,7 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     CompactionFailed,
     CompactionRequested,
     ContextCompacted,
@@ -46,7 +48,9 @@ from .events import (
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
+    WaitingChild,
 )
 from .prompt import canonical_json
 from .tools import idempotency_key
@@ -105,6 +109,20 @@ def _index_of_reply(messages: list[Message], number: int) -> int:
     return next(itertools.islice(replies, number - 1, None), len(messages))
 
 
+# What a run that is not over can be waiting for, the one that needs a person first.
+_WAITS = (
+    StopReason.OUTCOME_UNKNOWN,
+    StopReason.NEEDS_APPROVAL,
+    StopReason.PROVIDER_UNAVAILABLE,
+)
+
+
+def waiting_reason(children: Iterable[WaitingChild]) -> StopReason | None:
+    """Why a run with these waiting children waits, or None when nobody can say."""
+    reasons = [child.stop_reason for child in children]
+    return next((reason for reason in _WAITS if reason in reasons), None)
+
+
 @dataclass
 class Turn:
     """One model reply and the results of the tool calls it asked for."""
@@ -154,9 +172,9 @@ class RunState:
     Money (ADR 0001, ADR 0007): ``cost_usd`` is every reply's cost, plus the reservation of
     every model call that has no reply in the log: one still in flight, one cut off by a
     crash, and each attempt a provider reported as lost. A reply replaces its call's
-    reservation, so nothing is counted twice. ``cost_known`` is False once any of those
-    amounts is unknown. The call that writes a summary (ADR 0011) counts like any other, but
-    it is no turn.
+    reservation, so nothing is counted twice. What tool calls report is in it too
+    (``tool_cost_usd``). ``cost_known`` is False once any of those amounts is unknown. The call
+    that writes a summary (ADR 0011) counts like any other, but it is no turn.
 
     Loops (CORE-8, CORE-M3): ``signatures`` counts the replies that asked for each call
     signature (tool and arguments), once per reply however often the reply asks for it, and
@@ -174,6 +192,11 @@ class RunState:
     decided: dict[str, ApprovalDecided] = field(default_factory=dict)  # with note, retry, by
     outcome_requests: dict[str, OutcomeRequested] = field(default_factory=dict)
     stored_outputs: dict[str, ToolOutputStored] = field(default_factory=dict)  # by handle
+    # The agents the current turn's calls run (``Agent.as_tool``) that are waiting, by call id.
+    child_waits: dict[str, WaitingChild] = field(default_factory=dict)
+    # Tools with a call that failed after it had changed the outside world: the turn of the
+    # first one, by tool name.
+    half_done: dict[str, int] = field(default_factory=dict)
     signatures: Counter[str] = field(default_factory=Counter)  # replies asking for each one
     signature_turns: dict[str, list[int]] = field(default_factory=dict)
     call_ids: set[str] = field(default_factory=set)  # every call id the replies used
@@ -209,6 +232,10 @@ class RunState:
     _reply_cost: float = field(default=0.0, repr=False)  # replies whose cost is known
     _lost_cost: float = field(default=0.0, repr=False)  # reservations of lost calls
     _unknown_costs: int = field(default=0, repr=False)  # replies or lost calls of unknown cost
+    _tool_cost: float = field(default=0.0, repr=False)  # what tools spent themselves
+    _tool_cost_unknown: bool = field(default=False, repr=False)
+    # What each run a tool call started has cost so far (None: unknown), by that run's id.
+    _child_costs: dict[str, float | None] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_events(cls, events: list[Event]) -> RunState:
@@ -221,7 +248,24 @@ class RunState:
     def cost_usd(self) -> float:
         """What the run has spent, as far as the log can tell (see the class docstring).
         Meaningful only while ``cost_known`` is True."""
-        return self._reply_cost + self.reserved_usd
+        return self._reply_cost + self.reserved_usd + self.tool_cost_usd
+
+    @property
+    def tool_cost_usd(self) -> float:
+        """The part of ``cost_usd`` that tool calls reported, the runs they started included."""
+        return self._tool_cost + sum(cost or 0.0 for cost in self._child_costs.values())
+
+    @property
+    def tool_cost_unknown(self) -> bool:
+        """Whether a tool call reported that it, or a run it started, spent an unknown amount."""
+        return self._tool_cost_unknown or None in self._child_costs.values()
+
+    @property
+    def child_costs(self) -> Mapping[str, float | None]:
+        """What each run that a tool call started has cost, as far as this log says, by run id.
+        It is in ``cost_usd`` and in that run's own log, so a reader that adds runs up counts
+        it in one of them only."""
+        return MappingProxyType(self._child_costs)
 
     @property
     def reserved_usd(self) -> float:
@@ -236,10 +280,10 @@ class RunState:
 
     @property
     def cost_known(self) -> bool:
-        """False once a reply had no reported or priced cost, or a call without a reply has
-        no reservation (its worst case could not be bounded)."""
+        """False once a reply had no reported or priced cost, a call without a reply has no
+        reservation (its worst case could not be bounded), or a tool spent an unknown amount."""
         pending_unknown = any(call.reserved_usd is None for call in self._pending_calls)
-        return self._unknown_costs == 0 and not pending_unknown
+        return self._unknown_costs == 0 and not self.tool_cost_unknown and not pending_unknown
 
     @property
     def tool_calls_asked(self) -> int:
@@ -313,7 +357,10 @@ class RunState:
             case ToolStarted():
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
+                self.child_waits.pop(event.call_id, None)
             case ToolFinished():
+                if event.call_id not in self.turns[-1].stored:  # else counted with its output
+                    self._spend(event)
                 self.turns[-1].results[event.call_id] = event
                 if event.stop is not None and self.stop_request is None:
                     self.stop_request = StopRequested(
@@ -321,9 +368,17 @@ class RunState:
                         stop_reason=event.stop,
                         reason=event.output or f"the tool {event.name} stopped the run",
                     )
+                self.child_waits.pop(event.call_id, None)
+                if event.partly_done:
+                    self.half_done.setdefault(event.name, event.turn)
             case ToolOutputStored():
+                self._spend(event)
                 self.turns[-1].stored[event.call_id] = event
                 self.stored_outputs[event.handle] = event
+            case ToolSpent():
+                self._spend(event)
+            case ChildrenWaiting():
+                self.child_waits = {child.call_id: child for child in event.children}
             case ApprovalRequested():
                 self.requested[event.call.id] = event
             case ApprovalDecided():
@@ -331,6 +386,7 @@ class RunState:
                 self.decided[event.call_id] = event
             case OutcomeRequested():
                 self.outcome_requests[event.call.id] = event
+                self.child_waits.pop(event.call.id, None)  # it waits for a person now
             case CancelRequested():
                 self.cancel_requested = True
             case RunPaused():
@@ -346,6 +402,16 @@ class RunState:
                 pass  # ``pickups`` reads it
             case RunFinished():
                 self.finished = event
+
+    def _spend(self, event: ToolFinished | ToolOutputStored | ToolSpent) -> None:
+        """Count what a call says it spent. A run it started is counted at its latest total,
+        however many records (or copies of the call) report it."""
+        if event.child_run_id is not None:
+            self._child_costs[event.child_run_id] = event.cost_usd
+        elif event.cost_usd is None:
+            self._tool_cost_unknown = True
+        else:
+            self._tool_cost += event.cost_usd
 
     def _charge_reply(
         self,
@@ -438,6 +504,10 @@ class RunState:
                         f"context_compacted for turns 1-{event.through_turn}, but the summary "
                         f"was asked for turns 1-{asked.through_turn}"
                     )
+            case ChildrenWaiting():
+                self._check_children(event)
+            case ToolSpent():
+                self._check_spent(event)
             case ToolStarted() | ToolFinished() | ToolOutputStored():
                 self._check_call(event.turn, event.call_id, event.type)
                 if isinstance(event, ToolStarted):
@@ -527,6 +597,21 @@ class RunState:
             raise LogError(f"{kind} for {call_id!r}, which already has a result")
         if call_id in turn.stored and kind != "tool_finished":
             raise LogError(f"{kind} for {call_id!r}, whose output is already stored")
+
+    def _check_spent(self, event: ToolSpent) -> None:
+        """Money can come in long after its call has a result, and in a later turn: the thread
+        of a call that timed out goes on, and spends."""
+        turn = self.turns[event.turn - 1] if 0 < event.turn <= len(self.turns) else None
+        if turn is None or turn.call(event.call_id) is None:
+            raise LogError(f"{event.type} for {event.call_id!r}, which turn {event.turn} never had")
+
+    def _check_children(self, event: ChildrenWaiting) -> None:
+        for child in event.children:
+            self._check_call(event.turn, child.call_id, event.type)
+            if child.stop_reason is not None and child.stop_reason not in _WAITS:
+                raise LogError(f"{event.type} for a run that stopped with {child.stop_reason}")
+        if len({child.call_id for child in event.children}) != len(event.children):
+            raise LogError(f"{event.type} names one call twice")
 
     def _check_handle(self, event: ToolOutputStored) -> None:
         """The handle is how the model asks for the text, so it must be the one this run

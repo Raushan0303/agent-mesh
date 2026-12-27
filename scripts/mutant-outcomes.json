@@ -127,6 +127,46 @@
     "result": "killed",
     "fingerprint": "389537c645557c92"
   },
+  "child-a-named-run-did-nothing": {
+    "result": "killed",
+    "fingerprint": "9e921a034267bd68"
+  },
+  "child-a-new-run-each-time": {
+    "result": "killed",
+    "fingerprint": "5ab301f46a9b170b"
+  },
+  "child-a-wait-is-a-result": {
+    "result": "killed",
+    "fingerprint": "9f2f5c4872c83e26"
+  },
+  "child-another-try-asks-nobody": {
+    "result": "killed",
+    "fingerprint": "034ac58c8ec26c6d"
+  },
+  "child-budget-its-own-alone": {
+    "result": "killed",
+    "fingerprint": "140ef953a64cf63d"
+  },
+  "child-budget-not-shared": {
+    "result": "killed",
+    "fingerprint": "12a824c477024d22"
+  },
+  "child-open-and-reported": {
+    "result": "killed",
+    "fingerprint": "7dba5066dd9ac756"
+  },
+  "child-spend-added-at-each-report": {
+    "result": "killed",
+    "fingerprint": "b9d910277de4c217"
+  },
+  "child-spend-lost-while-it-waits": {
+    "result": "killed",
+    "fingerprint": "2f2fda39adbca6a5"
+  },
+  "child-spend-not-in-the-cost": {
+    "result": "killed",
+    "fingerprint": "16938cf5ad1c75af"
+  },
   "ci-gate-always-ok": {
     "result": "killed",
     "fingerprint": "e7b6a49c6fcfa737"
@@ -177,7 +217,7 @@
   },
   "config-input-not-checked": {
     "result": "killed",
-    "fingerprint": "331027d115a2047e"
+    "fingerprint": "0d56e329c54526b5"
   },
   "context-limit-estimates-in-silence": {
     "result": "killed",
@@ -434,6 +474,22 @@
   "golden-limits-required": {
     "result": "killed",
     "fingerprint": "47d664c359fa31c9"
+  },
+  "handover-only-a-guarded-parent": {
+    "result": "killed",
+    "fingerprint": "67e88552c13a3b70"
+  },
+  "handover-the-gate-reads-no-marks": {
+    "result": "killed",
+    "fingerprint": "7d272327e7ba2979"
+  },
+  "handover-the-parents-input-forgotten": {
+    "result": "killed",
+    "fingerprint": "9e8cc9d2b2f6594b"
+  },
+  "handover-the-task-is-trusted": {
+    "result": "killed",
+    "fingerprint": "aa1fb3cd428424c7"
   },
   "hang-approve-raises-instead-of-pausing": {
     "result": "killed",
@@ -865,7 +921,7 @@
   },
   "run-mode-forgets-memory": {
     "result": "killed",
-    "fingerprint": "6cca41f68d93e141"
+    "fingerprint": "27803d522ec966fd"
   },
   "scan-continues-a-run-that-waits-for-a-person": {
     "result": "killed",

@@ -39,6 +39,7 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     CompactionFailed,
     CompactionRequested,
     ContextCompacted,
@@ -56,7 +57,9 @@ from .events import (
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
+    WaitingChild,
 )
 from .journal import Journal, LeasingJournal, read_after
 from .testing import FakeLLM, call, calls, reply
@@ -140,6 +143,7 @@ def _sample(run_id: str) -> list[Record]:
     send = ToolCall(id="c1", name="send", arguments='{"to": "ada"}')
     look = ToolCall(id="c2", name="look", arguments="{}")
     again = ToolCall(id="c3", name="send", arguments='{"to": "bob"}')
+    waiting = WaitingChild(call_id="c1", run_id="child", stop_reason=None, note=AWKWARD)
     events: list[Event] = [
         RunStarted(run_id=run_id, input=AWKWARD, model="m", fingerprint="f", system=AWKWARD),
         ModelRequested(turn=1, reserved_usd=0.1 + 0.2, attempt_id="a1"),  # 0.30000000000000004
@@ -162,6 +166,8 @@ def _sample(run_id: str) -> list[Record]:
         ToolStarted(turn=1, call_id="c1", name="send", idempotency_key="k1", attempt_id="a3"),
         ToolFinished(turn=1, call_id="c2", name="look", output="", error="exception"),
         RunPickedUp(pickups=1, child_records=0, attempt_id="p1"),
+        ToolSpent(turn=1, call_id="c1", cost_usd=0.25, child_run_id=None),
+        ChildrenWaiting(turn=1, children=(waiting,)),
         ToolOutputStored(
             turn=1, call_id="c1", name="send", handle="h", text=AWKWARD, duration_ms=1.5
         ),
@@ -402,11 +408,14 @@ async def _reads_after(open_journal: OpenJournal, run_id: str) -> None:
 
 async def _lists_unfinished(open_journal: OpenJournal, run_id: str) -> None:
     # A pause ends with run_paused. A log from before that record ends with its last question.
+    events = [record.event for record in _sample(run_id)]
+    ends = {type(event): count for count, event in enumerate(events, 1)}  # the last of each
+    asked = next(n for n, event in enumerate(events, 1) if isinstance(event, ApprovalRequested))
     whole = {
-        "open": 5,
-        "paused": 7,
-        "waits-for-approval": 6,
-        "waits-for-outcome": 20,
+        "open": asked - 1,
+        "paused": asked + 1,
+        "waits-for-approval": asked,
+        "waits-for-outcome": ends[OutcomeRequested],
         "finished": None,
     }
     for name, count in whole.items():

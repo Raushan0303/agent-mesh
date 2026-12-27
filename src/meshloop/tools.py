@@ -25,6 +25,7 @@ import atexit
 import collections
 import contextlib
 import contextvars
+import dataclasses
 import decimal
 import functools
 import hashlib
@@ -54,7 +55,7 @@ from collections.abc import (
     Mapping,
 )
 from concurrent.futures import Future
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import KW_ONLY, InitVar, dataclass, fields, is_dataclass
 from typing import Annotated, Any, Generic, ParamSpec, TypeVar, cast, overload
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, create_model
@@ -62,9 +63,10 @@ from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerati
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError, to_jsonable_python
 
+from ._costs import CallCosts, ToolCost, checked_cost, log_uncounted
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from .errors import ConfigError
-from .events import ToolErrorKind
+from .events import ToolErrorKind, WaitingChild
 from .types import StopReason, StopRun, ToolCall, ToolSchema, clean_text
 from .verify import Verdict, Verifier, run_verifier, still_unknown
 
@@ -94,7 +96,37 @@ _R = TypeVar("_R")
 
 
 @dataclass(frozen=True, slots=True)
-class ToolContext:
+class ToolResult:
+    """What a tool may return instead of a plain value, to say what the call cost::
+
+        return ToolResult(page, cost_usd=0.01)
+
+    The model reads ``output``, as it would read a plain return value. ``cost_usd`` counts in
+    the run's ``cost_usd`` and its budget; None says that the call spent an amount it does not
+    know, which makes the run's cost unknown. With ``child_run_id``, a run the call started,
+    ``cost_usd`` is all that run has cost: reported again, it is counted once.
+
+    A tool that can fail, or be cut off by its timeout, after it has spent something should call
+    ``ToolContext.report_cost`` as it spends: a return value that never comes reports nothing."""
+
+    output: Any
+    _: KW_ONLY
+    cost_usd: float | None = 0.0
+    child_run_id: str | None = None
+
+
+class _Tied:
+    """What ties a ``ToolContext`` to its run: where its costs go, and the run's cancel. Not
+    fields of it, so ``asdict``, ``==``, ``repr`` and a copy see the call's facts alone. They are
+    ``InitVar``s of it, which ``dataclasses.replace`` hands on to the context it makes."""
+
+    __slots__ = ("_cancel", "_costs")
+    _costs: CallCosts
+    _cancel: asyncio.Event | None  # ``arun(cancel=)``: stopping a run stops its agents too
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext(_Tied):
     """Facts about the current call, for a tool that asks for them.
 
     Declare a parameter annotated ``ToolContext`` and the agent fills it in. It never
@@ -113,6 +145,21 @@ class ToolContext:
     ``attempt`` is 1 for a call's first start and counts up each time a call that was cut
     off is started again (``tool_started`` events in the log). A hook can tell a re-run of a
     call that may already have taken effect from a fresh one.
+
+    ``budget_left_usd`` is what was left of the run's budget when the call started, and None
+    without a budget. 0.0 means: start nothing that spends. Agents run as tools
+    (``Agent.as_tool``) side by side get an equal share each; other calls that run at the same
+    time see the same amount.
+
+    ``read_outside`` is True when the model had read text from outside before it asked for this
+    call (a tool's result, an input marked with ``guard.Outside``): any argument may be steered
+    by it. ``arun(parent=ctx)`` passes that on to the run it starts.
+
+    ``dataclasses.replace(ctx, budget_left_usd=...)`` is the same call with another fact, for
+    example to give a run that ``arun(parent=...)`` starts less than what is left: what it reports
+    counts too. A copy (``copy``, ``pickle``, so also what another process gets) holds the same
+    facts, but is tied to no run: what it reports is only logged, as a WARNING. A context you make
+    yourself, for a test, is tied to no run either.
     """
 
     run_id: str
@@ -120,6 +167,48 @@ class ToolContext:
     turn: int
     idempotency_key: str
     attempt: int = 1
+    budget_left_usd: float | None = None
+    read_outside: bool = False
+    _: KW_ONLY
+    _costs: InitVar[CallCosts | None] = None
+    _cancel: InitVar[asyncio.Event | None] = None
+
+    def __post_init__(self, _costs: CallCosts | None, _cancel: asyncio.Event | None) -> None:
+        object.__setattr__(self, "_costs", CallCosts() if _costs is None else _costs)
+        object.__setattr__(self, "_cancel", _cancel)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # A lock and an event cannot be pickled, and in another process they would mean nothing.
+        facts = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+        return _copied_context, (type(self), facts)
+
+    def report_cost(self, usd: float | None, *, child_run_id: str | None = None) -> None:
+        """Say that the call has just spent ``usd``, on top of what it reported before. It
+        counts in the run's cost and its budget even if the call then fails or times out. What
+        a thread reports after its call timed out counts from the run's next step on, and a hook
+        may report as well.
+
+        Two amounts are not counted: one that comes after the run has ended, which is logged as
+        a WARNING, and one that is not in the log yet when the process dies, or when the run goes
+        on in another process. A write to the log that fails or is cancelled loses nothing.
+
+        ``child_run_id``: a run the call started or continued; ``usd`` is then all that run has
+        cost, and replaces an earlier report of it. None as ``usd``: an unknown amount."""
+        named = child_run_id if isinstance(child_run_id, str) and child_run_id else None
+        cost = checked_cost(usd)
+        if not self._costs.add(cost, clean_text(named) if named else None):
+            why = "its run has ended, or this is a copy of its context, as in a forked process"
+            log_uncounted(cost, self.call_id, why)
+
+
+# ``dataclasses.replace`` reads an InitVar that has a default from the instance. The class would
+# answer with that default: without it, the instance's own value (a slot of ``_Tied``) does.
+for _slot in _Tied.__slots__:
+    delattr(ToolContext, _slot)
+
+
+def _copied_context(cls: type[ToolContext], facts: dict[str, Any]) -> ToolContext:
+    return cls(**facts, _costs=CallCosts(copy=True))
 
 
 def idempotency_key(run_id: str, call_id: str, nonce: str = "") -> str:
@@ -164,6 +253,29 @@ class OutcomeUnknown(ToolFailure):
         super().__init__(kind, message)
 
 
+class ChildFailed(ToolFailure):
+    """An agent run as a tool ended without an answer. ``acted``: it had changed the outside
+    world by then, or may have (``tool_finished.partly_done``)."""
+
+    def __init__(self, message: str, *, acted: bool) -> None:
+        super().__init__("exception", message)
+        self.acted = acted
+
+
+class ChildWaits(ToolFailure):
+    """An agent run as a tool is not over, so the call has no result yet: the run that made the
+    call pauses. ``raised``: what going on with the child raised, if that is why. ``started``:
+    False when the child's journal has no such run, so there is nothing to wait for."""
+
+    def __init__(
+        self, child: WaitingChild, raised: Exception | None = None, *, started: bool = True
+    ) -> None:
+        super().__init__("exception", f"the run {child.run_id} it started is not over")
+        self.child = child
+        self.raised = raised
+        self.started = started
+
+
 @dataclass(frozen=True, slots=True)
 class ToolOutcome:
     """How one call ended: the text the model reads, the error kind (None: it succeeded) and
@@ -183,6 +295,14 @@ class ToolOutcome:
     # The tool returned StopRun: the run ends with this reason once the result is stored, and
     # ``output`` says why.
     stop: StopReason | None = None
+    _: KW_ONLY
+    # What the call reported (``ToolResult``, ``ToolContext.report_cost``), as ``tool_finished``
+    # stores it. ``spent_before``: the other amounts, when it reported more than one.
+    cost_usd: float | None = 0.0
+    child_run_id: str | None = None
+    spent_before: tuple[ToolCost, ...] = ()
+    partly_done: bool = False  # see ChildFailed
+    waiting: ChildWaits | None = None  # the call has no result: see ChildWaits
 
 
 class Tool:
@@ -458,7 +578,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
             return await fn(**kwargs)
         # The result becomes text on the thread too, under the deadline: a generator's body
         # runs while it is drained, and a large result is encoded off the event loop.
-        return await _in_tool_thread(functools.partial(_sync_result, fn, kwargs))
+        return await _in_tool_thread(functools.partial(_sync_result, fn, kwargs, ctx))
 
 
 def _function_of(fn: object) -> Callable[..., Any]:
@@ -634,23 +754,27 @@ class Toolbox:
         t = self._tools.get(call.name)
         error: ToolErrorKind | None = None
         unknown = False
+        failure: Exception | None = None
         try:
             try:
                 output = await self._call(t, call, ctx)
             except Exception as exc:
                 output, error, unknown = _failed(call.name, t, exc)
-            return _outcome(t, output, error, unknown, start)
+                failure = exc
+            outcome = _of_child(_outcome(t, output, error, unknown, start), failure)
+            return _with_costs(outcome, ctx)
         except Exception as exc:  # the result could not even be described: still a result
             _log_failure(
                 logging.ERROR, "tool %r: its result could not be recorded: %s", call.name, exc=exc
             )
-            return ToolOutcome(
+            outcome = ToolOutcome(
                 output=f"Error (exception): {_UNRECORDABLE}: {_exception_text(exc)}",
                 error="exception",
                 duration_ms=(time.perf_counter() - start) * 1000,
                 # A side effect that ran may have taken effect: never tell the model it failed.
                 unknown=t is not None and t.side_effect,
             )
+            return _with_costs(outcome, ctx)
 
     async def _call(self, t: Tool | None, call: ToolCall, ctx: ToolContext) -> str:
         """The call's result as text. Raises ToolFailure when the call cannot run or is cut
@@ -707,6 +831,26 @@ def _outcome(
     )
 
 
+def _with_costs(outcome: ToolOutcome, ctx: ToolContext) -> ToolOutcome:
+    """``outcome`` with what the call has reported since this was last asked."""
+    costs = ctx._costs.take()
+    if not costs:
+        return outcome
+    cost_usd, child_run_id = costs[-1]
+    return dataclasses.replace(
+        outcome, cost_usd=cost_usd, child_run_id=child_run_id, spent_before=costs[:-1]
+    )
+
+
+def _of_child(outcome: ToolOutcome, failure: Exception | None) -> ToolOutcome:
+    """``outcome`` with what the failure of an agent run as a tool says beyond its text."""
+    if isinstance(failure, ChildWaits):  # no result, also when the agent only reads
+        return dataclasses.replace(outcome, unknown=True, waiting=failure)
+    if isinstance(failure, ChildFailed):
+        return dataclasses.replace(outcome, partly_done=failure.acted)
+    return outcome
+
+
 def _failed(name: str, t: Tool | None, exc: Exception) -> tuple[str, ToolErrorKind, bool]:
     """A failed call as the text and kind of its result, and whether its outcome is unknown."""
     if isinstance(exc, ToolFailure):
@@ -759,7 +903,7 @@ async def _invoke(t: Tool, args: dict[str, Any], ctx: ToolContext) -> str:
     try:
         async with deadline:
             try:
-                return await _as_text(await t.invoke(args, ctx))
+                return await _as_text(await t.invoke(args, ctx), ctx)
             except (SystemExit, KeyboardInterrupt) as exc:
                 # The tool's own code raised it (sys.exit in a CLI library): left alone, it
                 # would stop the event loop, and every resume would run the call again.
@@ -787,12 +931,23 @@ async def _invoke(t: Tool, args: dict[str, Any], ctx: ToolContext) -> str:
         _attempt.reset(token)
 
 
-async def _as_text(value: Any) -> str:
+def _value_of(value: Any, ctx: ToolContext) -> Any:
+    """What a ``ToolResult`` holds, once its cost is reported; any other value as it is."""
+    while isinstance(value, ToolResult):
+        if value.cost_usd != 0.0 or value.child_run_id is not None:
+            ctx.report_cost(value.cost_usd, child_run_id=value.child_run_id)
+        value = value.output
+    return value
+
+
+async def _as_text(value: Any, ctx: ToolContext) -> str:
     """A tool's return value as text, under the call's deadline: an awaitable is awaited (an
     async tool that forgot an ``await`` still runs it), an async generator is collected,
     and a sync generator is drained on a tool thread, since its body may block."""
     while not isinstance(value, str):
-        if inspect.isawaitable(value):
+        if isinstance(value, ToolResult):
+            value = _value_of(value, ctx)
+        elif inspect.isawaitable(value):
             value = await value
         elif inspect.isasyncgen(value):
             value = await _collected(value)
@@ -803,10 +958,10 @@ async def _as_text(value: Any) -> str:
     return value
 
 
-def _sync_result(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+def _sync_result(fn: Callable[..., Any], kwargs: dict[str, Any], ctx: ToolContext) -> Any:
     """On a tool thread: call a sync tool, and turn its result into text there. An awaitable
     or an async generator goes back to the event loop, which finishes it."""
-    result = fn(**kwargs)
+    result = _value_of(fn(**kwargs), ctx)
     if inspect.isawaitable(result) or inspect.isasyncgen(result):
         return result
     return _text(result)
@@ -1409,7 +1564,7 @@ def _settle_late(entry: InFlight, attempt: _Attempt, future: Future[Any]) -> Non
     with the outcome the call would have had on time."""
     t, ctx = attempt.tool, attempt.ctx
     try:
-        outcome = _late_outcome(attempt, future)
+        outcome = _late_outcome(attempt, future)  # what it cost, the run hears by itself
     except Exception as exc:  # not expected: still settle, or the record would never end
         outcome = ToolOutcome(
             output=f"Error (exception): {_UNRECORDABLE}: {_exception_text(exc)}",
