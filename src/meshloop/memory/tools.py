@@ -238,6 +238,7 @@ class _MemoryAdd(Tool):
             side_effect=True,
             # Only a backend that drops a repeat of the same key makes a retry safe.
             idempotent=memory.idempotent is True,
+            key_valid_s=None,  # the key is stored with the fact, so it is known as long
             timeout_s=timeout_s,
         )
         self._memory, self._group = memory, group
@@ -269,7 +270,9 @@ def _unavailable(tool: str, what: str, note: str) -> ToolFailure:
     """The result for a call that memory could not serve. The warning and the result say
     the same thing, and neither quotes an error's text."""
     logger.warning("%s: %s; the run goes on without memory", tool, what)
-    return ToolFailure("exception", f"{what}.{note} {UNAVAILABLE_NOW}")
+    # ``final``: a save whose outcome is open is told to the model, which can go on, and stops
+    # no run for a person. A fact saved twice costs little (ADR 0006), unlike a second payment.
+    return ToolFailure("exception", f"{what}.{note} {UNAVAILABLE_NOW}", final=True)
 
 
 def _resolver(group: Group) -> Callable[[ToolContext], Awaitable[str]]:

@@ -40,6 +40,7 @@ from ..errors import ConfigError
 from . import _jsonrpc as jsonrpc
 from ._checks import is_seconds, is_whole, shown
 from ._errors import MCPConnectionError, MCPError, MCPProtocolError
+from ._secrets import credentials_in, named
 
 logger = logging.getLogger("meshloop.mcp")
 
@@ -147,6 +148,12 @@ class Stdio:
     def secrets(self) -> list[str]:
         """The values that must never appear in an error: the ones passed in ``env``."""
         return [v for v in self.env.values() if len(v) >= _REDACT_MIN_CHARS]
+
+    def credentials(self) -> list[str]:
+        """The values that are masked in what the server sends back (``_secrets``): of ``env``,
+        and of the inherited variables whose names say that they hold one."""
+        inherited = [(n, os.environ.get(n, "")) for n in self.inherit_env if named(n)]
+        return credentials_in([*self.env.items(), *inherited])
 
     def child_env(self) -> dict[str, str]:
         env: dict[str, str] = {}

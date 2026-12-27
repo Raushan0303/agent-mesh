@@ -5,8 +5,60 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: a failed side effect
+
+- A side effect that fails is an ordinary error only when its failure proves that nothing was done.
+  Everything else is `outcome_unknown`: an idempotent call runs again under its key, and any other
+  waits for a person. New among the unknown ones: an HTTP 5xx, 3xx, 408, 409, 423, 425 and 499;
+  dropped connections and timeouts of urllib, requests, aiohttp, smtplib and `subprocess`; and an
+  exception of the tool's own that proves nothing. Before, each was handed to the model, which did
+  the action again under a new key: a 502 from a payment API was a second charge (RT-1; default
+  taken 2026-12-27, owner to confirm). **Runs may pause where they went on before.** A tool that
+  knows that nothing was done raises the new `meshloop.tools.NothingDone`; an error raised by the
+  checks at the top of a tool needs nothing.
+- A second attempt that fails no longer settles the call: it may not have connected, while the first
+  one went through. `ToolFailure(..., final=True)` speaks for every attempt.
+- MCP: an `isError` result, an internal error, or any error that does not say that the request was
+  refused is unknown for a tool with side effects (T-17). `ToolPolicy(errors_are_final=True)` keeps
+  the old reading for a tool. An HTTP 408, 409, 423, 425 or 499 now counts as sent. A server that
+  asks for more input (`input_required`) may have done a first step, so that is unknown too.
+- Five things that look like proof that nothing was done are not read as one: any failure after a
+  redirect, by httpx, urllib3 and `guarded_client` too; a failure of a request that urllib3 had
+  already sent once by itself, as it does with a PUT or DELETE; an exception group; a file error,
+  unless the file operation is the first thing the tool does and the only thing in its statement
+  (`with session, open(...)` does two); and an error raised after a method was called on a global or
+  on an argument that is no plain data, or after a property or an index of a global was read. Each
+  led to a second charge. A host that refuses the connection at each of its addresses is still a
+  proof.
+- A connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp) is unknown: a tool
+  that posts again in its `except TimeoutError` may raise an error that no longer shows the first
+  request. With a sync client it is still a proof that nothing was sent.
+- The pause's note says how the call failed, so the person who checks knows what to look for.
+
 ### Added
 
+- `key_valid_s=` on `@tool`, `Tool` and `ToolPolicy`: how long a receiver remembers an idempotency
+  key, 24 hours by default. A call cut off longer ago is not run again; the run asks a person (RT-2;
+  default taken 2026-12-27, owner to confirm). Set `None` where the key is kept for ever, and for a
+  tool that runs another agent with `run_id=ctx.idempotency_key`. `memory_add` does.
+- A run goes on when only its MCP server changed while it waited. Tools that are the same are
+  called; one that changed or is gone is refused with a result that says so, an approved call too; a
+  new one is not offered. Before, the run ended in `ReplayError` and nobody could finish it.
+  An agent without the server, or one that leaves out or renames a tool that the server still
+  offers, is refused as before, and `scan` picks the agent with exactly the run's configuration
+  first. `run_started.outside_tools` holds the definitions, so an older meshloop refuses the log of
+  a run started from now on: do not roll back over open runs. Older logs load and behave as before.
+- MCP: a WARNING when a tool's definition changed and the server did not announce it, with pins or
+  without (T-20). The pin's promise is now worded as what it is: about a change the client has seen.
+- `Toolbox.refusal(call)`, and a person is no longer asked to approve a call whose arguments do not
+  fit the tool: the model gets the error at once (T-21).
+- MCP: the credentials you give a server are masked in successful results as well, before they are
+  stored, sent to the model or exported, and in descriptions, schemas and instructions (T-18). So is
+  a part of one that the server quotes alone, such as one cookie or the secret of `user:secret`.
+  Ordinary words in such a header (`username=`, `algorithm=`, a cookie `env=production`) are masked
+  in errors only, so results keep their fields.
+- A provider's strict mode for tools is a declared non-goal, with the reason (T-13; DESIGN.md, ADR
+  0002).
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the

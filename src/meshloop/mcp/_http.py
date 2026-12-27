@@ -40,6 +40,7 @@ from urllib.parse import quote
 
 import httpx
 
+from .._outcomes import refused
 from ..errors import ConfigError
 from ..providers.openai_compat import parse_retry_after
 from ..types import clean_text
@@ -47,6 +48,7 @@ from . import _jsonrpc as jsonrpc
 from . import _sse as sse
 from ._checks import is_seconds, is_whole, shown
 from ._errors import MCPConnectionError, MCPProtocolError
+from ._secrets import credentials_in, credentials_of, looks_like_a_key, parts_of
 from ._stdio import DEFAULT_MAX_MESSAGE_BYTES
 
 logger = logging.getLogger("meshloop.mcp")
@@ -65,7 +67,8 @@ _DEFAULT_RESUME_WAIT_S = 0.5
 _UNSENDABLE = (httpx.LocalProtocolError, httpx.UnsupportedProtocol)
 _NEVER_CONNECTED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _REFUSED_CREDENTIALS = (401, 403, 407)
-_NOT_PROCESSED = (408, 429)  # "try again later": never the request's answer, whatever the body
+_TOO_MANY = 429  # "try again later": never the request's answer, whatever the body
+_TOO_SLOW = 408  # the same, but a gateway may send it for a request that it passed on
 # Methods whose Mcp-Name header carries params.name, or params.uri.
 _NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
 # The header (2025-06-18 and later) that names the version on every request after initialize.
@@ -93,7 +96,8 @@ class StreamableHTTP:
     have run. A request it yields counts as the MCP request, and not as one of its own, when it
     is that object, or has its method and goes to the same address (whatever the query) or
     carries the same body: so a copy with a signed URL is held to the same rules. What it adds
-    to a request's headers or query is kept out of errors like ``headers``. One client's calls
+    to a request's headers or query is kept out of errors like ``headers``, and the credentials
+    in it out of results. One client's calls
     run at the same time, so an ``auth`` that refreshes a token needs a lock.
     There is no OAuth client here (ADR 0002): ``auth`` is where one plugs in.
     """
@@ -163,6 +167,14 @@ class StreamableHTTP:
             ]
         return [text for text in found if text]
 
+    def credentials(self) -> list[str]:
+        """The values that are masked in what the server sends back (``_secrets``): of the
+        headers, and of the URL its password, its parameters and any key in its path."""
+        url = httpx.URL(self.url)
+        found = credentials_in([*self.headers.items(), *url.params.multi_items()])
+        found += [part for part in url.path.split("/") if looks_like_a_key(part)]
+        return [*found, *([url.password] if url.password else [])]
+
 
 def _checked_url(url: str) -> str:
     try:
@@ -196,21 +208,13 @@ def _header_secrets(value: str) -> list[str]:
     A server that refuses a key often names the key alone ("token sk-... has expired"), not
     the whole header value. So besides the value itself: the credentials after an auth
     scheme (``Bearer <token>`` gives ``<token>``); every word of ``_SECRET_WORD_CHARS`` or more
-    (split at spaces, ``,``, ``;`` and ``=``, as in cookies); and for ``Basic``, the decoded
-    ``user:password`` and the password. Parts shorter than ``_SECRET_CHARS`` are left out.
+    (split at spaces, ``,``, ``;`` and ``=``, as in cookies) and every part that stands after a
+    name (``token="..."``, ``user:...``); and for ``Basic``, the decoded ``user:password`` and the
+    password. Parts shorter than ``_SECRET_CHARS`` are left out.
     """
-    found = [value]
-    scheme_and_rest = value.split(None, 1)
-    if len(scheme_and_rest) == 2 and scheme_and_rest[0].isalpha():
-        scheme, credentials = scheme_and_rest
-        found.append(credentials)
-        if scheme.lower() == "basic":
-            try:
-                decoded = base64.b64decode(credentials, validate=True).decode("utf-8")
-            except ValueError:  # not base64, or not UTF-8 (binascii.Error is a ValueError)
-                decoded = ""
-            found += [decoded, decoded.partition(":")[2]]
-    found += [word for word in _WORD_BREAKS.split(value) if len(word) >= _SECRET_WORD_CHARS]
+    found = credentials_of(value)
+    words = [*_WORD_BREAKS.split(value), *parts_of(value)]
+    found += [word for word in words if len(word) >= _SECRET_WORD_CHARS]
     return [part for part in found if len(part) >= _SECRET_CHARS]
 
 
@@ -236,20 +240,22 @@ class _Plain(NamedTuple):
             return True
         return bool(self.body) and await outgoing.aread() == self.body
 
-    def secrets_added(self, outgoing: httpx.Request) -> list[str]:
-        """The credentials that an auth put in the headers and the query, or changed there."""
-        found = [
-            secret
+    def secrets_added(self, outgoing: httpx.Request) -> tuple[list[str], list[str]]:
+        """What an auth put in the headers and the query, or changed there: all that must not
+        appear in an error, and the credentials in it, which are masked in a result too."""
+        headers = [
+            (name, value)
             for name, value in outgoing.headers.items()
             if name not in _NO_CREDENTIAL and self.headers.get(name) != value
-            for secret in _header_secrets(value)
         ]
         before = set(self.url.params.multi_items())
-        for item in outgoing.url.params.multi_items():
-            if item not in before and len(item[1]) >= _SECRET_WORD_CHARS:
+        params = [item for item in outgoing.url.params.multi_items() if item not in before]
+        found = [secret for _, value in headers for secret in _header_secrets(value)]
+        for _, value in params:
+            if len(value) >= _SECRET_WORD_CHARS:
                 # As text and as the URL writes it: a server may quote either.
-                found += [item[1], quote(item[1], safe="")]
-        return found
+                found += [value, quote(value, safe="")]
+        return found, credentials_in([*headers, *params])
 
 
 def _address(url: httpx.URL) -> tuple[str, str, int | None, str]:
@@ -286,7 +292,7 @@ class HTTPConnection:
         on_message: OnMessage,
         name: str,
         redact: Callable[[str], str] = lambda text: text,
-        learn_secrets: Callable[[Iterable[str]], None] = lambda secrets: None,
+        learn_secrets: Callable[[Iterable[str], Iterable[str]], None] = lambda secrets, own: None,
     ) -> None:
         self._config = config
         self._on_message = on_message
@@ -490,7 +496,7 @@ class HTTPConnection:
                         )
                     if still_right is not None and not still_right():
                         raise NoLongerRight
-                    self._learn_secrets(plain.secrets_added(outgoing))
+                    self._learn_secrets(*plain.secrets_added(outgoing))
                     may_have_run = True
                 if response is not None:
                     await response.aclose()
@@ -701,22 +707,27 @@ class HTTPConnection:
                 status=status,
             )
         errors = _errors_in(body)
-        if status not in _NOT_PROCESSED:
+        not_done = refused(status)  # by the rule for every client (meshloop._outcomes)
+        if status not in (_TOO_SLOW, _TOO_MANY):
             for error in errors:
                 if _same_id(error.get("id"), request_id):
-                    return error
+                    return jsonrpc.RefusedByStatus(error) if not_done else error
         excerpt = self._excerpt(body, errors)
         detail = f"{what}" + (f": {excerpt}" if excerpt else "")
-        if status in _NOT_PROCESSED:  # too slow to send, or too many requests: try again
+        if status == _TOO_MANY:
             raise MCPConnectionError(
                 detail, sent=False, retryable=True, status=status, retry_after=retry_after
             )
-        if status >= 500:  # the server, or a gateway, may have acted on it before it failed
+        if not not_done:  # the server, or a gateway, may have acted on it before it failed
             raise MCPConnectionError(
-                detail, sent=True, retryable=True, status=status, retry_after=retry_after
+                detail,
+                sent=True,
+                retryable=status >= 500 or status == _TOO_SLOW,
+                status=status,
+                retry_after=retry_after,
             )
         if errors:  # a 4xx: not processed, and the server's error says why
-            return errors[0]
+            return jsonrpc.RefusedByStatus(errors[0])
         raise MCPConnectionError(detail, sent=False, retryable=False, status=status)
 
     def _excerpt(self, body: bytes, errors: list[jsonrpc.Message]) -> str:

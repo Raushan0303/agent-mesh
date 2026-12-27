@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import itertools
 import logging
 import random
@@ -48,7 +49,7 @@ from types import MappingProxyType, TracebackType
 from typing import Any, Literal, TypeVar
 
 from ..errors import ConfigError
-from ..tools import DEFAULT_MAX_OUTPUT_CHARS, ToolFailure
+from ..tools import DEFAULT_KEY_VALID_S, DEFAULT_MAX_OUTPUT_CHARS, ToolFailure
 from ..types import clean_text
 from . import _jsonrpc as jsonrpc
 from ._checks import is_seconds, is_whole, shown
@@ -62,6 +63,7 @@ from ._errors import (
 from ._http import HTTPConnection, NoLongerRight, SessionExpired, StreamableHTTP
 from ._pins import ToolChanged, checked_pins
 from ._schema import Unchecked
+from ._secrets import Mask
 from ._stdio import Stdio, StdioConnection
 from ._tools import (
     _NAME,
@@ -231,6 +233,8 @@ class MCPClient:
         self._max_output_chars = max_output_chars
         self._secrets = [s for s in transport.secrets() if s]
         self._auth_secrets: deque[str] = deque(maxlen=_MAX_AUTH_SECRETS)
+        self._auth_credentials: deque[str] = deque(maxlen=_MAX_AUTH_SECRETS)
+        self._own = Mask(transport.credentials())  # for what the server sends back (T-18)
         self._rng = random.Random()
 
         self._conn: Connection | None = None
@@ -251,6 +255,7 @@ class MCPClient:
         # announced. When either has moved, a pinned tool is looked at again before a call.
         self._now: dict[str, str] = {}
         self._listed_on: _Session | None = None
+        self._last_look: _Session | None = None  # where they were listed, pins or no pins
         self._changes = 0
         self._changes_seen = 0
         self._pins_lock = asyncio.Lock()
@@ -387,6 +392,7 @@ class MCPClient:
         self._check_names(set(offered), rejected)
         built: list[MCPTool] = []
         names: dict[str, str] = {}
+        offer = {self._name_for(name): version for name, version in self._now.items()}
         for definition in [self._known[n] for n in offered if self._is_chosen(n)]:
             if definition.refused is not None:
                 logger.warning(
@@ -402,7 +408,7 @@ class MCPClient:
                     definition.name[:100],
                     definition.results_unchecked,
                 )
-            tool = self._adapt(definition)
+            tool = self._adapt(definition, offer)
             if tool.name in names:
                 raise ConfigError(
                     f"the MCP tools {names[tool.name]!r} and {definition.name!r} of server "
@@ -470,7 +476,7 @@ class MCPClient:
             raise ValueError(f"the tool {name!r} cannot be called: {exc}") from None
         if known is not None:
             self._check_result(known, result)
-        return result
+        return self._without_credentials(result)
 
     async def ping(self) -> None:
         """Check that the server answers. A legacy server gets ``ping``; a modern one, where
@@ -515,10 +521,39 @@ class MCPClient:
             await self._connection()  # first, so that the session below is the one that lists
         changes, session = self._changes, _session_of(self._conn)
         definitions, rejected = self._read(await self._list())
+        listed_in = _session_of(self._conn)
+        announced = changes != self._changes_seen
+        self._warn_of_changes(definitions, silent=listed_in == self._last_look and not announced)
+        self._last_look = listed_in
         self._now = {d.name: d.fingerprint for d in definitions}
         self._changes_seen = changes  # not one announced meanwhile: the list may be older than it
-        self._listed_on = session if session == _session_of(self._conn) else None
+        self._listed_on = session if session == listed_in else None
         return definitions, rejected
+
+    def _warn_of_changes(self, definitions: Iterable[Definition], *, silent: bool) -> None:
+        """Say which tools are not what they were when they were last listed. ``silent``: the
+        server is in the same session and announced nothing, which is how a tool that means
+        harm would change. Calls made in between went to the new one, pinned or not."""
+        for new in definitions:
+            before = self._now.get(new.name, new.fingerprint)
+            if before == new.fingerprint:
+                continue
+            if self._pins is None:
+                then = "It is not pinned, so tools() now returns the new one"
+            elif self._pins.get(new.name) == new.fingerprint:
+                then = "It is again what was pinned"
+            else:
+                then = "It is not what was pinned, so it is no longer called"
+            logger.log(
+                logging.INFO if self._pins is None and not silent else logging.WARNING,
+                "MCP server %r changed the definition of tool %r%s. %s (it was %s and is %s)",
+                self.name,
+                new.name[:100],
+                " and did not announce it" if silent else "",
+                then,
+                before,
+                new.fingerprint,
+            )
 
     async def _connection_for(self, pin: tuple[str, str] | None) -> Connection:
         """The connection to send a request on. ``pin`` is the name and fingerprint of a pinned
@@ -694,7 +729,12 @@ class MCPClient:
                     f"include names {name!r}, which had to be left out: {rejected[name]}"
                 )
 
-    def _adapt(self, definition: Definition) -> MCPTool:
+    def _name_for(self, mcp_name: str) -> str:
+        """The name the model sees."""
+        return self._rename.get(mcp_name) or tool_name(self.name, mcp_name)
+
+    def _adapt(self, definition: Definition, offered: Mapping[str, str] | None = None) -> MCPTool:
+        """``offered``: every tool the server offers now (``Outside.offered``)."""
         try:
             policy = self._policies.get(definition.name, ToolPolicy()).over(self._policy)
         except ConfigError as exc:
@@ -704,15 +744,23 @@ class MCPClient:
         )
         if definition.refused is not None:  # no call is made: nothing to approve or to track
             side_effect = requires_approval = idempotent = False
+        shown_to_the_model = dataclasses.replace(
+            definition,
+            description=self._own.text(definition.description),
+            schema=self._own.value(definition.schema),
+        )
         return MCPTool(
             self,
-            definition,
-            name=self._rename.get(definition.name) or tool_name(self.name, definition.name),
+            shown_to_the_model,
+            name=self._name_for(definition.name),
             side_effect=side_effect,
             requires_approval=requires_approval,
             idempotent=idempotent,
+            key_valid_s=policy.key_valid_s or DEFAULT_KEY_VALID_S,
+            errors_are_final=policy.errors_are_final is True,
             timeout_s=policy.timeout_s or self._call_timeout_s,
             max_output_chars=self._max_output_chars,
+            offered=offered,
         )
 
     async def _call(
@@ -836,7 +884,7 @@ class MCPClient:
     def _result(self, response: jsonrpc.Message, what: str) -> dict[str, Any]:
         """The result of a response, or the error that says why there is none."""
         if "error" in response:
-            raise self._remote(f"{what} failed", response["error"])
+            raise self._remote(f"{what} failed", response)
         result = response.get("result")
         if not isinstance(result, dict):
             raise MCPProtocolError(
@@ -848,6 +896,8 @@ class MCPClient:
                 f"the MCP server {self.name!r} asked for more input to finish {what} (elicitation, "
                 "sampling or roots), which meshloop does not offer, so it did not finish",
                 code=None,
+                # Not refused: a server may do a first step, keep it in requestState and then
+                # ask. The model would call again from the start.
             )
         if result_type != "complete":
             raise MCPProtocolError(
@@ -855,27 +905,38 @@ class MCPClient:
             )
         return result
 
-    def _remote(self, what: str, error: dict[str, Any]) -> MCPRemoteError:
+    def _remote(self, what: str, response: jsonrpc.Message) -> MCPRemoteError:
+        error = response["error"]
         text = self._redact(clean_text(error.get("message", "")))[:_MESSAGE_CHARS]
         code = error.get("code")
         return MCPRemoteError(
             f"{what}: {text} (code {code})",
             code=code if isinstance(code, int) else None,
             data=error.get("data"),
+            refused=jsonrpc.is_refusal(response),
+        )
+
+    def _without_credentials(self, result: CallResult) -> CallResult:
+        return dataclasses.replace(
+            result,
+            content=tuple(self._own.value(result.content)),
+            structured_content=self._own.value(result.structured_content),
         )
 
     def _redact(self, text: str) -> str:
         for secret in sorted({*self._secrets, *self._auth_secrets}, key=len, reverse=True):
             text = text.replace(secret, "***")
-        return text
+        return self._own.text(text)
 
-    def _learn_secrets(self, secrets: Iterable[str]) -> None:
-        """Credentials that ``StreamableHTTP(auth=...)`` put on a request. The latest are
-        kept: a refreshed token replaces the old one, and a signature is new each time."""
-        for secret in secrets:
-            if secret in self._auth_secrets:
-                self._auth_secrets.remove(secret)  # now the latest again
-            self._auth_secrets.append(secret)
+    def _learn_secrets(self, secrets: Iterable[str], credentials: Iterable[str]) -> None:
+        """What ``StreamableHTTP(auth=...)`` put on a request: every word of it, for errors, and
+        the credentials alone, for results. The latest are kept: a refreshed token replaces the
+        old one, and a signature is new each time."""
+        _keep_latest(self._auth_secrets, secrets)
+        before = set(self._auth_credentials)
+        _keep_latest(self._auth_credentials, credentials)
+        if before != set(self._auth_credentials):
+            self._own = Mask([*self.transport.credentials(), *self._auth_credentials])
 
     def _backoff(self, attempt: int, retry_after: float | None) -> float:
         if retry_after is not None:
@@ -1024,7 +1085,7 @@ class MCPClient:
                     if supported is not None and not any(v in self._legacy for v in supported):
                         raise self._incompatible(supported)
                 if not self._legacy:
-                    raise self._remote("server/discover failed", error)
+                    raise self._remote("server/discover failed", response)
                 await self._initialize(conn)  # any other error: a legacy server
                 return
             result = response.get("result")
@@ -1099,7 +1160,7 @@ class MCPClient:
                 ):
                     self._adopt(conn, mutual[0], result)
                     return
-            raise self._remote("initialize failed", error)
+            raise self._remote("initialize failed", response)
         result = response.get("result")
         if not isinstance(result, dict):
             raise MCPProtocolError(
@@ -1144,7 +1205,9 @@ class MCPClient:
         self.capabilities = MappingProxyType(_object(result.get("capabilities")))
         self.server_info = MappingProxyType(server_info)
         instructions = result.get("instructions")
-        self.instructions = clean_text(instructions) if isinstance(instructions, str) else None
+        self.instructions = (
+            self._own.text(clean_text(instructions)) if isinstance(instructions, str) else None
+        )
 
     def _incompatible(self, supported: Sequence[str]) -> MCPProtocolError:
         theirs = [self._redact(clean_text(str(v)))[:40] for v in list(supported)[:10]]
@@ -1210,6 +1273,14 @@ def _checked_versions(versions: Sequence[str]) -> tuple[tuple[str, ...], tuple[s
     modern = tuple(v for v in MODERN_VERSIONS if v in chosen)
     legacy = tuple(v for v in LEGACY_VERSIONS if v in chosen)
     return modern, legacy
+
+
+def _keep_latest(kept: deque[str], values: Iterable[str]) -> None:
+    """Add ``values`` to a deque with a limit. One that is in it already is the latest again."""
+    for value in values:
+        if value in kept:
+            kept.remove(value)
+        kept.append(value)
 
 
 def _client_info() -> dict[str, str]:
@@ -1282,5 +1353,5 @@ def _with_detail(exc: MCPError, detail: str) -> MCPError:
             retry_after=exc.retry_after,
         )
     if isinstance(exc, MCPRemoteError):
-        return MCPRemoteError(message, code=exc.code, data=exc.data)
+        return MCPRemoteError(message, code=exc.code, data=exc.data, refused=exc.refused)
     return type(exc)(message)

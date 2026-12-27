@@ -39,7 +39,7 @@ from meshloop.events import ToolOutputStored
 from meshloop.prompt import render
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.tools import Tool
+from meshloop.tools import NothingDone, Tool
 
 pytestmark = pytest.mark.asyncio
 
@@ -170,7 +170,7 @@ async def test_a_known_failure_does_not_stop_the_calls_after_it():
         """One step."""
         ran.append(str(n))
         if n == 1:
-            raise ValueError("no such account")
+            raise NothingDone("no such account")
         return "ok"
 
     asked = calls(call("step", {"n": 1}), call("step", {"n": 2}))

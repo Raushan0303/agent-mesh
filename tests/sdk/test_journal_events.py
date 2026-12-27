@@ -488,6 +488,7 @@ async def test_a_record_is_one_json_envelope_around_its_event():
                 "max_context_tokens": None,
             },
             "reset_tool_choice": False,
+            "outside_tools": [],
         },
     }
 

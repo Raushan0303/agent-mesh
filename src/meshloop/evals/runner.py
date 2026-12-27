@@ -304,7 +304,7 @@ TOOL_IN_FINGERPRINT: tuple[str, ...] = (
 # Each tool's settings in the key by value, read from the tool's attribute of the same name,
 # at the value left out (the Tool defaults when the key's format was set).
 TOOL_IN_KEY: Mapping[str, object] = MappingProxyType(
-    {"timeout_s": 30.0, "max_output_chars": 20_000}
+    {"timeout_s": 30.0, "max_output_chars": 20_000, "key_valid_s": 86_400.0}
 )
 # Not in the key: a function tool's function is code (ADR 0005, Limits). Its name, docstring
 # and signature are what make the tool's schema, which the fingerprint holds.

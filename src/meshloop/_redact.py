@@ -29,7 +29,7 @@ import json
 import re
 import threading
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 MASK = "***"
 
@@ -343,14 +343,24 @@ def forget(value: str) -> None:
 
 
 def _all_forms() -> tuple[str, ...]:
-    return tuple(sorted({form for value in _held for form in _forms(value)}))
+    return forms_of(_held)
+
+
+def forms_of(values: Iterable[str]) -> tuple[str, ...]:
+    """Every form of every value, for ``mask``."""
+    return tuple(sorted({form for value in values for form in _forms(value)}))
 
 
 def mask_known(text: str) -> str:
-    """``text`` with every registered value replaced by ``***``. All of them are found in the
-    text as it was given, and only then replaced, so of two that overlap neither leaves its
-    end behind."""
-    spans = sorted(span for form in _known for span in _found(form, text))
+    """``text`` with every registered value replaced by ``***``."""
+    return mask(text, _known)
+
+
+def mask(text: str, forms: Iterable[str]) -> str:
+    """``text`` with each of ``forms`` replaced by ``***``. All of them are found in the text
+    as it was given, and only then replaced, so of two that overlap neither leaves its end
+    behind."""
+    spans = sorted(span for form in forms for span in _found(form, text))
     if not spans:
         return text
     pieces, shown, hidden = [], 0, 0  # shown: copied up to here; hidden: masked up to here

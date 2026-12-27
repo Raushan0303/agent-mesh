@@ -293,6 +293,50 @@
    ],
    "type": "object"
   },
+  "OutsideTool": {
+   "additionalProperties": false,
+   "properties": {
+    "description": {
+     "type": "string"
+    },
+    "idempotent": {
+     "type": "boolean"
+    },
+    "name": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "parameters": {
+     "additionalProperties": true,
+     "type": "object"
+    },
+    "requires_approval": {
+     "type": "boolean"
+    },
+    "side_effect": {
+     "type": "boolean"
+    },
+    "source": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "version": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "source",
+    "name",
+    "description",
+    "parameters",
+    "requires_approval",
+    "side_effect",
+    "idempotent",
+    "version"
+   ],
+   "type": "object"
+  },
   "ProviderState": {
    "additionalProperties": false,
    "properties": {
@@ -421,6 +465,13 @@
     "nonce": {
      "default": "",
      "type": "string"
+    },
+    "outside_tools": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/OutsideTool"
+     },
+     "type": "array"
     },
     "reset_tool_choice": {
      "default": false,

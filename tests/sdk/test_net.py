@@ -1714,8 +1714,8 @@ def test_guarded_client_refuses_what_it_cannot_guard() -> None:
 
 
 def test_egress_denied_is_a_meshloop_error_and_neither_a_tool_failure_nor_an_http_error() -> None:
-    """Not a ToolFailure: a ToolFailure is taken at its word, so one raised while handling a
-    timeout would hide that a side effect's outcome is open. Not an httpx error: a refusal is
+    """Not a ToolFailure: that is the tool's own word about its action, and a refusal is the
+    guard's. Not an httpx error: a refusal is
     the policy's answer, not a network failure, and ``except httpx.HTTPError`` must not
     swallow it."""
     assert issubclass(EgressDenied, MeshloopError)

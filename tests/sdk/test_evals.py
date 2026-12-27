@@ -2599,7 +2599,11 @@ TOOL_FINGERPRINT_SAMPLES: dict[str, Any] = {
     "side_effect": True,
     "idempotent": True,
 }
-TOOL_KEY_SAMPLES: dict[str, Any] = {"timeout_s": 5.0, "max_output_chars": 100}
+TOOL_KEY_SAMPLES: dict[str, Any] = {
+    "timeout_s": 5.0,
+    "max_output_chars": 100,
+    "key_valid_s": 300.0,
+}
 TOOL_LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], Tool]] = {
     "fn": lambda: meshloop.tools.FunctionTool(lookup_elsewhere, name=lookup.name),
 }
@@ -2863,7 +2867,7 @@ async def test_the_key_format_is_frozen():
                 "max_context_tokens": None,
                 "offload_over_chars": None,
             },
-            "tool": {"timeout_s": 30.0, "max_output_chars": 20_000},
+            "tool": {"timeout_s": 30.0, "max_output_chars": 20_000, "key_valid_s": 86_400.0},
             "provider": {
                 OPENAI_COMPATIBLE: {"max_tokens_param": "max_tokens", "extra_body": {}},
                 ANTHROPIC: {

@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -32,7 +33,17 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigError
 from ..events import ToolErrorKind
-from ..tools import Tool, ToolContext, ToolFailure, cap, cut_off
+from ..tools import (
+    DEFAULT_KEY_VALID_S,
+    NothingDone,
+    Outside,
+    Tool,
+    ToolContext,
+    ToolFailure,
+    _sentence,
+    cap,
+    cut_off,
+)
 from ..types import clean_text
 from . import _jsonrpc as jsonrpc
 from ._checks import is_seconds, shown
@@ -86,6 +97,11 @@ class ToolPolicy:
     ``read_only``: the tool changes nothing, so a call cut off by a crash just runs again.
     ``requires_approval``: a person (or ``Agent(approve=...)``) decides on each call.
     ``idempotent``: a repeated call has no extra effect, so a cut-off call runs again.
+    ``key_valid_s``: how long the server remembers the key of a call to an idempotent tool, in
+    seconds (24 hours unless you say otherwise; ``math.inf``: for ever). See ``meshloop.tool``.
+    ``errors_are_final``: when the tool reports an error, or its server answers with one, the
+    action was not done. Without it such an answer to a side effect leaves the outcome unknown,
+    since a tool can fail after it has acted, and the run pauses for a person.
     ``timeout_s``: how long one call may take.
 
     ``read_only=False`` for a server you do not trust makes every tool a side effect, and so
@@ -99,9 +115,11 @@ class ToolPolicy:
     requires_approval: bool | None = None
     idempotent: bool | None = None
     timeout_s: float | None = None
+    key_valid_s: float | None = None
+    errors_are_final: bool | None = None
 
     def __post_init__(self) -> None:
-        for name in ("read_only", "requires_approval", "idempotent"):
+        for name in ("read_only", "requires_approval", "idempotent", "errors_are_final"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise ConfigError(
@@ -113,6 +131,11 @@ class ToolPolicy:
         if timeout is not None and not is_seconds(timeout):
             raise ConfigError(
                 f"ToolPolicy.timeout_s must be a positive number, not {shown(timeout)}"
+            )
+        valid = self.key_valid_s
+        if valid is not None and valid != math.inf and not is_seconds(valid):
+            raise ConfigError(
+                f"ToolPolicy.key_valid_s must be a positive number, not {shown(valid)}"
             )
         if self.read_only and (self.requires_approval or self.idempotent):
             raise ConfigError(
@@ -222,8 +245,10 @@ class CallResult:
     structured result (None when there is none; ``has_structured_content`` tells a JSON null
     from no field). ``is_error``: the tool reported a failure. ``text``: what the model reads.
 
-    This is the server's data, exactly as sent: nothing in it is redacted. (Inside a run, the
-    text of an ``is_error`` result becomes an error the model reads, and that is redacted.)
+    This is the server's data as sent, except that the client's own credentials (its headers,
+    its ``env``, a key in its URL) are masked. Other secrets in it are not: inside a run,
+    ``meshloop.secrets`` masks the ones you registered, and the text of an ``is_error`` result
+    becomes an error the model reads, which is redacted by the shape of a secret too.
     """
 
     content: tuple[Any, ...]
@@ -586,6 +611,9 @@ class MCPTool(Tool):
         idempotent: bool,
         timeout_s: float,
         max_output_chars: int,
+        key_valid_s: float = DEFAULT_KEY_VALID_S,
+        errors_are_final: bool = False,
+        offered: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -594,50 +622,46 @@ class MCPTool(Tool):
             requires_approval=requires_approval,
             side_effect=side_effect,
             idempotent=idempotent,
+            key_valid_s=key_valid_s,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
         )
         self.client = client
+        self._errors_are_final = errors_are_final
         self.mcp_name = definition.name
         self.annotations: Mapping[str, Any] = MappingProxyType(definition.annotations)
         self.fingerprint = definition.fingerprint
+        self.outside = Outside(client.name, definition.fingerprint, offered or {})
         self.as_sent: Mapping[str, Any] = MappingProxyType(definition.as_sent)
         self.refused = definition.refused
         self._definition = definition
 
+    def parse(self, arguments: str) -> dict[str, Any]:
+        """The arguments, checked as ``invoke`` checks them: a call that would be refused is
+        refused before anyone is asked to approve it (T-21)."""
+        args = super().parse(arguments)
+        self._check(args)
+        return args
+
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
-        """Call the tool on the server. A failure the server reports, and one that surely
-        happened before the request left, are errors the model reads (secrets redacted). A
-        request that may have reached the server and got no readable answer (the connection
-        broke, the answer cannot be read, or code of meshloop's failed after sending) is cut
-        off, by the rule every tool follows (``meshloop.tools.cut_off``): for a side effect
-        it raises ``meshloop.OutcomeUnknown``, so the agent stores no result and pauses the
-        run (or runs an idempotent tool again under the same key); for a read-only tool it
-        is an error the model reads. The same holds when the tool's ``timeout_s`` runs out
-        after the request left: the Toolbox cuts the call off by that rule (ADR 0007 J). A
-        cancel of the run is never caught here: it reaches the agent as a cancel, so the
-        call stays open in the log, as after a crash.
+        """Call the tool on the server. A call the server refused, and one that surely never
+        left, are errors the model reads (secrets redacted). Every other failure may have come
+        after the tool acted: the connection broke, the answer cannot be read, the server had
+        an internal error, the tool reported an error (``isError``) of its own, or code of
+        meshloop's failed after sending. Such a call is cut off, by the rule every tool follows
+        (``meshloop.tools.cut_off``): for a side effect it raises ``meshloop.OutcomeUnknown``,
+        so the agent stores no result and pauses the run (or runs an idempotent tool again
+        under the same key); for a read-only tool it is an error the model reads.
+        ``ToolPolicy(errors_are_final=True)`` says that this tool's errors mean that nothing was
+        done. When the tool's ``timeout_s`` runs out after the request left, the Toolbox cuts
+        the call off by the same rule (ADR 0007 J). A cancel of the run is never caught here: it
+        reaches the agent as a cancel, so the call stays open in the log, as after a crash.
 
         Nothing is sent for a call to a refused tool (``blocked``), or for arguments that do
         not match the tool's inputSchema (``bad_arguments``: the model reads what to fix). A
         structured result that does not match the outputSchema is an ``exception`` that keeps
         what the tool returned: the tool ran, so its outcome is known, and the run goes on."""
-        if self._definition.refusal is not None:
-            raise _blocked(self._definition.refusal)
-        try:
-            jsonrpc.encode({"arguments": args})
-        except ValueError:
-            raise ToolFailure(
-                "bad_arguments", "the arguments hold NaN or Infinity, which JSON cannot carry"
-            ) from None
-        problem = self._definition.argument_problem(args)
-        if problem is not None:
-            raise ToolFailure(
-                "bad_arguments",
-                f"{self.client._redact(problem)}. Nothing was sent. Fix the arguments and "
-                "call the tool again.",
-            )
-        headers = param_headers(self._definition.headers, args)
+        headers = self._check(args)
         server = self.client.name
         try:
             result = await self.client._call(
@@ -656,12 +680,17 @@ class MCPTool(Tool):
             kind: ToolErrorKind = (
                 "bad_arguments" if exc.code == jsonrpc.INVALID_PARAMS else "exception"
             )
-            raise ToolFailure(kind, f"the MCP server {server!r} refused the call: {exc}") from None
+            if exc.refused:
+                raise NothingDone(
+                    f"the MCP server {server!r} refused the call: {exc}", kind=kind
+                ) from None
+            raise self._error_answer(
+                kind, f"the MCP server {server!r} answered with an error: {exc}"
+            ) from None
         except MCPConnectionError as exc:
             if not exc.sent:
-                raise ToolFailure(
-                    "exception",
-                    f"the call was not made, the MCP server {server!r} could not be reached: {exc}",
+                raise NothingDone(
+                    f"the call was not made, the MCP server {server!r} could not be reached: {exc}"
                 ) from None
             raise cut_off(self, "exception", _lost_text(server, exc)) from None
         except MCPError as exc:  # an answer that cannot be read, or a timeout
@@ -677,12 +706,38 @@ class MCPTool(Tool):
         if result.is_error:
             # Error text from the server: it may repeat a key the server was given (an
             # upstream API's "invalid key ..."), so it is redacted like a JSON-RPC error.
-            # A successful result is the server's data and is passed on as it is.
             detail = self.client._redact(text)
-            raise ToolFailure(
+            raise self._error_answer(
                 "exception", detail or "the tool reported an error and gave no details"
             )
-        return self._checked(result, text)
+        # Masked before anything else has it, the output cap included: a cut could leave the
+        # start of a credential.
+        return self.client._own.text(self._checked(result, text))
+
+    def _check(self, args: dict[str, Any]) -> dict[str, str]:
+        """Refuse a call that must not be sent; else the ``Mcp-Param-*`` headers it takes."""
+        if self._definition.refusal is not None:
+            raise _blocked(self._definition.refusal)
+        try:
+            jsonrpc.encode({"arguments": args})
+        except ValueError:
+            raise ToolFailure(
+                "bad_arguments", "the arguments hold NaN or Infinity, which JSON cannot carry"
+            ) from None
+        problem = self._definition.argument_problem(args)
+        if problem is not None:
+            raise ToolFailure(
+                "bad_arguments",
+                f"{self.client._redact(problem)}. Nothing was sent. Fix the arguments and "
+                "call the tool again.",
+            )
+        return param_headers(self._definition.headers, args)
+
+    def _error_answer(self, kind: ToolErrorKind, text: str) -> ToolFailure:
+        """The failure for an answer that says "error" but not whether the tool had acted."""
+        if self._errors_are_final or not self.side_effect:
+            return NothingDone(text, kind=kind)
+        return cut_off(self, kind, _sentence(text))
 
     def _checked(self, result: CallResult, text: str) -> str:
         """The text of a successful result, once its structured part is known to match the
@@ -700,14 +755,15 @@ class MCPTool(Tool):
                 f"the tool ran, but its result does not match its own output schema, so it may "
                 f"be wrong: {problem}.{ran} It returned:\n{text}"
             ),
+            final=True,
         )
 
 
 def _blocked(reason: str) -> ToolFailure:
-    return ToolFailure(
-        "blocked",
+    return NothingDone(
         f"the tool cannot be used: {reason}. Nothing was sent. Do not call it again; a person "
         "has to look at it.",
+        kind="blocked",
     )
 
 

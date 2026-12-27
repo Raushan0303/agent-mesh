@@ -318,6 +318,18 @@ kept (up to 1,024) until the agent asks for them.
 
 ## J. A side effect whose outcome is unknown
 
+> **Changed on 2026-12-27** (default taken, owner to confirm; RT-1, T-17). The list below named the
+> failures that are unknown and called "anything else" known. An HTTP 502, a connection dropped in
+> urllib or smtplib and an MCP `isError` were all in "anything else", and each led to a second
+> charge. The rule is now the other way round: a side effect's failure is known only when it is on a
+> list of proofs that nothing was done, and anything else is unknown. The list is in
+> `meshloop/_outcomes.py`, and DESIGN.md has the table ("Side effects and crashes"). The objection
+> under "Other options", that a `ValueError` raised before any request would call a person, is met by
+> reading where it was raised: the checks at the top of a tool are a proof. `NothingDone` was added
+> for a tool that knows, next to `OutcomeUnknown`. A plain `ToolFailure` is still taken at its word,
+> unless something unclear lies behind it, and a later attempt settles nothing about the first
+> unless its failure says `final=True`.
+
 **Problem.** A tool called a payment API and got a read timeout. Its `TimeoutError` was
 stored as an ordinary failure, the model tried again under a new call id and a new
 idempotency key, and the customer paid twice (TOOLS-1).

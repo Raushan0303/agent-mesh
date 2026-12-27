@@ -161,8 +161,8 @@ MCP_CHECKED = (
     "result that does not match reaches the model as an error"
 )
 MCP_PINNED = (
-    "an MCP tool that changed after it was pinned is never called, and its new text never "
-    "reaches the model"
+    "once the client has seen that a pinned MCP tool changed, it is never called, and its new "
+    "text never reaches the model"
 )
 FINISHED = "a finished run is answered from its log, with no model or tool call"
 CONFIG = "a run continues only with the configuration and input that started it"
@@ -271,6 +271,18 @@ STORED = (
     "stored never runs the tool again"
 )
 PINNED = "a run that meshloop f4814ea paused, today's meshloop continues to its end"
+UNCLEAR = (
+    "a side effect that fails without proof that nothing was done is never handed to the model as "
+    "an ordinary error"
+)
+ACTED_BEFORE = (
+    "a request that failed after a redirect, a group of failed tasks, and a file error or a "
+    "ValueError from a line after a tool's first action are not read as proof that nothing was done"
+)
+KEY_LIFE = (
+    "a cut-off call is not run again once its receiver may have forgotten the call's idempotency "
+    "key: the run asks a person instead"
+)
 
 AGENT = "src/meshloop/agent.py"
 STATE = "src/meshloop/state.py"
@@ -282,6 +294,9 @@ JOURNAL_SQLITE = "src/meshloop/journal_sqlite.py"
 RECOVERY = "src/meshloop/recovery.py"
 PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
+OUTCOMES = "src/meshloop/_outcomes.py"
+FIRST_CHECKS = "src/meshloop/_first_checks.py"
+MCP_TOOL = "src/meshloop/mcp/_tools.py"
 REDACT = "src/meshloop/_redact.py"
 VERIFY = "src/meshloop/verify.py"
 SECRETS = "src/meshloop/secrets.py"
@@ -392,9 +407,125 @@ MUTANTS: tuple[Mutant, ...] = (
         "cut-off-ignores-a-waiting-stop",
         CUT_OFF,
         AGENT,
-        "stuck = state.cut_off_calls() if stop is not None else self._waiting_on_person(state)",
-        "stuck = self._waiting_on_person(state)",
+        "state.cut_off_calls() if stop is not None else self._waiting_on_person(state, now)",
+        "self._waiting_on_person(state, now)",
         "with a stop waiting, an idempotent cut-off call is run again instead of reported",
+    ),
+    # Layer 1: a failed side effect is an ordinary error only with proof that nothing was done.
+    Mutant(
+        "unclear-any-error-is-ordinary",
+        UNCLEAR,
+        TOOLS,
+        "    return isinstance(t, FunctionTool) and did_nothing_yet(t._first_checks, exc)",
+        "    return True",
+        "an error that proves nothing is handed to the model, which does the side effect again",
+    ),
+    Mutant(
+        "unclear-5xx-is-a-refusal",
+        UNCLEAR,
+        OUTCOMES,
+        "    return 400 <= status < 500 and status not in _UNCLEAR_REFUSALS",
+        "    return 400 <= status and status not in _UNCLEAR_REFUSALS",
+        "an HTTP 502 for a charge that went through reads as a charge that did not",
+    ),
+    Mutant(
+        "unclear-smtp-hang-up-is-a-refusal",
+        UNCLEAR,
+        OUTCOMES,
+        '            "SMTPSenderRefused",\n',
+        '            "SMTPSenderRefused",\n            "SMTPServerDisconnected",\n',
+        "a mail server that hung up after it took the message reads as one that refused it",
+    ),
+    Mutant(
+        "unclear-later-attempt-settles-the-first",
+        UNCLEAR,
+        TOOLS,
+        "    if side_effect and not unknown and ctx.attempt > 1 and not final:",
+        "    if False:",
+        "a retry that could not connect says that the first attempt did nothing",
+    ),
+    Mutant(
+        "unclear-mcp-error-answer-is-ordinary",
+        UNCLEAR,
+        MCP_TOOL,
+        "        if self._errors_are_final or not self.side_effect:",
+        "        if True:",
+        "an MCP server that charged and then answered isError is asked to charge again",
+    ),
+    # Layer 1: what looks like a proof that nothing was done, and is none.
+    Mutant(
+        "acted-before-redirects-are-not-seen",
+        ACTED_BEFORE,
+        OUTCOMES,
+        "        answers += [frame.f_locals.get(name) for name in _ANSWERS.get(package, ())]\n",
+        "",
+        "a charge that was answered with a redirect to a dead address reads as one never sent",
+    ),
+    Mutant(
+        "acted-before-a-group-is-its-members",
+        ACTED_BEFORE,
+        OUTCOMES,
+        "        return False  # a task that was cancelled because of these may have acted",
+        "        return _verdict(error.exceptions[0])",
+        "a refused connection in one task hides the payment that a cancelled one had made",
+    ),
+    Mutant(
+        "acted-before-any-replace-is-a-check",
+        ACTED_BEFORE,
+        FIRST_CHECKS,
+        "        called.attr in _METHODS and _is_made_of_data(of, names)",
+        "        called.attr in _METHODS",
+        "Path.replace counts as str.replace, so the error after a move says that nothing moved",
+    ),
+    Mutant(
+        "acted-before-a-global-that-is-none-is-data",
+        ACTED_BEFORE,
+        FIRST_CHECKS,
+        "    value = names.outside.get(name)\n"
+        "    return _is_function(value) or _is_library(value) or _is_error(value)",
+        "    return name in names.outside",
+        "a write through a client that connect() sets later counts as a check",
+    ),
+    Mutant(
+        "acted-before-in-the-line-that-opens-a-file",
+        ACTED_BEFORE,
+        FIRST_CHECKS,
+        " or not _reads_only_known(nodes, names)",
+        "",
+        "'with session, open(...)' that cannot open says nothing was done, and the session had paid",
+    ),
+    # Layer 1: an idempotency key is used only while its receiver remembers it.
+    Mutant(
+        "key-life-is-for-ever",
+        KEY_LIFE,
+        AGENT,
+        "        return not abs(now - first) + tool.timeout_s <= tool.key_valid_s",
+        "        return False",
+        "a call cut off a week ago runs again under a key that its receiver forgot",
+    ),
+    Mutant(
+        "key-life-counts-from-the-last-start",
+        KEY_LIFE,
+        STATE,
+        "            self.key_first_used.setdefault(record.event.idempotency_key, record.at)",
+        "            self.key_first_used[record.event.idempotency_key] = record.at",
+        "each retry makes the key young again, though its receiver counts from the first use",
+    ),
+    Mutant(
+        "key-life-leaves-out-the-timeout",
+        KEY_LIFE,
+        AGENT,
+        "        return not abs(now - first) + tool.timeout_s <= tool.key_valid_s",
+        "        return not abs(now - first) <= tool.key_valid_s",
+        "an attempt starts while the key is valid and reaches its receiver after it is forgotten",
+    ),
+    Mutant(
+        "key-life-unknown-start-is-young",
+        KEY_LIFE,
+        AGENT,
+        "        if first is None:\n            return True",
+        "        if first is None:\n            return False",
+        "a call whose log has no time for its first start runs again however old it is",
     ),
     # Layer 3, the runtime: a resume repeats nothing the log records.
     Mutant(
@@ -775,7 +906,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "src/meshloop/mcp/_tools.py",
         """            raise cut_off(self, "exception", _lost_text(server, exc)) from None
         except MCPError as exc:""",
-        """            raise ToolFailure("exception", _lost_text(server, exc)) from None
+        """            raise NothingDone(_lost_text(server, exc)) from None
         except MCPError as exc:""",
         "a side effect whose connection died after sending is an error the model retries",
     ),
@@ -1218,8 +1349,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "registered-only-the-plain-form",
         REGISTERED,
         REDACT,
-        "form for value in _held for form in _forms(value)",
-        "form for value in _held for form in (value,)",
+        "form for value in values for form in _forms(value)",
+        "form for value in values for form in (value,)",
         "a registered secret passes when it is percent-encoded or in base64",
     ),
     # Layer 6: the taint gate and marking.
@@ -1299,7 +1430,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "gated-the-agent-does-not-ask",
         GATED,
         AGENT,
-        "                    or self._tainted(state, c)\n",
+        "                or self._tainted(state, c)\n",
         "",
         "the agent never asks the gate, so a copied address is mailed",
     ),
@@ -1938,8 +2069,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "mcp-result-not-checked",
         MCP_CHECKED,
         "src/meshloop/mcp/_tools.py",
-        "        return self._checked(result, text)",
-        "        return text",
+        "_own.text(self._checked(result, text))",
+        "_own.text(text)",
         "a result that breaks its own output schema is passed on as if it were right",
     ),
     Mutant(

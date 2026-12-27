@@ -134,6 +134,9 @@ model nor the log showed that anything was wrong.
 | the schema itself is not valid JSON Schema | in `tools()` | the tool is listed, and every call to it is `blocked` |
 | an `outputSchema` over `max_schema_chars`, or nested past 64 levels | in `tools()` | none: one warning, and each result says that it was not checked |
 
+The arguments are checked twice: before a person is asked to approve the call, so nobody is asked
+about a call that cannot run (T-21, `Toolbox.refusal`), and again right before it is sent.
+
 A wrong result of a side effect is an error and not an unknown outcome. The server answered, so the
 action was done: the text says so and tells the model not to repeat it, and nobody is asked to
 check. The alternative, pausing the run, would stop it for a formatting mistake.
@@ -244,6 +247,13 @@ and `_meta`. `MCPClient(pins={name: fingerprint})` then holds the server to it:
   signs are looked for once more when it is done, just before the call leaves. If the tools cannot be
   listed, or change each of three times, the call is not made. So a server that announces a change
   every time it lists its tools cannot be used with pins.
+- *What a pin promises* (T-20): once the client has seen that a pinned tool changed, it is never
+  called, and its new text never reaches the model. It is no promise about a change nobody saw. When
+  the client lists the tools again and finds one that changed with no sign from the server, it logs
+  a WARNING that says so, with or without pins: calls made in between went to the new tool.
+  *Instead*: listing the tools before every call would close most of the gap and not all of it, for
+  one more request per call; a program that wants it calls `tools()` between runs (default taken
+  2026-12-27, owner to confirm).
 - *What a pin cannot see*: a server that changes what a tool does and keeps its definition, or that
   changes a definition in the middle of a run and gives no sign of it. The modern HTTP protocol has no
   sessions, so there a new deployment is no sign, and neither is one of a legacy server that goes on
@@ -251,15 +261,50 @@ and `_meta`. `MCPClient(pins={name: fingerprint})` then holds the server to it:
   call and its arrival, when the new one takes the old session id. The next `tools()` finds the second. A pin is no
   proof of good behaviour: approval and the crash rules still hold.
 - *Unpinned servers* (default taken 2026-12-26, owner to confirm): pins are opt-in. Without them a
-  changed tool is used as the server now describes it, and nothing new is logged. A changed schema or
-  description still stops a *resumed* run (`ReplayError`), as it is part of the fingerprint. Warning
-  about it on every new run would need a store of what was seen before, which the client does not have.
+  changed tool is used as the server now describes it. Within the life of one client the change is
+  logged: INFO when the server announced it, WARNING when it did not. Warning about a change since
+  an earlier process would need a store of what was seen before, which the client does not have.
+- *A run that was started before the change* goes on under the tools it started with: see "A server
+  that changes while a run waits" below.
 - *Pinning again* is a person's decision, so there is no "accept" setting. `examples/mcp_inspect.py`
   prints all that a pin covers and saves the fingerprints of exactly that (`MCPTool.as_sent`): whole,
   with the text of each parameter and the output schema. All but plain ASCII is written as escapes,
   because no list of the characters that show as nothing is complete; the price is that a description
   in another script has to be decoded to be read. The description alone would not do. It is cut for the model, and a parameter's text
   reaches the model as well.
+
+### A server that changes while a run waits
+
+A run waits two days for an approval, and the server is deployed again meanwhile. The agent made
+afterwards has other tools, so its fingerprint is not the run's, and the resume ended in
+`ReplayError`. For a change of the application's own that is right: the old release can be started
+again. Nobody can start the old release of somebody else's server, so the run could never end.
+
+*Choice* (default taken 2026-12-27, owner to confirm): `run_started.outside_tools` holds the
+definition of every MCP tool the run started with, and a run whose agent differs in nothing else
+goes on under those (`meshloop/_outside.py`).
+
+| The tool now | What the run does |
+|---|---|
+| is the same (its `MCPTool.fingerprint` and flags) | calls it as before |
+| changed, or is gone | keeps its place in the list, and every call to it is `blocked`, an approved one too: the person approved a call to the tool they knew. Nothing is sent |
+| is new | does not offer it |
+
+The new text never enters the run, and the cached prompt prefix stays as it was. A side effect that
+had started before the change and was cut off still waits for a person.
+
+The agent has to be connected to the same server still, by its client's `name`, and to offer every
+tool of the run that the server still has. An agent without the server, or one that excludes or
+renames such a tool, was changed by the application, so it gets the `ReplayError`, `scan` does not
+give it the run, and `deploy_check` lists the run. An agent knows a server only by its tools, so a
+server that took all of them away reads as dropped.
+
+- *Instead, take the new definitions into the run*: the model would read new text in the middle of a
+  conversation, and an approval would stand for a call nobody saw.
+- *Instead, end the run*: safe and simple, but one renamed tool of twenty would throw away the work
+  of every waiting run.
+- *Cost*: the definitions are in every run's log, some kilobytes for a server with many tools. A log
+  from before this field ends in `ReplayError`, as before.
 
 ### Credentials that change
 
@@ -274,9 +319,10 @@ that three rules hold:
   because the other mistake would tell the model that a side effect did not happen.
 - When the auth's own request fails (the token endpoint is down), the MCP call was not made. A side
   effect is then an error the model reads, not a pause.
-- The credentials it adds to a request's headers or query are redacted from errors like those in
-  `headers=`,
-  and an error raised by the auth is shown by its type only.
+- What it adds to a request's headers or query is redacted from errors, and the credentials in it are
+  masked in results, by the same rule as those in `headers=`: a token in a header whose name says
+  nothing, and that does not look random, is hidden in errors only. An error raised by the auth is
+  shown by its type only.
 
 ### Never sending a call twice
 
@@ -287,9 +333,29 @@ have reached the server, and `retryable`.
 |---|---|
 | connection refused, connect timeout, pool timeout | a connection that broke after the request was written |
 | 401, 403, 407, a redirect (never followed), another 4xx without a JSON-RPC body | a 5xx, whatever its body says, unless it answers this very request |
-| 408 and 429, whatever their body says | a 202 or another 2xx without an answer |
+| 429, whatever its body says | 408, 409, 423, 425 and 499, whatever their body says; a 202 or another 2xx without an answer |
 | a stdio pipe that was already closed when the request was written | a stream that ended before the response |
 | a failed connect, handshake or session renewal before the request | a timeout, or the caller's cancellation |
+
+**An answer that says "error" is not an answer that says "nothing was done"** (T-17). A server that
+charged a card and then failed to write its receipt answers `isError`, or `-32603` (internal error).
+The first version gave both to the model as an ordinary error, and the model charged again. For a
+tool with side effects:
+
+| The server's answer | Read as |
+|---|---|
+| a result, whatever it holds | done |
+| an error whose code means that the request was refused: `-32700`, `-32600`, `-32601`, `-32602`, `-32020`, `-32022` | nothing was done |
+| any other code, `-32603` and the server's own included | unknown |
+| an `input_required` result: a server may do a first step, keep it in `requestState` and then ask, and meshloop cannot answer | unknown |
+| `isError: true` | unknown |
+
+An author of an MCP server has no field in which to say "I did nothing", and many report a plain
+"card declined" as `isError`. So the safe reading costs pauses, and a person who knows the server
+can turn it off for a tool: `ToolPolicy(errors_are_final=True)`. A tool marked idempotent is run
+again under its key, as after a lost connection, while the server remembers the key:
+`ToolPolicy(key_valid_s=...)`, 24 hours if it is not set. Read-only tools are not affected (default
+taken 2026-12-27, owner to confirm).
 
 A JSON-RPC error in an HTTP error body is the server's answer only when it carries the
 request's own id. One with a null id, or another id, only explains the status, and the
@@ -408,8 +474,17 @@ all is checked when the client is made.
   replaced by `***`. So are the credentials inside a header value on their own, since a
   server says "token sk-... has expired", not the header: the part after a scheme such as
   `Bearer`, the `user:password` a Basic value encodes and its password, and every word of 8
-  characters or more. A successful result is the server's data and is passed on as it is:
-  replacing an env value such as `production` inside it would corrupt it. `repr` shows env
+  characters or more. A successful result is the server's data, so only what is surely a
+  credential is masked in it (T-18; `mcp/_secrets.py`): a value the client was given, of 8
+  characters or more, whose name says that it is one (`API_KEY`, `Authorization`) or that looks
+  random, in the usual encodings, and the parts of such a value that a server may quote alone (one
+  cookie, the token in `Token token="..."`, the secret of `user:secret`). An env value such as
+  `production` stays, since replacing it would corrupt the data. So do the ordinary parts of a
+  credential: the words of a Digest or AWS signature header (`username`, `content-type`), its
+  settings, and a cookie such as `env=production`. The price: a cookie whose value is an ordinary
+  word, and whose name does not say that it is a session, is not masked in a result. The same goes for the tools' descriptions and schemas and the server's
+  instructions. It is done before the result is stored, cut, sent to the model or exported. A
+  secret in the server's command line is not covered: pass it in `env`. `repr` shows env
   names, header names and the URL's origin only. Redirects are not followed, so headers stay
   with the host you named.
 - Bounds hold against a hostile server: 16 MiB per message and per event, 100 pages and
@@ -504,8 +579,6 @@ input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
   `subscriptions/listen` stream (modern) and no GET stream (legacy).
 - The schema checks cover the structured result, not the text beside it. A server that sends
   text has chosen what the model reads, and the two may differ.
-- The arguments are checked when the call is made, so after the approval: a person may be asked
-  about a call that is then refused for its arguments. Every tool works this way today.
 - An auth that is still fetching a token when the tool's `timeout_s` runs out counts as a cut-off
   call, like the restart below.
 - `-32020 HeaderMismatch` is not recovered by listing the tools again: the call fails, and
@@ -518,8 +591,8 @@ input ends. Importing `meshloop.mcp` takes about 12 ms, with no bytecode cache.
   No progress tokens are sent, and progress notifications are dropped.
 - On Windows there are no process groups, so a grandchild process may survive `close()`.
   The connection still ends when the server itself exits.
-- Redaction finds only the secrets it was given. A server that echoes a secret in another
-  form, such as base64, or a value shorter than the thresholds, is not caught.
+- Redaction finds only the secrets it was given, in the usual encodings (base64, percent, JSON
+  escapes). One that a server writes in pieces, or shorter than the thresholds, is not caught.
 - A tool timeout that runs out while a dead stdio server is still being restarted counts as
   a cut-off call, even though the `tools/call` was not sent yet. The run then pauses when it
   did not have to. That is the safe direction.
@@ -540,6 +613,12 @@ Declared on 2026-12-26 (defaults, owner to confirm). Each has a way around it th
   it is in the run's fingerprint and at the front of the cached prompt. *Instead*: give each agent the
   tools of its job, with `include=[...]`, and split a wide job over several agents. A provider's own
   tool search can be added later without changing the client.
+- **A provider's strict mode for tools** (T-13; default taken 2026-12-27, owner to confirm). It
+  holds the model to the schema while it writes, and it takes only a part of JSON Schema. A server's
+  schema is the server's: rewriting it to fit would change what the model is told and what the
+  arguments mean. The arguments are checked before the call is sent, and the model reads what to
+  fix. *Instead*: nothing is needed for safety; a server's author can use a small, closed schema
+  with every property required (DESIGN.md, "Tools").
 - **An MCP server.** meshloop uses MCP tools; it does not offer its own over MCP. The official SDK
   does that for any Python function, one that runs an agent included.
 
@@ -565,6 +644,13 @@ Questions for the owner:
 6. A side effect whose structured result breaks its `outputSchema`: an error that says the action was
    done, rather than a pause? **Same.**
 7. OAuth and tool search as non-goals? **Same.**
+8. An `isError` result, or an error that is not a refusal, from a tool with side effects: unknown,
+   with `errors_are_final` to turn it off? **Default taken 2026-12-27, owner to confirm: yes.**
+   Safer, and noisier: a server that answers `isError` for "card declined" pauses the run.
+9. A run goes on under the tools it started with when only the server changed, and a changed tool is
+   refused? **Same.**
+10. Credentials masked in successful results too? **Same.**
+11. Strict mode as a non-goal? **Same.**
 
 ## Consequences
 

@@ -59,6 +59,7 @@ from meshloop import (
 )
 from meshloop import tools as tools_module
 from meshloop.tools import (
+    NothingDone,
     OutcomeUnknown,
     ToolFailure,
     ToolOutcome,
@@ -2404,7 +2405,8 @@ AMBIGUOUS = [
     pytest.param(DECLINED, False, id="httpx.HTTPStatusError: the server answered"),
     pytest.param(HTTPX2["ReadTimeout"]("read"), True, id="httpx2.ReadTimeout"),
     pytest.param(HTTPX2["ConnectError"]("connect"), False, id="httpx2.ConnectError"),
-    pytest.param(ValueError("bad amount"), False, id="an ordinary exception"),
+    pytest.param(ValueError("bad reply"), True, id="an exception that proves nothing"),
+    pytest.param(NothingDone("rolled back"), False, id="NothingDone: the tool says so"),
     pytest.param(
         chained(RuntimeError("payment failed"), TimeoutError("read timed out")),
         True,
@@ -2451,9 +2453,9 @@ AMBIGUOUS = [
         id="ten levels back",
     ),
     pytest.param(
-        chained(*(RuntimeError(f"level {n}") for n in range(11)), TimeoutError("too deep")),
-        False,
-        id="eleven levels back",
+        chained(*(RuntimeError(f"level {n}") for n in range(11)), ConnectionRefusedError("deep")),
+        True,
+        id="a proof eleven levels back is not looked for",
     ),
 ]
 
@@ -2463,7 +2465,7 @@ AMBIGUOUS = [
 async def test_a_side_effect_that_fails_after_its_request_may_have_left_has_an_unknown_outcome(
     error, unknown
 ):
-    """A payment API accepts the charge, then the client's read times out. Recorded as a known failure, the model charged again under a new idempotency key, and the customer paid twice. A timeout or a dropped connection after the request may have left makes the outcome unknown; a refused connection, a connect timeout and an ordinary error do not."""
+    """A payment API accepts the charge, then the client's read times out. Recorded as a known failure, the model charged again under a new idempotency key, and the customer paid twice. Only a failure that proves that nothing was done (a refused connection, a connect timeout, an answer that says no) is an ordinary error; every other leaves the outcome unknown."""
 
     async def charge(cents: int) -> str:
         """Charge a card."""
@@ -2491,15 +2493,38 @@ async def test_an_unknown_outcome_tells_the_person_what_the_tool_raised():
 
 
 @pytest.mark.asyncio
-async def test_a_tool_failure_is_taken_at_its_word_even_with_a_timeout_behind_it():
-    """A tool that raises ToolFailure has said what happened, whatever caused it; only OutcomeUnknown makes the outcome unknown."""
+@pytest.mark.parametrize(
+    ("failure", "unknown"),
+    [
+        pytest.param(ToolFailure("denied", "declined"), True, id="ToolFailure: it may not know"),
+        pytest.param(NothingDone("declined", kind="denied"), False, id="NothingDone: it knows"),
+        pytest.param(ToolFailure("denied", "declined", final=True), False, id="final"),
+        pytest.param(OutcomeUnknown("declined", kind="denied"), True, id="OutcomeUnknown"),
+    ],
+)
+async def test_a_plain_tool_failure_with_a_timeout_behind_it_does_not_settle_a_side_effect(
+    failure, unknown
+):
+    """`except Exception as exc: raise ToolFailure("exception", str(exc)) from exc` is how a tool turns its errors into text for the model. It says nothing about a timeout behind it, so that still counts; NothingDone and final=True are said on purpose, and are taken at their word."""
 
     def charge(cents: int) -> str:
         """Charge a card."""
-        raise ToolFailure("denied", "the card was declined") from TimeoutError("slow")
+        raise failure from TimeoutError("slow")
 
     outcome = await run_tool(FunctionTool(charge, side_effect=True), '{"cents": 100}')
-    assert (outcome.output, outcome.unknown) == ("Error (denied): the card was declined", False)
+    assert (outcome.error, outcome.unknown) == ("denied", unknown)
+    assert outcome.output.startswith("Error (denied): declined")
+    failure.__cause__ = None
+    alone = await run_tool(FunctionTool(charge_raises(failure), side_effect=True))
+    assert alone.unknown is isinstance(failure, OutcomeUnknown)
+
+
+def charge_raises(failure: ToolFailure) -> Callable[[], str]:
+    def charge() -> str:
+        """Charge a card."""
+        raise failure
+
+    return charge
 
 
 def test_cut_off_is_public_and_its_old_private_name_still_works():
@@ -2788,11 +2813,14 @@ async def test_what_a_tool_raises_that_is_not_an_exception_is_still_a_result(fn,
     """SystemExit, KeyboardInterrupt and GeneratorExit went past `except Exception` and out of the run, and every resume ran the call and crashed again. A sync tool's StopIteration cannot be put in an asyncio future at all, so on 3.11 the call hung until its timeout. Each now becomes an ordinary error, named as what the tool raised."""
     caplog.set_level(logging.WARNING, logger="meshloop.tools")
     async with asyncio.timeout(1):  # StopIteration used to hang until the 5 s timeout
-        outcome = await run_tool(FunctionTool(fn, side_effect=True, timeout_s=5))
+        outcome = await run_tool(FunctionTool(fn, timeout_s=5))
     assert (outcome.output, outcome.error, outcome.unknown) == (output, "exception", False)
     [record] = [r for r in caplog.records if r.name == "meshloop.tools"]
     shown = output.removeprefix("Error (exception): ")
     assert record.getMessage() == f"tool {fn.__name__!r} raised {shown}"
+    # click exits even when the command succeeded: a deploy that did must not be done again.
+    acts = await run_tool(FunctionTool(fn, side_effect=True, timeout_s=5))
+    assert acts.unknown and acts.output.startswith(output.rstrip(": "))
 
 
 # --- what run() returns: text the log can store, capped ---

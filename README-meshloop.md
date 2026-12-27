@@ -119,6 +119,7 @@ each run is driven under a lease. When a tool of one agent runs another agent, g
 `run_id=ctx.idempotency_key`: `scan` then leaves it to that tool, a plain `@tool` too, which takes
 its answer, and continues the parent only once no lease of a dead worker is left on the child. With
 another id, do not pass the child's agent to `scan`, or the parent may end with a wrong answer.
+If that tool is `idempotent=True`, give it `key_valid_s=None`: a run id is never forgotten.
 
 A run that an outage left open (`provider_unavailable`) ends with `error` after 5 requests for one
 turn without a reply. So `scan` spreads them out: it leaves such a run alone for a minute after its
@@ -196,9 +197,40 @@ If a crash cuts the call off, nobody knows whether it took effect. So the run pa
 `stop_reason="outcome_unknown"`. A person checks the outside system and goes on with
 `run(run_id=..., outcomes={call_id: "what happened"})`.
 
+The same holds for a call that failed without proof that nothing was done: an HTTP 500, a lost
+connection, a timeout, or a bug in the tool. The model never reads such a failure as an ordinary
+error, because it would answer by doing the action again. A refused connection, an HTTP 4xx, or an
+error raised by the checks at the top of your function is an ordinary error. So is a file error,
+when the file operation is the first thing your tool does, in a statement of its own. An error
+speaks only for the step that failed: if your tool charges a card and then cannot reach the mail
+server, say so yourself, or the model reads "connection refused" and charges again. The same goes
+for a tool that sends a request again in a loop of its own: if one try got no answer, raise
+`OutcomeUnknown`, even when the last try was refused. When your tool knows better than the
+exception does, it says so:
+
+```python
+from meshloop import OutcomeUnknown
+from meshloop.tools import NothingDone
+
+
+def charge(card: str, cents: int) -> str:
+    receipt = bank.charge(card, cents)
+    if receipt.declined:
+        raise NothingDone("The card was declined.")  # the model reads this and goes on
+    try:
+        return save(receipt)
+    except Exception as exc:
+        raise OutcomeUnknown("Charged, but the receipt was not saved.") from exc  # a person looks
+```
+
 A tool marked `idempotent=True` says that the outside system drops a repeat of the same
 key, and it is a side effect too. Such a call is started again with the same key instead,
 up to 3 starts in all. After that, the run pauses for a person too.
+
+Services forget keys. `key_valid_s=` says for how many seconds this one remembers them (24 hours
+if you say nothing). A call that was cut off longer ago is not run again: the run asks a person.
+Pass `key_valid_s=None` only when the key is kept for ever, as in a unique column of your own
+database, or when your tool runs another agent with `run_id=ctx.idempotency_key`.
 
 ```python
 from meshloop import ToolContext, tool
@@ -237,9 +269,18 @@ meshloop does not take the server's word for what it can check itself:
   (`policies={"search": ToolPolicy(read_only=True)}`) or that you trust the server's own hints
   (`trusted=True`).
 - `pins=` holds the fingerprint of each tool a person has read. A tool that changes later is
-  refused until someone reads it again. Pins are off until you pass them.
+  refused until someone reads it again. Pins are off until you pass them. meshloop can only
+  refuse a change that it sees: a server that changes a tool during a run and does not say so is
+  found, with a warning, the next time the tools are listed.
   `python examples/mcp_inspect.py --save-pins pins.json -- <the server's command>` shows all
   that a pin covers and writes the file.
+- When a tool with side effects answers with an error, nobody knows whether it acted, so the run
+  asks a person. `ToolPolicy(errors_are_final=True)` says that this tool's errors mean that
+  nothing was done.
+- The credentials you give a server are masked in all that it sends back.
+- If the server changes while a run waits for an approval, the run can still go on. A tool that
+  changed is not called; the model reads why. If you drop the server from the agent, or rename one
+  of its tools, the run cannot go on: `deploy_check` tells you before you deploy.
 
 A token that expires goes in as `StreamableHTTP(url, auth=...)`, an `httpx.Auth`. An OAuth client
 and a search over many tools are not part of meshloop:

@@ -186,7 +186,6 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
     release. When it lists runs, let them finish on the old version first, or give the new
     release an agent with the old configuration as well. It only reads, so a run that starts
     after it is not covered: start none on the old version once you have checked."""
-    known = {agent.fingerprint for agent in agents}
     stranded = []
     for run_id in await _unfinished(journal)(paused=True):
         try:
@@ -195,7 +194,7 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
             _warn("run %r cannot be read: %s", run_id, exc)
             stranded.append(run_id)
             continue
-        if started is None or started.fingerprint not in known:
+        if _agent_for(started, agents) is None:
             stranded.append(run_id)
     return stranded
 
@@ -258,19 +257,24 @@ def _calls_to_repeat(records: Sequence[Record], agents: Sequence[Agent]) -> set[
     if not keys or agent is None:
         return keys
     # The agent's own decision, so that this can never disagree with what arun does.
-    action = agent._decide(_state(records), cancelled=False)
+    action = agent._decide(_state(records), cancelled=False, now=time.time())
     return set() if isinstance(action, AwaitOutcome | Finish) else keys
 
 
 def _state(records: Sequence[Record]) -> RunState:
-    return RunState.from_events([record.event for record in records])
+    return RunState.from_records(records)
 
 
 def _agent_for(started: RunStarted | None, agents: Sequence[Agent]) -> Agent | None:
-    """The agent that can continue the run: the one with the configuration it started with."""
+    """The agent that can continue the run: the one with the configuration it started with. Only
+    when no agent has it, one whose MCP servers changed since, with their tools as they were."""
     if started is None:
         return None
-    return next((a for a in agents if a.fingerprint == started.fingerprint), None)
+    for agent in agents:
+        if agent.fingerprint == started.fingerprint:
+            return agent
+    fitting = (agent._as_started(started) for agent in agents)
+    return next((agent for agent in fitting if agent is not None), None)
 
 
 async def _check_free(journal: LeasingJournal, agents: Sequence[Agent], run_id: str) -> None:

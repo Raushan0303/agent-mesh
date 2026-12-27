@@ -2298,7 +2298,7 @@ async def test_a_token_the_server_names_without_its_scheme_is_redacted():
 
 @pytest.mark.asyncio
 async def test_the_text_of_an_is_error_result_is_redacted_before_the_model_reads_it():
-    """An upstream API's "invalid key ..." passed on as isError text becomes an error the model reads: the key is redacted. call_tool returns the server's data as sent."""
+    """An upstream API's "invalid key ..." passed on as isError text becomes an error the model reads: the key is redacted. call_tool masks the client's own key too."""
     key = "k-0123456789abcdef"
     fake = FakeHTTP("modern")
     fake.overrides["tools/call"] = lambda body, request: fake.answer(
@@ -2315,8 +2315,9 @@ async def test_the_text_of_an_is_error_result_is_redacted_before_the_model_reads
             ToolCall(id="c1", name=send.name, arguments='{"to": "a", "body": "b"}'), ctx()
         )
         raw = await server.call_tool("send_email", {"to": "a", "body": "b"})
-    assert outcome.output == "Error (exception): upstream rejected key ***"
-    assert raw.is_error and key in raw.text
+    assert outcome.output.startswith("Error (exception): upstream rejected key ***.")
+    assert outcome.unknown  # the tool may have acted before it failed
+    assert raw.is_error and raw.text == "upstream rejected key ***"
 
 
 @pytest.mark.asyncio
@@ -3232,20 +3233,28 @@ async def test_a_meshloop_bug_after_an_mcp_request_left_is_an_unknown_outcome_fo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "code", "kind"),
+    ("name", "code", "kind", "refused"),
     [
-        pytest.param("echo", jsonrpc.INVALID_PARAMS, "bad_arguments", id="invalid-params"),
+        pytest.param("echo", jsonrpc.INVALID_PARAMS, "bad_arguments", True, id="invalid-params"),
         pytest.param(
-            "send_email", jsonrpc.INVALID_PARAMS, "bad_arguments", id="invalid-params-side-effect"
+            "send_email",
+            jsonrpc.INVALID_PARAMS,
+            "bad_arguments",
+            True,
+            id="invalid-params-side-effect",
         ),
-        pytest.param("send_email", -32603, "exception", id="internal-error-side-effect"),
-        pytest.param("echo", -32000, "exception", id="server-error"),
+        pytest.param(
+            "send_email", jsonrpc.METHOD_NOT_FOUND, "exception", True, id="no-such-method"
+        ),
+        pytest.param("send_email", -32603, "exception", False, id="internal-error-side-effect"),
+        pytest.param("send_email", -32000, "exception", False, id="server-error-side-effect"),
+        pytest.param("echo", -32000, "exception", False, id="server-error"),
     ],
 )
-async def test_a_refused_mcp_call_is_a_failure_the_model_reads_whose_kind_says_whose_fault(
-    name, code, kind
+async def test_an_mcp_error_settles_a_side_effect_only_when_it_says_that_the_call_was_refused(
+    name, code, kind, refused
 ):
-    """The server answered the call with a JSON-RPC error: it did not act, so even a side effect's failure is one the model reads, never an unknown outcome. Invalid params (-32602) is bad_arguments, so the model knows to fix its arguments; any other refusal is an exception."""
+    """A JSON-RPC error about the request itself (invalid params, no such method) means that the server did not act, so even a side effect's failure is one the model reads. An internal error or a code of the server's own can come after the email went out: read as a failure, it made the model send it again (T-17). Invalid params (-32602) is bad_arguments, so the model knows to fix its arguments."""
     fake = FakeHTTP("modern")
 
     def refuses(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
@@ -3259,8 +3268,9 @@ async def test_a_refused_mcp_call_is_a_failure_the_model_reads_whose_kind_says_w
         outcome = await Toolbox([tool]).run(
             ToolCall(id="c1", name=f"web__{name}", arguments=json.dumps(args)), ctx("c1")
         )
-    assert (outcome.unknown, outcome.error) == (False, kind)
-    assert outcome.output.startswith(f"Error ({kind}): the MCP server 'web' refused the call: ")
+    assert (outcome.unknown, outcome.error) == (name == "send_email" and not refused, kind)
+    said = "refused the call: " if refused else "answered with an error: "
+    assert outcome.output.startswith(f"Error ({kind}): the MCP server 'web' {said}")
     assert "no, thank you" in outcome.output and [c["name"] for c in fake.calls] == [name]
 
 

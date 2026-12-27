@@ -1654,7 +1654,10 @@ async def test_close_ends_an_open_pause_as_the_export_of_that_log_does(sinks):
     """A process that stops while such a pause is open calls close(): the segment it ends is exactly the one an export of the log so far gives."""
     live, after = sinks(), sinks()
     script = FakeLLM(
-        calls(call("refund", {"order": 7}, id="c2"), call("lookup_order", {"order": 7}, id="c1"))
+        calls(
+            call("refund", {"order": 7, "amount_usd": 25}, id="c2"),
+            call("lookup_order", {"order": 7}, id="c1"),
+        )
     )
     journal = MemoryJournal()
     hook = live.hook()
@@ -3439,7 +3442,7 @@ async def test_metric_points_carry_only_attributes_with_few_values(sinks):
 async def test_metrics_skip_what_was_not_measured(sinks):
     """No usage reported (all zero) records no token counts; a denied call never ran, so it has no duration; an export records no metrics at all, since a measurement has no time of its own."""
     live, after = sinks(), sinks()
-    script = FakeLLM(calls(call("refund", {"order": 7}, id="c2")), reply("ok"))
+    script = FakeLLM(calls(call("refund", {"order": 7, "amount_usd": 25}, id="c2")), reply("ok"))
     journal = MemoryJournal()
     agent = refund_agent(script, journal, live.hook(), approve=lambda c, x: False)
     async with asyncio.timeout(TIMEOUT_S):
@@ -3531,7 +3534,10 @@ async def test_the_least_recently_used_run_is_ended_and_dropped_past_max_runs(si
     hook = live.hook(max_runs=1)
     script = FakeLLM(
         *[
-            calls(call("refund", {"order": 7}, id=f"c{i}"), call("lookup_order", {}, id=f"d{i}"))
+            calls(
+                call("refund", {"order": 7, "amount_usd": 25}, id=f"c{i}"),
+                call("lookup_order", {}, id=f"d{i}"),
+            )
             for i in (1, 2)
         ]
     )
@@ -3552,7 +3558,9 @@ async def test_runs_waiting_for_a_person_are_let_go_before_runs_in_flight(sinks,
     live, after = sinks(), sinks()
     journal = MemoryJournal()
     hook = live.hook(max_runs=2)
-    waiting = refund_agent(FakeLLM(calls(call("refund", {"order": 7}, id="c2"))), journal, hook)
+    waiting = refund_agent(
+        FakeLLM(calls(call("refund", {"order": 7, "amount_usd": 25}, id="c2"))), journal, hook
+    )
     busy_script = FakeLLM(calls(call("slow_lookup", {"order": 7}, id="c1")), reply(ANSWER))
     busy = refund_agent(busy_script, journal, hook, tools=[slow_lookup])
     third = refund_agent(FakeLLM(reply("done")), journal, hook)
@@ -3638,8 +3646,14 @@ async def test_runs_this_hook_cannot_trace_never_push_out_traced_runs(sinks, cap
     store = MemoryJournal()
     hook = live.hook(max_runs=1)
     script = FakeLLM(
-        calls(call("refund", {"order": 7}, id="c2"), call("lookup_order", {}, id="c1")),
-        calls(call("refund", {"order": 8}, id="x2"), call("lookup_order", {}, id="x1")),
+        calls(
+            call("refund", {"order": 7, "amount_usd": 25}, id="c2"),
+            call("lookup_order", {}, id="c1"),
+        ),
+        calls(
+            call("refund", {"order": 8, "amount_usd": 25}, id="x2"),
+            call("lookup_order", {}, id="x1"),
+        ),
         reply("ok"),
     )
     async with asyncio.timeout(TIMEOUT_S):

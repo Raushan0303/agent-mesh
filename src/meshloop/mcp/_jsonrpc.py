@@ -25,10 +25,37 @@ from typing import Any, Literal
 Message = dict[str, Any]
 Kind = Literal["request", "notification", "response"]
 
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
 HEADER_MISMATCH = -32020
 UNSUPPORTED_PROTOCOL_VERSION = -32022
+# Errors about the request itself, found before the server does any work. Every other code,
+# INTERNAL_ERROR and the server's own (-32000 and on) included, may follow the work.
+_REFUSALS = frozenset(
+    {
+        PARSE_ERROR,
+        INVALID_REQUEST,
+        METHOD_NOT_FOUND,
+        INVALID_PARAMS,
+        HEADER_MISMATCH,
+        UNSUPPORTED_PROTOCOL_VERSION,
+    }
+)
+
+
+class RefusedByStatus(dict[str, Any]):
+    """An error response that came with an HTTP status that means "not processed" (a 4xx)."""
+
+
+def is_refusal(response: Message) -> bool:
+    """Whether an error response means that the server did not do what the request asked."""
+    code = response["error"].get("code")
+    if isinstance(response, RefusedByStatus):
+        return bool(code != INTERNAL_ERROR)
+    return code in _REFUSALS
 
 
 def decode(data: bytes | str) -> list[Message] | None:

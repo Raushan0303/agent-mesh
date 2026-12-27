@@ -18,7 +18,7 @@ newer version is refused instead of being misread.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -30,6 +30,22 @@ SCHEMA_VERSION = 1
 ToolErrorKind = Literal[
     "unknown_tool", "bad_arguments", "timeout", "exception", "denied", "blocked"
 ]
+
+
+class OutsideTool(Frozen):
+    """A tool whose definition somebody else can change (an MCP server's), as it was when the
+    run started: what the model was told, its flags, ``source``, which says whose tool it is (the
+    MCP client's name), and ``version``, which names the whole definition
+    (``MCPTool.fingerprint``). The run goes on under it after the server changed."""
+
+    source: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    description: str
+    parameters: dict[str, Any]
+    requires_approval: bool
+    side_effect: bool
+    idempotent: bool
+    version: str = Field(min_length=1)
 
 
 class RunStarted(Frozen):
@@ -52,6 +68,8 @@ class RunStarted(Frozen):
     # 0009). Kept here, so whoever continues the run sends what it would have sent. False in
     # logs written before the rule: those runs keep their forced choice.
     reset_tool_choice: bool = False
+    # Empty in logs written before it: such a run cannot go on once its server has changed.
+    outside_tools: tuple[OutsideTool, ...] = ()
 
 
 class ModelRequested(Frozen):
