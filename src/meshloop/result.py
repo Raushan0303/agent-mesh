@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .events import Event, ModelResponded, ToolFinished
+from .events import ContextCompacted, Event, ModelResponded, ToolFinished
 from .types import Frozen, Message, StopReason, ToolCall, Usage
 
 
@@ -28,7 +28,10 @@ class RunResult(Frozen):
     when some call had no reported cost and no known price. ``cost_usd`` includes the
     reservation of every model call whose reply never reached the log (ADR 0007).
     ``prefix_breaks`` counts calls whose request did not start with the previous request
-    byte for byte: each one forced the provider to recompute part of the prompt cache.
+    byte for byte: each one forced the provider to recompute part of the prompt cache. The
+    first call after a compaction is not counted: its prompt was shortened on purpose.
+    ``messages`` is the whole conversation, also where the prompt held a summary instead
+    (``compactions``). ``turns`` does not count the calls that wrote those summaries.
     ``pending_approvals``: the calls a paused run waits for a decision on (``approvals=``).
     ``unknown_outcomes``: calls that change the outside world, started, and have no result.
     With ``stop_reason="outcome_unknown"`` a person must say what each one did
@@ -59,6 +62,11 @@ class RunResult(Frozen):
     def steps(self) -> tuple[ModelResponded | ToolFinished, ...]:
         """The model replies and tool results, in the order they were recorded."""
         return tuple(e for e in self.events if isinstance(e, ModelResponded | ToolFinished))
+
+    @property
+    def compactions(self) -> tuple[ContextCompacted, ...]:
+        """The summaries that replaced turns in the prompt (``Agent(compaction=...)``)."""
+        return tuple(e for e in self.events if isinstance(e, ContextCompacted))
 
     @property
     def paused(self) -> bool:

@@ -65,6 +65,9 @@ from meshloop.events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
     Event,
     ModelFailed,
     ModelRequested,
@@ -106,7 +109,8 @@ SYSTEM = "You buy office supplies."
 # A short run that uses almost every event type, in the order the agent writes them: the
 # model asks for two tools, a person approves the email, both tools start, a crash cuts the
 # email off, the resumed run asks a person what happened, the person reports it, the
-# provider is down for the next call, and a later arun gets the answer. (OTHER_SHAPES has
+# provider is down for the next call, a later arun summarizes turn 1 on the second try and
+# then gets the answer. (OTHER_SHAPES has
 # the rest: a cancel that waits for a cut-off call cannot end in an answer.)
 RUN_LOG: list[Event] = [
     RunStarted(
@@ -161,6 +165,30 @@ RUN_LOG: list[Event] = [
         status=503,
         retryable=True,
     ),
+    CompactionRequested(turn=2, through_turn=1, reserved_usd=0.00095, attempt_id="b2f0" * 8),
+    CompactionFailed(
+        turn=2,
+        error="model call failed: HTTP 503 from https://api.groq.com/openai/v1: overloaded",
+        status=503,
+        retryable=True,
+        lost_attempts=1,
+        replied=False,
+        usage=None,
+        cost_usd=None,
+        model=None,
+    ),
+    CompactionRequested(turn=2, through_turn=1, reserved_usd=0.00095, attempt_id="c4d8" * 8),
+    ContextCompacted(
+        turn=2,
+        through_turn=1,
+        summary="A cable costs $4.0. Ops was sent an email about 3 cables.",
+        actions=("- turn 1: send_email({}) -> Sent",),
+        usage=Usage(input_tokens=1500, output_tokens=30, cache_read_tokens=1280),
+        cost_usd=0.00011,
+        model="llama-3.3-70b-versatile",
+        latency_ms=300.0,
+        lost_attempts=0,
+    ),
     ModelRequested(turn=2, reserved_usd=0.00215, attempt_id="9a7e" * 8),
     ModelResponded(
         turn=2,
@@ -171,7 +199,7 @@ RUN_LOG: list[Event] = [
         model="llama-3.3-70b-versatile",
         latency_ms=250.0,
         prefix_hash="ab" * 32,
-        cache_safe=True,
+        cache_safe=False,  # the summary replaced the history
     ),
     RunFinished(stop_reason=StopReason.ANSWER, answer="3 cables cost $12. Ops has the email."),
 ]
@@ -241,6 +269,42 @@ OTHER_SHAPES = [
             lost_attempts=1,
         ),
         id="model_responded refused, with no usage and a lost attempt",
+    ),
+    pytest.param(
+        ModelFailed(turn=3, error="too long", status=400, retryable=False, too_long=True),
+        id="model_failed as too long",
+    ),
+    pytest.param(
+        CompactionRequested(turn=3, through_turn=2, reserved_usd=None, attempt_id="d5" * 16),
+        id="compaction_requested whose worst case cannot be bounded",
+    ),
+    pytest.param(
+        CompactionFailed(
+            turn=3,
+            error="it has no text",
+            status=None,
+            retryable=False,
+            lost_attempts=0,
+            replied=True,
+            usage=Usage(input_tokens=1500, output_tokens=1, cache_read_tokens=1280),
+            cost_usd=0.00011,
+            model="llama-3.3-70b-versatile",
+        ),
+        id="compaction_failed on an unusable reply",
+    ),
+    pytest.param(
+        ContextCompacted(
+            turn=3,
+            through_turn=2,
+            summary="Nothing yet.",
+            actions=(),
+            usage=None,
+            cost_usd=None,
+            model=None,
+            latency_ms=0.0,
+            lost_attempts=1,
+        ),
+        id="context_compacted with no actions, usage, cost or model",
     ),
     pytest.param(CancelRequested(), id="cancel_requested"),
     pytest.param(
@@ -3738,6 +3802,10 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-context-full": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-context-window": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-tool-output-stored": StopReason.ANSWER,
+    # The shapes of ADR 0011, written by tests/sdk/data/golden_compaction.py.
+    "golden-v1-shapes-compaction": StopReason.ANSWER,
+    "golden-v1-shapes-defaults-compaction": StopReason.ANSWER,
+    "golden-v1-shapes-too-long": StopReason.CONTEXT_FULL,
 }
 
 
@@ -3873,6 +3941,22 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     assert kinds("run_started", "limits", "max_context_tokens") == {"null", "int"}
     covers("model_responded", "finish_reason", values=["context_window"])
     assert all(values_at(records, "tool_output_stored", "text"))
+    # The shapes of ADR 0011, the same way.
+    covers("model_failed", "too_long", values=[True])  # False is never stored
+    assert kinds("compaction_requested", "reserved_usd") == {"null", "float"}
+    assert kinds("compaction_failed", "status") == {"null", "int"}
+    covers("compaction_failed", "retryable", values=[True, False])
+    covers("compaction_failed", "lost_attempts", values=[0, 1])
+    covers("compaction_failed", "replied", values=[True, False])
+    assert kinds("compaction_failed", "usage") == {"null", "dict"}
+    assert kinds("compaction_failed", "cost_usd") == {"null", "float"}
+    assert kinds("compaction_failed", "model") == {"null", "str"}
+    assert kinds("context_compacted", "usage") == {"null", "dict"}
+    assert kinds("context_compacted", "cost_usd") == {"null", "float"}
+    assert kinds("context_compacted", "model") == {"null", "str"}
+    covers("context_compacted", "lost_attempts", values=[0, 1])
+    actions = values_at(records, "context_compacted", "actions")
+    assert {bool(lines) for lines in actions} == {True, False}
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

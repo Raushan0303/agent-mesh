@@ -131,6 +131,7 @@ PROVIDER_NOT_IN_KEY: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "max_retry_after_s",
             "max_response_bytes",
             "reports_cost",
+            "token_counter",
             "transport",
             "sleep",
             "clock",

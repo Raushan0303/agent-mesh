@@ -26,7 +26,7 @@ from __future__ import annotations
 import inspect
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
@@ -116,8 +116,22 @@ class Memory(Protocol):
         ...
 
     async def recall(self, query: str, *, group: str, limit: int = 5) -> Sequence[Fact]:
-        """At most ``limit`` facts of ``group`` that match ``query``, most relevant first."""
+        """At most ``limit`` facts of ``group`` that match ``query``: those still true first,
+        then those that ended (``current_first``), each part most relevant first."""
         ...
+
+
+def current_first(facts: Iterable[Fact], now: datetime) -> list[Fact]:
+    """The facts still true at ``now``, then those whose ``invalid_at`` has passed, each part in
+    the order given. A search ranks by the words, and a fact that was corrected has nearly the
+    same words as the one that replaced it, so without this an old address can take the slot of
+    the current one (CTX-6). The old ones are kept, dated, for questions about the past."""
+    return sorted(facts, key=lambda fact: has_ended(fact, now))  # a stable sort
+
+
+def has_ended(fact: Fact, now: datetime) -> bool:
+    """Whether memory knows that the fact stopped being true before ``now``."""
+    return fact.invalid_at is not None and fact.invalid_at <= now
 
 
 def run_source(run_id: str) -> str:

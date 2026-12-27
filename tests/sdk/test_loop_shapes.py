@@ -34,7 +34,7 @@ from meshloop import (
     Usage,
     tool,
 )
-from meshloop.context import estimate_tokens, handle_for, preview
+from meshloop.context import careful_tokens, estimate_tokens, handle_for, preview
 from meshloop.events import ToolOutputStored
 from meshloop.prompt import render
 from meshloop.state import RunState
@@ -50,8 +50,8 @@ ONE_AT_A_TIME = (
     "after one whose outcome is unknown"
 )
 CONTEXT_LIMIT = (
-    "a request that could hold more than max_context_tokens is never sent: the run ends "
-    "context_full"
+    "a request is sent only when it and the room for its reply fit max_context_tokens: by one "
+    "token per byte, by the provider's count, or by a careful estimate that a warning names"
 )
 STORED = (
     "a tool result stored whole in the log is read back exactly, and a crash after it is "
@@ -387,14 +387,15 @@ async def test_a_run_stops_before_a_request_that_could_be_too_long_is_sent():
 
 @pytest.mark.proof(CONTEXT_LIMIT)
 async def test_the_limit_is_the_last_size_that_is_still_sent():
-    """L-C10: a request that can hold exactly max_context_tokens is sent, and one token less of limit stops the run. A limit is the most allowed, not the first refused."""
+    """L-C10: a request that can hold exactly max_context_tokens is sent, and one token less of limit stops the run. A limit is the most allowed, not the first refused. The input is digits, which the careful estimate counts as the bound does, so nothing but the bound decides."""
 
     async def run(limit: int | None) -> Any:
         llm = FakeLLM(reply("done"))
-        return await bounded(Agent("fake", provider=llm, max_context_tokens=limit).arun("hi")), llm
+        agent = Agent("fake", provider=llm, max_context_tokens=limit)
+        return await bounded(agent.arun("7" * 900)), llm
 
     _, llm = await run(None)
-    size = estimate_tokens(llm.requests[0]).most
+    size = careful_tokens(llm.requests[0])
     at_the_limit, _ = await run(size)
     below, unasked = await run(size - 1)
     assert at_the_limit.stop_reason is StopReason.ANSWER

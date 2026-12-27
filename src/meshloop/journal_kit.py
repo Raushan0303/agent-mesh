@@ -38,6 +38,9 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
     Event,
     ModelFailed,
     ModelRequested,
@@ -131,6 +134,7 @@ def _sample(run_id: str) -> list[Record]:
     """A log with every kind of event in it, in an order a run could write them."""
     send = ToolCall(id="c1", name="send", arguments='{"to": "ada"}')
     look = ToolCall(id="c2", name="look", arguments="{}")
+    again = ToolCall(id="c3", name="send", arguments='{"to": "bob"}')
     events: list[Event] = [
         RunStarted(run_id=run_id, input=AWKWARD, model="m", fingerprint="f", system=AWKWARD),
         ModelRequested(turn=1, reserved_usd=0.1 + 0.2, attempt_id="a1"),  # 0.30000000000000004
@@ -151,12 +155,50 @@ def _sample(run_id: str) -> list[Record]:
         ApprovalDecided(call_id="c1", approved=True),
         ToolStarted(turn=1, call_id="c1", name="send", idempotency_key="k1", attempt_id="a3"),
         ToolFinished(turn=1, call_id="c2", name="look", output="", error="exception"),
-        OutcomeRequested(turn=1, call=send, note=AWKWARD),
-        CancelRequested(),
         ToolOutputStored(
             turn=1, call_id="c1", name="send", handle="h", text=AWKWARD, duration_ms=1.5
         ),
-        ToolFinished(turn=1, call_id="c1", name="send", output=AWKWARD, reported=True),
+        ToolFinished(turn=1, call_id="c1", name="send", output=AWKWARD),
+        CompactionRequested(turn=2, through_turn=1, reserved_usd=None, attempt_id="a4"),
+        CompactionFailed(
+            turn=2,
+            error=AWKWARD,
+            status=503,
+            retryable=True,
+            lost_attempts=1,
+            replied=False,
+            usage=None,
+            cost_usd=None,
+            model=None,
+        ),
+        CompactionRequested(turn=2, through_turn=1, reserved_usd=0.1 + 0.2, attempt_id="a5"),
+        ContextCompacted(
+            turn=2,
+            through_turn=1,
+            summary=AWKWARD,
+            actions=(AWKWARD,),
+            usage=Usage(input_tokens=10**12, output_tokens=2),
+            cost_usd=1e-07,
+            model=None,
+            latency_ms=1.5,
+            lost_attempts=0,
+        ),
+        ModelRequested(turn=2, reserved_usd=0.25, attempt_id="a6"),
+        ModelResponded(
+            turn=2,
+            message=AssistantMessage(content=None, tool_calls=(again,)),
+            usage=None,
+            cost_usd=None,
+            finish_reason=None,
+            model=AWKWARD,
+            latency_ms=0.0,
+            prefix_hash="p",
+            cache_safe=False,
+        ),
+        ToolStarted(turn=2, call_id="c3", name="send", idempotency_key="k2", attempt_id="a7"),
+        OutcomeRequested(turn=2, call=again, note=AWKWARD),
+        CancelRequested(),
+        ToolFinished(turn=2, call_id="c3", name="send", output=AWKWARD, reported=True),
         RunFinished(stop_reason=StopReason.CANCELLED),
     ]
     return [Record(seq=seq, at=1700000000.25 + seq, event=e) for seq, e in enumerate(events)]
@@ -336,7 +378,7 @@ async def _reads_after(open_journal: OpenJournal, run_id: str) -> None:
 
 
 async def _lists_unfinished(open_journal: OpenJournal, run_id: str) -> None:
-    whole = {"open": 5, "waits-for-approval": 6, "waits-for-outcome": 10, "finished": None}
+    whole = {"open": 5, "waits-for-approval": 6, "waits-for-outcome": 19, "finished": None}
     for name, count in whole.items():
         await _written(open_journal(), f"{run_id}-{name}", count)
     unfinished = open_journal().unfinished  # type: ignore[attr-defined]  # see JournalCheck.needs

@@ -29,6 +29,7 @@ from .types import (
     AssistantMessage,
     ModelRequest,
     ModelResponse,
+    ProviderState,
     StreamDelta,
     TextDelta,
     ToolCall,
@@ -117,12 +118,16 @@ def calls(
     finish_reason: str = "tool_calls",
     model: str | None = None,
     lost_attempts: int = 0,
+    provider_state: ProviderState | None = None,
 ) -> ModelResponse:
     """A reply that asks for one or more tools. ``lost_attempts``: attempts the provider
     says it sent before this reply and got nothing usable for (timeouts), so may have been
-    billed; the agent charges each at the call's reservation."""
+    billed; the agent charges each at the call's reservation. ``provider_state``: what a
+    provider wants back with the message, such as Claude's signed thinking."""
     return ModelResponse(
-        message=AssistantMessage(content=text, tool_calls=tuple(tool_calls)),
+        message=AssistantMessage(
+            content=text, tool_calls=tuple(tool_calls), provider_state=provider_state
+        ),
         usage=usage or Usage(),
         finish_reason=finish_reason,
         cost_usd=cost_usd,
@@ -139,10 +144,12 @@ def reply(
     finish_reason: str = "stop",
     model: str | None = None,
     lost_attempts: int = 0,
+    provider_state: ProviderState | None = None,
 ) -> ModelResponse:
-    """A plain text reply with no tool calls. ``lost_attempts`` as for ``calls``."""
+    """A plain text reply with no tool calls. ``lost_attempts`` and ``provider_state`` as for
+    ``calls``."""
     return ModelResponse(
-        message=AssistantMessage(content=text),
+        message=AssistantMessage(content=text, provider_state=provider_state),
         usage=usage or Usage(),
         finish_reason=finish_reason,
         cost_usd=cost_usd,

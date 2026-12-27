@@ -22,7 +22,12 @@ read when it wrote it: the results of the turns before, never those of its own t
 
 **Trusted** text is the run's input, the system prompt, and the results of the tools in
 ``trusted``. **Outside** text is every other tool result, errors and MCP tools included, and the
-facts ``meshloop.memory`` puts at the start of the input (source ``"memory"``).
+facts ``meshloop.memory`` puts at the start of the input (source ``"memory"``). A page that
+``read_result`` shows of a long result has the trust of the tool whose result it is.
+
+A run that compacts keeps its turns in the log, so what they read still counts. Its summary is
+the model's own words, and counts as outside text too (source ``"summary"``) once the turns
+behind it had read any: an address the model put together there was never typed by anyone.
 
 A trusted tool often repeats what it was asked ("0 customers match eve@evil.example"), and a page
 can order that lookup itself. So once the model has passed a value it read outside to any tool, no
@@ -68,13 +73,15 @@ from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any, Literal
 
+from .context import READ_RESULT
 from .errors import ConfigError
-from .events import Record
+from .events import ContextCompacted, Record, ToolOutputStored
 from .state import RunState
 from .tools import Tool, Toolbox
 from .types import AssistantMessage, Message, ToolCall, ToolMessage
 
 MEMORY_SOURCE = "memory"  # the source of the facts meshloop.memory puts in a run's input
+SUMMARY_SOURCE = "summary"  # the source of what a compaction wrote after outside text was read
 _MIN_SENTENCE = 24  # a shorter line or sentence is one people write on their own
 
 
@@ -92,15 +99,18 @@ class Taint:
     value: str
     tool: str | None  # the tool whose result held the value; None for a source
     call_id: str | None  # that call's id; None for a source
-    turn: int  # that call's turn; 0 for a source, which comes before the first one
-    source: str | None  # where text in the run's input came from ("memory"); None for a tool
+    # That call's turn; 0 for text in the input, and the last turn before it for a summary.
+    turn: int
+    # Where text no tool returned came from: "memory" (the input), "summary"; None for a tool.
+    source: str | None
 
     def __str__(self) -> str:
-        origin = (
-            f"the text from {self.source!r} in the run's input"
-            if self.tool is None
-            else f"the result of {self.tool} (call {self.call_id}, turn {self.turn})"
-        )
+        if self.tool is not None:
+            origin = f"the result of {self.tool} (call {self.call_id}, turn {self.turn})"
+        elif self.source == SUMMARY_SOURCE:
+            origin = f"the summary the model wrote after turn {self.turn}, having read outside text"
+        else:
+            origin = f"the text from {self.source!r} in the run's input"
         if not self.argument:
             return f"the run had read outside text: {origin}"
         return f"{self.argument}={self.value!r} may come from {origin}"
@@ -514,7 +524,12 @@ class TaintGate:
                 read.trusted.append((0, _Text(recalled)))
             elif recalled:
                 read.outside.append(_Outside(_Text(recalled), None, None, 0, MEMORY_SOURCE))
+        summaries = {compacted.turn: compacted for compacted in state.compactions}
         for turn in state.turns:
+            compacted = summaries.get(turn.number)
+            if compacted is not None and read.outside:
+                text = _Text(compacted.summary, *compacted.actions)
+                read.outside.append(_Outside(text, None, None, turn.number - 1, SUMMARY_SOURCE))
             if turn.call(call.id) is not None:
                 break  # this turn's results came after the call was written
             for asked in turn.calls:
@@ -525,7 +540,7 @@ class TaintGate:
                 if result is None or not result.output.strip():
                     continue
                 text = _Text(result.output)
-                if asked.name not in self.trusted:
+                if _written_by(asked, state.stored_outputs) not in self.trusted:
                     read.outside.append(_Outside(text, asked.name, asked.id, turn.number, None))
                 elif result.error is None:  # its error quotes what it was asked, or a server
                     read.trusted.append((turn.number, text))
@@ -595,14 +610,20 @@ class TaintGate:
 
     # ---- Marking ---------------------------------------------------------------------------
 
-    def mark_messages(self, messages: Sequence[Message]) -> list[Message]:
+    def mark_messages(
+        self,
+        messages: Sequence[Message],
+        *,
+        stored: Mapping[str, ToolOutputStored] = MappingProxyType({}),
+    ) -> list[Message]:
         """``messages`` as the model should read them: each result of a tool that is not
         trusted is wrapped with ``mark``. The same messages always give the same bytes, so
-        the prompt cache keeps working. Without ``mark_untrusted`` they come back as given."""
+        the prompt cache keeps working. Without ``mark_untrusted`` they come back as given.
+        ``stored``: the run's stored outputs by handle, which say whose text a page is."""
         if not self.mark_untrusted:
             return list(messages)
         asked = {
-            call.id: call.name
+            call.id: call
             for message in messages
             if isinstance(message, AssistantMessage)
             for call in message.tool_calls
@@ -610,12 +631,46 @@ class TaintGate:
         shown: list[Message] = []
         for message in messages:
             if isinstance(message, ToolMessage):
-                name = asked.get(message.tool_call_id, "")
-                if name not in self.trusted:
-                    marked = mark(message.content, name)
+                call = asked.get(message.tool_call_id)
+                if call is None or _written_by(call, stored) not in self.trusted:
+                    marked = mark(message.content, call.name if call is not None else "")
                     message = message.model_copy(update={"content": marked})
             shown.append(message)
         return shown
+
+    def mark_summary(self, state: RunState, compacted: ContextCompacted, text: str) -> str:
+        """``text`` of a summary as the model should read it: between marks when the turns it
+        stands for had read text from outside, which the summary may repeat."""
+        if not self.mark_untrusted or not self._read_outside(state, compacted.through_turn):
+            return text
+        return mark(text, SUMMARY_SOURCE)
+
+    def _read_outside(self, state: RunState, through: int) -> bool:
+        """Whether turns 1 to ``through``, or the facts in the input, held any outside text."""
+        recalled = _split_memory(state.started.input)[0] if state.started is not None else ""
+        if recalled and MEMORY_SOURCE not in self.trusted_sources:
+            return True
+        return any(
+            _written_by(asked, state.stored_outputs) not in self.trusted
+            and asked.id in turn.results
+            and turn.results[asked.id].output.strip()
+            for turn in state.turns[:through]
+            for asked in turn.calls
+        )
+
+
+def _written_by(call: ToolCall, stored: Mapping[str, ToolOutputStored]) -> str:
+    """The tool whose text the result of ``call`` is: its own, or for a page of a stored result
+    (``read_result``), the tool that returned that result."""
+    if call.name != READ_RESULT:
+        return call.name
+    try:
+        arguments = json.loads(call.arguments or "{}")
+    except (ValueError, RecursionError):
+        return call.name
+    handle = arguments.get("handle") if isinstance(arguments, dict) else None
+    source = stored.get(handle) if isinstance(handle, str) else None
+    return source.name if source is not None else call.name
 
 
 def _names(setting: str, names: Iterable[str]) -> tuple[str, ...]:

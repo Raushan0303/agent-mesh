@@ -42,8 +42,9 @@ class StopReason(StrEnum):
     # in a way that may pass (an outage, a rate limit). The log stays open, and a later
     # ``arun(run_id=...)`` calls the model again (``RunResult.finished`` is False).
     PROVIDER_UNAVAILABLE = "provider_unavailable"
-    # the conversation no longer fits: the next request could pass
-    # Agent(max_context_tokens=...), and was not sent, or the model's own window filled up.
+    # the conversation no longer fits: the next request and its reply could pass
+    # Agent(max_context_tokens=...), and it was not sent, the server refused it as too long, or
+    # the model's own window filled up. Agent(compaction=...) goes on with a summary instead.
     # Final. A new run with a shorter input can go on; more output tokens cannot help.
     CONTEXT_FULL = "context_full"
 

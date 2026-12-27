@@ -2735,14 +2735,50 @@ async def test_graphiti_facts_become_facts_and_bad_ones_are_skipped(graphiti_api
     caplog.set_level(logging.WARNING, logger="meshloop.memory")
     async with asyncio.timeout(TIMEOUT_S):
         facts = await memory.recall("acme ships", group="acme", limit=10)
-    assert [f.id for f in facts] == ["e1", "e5"]
-    assert facts[0].valid_at == datetime(2026, 1, 1, tzinfo=UTC) and facts[0].invalid_at == T0
-    assert facts[0].episode_ids == ("ep1",) and facts[0].score == 2.0
-    assert facts[1].text == "Acme ships \\udcff." and facts[1].valid_at == datetime(
-        2026, 1, 1, tzinfo=UTC
-    )
-    assert facts[1].invalid_at is None
+    assert [f.id for f in facts] == ["e5", "e1"]  # e1 is no longer true
+    still, ended = facts
+    assert ended.valid_at == datetime(2026, 1, 1, tzinfo=UTC) and ended.invalid_at == T0
+    assert ended.episode_ids == ("ep1",) and ended.score == 2.0
+    assert still.text == "Acme ships \\udcff."
+    assert still.valid_at == datetime(2026, 1, 1, tzinfo=UTC) and still.invalid_at is None
     assert "other groups" in caplog.text and "Elm" not in caplog.text
+
+
+def edge(n: int, text: str, *, ended: datetime | None = None) -> SimpleNamespace:
+    """A fact as Graphiti's search returns it, of group acme."""
+    return SimpleNamespace(
+        uuid=f"e{n}", group_id="acme", fact=text, valid_at=T0, invalid_at=ended, episodes=[]
+    )
+
+
+async def test_the_fact_that_is_still_true_comes_before_the_ones_it_replaced(graphiti_api):
+    """CTX-6: an address that moved three times leaves three old facts that match the question better than the current one does. Recall searched for as many as it returns, so the old ones took every slot and the agent shipped to an address nobody lives at. Now the current fact comes first, the old ones follow with their dates, and one that ends in the future is still true."""
+    graphiti = FakeGraphiti(graphiti_api)
+    graphiti.facts = [
+        *(edge(n, f"acme ship to address {n}", ended=T0) for n in (1, 2, 3)),
+        edge(4, "acme address is Oak Ave"),
+        edge(5, "acme rents Pier 9", ended=datetime.now(UTC) + timedelta(days=30)),
+    ]
+    memory = GraphitiMemory(graphiti)
+    query = "what address does acme ship to"
+    async with asyncio.timeout(TIMEOUT_S):
+        assert [f.id for f in await memory.recall(query, group="acme", limit=2)] == ["e4", "e5"]
+        three = await memory.recall(query, group="acme", limit=3)
+    assert [f.id for f in three] == ["e4", "e5", "e1"]
+
+
+async def test_a_backend_that_ranks_an_old_fact_first_is_corrected_where_the_model_reads_it():
+    """The same for a backend of your own, whose recall may know nothing of this: the prompt and the search tool show the facts still true first, and the tool says that the last ones are not."""
+    old, new = fact("ship to Elm St", invalid=T0, id="old"), fact("ship to Oak Ave", id="new")
+    memory = Scripted([old, new])
+    llm = FakeLLM(calls(call("memory_search", {"query": "ship"}, id="m1")), reply("Oak Ave."))
+    agent = Agent("fake", provider=llm, tools=memory_tools(memory, group="acme"))
+    async with asyncio.timeout(TIMEOUT_S):
+        block = await MemoryContext(memory, limit=1).compose("Where to?", group="acme")
+        (shown,) = tool_outputs(await agent.arun("Where to?"))
+    assert "Oak Ave" in block and "Elm St" not in block
+    assert shown.index("Oak Ave") < shown.index("Elm St")
+    assert shown.startswith("2 facts from memory, most relevant first, those no longer true last.")
 
 
 @pytest.mark.parametrize("score", [float("nan"), float("inf"), True, "0.9", 10**400, None])

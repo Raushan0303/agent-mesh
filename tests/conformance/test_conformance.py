@@ -74,11 +74,19 @@ from meshloop import (
     Usage,
     tool,
 )
-from meshloop.events import ApprovalDecided, ApprovalRequested
+from meshloop.context import DEFAULT_INSTRUCTION, Compaction
+from meshloop.events import (
+    ApprovalDecided,
+    ApprovalRequested,
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
+)
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.prompt import prefix_hash, render
 from meshloop.testing import FakeLLM, Step, call, calls, refusal, reply
 from meshloop.tools import idempotency_key
+from meshloop.types import UserMessage
 
 pytestmark = pytest.mark.asyncio
 
@@ -195,12 +203,20 @@ def assert_log_invariants(result: RunResult, records: Sequence[Record]) -> None:
         if isinstance(e, ModelRequested):
             after = events[i + 1] if i + 1 < len(events) else None
             assert isinstance(after, ModelResponded | ModelFailed), "a request left unanswered"
+        if isinstance(e, ContextCompacted | CompactionFailed):
+            before = events[i - 1]
+            assert isinstance(before, CompactionRequested), f"{e.type} without a request before it"
+            assert (before.turn, True) == (e.turn, e.turn <= result.turns + 1)
 
 
 def assert_cache_safe(requests: Sequence[ModelRequest]) -> None:
     """The prompt-cache rule, checked on the requests the model really got: each one starts
-    with the previous one byte for byte, under a system prompt and tool list that never change."""
+    with the previous one byte for byte, under a system prompt and tool list that never change.
+    The request after a call for a summary is the one exception: the summary stands in it for the
+    old turns, which is what the call was paid for (ADR 0011)."""
     for before, after in itertools.pairwise(requests):
+        if before.messages[-1] == UserMessage(content=DEFAULT_INSTRUCTION):
+            continue
         assert render(after).startswith(render(before)), "a request rewrote an earlier part"
     assert len({prefix_hash(r) for r in requests}) <= 1, "system prompt or tools changed mid-run"
 
@@ -579,6 +595,13 @@ def tool_says(text: str) -> Check:
         assert any(text in out for out in outputs), f"no tool result mentions {text!r}: {outputs}"
 
     return check
+
+
+# Asks for a summary once one turn is finished and another is kept.
+COMPACTS: dict[str, Any] = {
+    "max_context_tokens": 100_000,
+    "compaction": Compaction(trigger=0.01, keep_turns=1, max_summary_tokens=200),
+}
 
 
 def stop_says(text: str) -> Check:
@@ -1128,6 +1151,46 @@ CASES: list[Case] = [
         turns=1,
         ran=("long_report",),
         checks=(model_was_called(1), stop_says("max_context_tokens=10,000")),
+    ),
+    Case(
+        "provider-says-the-request-is-too-long",
+        "a request the server refuses as too long is the context limit, not a broken setup",
+        script=(
+            calls(call("long_report")),
+            ProviderError("prompt is too long: 9 tokens > 8 maximum", status=400, too_long=True),
+        ),
+        expect=StopReason.CONTEXT_FULL,
+        turns=1,
+        ran=("long_report",),
+        checks=(model_was_called(2), stop_says("prompt is too long")),
+    ),
+    Case(
+        "old-turns-replaced-by-a-summary",
+        "a run near its limit asks for a summary and goes on with it",
+        script=(
+            calls(call("long_report", id="c1")),
+            calls(call("long_report", id="c2")),
+            reply("One report was read: it is all y."),
+            reply("Both reports are read."),
+        ),
+        agent=COMPACTS,
+        turns=3,
+        ran=("long_report",) * 2,
+        checks=(model_was_called(4), answer_is("Both reports are read.")),
+    ),
+    Case(
+        "summary-with-a-tool-call-in-it",
+        "a reply that is no summary is not used, its tool call never runs, and the run goes on",
+        script=(
+            calls(call("long_report", id="c1")),
+            calls(call("long_report", id="c2")),
+            calls(call("add", {"a": 1, "b": 2}, id="c3")),
+            reply("Both reports are read."),
+        ),
+        agent=COMPACTS,
+        turns=3,
+        ran=("long_report",) * 2,
+        checks=(model_was_called(4), answer_is("Both reports are read.")),
     ),
     Case(
         "model-context-window-full",
@@ -1689,7 +1752,7 @@ async def test_failure_case_ends_in_a_defined_stop_reason(
         records = await journals().load(run_id)
         assert_log_invariants(result, records)
         assert_cache_safe(model.requests)
-        requested = sum(isinstance(r.event, ModelRequested) for r in records)
+        requested = sum(isinstance(r.event, ModelRequested | CompactionRequested) for r in records)
         assert requested == len(model.requests), "each model call is in the log before it is sent"
 
         # What this row says about its tool calls and turns.

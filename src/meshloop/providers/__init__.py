@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigError
-from .base import Provider, StreamingProvider
+from .base import CountingProvider, Provider, StreamingProvider
 from .openai_compat import OpenAICompatible
 
 if TYPE_CHECKING:
@@ -128,6 +128,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "PRESETS",
     "AnthropicProvider",
+    "CountingProvider",
     "OpenAICompatible",
     "Preset",
     "Provider",

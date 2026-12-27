@@ -56,6 +56,7 @@ from .base import (
     check_memory,
     check_query,
     check_seconds,
+    current_first,
 )
 
 logger = logging.getLogger("meshloop.memory")
@@ -116,7 +117,8 @@ def split_input(text: str) -> tuple[str, str]:
 
 
 def own_facts(facts: object, group: str, *, limit: int) -> list[Fact]:
-    """The first ``limit`` facts that belong to ``group``. Anything else in a recall (a fact
+    """The first ``limit`` facts that belong to ``group``, those still true before those that
+    ended, whatever order the backend gave them in. Anything else in a recall (a fact
     of another group, or something that is not a Fact) is a backend bug: it is dropped and
     counted in a warning, and its text is never logged. A recall that is not a sequence at all
     raises TypeError, which the callers treat as a failed recall."""
@@ -130,7 +132,7 @@ def own_facts(facts: object, group: str, *, limit: int) -> list[Fact]:
             group,
             len(facts) - len(kept),
         )
-    return kept[:limit]
+    return current_first(kept, datetime.now(UTC))[:limit]
 
 
 class MemoryContext:

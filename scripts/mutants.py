@@ -263,8 +263,24 @@ ONE_AT_A_TIME = (
     "after one whose outcome is unknown"
 )
 CONTEXT_LIMIT = (
-    "a request that could hold more than max_context_tokens is never sent: the run ends "
-    "context_full"
+    "a request is sent only when it and the room for its reply fit max_context_tokens: by one "
+    "token per byte, by the provider's count, or by a careful estimate that a warning names"
+)
+KEEPS_ALL = (
+    "compaction shortens the prompt and never the log: every turn it summarized is still there, "
+    "word for word"
+)
+SAME_REQUEST = (
+    "after a compaction, a resumed run sends the request the first one would have sent, byte "
+    "for byte"
+)
+CRASH_SAFE = (
+    "a crash at any record of a run that compacts does no side effect twice, and pays for at "
+    "most one summary more"
+)
+LOOP_COUNT = (
+    "after a summary, the same side effect asked for again still counts as a loop, and a result "
+    "that is read again because the summary took it out does not"
 )
 STORED = (
     "a tool result stored whole in the log is read back exactly, and a crash after it is "
@@ -286,6 +302,8 @@ REDACT = "src/meshloop/_redact.py"
 VERIFY = "src/meshloop/verify.py"
 SECRETS = "src/meshloop/secrets.py"
 GUARD = "src/meshloop/guard.py"
+COMPACTION = "src/meshloop/_compaction.py"
+CONTEXT_PY = "src/meshloop/context.py"
 SANDBOX = "src/meshloop/sandbox.py"
 MCP_CLIENT = "src/meshloop/mcp/_client.py"
 REPORT = "src/meshloop/evals/report.py"
@@ -426,10 +444,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "budget-forgets-a-lost-request",
         BUDGET,
         STATE,
-        """                if self.pending_request is not None:  # the last request never got a reply
-                    self._charge_lost(1, self.pending_request)""",
-        """                if self.pending_request is not None:  # the last request never got a reply
-                    pass""",
+        "            self._charge_lost(1, call)",
+        "            pass",
         "a request a crash cut off is not charged when the call is sent again",
     ),
     Mutant(
@@ -480,17 +496,145 @@ MUTANTS: tuple[Mutant, ...] = (
         "context-limit-off-by-one",
         CONTEXT_LIMIT,
         AGENT,
-        "        if most <= limits.max_context_tokens:",
-        "        if most <= limits.max_context_tokens + 1:",
+        "        if most <= limit:",
+        "        if most <= limit + 1:",
         "a request one token over the limit is sent",
     ),
     Mutant(
         "context-limit-uses-the-guess",
         CONTEXT_LIMIT,
         AGENT,
-        "        most = self._size(state, self._request(state)).most",
-        "        most = self._size(state, self._request(state)).typical",
-        "the limit is compared with a guess that can be low, not with the bound",
+        "        return False, careful_tokens(request, previous=previous, usage=usage) + room",
+        "        return False, "
+        "estimate_tokens(request, previous=previous, usage=usage).typical + room",
+        "the limit is compared with a guess that can be low, not with the careful estimate",
+    ),
+    Mutant(
+        "context-limit-forgets-the-reply",
+        CONTEXT_LIMIT,
+        AGENT,
+        "        return self.max_output_tokens or 0",
+        "        return 0",
+        "a request that leaves no room for its reply is sent, and the server refuses both",
+    ),
+    Mutant(
+        "context-limit-ignores-the-count",
+        CONTEXT_LIMIT,
+        AGENT,
+        "            tokens = exact + self._reply_room",
+        "            pass",
+        "the provider said how many tokens the request holds, and the estimate decides anyway",
+    ),
+    Mutant(
+        "context-limit-estimates-in-silence",
+        CONTEXT_LIMIT,
+        AGENT,
+        "CallModel(estimate=tokens if guessed else None)",
+        "CallModel()",
+        "a request is sent on an estimate and nobody is told that it was one",
+    ),
+    # Layer 4: compaction in the loop (ADR 0011).
+    Mutant(
+        "compaction-result-shows-the-prompt",
+        KEEPS_ALL,
+        AGENT,
+        "        messages=head + tuple(state.messages()),",
+        "        messages=head + tuple(state.request_messages()),",
+        "result.messages has the summary where the turns were",
+    ),
+    Mutant(
+        "compaction-empties-the-results",
+        KEEPS_ALL,
+        STATE,
+        "                self.compactions.append(event)",
+        """                self.compactions.append(event)
+                for old in self.turns[: event.through_turn]:
+                    old.results.clear()""",
+        "the results of the summarized turns are dropped to save memory",
+    ),
+    Mutant(
+        "compaction-never-shortens-the-prompt",
+        KEEPS_ALL,
+        STATE,
+        "        compacted = self.compaction_for(turn)",
+        "        compacted = None",
+        "the summary is paid for and stored, and the old turns are sent anyway",
+    ),
+    Mutant(
+        "compaction-resume-asks-todays-agent",
+        SAME_REQUEST,
+        AGENT,
+        "        messages = state.request_messages(",
+        "        messages = state.messages() if self.compaction is None else state.request_messages(",
+        "a run resumed by an agent that does not compact sends the whole conversation again",
+    ),
+    Mutant(
+        "compaction-resume-cuts-the-summary",
+        SAME_REQUEST,
+        AGENT,
+        """        if guard is None or not state.compactions:
+            return None""",
+        """        if guard is None or not state.compactions:
+            cut = self.compaction.max_summary_tokens if self.compaction else 10_000
+            return lambda text, compacted: text[:cut]""",
+        "the summary in the prompt is cut to today's setting, not kept as the log has it",
+    ),
+    Mutant(
+        "compaction-prompt-differs-by-process",
+        SAME_REQUEST,
+        CONTEXT_PY,
+        "    parts = [task, SUMMARY_OPEN.format(through_turn=compacted.through_turn)]",
+        '    parts = [task, f"({id(compacted)})" '
+        "+ SUMMARY_OPEN.format(through_turn=compacted.through_turn)]",
+        "something that is not in the log is in the prompt, so no two processes send the same",
+    ),
+    Mutant(
+        "compaction-lost-summary-is-free",
+        CRASH_SAFE,
+        STATE,
+        "for c in (self.pending_request, self.pending_compaction) if c is not None]",
+        "for c in (self.pending_request,) if c is not None]",
+        "a summary call that a crash cut off may have been billed, and nothing counts it",
+    ),
+    Mutant(
+        "compaction-resume-chooses-again",
+        CRASH_SAFE,
+        COMPACTION,
+        "    chosen = settings.through_turn(state)",
+        "    chosen = max(0, settings.through_turn(state) - state.compaction_tries)",
+        "after a crash the run asks for a summary of other turns than the lost call covered",
+    ),
+    Mutant(
+        "loop-count-forgets-side-effects",
+        LOOP_COUNT,
+        STATE,
+        "            if not self._acted(self.turns[before - 1], signature):",
+        "            if True:",
+        "each summary starts the count of a payment again, so it goes out once in every window",
+    ),
+    Mutant(
+        "loop-count-starts-at-the-summary",
+        LOOP_COUNT,
+        STATE,
+        "        return asked[start:]",
+        "        return [n for n in asked if n > self.compacted_through]",
+        "only what was asked since the last summary counts, whatever it did",
+    ),
+    Mutant(
+        "loop-check-off-once-compacted",
+        LOOP_COUNT,
+        AGENT,
+        "            if limits.loop_limit is not None:",
+        "            if limits.loop_limit is not None and not state.compactions:",
+        "a run that has compacted once is never checked for a loop again",
+    ),
+    Mutant(
+        "loop-count-reads-the-whole-log",
+        LOOP_COUNT,
+        STATE,
+        "            if not self._acted(self.turns[before - 1], signature):",
+        "            if False:",
+        "reading the rules again after each summary ends a run that is going well",
     ),
     Mutant(
         "stored-output-counts-as-cut-off",
@@ -614,7 +758,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "root-killed-not-sent-after-an-outage",
         ROOT_KILLED,
         OTEL,
-        "            return bool(self.state.events) and isinstance(self.state.events[-1], ModelFailed)",
+        "            return bool(self.state.events) and isinstance(self.state.events[-1], _Failure)",
         "            return False",
         "a process killed just after a provider outage takes the trace's root with it",
     ),
@@ -646,8 +790,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "trace-complete-outage-ends-no-segment",
         TRACE_COMPLETE,
         OTEL,
-        "            case ModelFailed() if self._outage(event):",
-        "            case ModelFailed() if False:",
+        "            case ModelFailed() | CompactionFailed() if self._outage(event):",
+        "            case ModelFailed() | CompactionFailed() if False:",
         "a run that waits for its provider leaves no stop on the trace",
     ),
     Mutant(
@@ -843,7 +987,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "eval-outage-graded",
         EVAL_OUTAGE,
         "src/meshloop/evals/runner.py",
-        "    return last if isinstance(last, ModelFailed) else None",
+        "    return last if isinstance(last, ModelFailed | CompactionFailed) else None",
         "    return None",
         "a run the provider's outage left open is graded, so the outage reads as a failure",
     ),

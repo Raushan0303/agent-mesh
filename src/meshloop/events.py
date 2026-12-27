@@ -18,9 +18,15 @@ newer version is refused instead of being misread.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    ValidationError,
+    model_serializer,
+)
 
 from .errors import LogError
 from .types import AssistantMessage, Frozen, RunLimits, StopReason, ToolCall, Usage
@@ -101,6 +107,10 @@ class ModelFailed(Frozen):
     ``error``. ``lost_attempts`` counts the attempts that may have been billed, the last
     one included. ``status`` is the HTTP status of the failed attempt, when it had one; the
     agent records None for any value that is not a three-digit status.
+
+    ``too_long``: the server refused the request because it does not fit the model's window
+    (``ProviderError.too_long``). The run then compacts, or ends with ``context_full``. It is
+    stored only when true, so every other failure keeps the form it had before ADR 0011.
     """
 
     type: Literal["model_failed"] = "model_failed"
@@ -109,6 +119,71 @@ class ModelFailed(Frozen):
     status: int | None = None
     retryable: bool
     lost_attempts: int = Field(default=0, ge=0)
+    too_long: bool = False
+
+    @model_serializer(mode="wrap")
+    def _store_too_long_only_when_true(
+        self, stored: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = stored(self)
+        if not self.too_long:
+            fields.pop("too_long", None)
+        return fields
+
+
+class CompactionRequested(Frozen):
+    """The run is about to ask the model for a summary of its turns 1 to ``through_turn``
+    (``Agent(compaction=...)``), before the model call for ``turn``. Written before the call
+    leaves, as ``model_requested`` is, and counted the same way: ``reserved_usd`` is spent
+    until the summary's cost replaces it, and ``attempt_id`` keeps two drivers apart."""
+
+    type: Literal["compaction_requested"] = "compaction_requested"
+    turn: int = Field(ge=1)
+    through_turn: int = Field(ge=1)
+    reserved_usd: float | None = Field(ge=0, allow_inf_nan=False)
+    attempt_id: str = Field(min_length=1)
+
+
+class ContextCompacted(Frozen):
+    """From the model call for ``turn`` on, ``summary`` and ``actions`` stand in the prompt for
+    turns 1 to ``through_turn``. Only the prompt changes: those turns stay in the log.
+
+    ``actions`` comes from the log, not from the model: one line for each side effect those
+    turns did, so the model is told of it whatever the summary left out. The other fields
+    describe the summary call, as in ``model_responded``."""
+
+    type: Literal["context_compacted"] = "context_compacted"
+    turn: int = Field(ge=1)
+    through_turn: int = Field(ge=1)
+    summary: str = Field(min_length=1)
+    actions: tuple[str, ...]
+    usage: Usage | None
+    cost_usd: float | None
+    model: str | None
+    latency_ms: float
+    lost_attempts: int = Field(ge=0)
+
+
+class CompactionFailed(Frozen):
+    """The summary call for ``turn`` failed, or its reply was not usable (no text, a tool call,
+    a refusal, cut off), which is never retryable. The run goes on without the summary when the
+    next request still fits.
+
+    The first fields are those of ``model_failed``. ``replied``: a reply did come, so what it
+    cost is known as for any reply: ``usage``, ``cost_usd`` and ``model`` describe it, as in
+    ``context_compacted``, and ``lost_attempts`` counts only the attempts before it. Without a
+    reply those three are None."""
+
+    type: Literal["compaction_failed"] = "compaction_failed"
+    turn: int = Field(ge=1)
+    error: str
+    status: int | None
+    retryable: bool
+    lost_attempts: int = Field(ge=0)
+    replied: bool
+    usage: Usage | None
+    cost_usd: float | None
+    model: str | None
 
 
 class CancelRequested(Frozen):
@@ -209,6 +284,9 @@ Event = Annotated[
     | ModelRequested
     | ModelResponded
     | ModelFailed
+    | CompactionRequested
+    | ContextCompacted
+    | CompactionFailed
     | ToolStarted
     | ToolFinished
     | ToolOutputStored
@@ -272,6 +350,9 @@ __all__ = [
     "ApprovalDecided",
     "ApprovalRequested",
     "CancelRequested",
+    "CompactionFailed",
+    "CompactionRequested",
+    "ContextCompacted",
     "Event",
     "ModelFailed",
     "ModelRequested",

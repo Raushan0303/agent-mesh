@@ -7,8 +7,8 @@
 
 A run could not say how long a request may get, lost whatever a tool returned past its cap, let the
 side effects of one reply overlap, and with a forced `tool_choice` could never answer. This record
-holds the shapes that fix those four, and why each is as it is. Compaction, and hooks that stop or
-hold a run, are later records' work.
+holds the shapes that fix those four, and why each is as it is. Compaction is ADR 0011's; hooks that stop or
+hold a run are a later record's work.
 
 Every stored change is additive: a new event, a new stop reason, two fields with defaults. A log
 written before today loads and folds as it did, and the default always means what the older run did.
@@ -25,7 +25,9 @@ The size is an upper bound, not a guess: what the provider counted for the last 
 token for each new byte and 2,048 for what a server adds. When nothing was counted, or another model
 did the counting, every byte of the request counts. It is the same number a budget reservation
 starts from. The cost is a limit that can stop a run early when much of the request is new; a guess
-would let the provider refuse it instead.
+would let the provider refuse it instead. (ADR 0011 keeps this bound for money, and for the limit
+adds the reply's room, the provider's own count and a careful estimate: the bound alone refused a
+first request at four times its size.)
 
 **2. A full window is not an output limit.** A reply that ended because the model's own window filled
 up has the finish_reason `context_window` and ends the run `context_full`. A caller who reads

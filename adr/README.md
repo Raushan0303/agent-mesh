@@ -19,3 +19,4 @@ but it is not settled until the line is filled in.
 | [0008](0008-postgres-journal.md) | A Postgres journal with fenced leases and a tenant on every row | proposed |
 | [0009](0009-context-and-loop-shapes.md) | Context and loop shapes: a context limit, long results kept in the log, one side effect at a time | proposed |
 | [0010](0010-security-modules.md) | Security modules: egress, redaction, secrets, the taint gate, the sandbox and the threat model | proposed |
+| [0011](0011-compaction.md) | Compaction in the loop: a summary in the prompt, the whole run in the log | proposed |

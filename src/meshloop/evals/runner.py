@@ -132,8 +132,12 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ..agent import Agent
+from ..context import Compaction
 from ..errors import ConfigError, LogError, MeshloopError, ReplayError, RunBusyError
 from ..events import (
+    CompactionFailed,
+    CompactionRequested,
+    ContextCompacted,
     Event,
     ModelFailed,
     ModelRequested,
@@ -266,6 +270,7 @@ IN_KEY: Mapping[str, object] = MappingProxyType(
         "reset_tool_choice": True,
         "sequential_side_effects": True,
         "max_context_tokens": None,
+        "compaction": None,
         "offload_over_chars": None,  # the fingerprint sees only that it is on (read_result)
     }
 )
@@ -315,9 +320,10 @@ def agent_key(agent: Agent) -> str:
     """An agent configuration's identity in an eval's store: a digest of the agent's
     fingerprint (model, system prompt, tool schemas and rules, and the request settings it
     covers) and of every other setting that changes what its runs do (``IN_KEY``): the turn
-    and output limits, the loop limit, its own budget, the temperature, the reasoning effort,
-    its prices, whether it has an approve function, each tool's timeout and output limit,
-    and its provider's settings that change the request (``THROUGH_PROVIDER``). Not covered
+    and output limits, the loop limit, its own budget, when and how it compacts, the
+    temperature, the reasoning effort, its prices, whether it has an approve function, each
+    tool's timeout and output limit, and its provider's settings that change the request
+    (``THROUGH_PROVIDER``). Not covered
     (``NOT_IN_KEY``): how its provider reaches the model, its metadata and journal, and the
     code of its tools, hooks and approve function."""
     payload: dict[str, object] = {"fingerprint": agent.fingerprint}
@@ -357,6 +363,8 @@ def _key_value(agent: Agent, name: str) -> object:
         return prices or None
     if name == "approve":
         return True if value is not None else None
+    if isinstance(value, Compaction):
+        return value.model_dump(mode="json")
     return _plain(value)
 
 
@@ -452,7 +460,8 @@ class _TrialJournal:
         """Bring the spend up to what the run's fold says it cost now. A request may have
         no reservation (no price, or no ``max_output_tokens``): its reply tells the cost. A
         reply or a lost attempt whose cost is unknown stops the eval while a budget is set."""
-        unknown = not state.cost_known and not isinstance(event, ModelRequested)
+        asked = isinstance(event, ModelRequested | CompactionRequested)
+        unknown = not state.cost_known and not asked
         if unknown and self.spend.limit is not None:
             model = event.model if isinstance(event, ModelResponded) else None
             raise _CostUnknown(run_id, model)
@@ -1128,7 +1137,7 @@ class Runner:
 def latency_ms(events: Sequence[Event]) -> float:
     """A run's latency from its log: the model's time on every call, plus the slowest tool
     call of each turn (the calls of a turn run at once). Reported outcomes took no time."""
-    model = sum(e.latency_ms for e in events if isinstance(e, ModelResponded))
+    model = sum(e.latency_ms for e in events if isinstance(e, ModelResponded | ContextCompacted))
     slowest: dict[int, float] = {}
     for e in events:
         if isinstance(e, ToolFinished) and not e.reported:
@@ -1148,15 +1157,16 @@ def _call_failed(events: Sequence[Event]) -> bool:
     return (
         isinstance(last, RunFinished)
         and last.stop_reason is StopReason.ERROR
-        and not isinstance(before, ModelResponded)
+        and not isinstance(before, ModelResponded | ContextCompacted)
+        and not (isinstance(before, CompactionFailed) and before.replied)
     )
 
 
-def _open_failure(events: Sequence[Event]) -> ModelFailed | None:
+def _open_failure(events: Sequence[Event]) -> ModelFailed | CompactionFailed | None:
     """The failed model call a run's log ends with, open: the provider could not serve it
     for now (``provider_unavailable``), and the next ``arun`` asks again. None otherwise."""
     last = events[-1] if events else None
-    return last if isinstance(last, ModelFailed) else None
+    return last if isinstance(last, ModelFailed | CompactionFailed) else None
 
 
 def _last_failure(events: Sequence[Event]) -> ModelFailed | None:
@@ -1169,14 +1179,14 @@ def _last_failure(events: Sequence[Event]) -> ModelFailed | None:
     return None
 
 
-def _status(failure: ModelFailed | None) -> str:
+def _status(failure: ModelFailed | CompactionFailed | None) -> str:
     """The provider's HTTP status for a failed call, as the log keeps it, for a note."""
     if failure is None or failure.status is None:
         return ""
     return f" (status {failure.status})"
 
 
-def _unavailable(failure: ModelFailed, *, again: str | None = None) -> str:
+def _unavailable(failure: ModelFailed | CompactionFailed, *, again: str | None = None) -> str:
     """Why a run the provider could not serve for now was not graded, and what happens: the
     next run of the eval continues it, unless its trial has a world that the run acted on.
     That world ends with this invocation, so the trial starts over instead, and ``again``
@@ -1208,7 +1218,10 @@ def _spent_by_lost_attempts(events: Sequence[Event]) -> bool:
     # reserved_usd can land an ulp under it, and replies that cost exactly the budget
     # spent it (the agent stops at >=), so they must never read as an outage.
     replies = sum(
-        e.cost_usd for e in events if isinstance(e, ModelResponded) and e.cost_usd is not None
+        e.cost_usd
+        for e in events
+        if isinstance(e, ModelResponded | ContextCompacted | CompactionFailed)
+        and e.cost_usd is not None
     )
     return replies < budget
 

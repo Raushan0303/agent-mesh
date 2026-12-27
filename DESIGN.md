@@ -14,7 +14,7 @@ guarantees that have no proof row yet.
 
 ## The log
 
-Twelve event types (`src/meshloop/events.py`), stored as numbered records
+Fifteen event types (`src/meshloop/events.py`), stored as numbered records
 `{"v": 1, "seq": n, "at": <unix seconds>, "event": {...}}`:
 
 | Event | Written when | Why it exists |
@@ -22,7 +22,10 @@ Twelve event types (`src/meshloop/events.py`), stored as numbered records
 | `run_started` | first, once | the input, the model, the system prompt, a fingerprint of the configuration, a random nonce, and the limits the run runs under (`max_turns`, `budget_usd`, `loop_limit`, `max_context_tokens`) |
 | `model_requested` | before each model call is sent | the call's worst-case cost (`reserved_usd`) and a random `attempt_id`: a call whose reply is lost still counts, the breaker can count attempts, and two drivers that reach the same call write different records, so the second write conflicts before its request is sent |
 | `model_responded` | after each model call that got a reply | the reply, tokens, cost, latency, prefix hash, cache safety, and the attempts the provider lost before the reply (`lost_attempts`) |
-| `model_failed` | a model call failed after the provider's own retries | the error, the status, `retryable`, and `lost_attempts`; a retryable failure leaves the run open (`provider_unavailable`) |
+| `model_failed` | a model call failed after the provider's own retries | the error, the status, `retryable`, `lost_attempts`, and `too_long` (the server says the request does not fit); a retryable failure leaves the run open (`provider_unavailable`) |
+| `compaction_requested` | before a call that asks for a summary is sent | the same as `model_requested`, and which turns the summary will stand for (`through_turn`) |
+| `context_compacted` | the summary is there | the summary, the side effects those turns did (`actions`, from the log), and the call's cost: every later request is built from it |
+| `compaction_failed` | the summary call failed, or its reply was not usable | as `model_failed`, and for a reply that came and was not usable (`replied`) its tokens and cost; the run goes on without the summary if it can |
 | `tool_started` | right before a side-effecting tool runs, once per attempt | an intent record: a crash after this leaves a trace. Its random `attempt_id` makes two drivers' starts differ, so the journal refuses the second before its tool runs |
 | `tool_finished` | after each tool call, or when a person reports what a cut-off call did | exactly the text the model will read, or an error kind |
 | `tool_output_stored` | right before the `tool_finished` of a result too long to show whole (`offload_over_chars`) | the whole text and its handle; `tool_finished` then holds a preview, and `read_result` pages the text back |
@@ -106,6 +109,9 @@ state by construction: there is no separate replay mode.
    - A call whose result keeps changing (run the tests, edit, run them again) is progress, not a
      loop.
    - A loop whose output changes on every call (a timestamp in it) is left to `max_turns`.
+   - Asking again for a result that a summary took out of the prompt is no repeat: the model could not see
+     it any more ([Compaction](#compaction)). A side effect that was started always is one: the summary's
+     list of actions still shows it.
 9. A call needs approval: ask the `approve` callback, or pause with `needs_approval`.
    - With `Agent(guard=TaintGate(...))`, a side effect whose argument was copied from outside text
      needs it too. The gate reads only the turns before the call's own, so a resume decides the
@@ -154,18 +160,21 @@ state by construction: there is no separate replay mode.
     time, in the order asked, and none starts after one whose outcome is unknown".
 11. `max_turns` model calls were made: stop with `max_turns`.
 12. 5 requests for this turn got no reply (`MODEL_ATTEMPTS`): stop with `error`.
-13. The next request could hold more than `max_context_tokens`, or the last reply filled the model's
-    own context window: stop with `context_full`, before the request is sent (see
-    [The context limit](#the-context-limit)). Otherwise, call the model.
+13. The next request is near the limit, or over it, and a summary of old turns would help: ask for
+    one (`Agent(compaction=)`; see [Compaction](#compaction)).
+14. The next request does not fit `max_context_tokens`, the provider refused it as too long, or the
+    last reply filled the model's own context window: stop with `context_full` (see
+    [The context limit](#the-context-limit)).
+15. Otherwise, call the model.
 
-Limits in 5, 7, 8, 11 and 13 are the stricter of those in `run_started` and the Agent's own.
+Limits in 5, 7, 8, 11, 13 and 14 are the stricter of those in `run_started` and the Agent's own.
 
-The order is written once, as `_DECISION_ORDER` in `agent.py` (15 steps: the last is "call the
+The order is written once, as `_DECISION_ORDER` in `agent.py` (16 steps: the last is "call the
 model"), and `_decide` names the step that decided. `tests/sdk/test_decision_order.py` reaches
 every step with a log made for it, so a step added without a test fails CI. It also holds a
-table of every pair of steps (91; "call the model" decides only when nothing else holds): for
-the 70 pairs that can hold at once, a log where both do, which the earlier step must decide;
-for the other 21, the reason they cannot meet (for example, a final reply has no calls, and the
+table of every pair of steps (105; "call the model" decides only when nothing else holds): for
+the 79 pairs that can hold at once, a log where both do, which the earlier step must decide;
+for the other 26, the reason they cannot meet (for example, a final reply has no calls, and the
 log refuses a model request while a call has no result). A pair missing from the table fails
 CI. Among them: a final answer or a refusal before every stop (1 and 2 before 5 to 7), a model
 failure that will not pass before every stop (3 before 5 to 7), a cut-off call before every
@@ -457,14 +466,31 @@ thread left running (see [Tools](#tools)).
 
 ### The context limit
 
-With `Agent(max_context_tokens=...)` the agent works out, before each model call, the most tokens the
-request can hold, and ends the run with `context_full` when that passes the limit: the provider never
-sees the request, no `model_requested` is written, and the error names both numbers (L-C10). The
-number is the one a budget reservation starts from (see
-[Budget reservations and crashes](#budget-reservations-and-crashes)), so the two never disagree. It
-never guesses low for a tokenizer that works on bytes, and that makes it high for text nobody has
-counted yet: a first request in plain English counts at about four times its real size. From the
-second call on, the part the provider has counted counts as it said, unless another model answered.
+With `Agent(max_context_tokens=...)` the agent works out, before each model call, how many tokens the
+request and its reply can hold, and ends the run with `context_full` when that passes the limit: the
+model never sees the request, no `model_requested` is written, and the error names the numbers
+(L-C10). The reply's part is `max_output_tokens`, since a server counts both together; without that
+setting its length is not known and no room is kept (CTX-N2). The request's part is found in this
+order (CTX-12, ADR 0011):
+
+1. **A bound.** What the provider counted for the last request, and one token for each byte added
+   since; every byte when nothing was counted, or another model answered. A tokenizer that works on
+   bytes never makes more. If the request fits by this number, nothing more is asked.
+2. **The provider's count.** English counts four times too high by its bytes, so when the bound does
+   not fit, a provider that can count is asked (`CountingProvider.count_tokens`):
+   `AnthropicProvider` uses the API's free endpoint, `OpenAICompatible(token_counter=)` a function of
+   yours. It is asked before a summary is bought for want of room, too.
+3. **A careful estimate**, when nobody can count: a token for three letters of a plain word, and one
+   for every other byte. It is above the real count for text and code, and can be under it for text
+   that only looks like words, so the agent says when it sends a request on it, a summary call
+   included: one WARNING per `arun`, with the number.
+
+A budget reservation always uses the bound (see
+[Budget reservations and crashes](#budget-reservations-and-crashes)).
+
+A server that refuses a request as too long (HTTP 400 or 422 in the wordings of the known servers, or
+413) sets `ProviderError.too_long`. The run ends `context_full`, not `error`, and the error says which
+settings help. The same request is never sent again (CTX-N1).
 
 A model can also fill its own window in the middle of a reply (Claude's
 `model_context_window_exceeded`; finish_reason "context_window"). That run ends `context_full` too, not
@@ -472,10 +498,63 @@ A model can also fill its own window in the middle of a reply (Claude's
 `answer`; its whole tool calls run, and the next request, which would hold all of that reply and more,
 is not sent. Most OpenAI-compatible servers report a full window as "length", which cannot be told from
 the output-token limit, so there it still reads `max_tokens`.
-Proof: "a request that could hold more than max_context_tokens is never sent: the run ends
-context_full".
+Proof: "a request is sent only when it and the room for its reply fit max_context_tokens: by one
+token per byte, by the provider's count, or by a careful estimate that a warning names".
 
-(ADR 0009; default taken 2026-12-26, owner to confirm.)
+(ADR 0009; default taken 2026-12-26, owner to confirm. The reply's room, the count and the estimate:
+ADR 0011, default taken 2026-12-27, owner to confirm.)
+
+### Compaction
+
+With `Agent(max_context_tokens=..., compaction=Compaction())` a run near its limit asks the model for a
+summary of its old turns, and goes on with the summary in their place
+([ADR 0011](adr/0011-compaction.md); default taken 2026-12-27, owner to confirm). Off by default: a
+summary loses detail and costs a call.
+
+- **The log keeps everything.** Only the prompt gets shorter. `result.messages` is still the whole
+  conversation, and `result.compactions` holds the summaries. Proof: "compaction shortens the prompt
+  and never the log: every turn it summarized is still there, word for word".
+- **What is sent** is one user message (the run's input word for word, the summary, and the list of the
+  side effects already done, which comes from the log), then the last `keep_turns` turns as they were.
+  When those carry signed reasoning, the summary stands for them too: a provider refuses or ignores such
+  reasoning behind a history that changed. Calls and their results stay together.
+- **Chosen from the log.** When, and up to which turn, follows from the logged token counts and the
+  settings, and the summary is a record. So a resumed run builds the same request, even with
+  `compaction=` changed or gone. Proof: "after a compaction, a resumed run sends the request the first
+  one would have sent, byte for byte".
+- **A paid call like any other.** It is written down before it is sent (`compaction_requested`), reserved,
+  counted in `cost_usd` and the budget, and has a `chat` span of its own. A crash while it is in the air
+  costs one more at most. Nothing in its reply runs. Proof: "a crash at any record of a run that compacts
+  does no side effect twice, and pays for at most one summary more".
+- **Never a turn that is still open.** Pending calls, approvals and cut-off calls come first in the
+  decision order.
+- **Taint survives.** The gate reads the log, not the prompt, and a summary written after outside text was
+  read is outside text itself.
+- **Bounded.** 3 tries for a turn, 3 turns in a row without one, however the tries ended, and only when the
+  turns it replaces are at least twice its largest size. Then the run goes on without one. It asks once more
+  when it would end otherwise, and if that fails too it ends `context_full` and says why.
+- **Any window.** The largest summary is an eighth of the room the conversation has (the limit less the
+  reply's room and the margin) unless it is set, from 256 to 4,000 tokens. Settings that never leave room for a
+  summary are a `ConfigError`.
+- **No false loop, and no missed one.** Reading the same file again after each summary does not count for the
+  loop check; asking again for what is still in the prompt does, and so does a side effect that was started,
+  whatever was summarized since. Proof: "after a summary, the same side effect asked for again still counts as
+  a loop, and a result that is read again because the summary took it out does not".
+- **Measured** with a scripted model, so for the mechanism and not for quality: 800 tool turns, 12 windows
+  long, 100 kills, no request refused and nothing done twice (`benchmarks/long_run.py`; ADR 0011 has the
+  numbers).
+
+**Settings for an agent that runs long.** All of these are off by default, because each one stops a run,
+costs money or changes what the model sees. An agent that works for more than a few dozen turns should set
+`max_context_tokens` to the size of the model's window (the server's, if it was started with a smaller
+one), `max_output_tokens` so that the reply's room is kept, `compaction=Compaction()` so that a full window
+is not the end, `offload_over_chars` (10,000 is a fair start) so that one long tool result does not fill
+the window by itself, `max_turns` well above what the job needs (the default is 10), and `budget_usd` with
+`prices` so that a run that goes wrong stops spending. Use a journal on disk, or a crash loses all of it.
+
+**What stays out.** Sharing context between a parent run and the runs its tools start, the compaction or
+context editing that a provider does on its side, and any judgement of how good a summary is (ADR 0011,
+"Not goals").
 
 ## Settings and the fingerprint
 
@@ -538,7 +617,8 @@ messages. So (`prompt.py`):
    one exception: a forced `tool_choice` becomes `"auto"` after the first tool turn. That is one
    real break, counted as one. Tools are sorted by name.
 2. Messages are only appended. This holds by construction, because requests are built from an
-   append-only log.
+   append-only log. A [compaction](#compaction) is the one planned exception: the first request after it
+   starts a new history. It is not counted in `prefix_breaks`; `result.compactions` has one entry for each.
 3. It is also checked: each request is rendered as JSON lines in reading order. Call N is
    *cache-safe* when its bytes start with all of call N-1's bytes. After a resume, call N-1 is
    rebuilt from today's agent, which cannot show a schema now written with its keys in another
@@ -1137,7 +1217,7 @@ one, raises `LogError`. A reader never guesses. So any change to what is stored 
 new optional field, and a newer meshloop keeps reading every older version by converting it as it
 reads.
 
-`tests/sdk/data/golden-v1.jsonl` and the seventeen `golden-v1-shapes-*.jsonl` logs are version 1 logs
+`tests/sdk/data/golden-v1.jsonl` and the twenty `golden-v1-shapes-*.jsonl` logs are version 1 logs
 that are never edited. Together they hold the other value of every optional and enum field, in one
 log per way a run ends.
 
@@ -1151,6 +1231,8 @@ log per way a run ends.
 
 - `golden-v1-shapes-tool-choice-reset`, `-context-full`, `-context-window` and `-tool-output-stored`
   hold the shapes of ADR 0009 (`tests/sdk/data/golden_loop_shapes.py` wrote them).
+- `golden-v1-shapes-compaction`, `-defaults-compaction` and `-too-long` hold those of ADR 0011
+  (`tests/sdk/data/golden_compaction.py` wrote them).
 
 A change that stops one of them loading, or folding, is a breaking change of the log format. Proof:
 "every version 1 golden log still loads and folds". A stop reason or a defaulted field added later
@@ -1186,14 +1268,16 @@ Version 1 has not been released, so fields and events were added to it in place:
 `cancel_requested` events and its `run_started.limits`, `model_responded.lost_attempts`,
 `tool_started.attempt_id` and `outcome_requested.note` fields, with `model_responded.usage` allowed
 to be null, and ADR 0009's `tool_output_stored` event, `context_full` stop reason and
-`run_started.reset_tool_choice` and `limits.max_context_tokens` fields. `record-schema-v1.json` shows them all. After the first release, the same change needs
+`run_started.reset_tool_choice` and `limits.max_context_tokens` fields, and ADR 0011's
+`compaction_requested`, `context_compacted` and `compaction_failed` events and `model_failed.too_long`
+field. `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
 The set of logs the fold accepts can also grow with no change to a record's shape, and an older
 meshloop then refuses a log a newer one wrote. HN1 did that: a copy of an idempotent call may now
 start under the first copy's key, which meshloop before HN1 refuses with a `LogError`, even in
 `aget`. N7 did it again: a copy may be written differently from the first one. ADR 0009's event, stop
-reason and fields do it too. Before the first release a note is enough: do not roll back to an older meshloop over runs
+reason and fields do it too, and so do ADR 0011's events, in the runs that compact. Before the first release a note is enough: do not roll back to an older meshloop over runs
 that are still open (default taken 2026-12-26, owner to confirm). After it, such a change bumps `v`
 like any other.
 
@@ -1471,7 +1555,7 @@ and a model change, which must turn it red.
 |---|---|
 | 2 Tools + MCP | `Tool` subclass for schema-defined tools; `Toolbox`; `meshloop.mcp.MCPClient` and `ToolPolicy` for the tools of any MCP server |
 | 3 Durability | the `Journal` and `LeasingJournal` protocols (`SqliteJournal`: fenced leases on one machine; Temporal); verifying a cut-off call against the outside system |
-| 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
+| 4 Context | building the request from the log (`prompt.build_request`); `Agent(max_context_tokens=...)` stops before a request that is too long, and `Agent(offload_over_chars=...)` keeps long tool results in the log and pages them back (`meshloop.context`, ADR 0009); `Agent(compaction=...)` replaces old turns by a summary in the prompt (ADR 0011); long-term memory in `meshloop.memory`: the `Memory` protocol, `memory_tools`, `MemoryContext`, `remember_run` (ADR 0006) |
 | 5 Evals | `meshloop.evals`: `Grader` subclasses (`reads_world` says whether a verdict needs the trial's world) and `@grader` functions, `Suite(world=...)` for final-state checks, the `TrialStore` protocol for other stores; `FakeLLM` for deterministic runs |
 | 6 Security | `Hooks.before_tool`; `Hooks.on_tool_result` (rewrite a result before it is stored and sent); secrets in tool errors, in verdicts and in the lines that log either are masked by shape, and registered values (`meshloop.secrets`) in every line meshloop logs; `meshloop.net.guarded_client` bounds where a tool's requests go; `meshloop.guard.TaintGate` asks for a person when an argument was copied from outside text, with `Agent(guard=)`; `meshloop.sandbox` runs model-written code in a locked-down Docker container (ADR 0010) |
 | 7 Cost + caching | `Price`, provider-reported cost, `Usage.cache_read_tokens` and `cache_write_tokens`, `prefix_breaks` |
@@ -1528,7 +1612,11 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A provider outage leaves the run open; the breaker ends a turn after 5 requests | a provider outage leaves the run open; 5 requests for one turn with no reply end it |
 | The decision order ([The decision order](#the-decision-order)) | the decision order is pinned: every step is reached, and where two steps could both decide, the earlier one does |
 | Side effects of one reply never overlap ([The decision order](#the-decision-order), step 10) | the side effects of one reply run one at a time, in the order asked, and none starts after one whose outcome is unknown |
-| The context limit stops a run before the provider does ([The context limit](#the-context-limit)) | a request that could hold more than max_context_tokens is never sent: the run ends context_full |
+| The context limit stops a run before the provider does ([The context limit](#the-context-limit)) | a request is sent only when it and the room for its reply fit max_context_tokens: by one token per byte, by the provider's count, or by a careful estimate that a warning names |
+| Compaction shortens the prompt only ([Compaction](#compaction)) | compaction shortens the prompt and never the log: every turn it summarized is still there, word for word |
+| A resume after a compaction sends the same bytes ([Compaction](#compaction)) | after a compaction, a resumed run sends the request the first one would have sent, byte for byte |
+| A crash around a summary repeats no side effect ([Compaction](#compaction)) | a crash at any record of a run that compacts does no side effect twice, and pays for at most one summary more |
+| A summary does not hide a repeated side effect from the loop check ([Compaction](#compaction)) | after a summary, the same side effect asked for again still counts as a loop, and a result that is read again because the summary took it out does not |
 | A long tool result is kept whole ([Tools](#tools)) | a tool result stored whole in the log is read back exactly, and a crash after it is stored never runs the tool again |
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
 | One driver per run ([One driver per run](#one-driver-per-run)) | two callers that reach the same step perform it once |

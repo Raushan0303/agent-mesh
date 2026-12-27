@@ -56,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -96,6 +97,7 @@ from ..types import (
     UserMessage,
     clean_text,
 )
+from ._too_long import says_too_long
 
 DIALECT = "openai-chat"  # ProviderState.dialect of the state this provider writes and reads
 
@@ -160,6 +162,7 @@ class _Failure:
     lost: bool = False
     retry_after: float | None = None
     resend: bool = True
+    too_long: bool = False  # the server says that the request does not fit the model
 
     def error(self, lost_attempts: int) -> ProviderError:
         return ProviderError(
@@ -167,6 +170,7 @@ class _Failure:
             status=self.status,
             retryable=self.retryable,
             lost_attempts=lost_attempts,
+            too_long=self.too_long,
         )
 
 
@@ -198,6 +202,7 @@ class OpenAICompatible:
         max_response_bytes: int = 32 * 1024 * 1024,
         extra_body: Mapping[str, Any] | None = None,
         reports_cost: bool | None = None,
+        token_counter: Callable[[ModelRequest], int | Awaitable[int]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
@@ -240,6 +245,11 @@ class OpenAICompatible:
                 (``ProviderError``); a compressed one is never unpacked past it.
             extra_body: fields added to every request body, such as OpenRouter's
                 ``provider`` routing. They must be plain JSON.
+            token_counter: how many tokens the model makes of a request, for
+                ``Agent(max_context_tokens=...)``: a function over the model's own tokenizer
+                (its chat template included), or one that asks the server (vLLM has
+                ``/tokenize``). These servers have no common way to count, so without it the
+                agent goes by its careful estimate.
             transport, sleep, clock, rng: for tests. ``rng=None`` draws the backoff jitter
                 from the ``random`` module, which is reseeded in a forked child, so
                 workers forked from one process never wait in step.
@@ -312,6 +322,9 @@ class OpenAICompatible:
         if reports_cost is not None and not isinstance(reports_cost, bool):
             raise ConfigError(f"reports_cost must be True, False or None, got {reports_cost!r}")
         self.reports_cost = reports_cost
+        if token_counter is not None and not callable(token_counter):
+            raise ConfigError(f"token_counter must be a function or None, got {token_counter!r}")
+        self._token_counter = token_counter
         self._client_options: dict[str, Any] = {
             "timeout": self._timeout,
             "headers": self._headers,
@@ -350,6 +363,13 @@ class OpenAICompatible:
                 # its traceback holds a secret.
                 raise outcome.error(tries.lost)
             await self._sleep(wait)
+
+    async def count_tokens(self, request: ModelRequest) -> int | None:
+        """What ``token_counter`` says (``CountingProvider``); None without one."""
+        if self._token_counter is None:
+            return None
+        count = self._token_counter(request)
+        return await count if inspect.isawaitable(count) else count
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamDelta | ModelResponse]:
         """``complete``, shown while it is written (``StreamingProvider``).
@@ -584,10 +604,13 @@ class OpenAICompatible:
         if headers is not None:
             retryable = _should_retry(headers.get("x-should-retry"), retryable)
             retry_after = _retry_after(headers)
+        too_long = says_too_long(status, text)
         message = self._redact(clean_text(text[:_MAX_QUOTE]))
         if len(message) > _MAX_MESSAGE:
             message = message[:_MAX_MESSAGE] + "..."
-        return _Failure(message, status, retryable, lost, retry_after)
+        # A request that does not fit never will, whatever the server says about trying again.
+        retryable = retryable and not too_long
+        return _Failure(message, status, retryable, lost, retry_after, too_long=too_long)
 
     def _delay(self, attempt: int, retry_after: float | None) -> float:
         if retry_after is not None:

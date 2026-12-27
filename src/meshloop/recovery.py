@@ -35,8 +35,16 @@ from typing import Protocol, cast
 
 from ._copies import first_copies
 from .agent import MODEL_ATTEMPTS, Agent, AwaitOutcome, Finish
+from .context import COMPACTION_ATTEMPTS
 from .errors import ConfigError, LogError, RunBusyError
-from .events import ModelFailed, ModelRequested, Record, RunStarted
+from .events import (
+    CompactionFailed,
+    CompactionRequested,
+    ModelFailed,
+    ModelRequested,
+    Record,
+    RunStarted,
+)
 from .journal import Journal, LeasingJournal
 from .result import RunResult
 from .state import RunState
@@ -290,11 +298,18 @@ def _outage_left(records: Sequence[Record], outage_wait: float) -> float:
     """How many seconds a run must still be left alone, because its last model call failed in a
     way that may pass and asking again too soon would waste one of its attempts. 0: go on."""
     last = records[-1]
-    if not isinstance(last.event, ModelFailed) or not last.event.retryable or last.at is None:
+    failed = last.event
+    if not isinstance(failed, ModelFailed | CompactionFailed) or last.at is None:
         return 0.0
-    turn = last.event.turn
-    requests = sum(isinstance(r.event, ModelRequested) and r.event.turn == turn for r in records)
-    if requests >= MODEL_ATTEMPTS:
+    if not failed.retryable:
+        return 0.0
+    # A summary (ADR 0011) is asked for a number of times of its own.
+    summary = isinstance(failed, CompactionFailed)
+    asked, attempts = (
+        (CompactionRequested, COMPACTION_ATTEMPTS) if summary else (ModelRequested, MODEL_ATTEMPTS)
+    )
+    requests = sum(isinstance(r.event, asked) and r.event.turn == failed.turn for r in records)
+    if requests >= attempts:
         return 0.0  # no request is left to save: going on only writes how the run ended
     # abs: the failure may have been written by a machine whose clock is ahead. A little ahead,
     # it is a recent failure; a year ahead, it must not hold the run for a year.
