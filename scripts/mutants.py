@@ -258,6 +258,14 @@ INTERVAL = (
 EXACT_BUDGET = (
     "a run that spends exactly its budget stops at it, before the tools its last reply asked for"
 )
+TIERED = (
+    "a price with steps by prompt size charges and reserves each call at the rate of its own "
+    "prompt, so the budget holds past a step"
+)
+READS_NOTHING = (
+    "calls that repeat a prompt long enough to cache and read none of it back log one warning "
+    "per model, with any provider, and none when nothing could have been read"
+)
 ONE_AT_A_TIME = (
     "the side effects of one reply run one at a time, in the order asked, and none starts "
     "after one whose outcome is unknown"
@@ -921,6 +929,87 @@ MUTANTS: tuple[Mutant, ...] = (
         "                and (last is None or last.response.prefix_hash == sent_prefix),",
         "                and True,",
         "a resume under a changed prefix (tools reordered) is not counted as a break",
+    ),
+    Mutant(
+        "cache-break-cause-from-the-wrong-end",
+        CACHE,
+        PROMPT,
+        '    return next((part for part in before if before[part] != now[part]), "history")',
+        '    return "history"',
+        "every break is blamed on the messages, whatever changed",
+    ),
+    Mutant(
+        "tiers-the-step-itself-is-past-it",
+        TIERED,
+        TYPES,
+        "if input_tokens > t.above_input_tokens]",
+        "if input_tokens >= t.above_input_tokens]",
+        "a prompt of exactly the step's size is charged at the rates above it",
+    ),
+    Mutant(
+        "tiers-the-cost-ignores-them",
+        TIERED,
+        TYPES,
+        "        return self.rates(usage.input_tokens)._charge(usage)",
+        "        return self._charge(usage)",
+        "a call past the step is charged at the rates below it, so the run stops too late",
+    ),
+    Mutant(
+        "tiers-cached-tokens-do-not-count",
+        TIERED,
+        TYPES,
+        "        return self.rates(usage.input_tokens)._charge(usage)",
+        "        return self.rates(usage.uncached_input_tokens)._charge(usage)",
+        "a long prompt read from the cache is charged as a short one",
+    ),
+    Mutant(
+        "tiers-the-reservation-ignores-them",
+        TIERED,
+        TYPES,
+        "        for tier in self.tiers or ():\n            if input_tokens <=",
+        "        for tier in ():\n            if input_tokens <=",
+        "a call past the step is reserved at the rates below it, so a lost one is undercounted",
+    ),
+    Mutant(
+        "tiers-the-reservation-uses-the-last-step-only",
+        TIERED,
+        TYPES,
+        "        return max(\n            rates._most(tokens, output_tokens)\n"
+        "            for rates, tokens in zip(reached, longest, strict=True)\n        )",
+        "        return reached[-1]._most(input_tokens, output_tokens)",
+        "where a later step is cheaper, a shorter prompt costs more than was reserved",
+    ),
+    Mutant(
+        "cache-miss-said-only-when-the-provider-says-it-caches",
+        READS_NOTHING,
+        AGENT,
+        "    if ttl is None:\n        return None\n    told =",
+        "    if not ttl:\n        return None\n    told =",
+        "a server that caches on its own is never checked",
+    ),
+    Mutant(
+        "cache-miss-ignores-the-minimum",
+        READS_NOTHING,
+        AGENT,
+        "    return one and prompt >= minimum and now",
+        "    return one and now",
+        "a prompt too short to be cached is warned about",
+    ),
+    Mutant(
+        "cache-miss-ignores-a-changed-prefix",
+        READS_NOTHING,
+        AGENT,
+        "    if before.usage is None or now.usage is None or not now.cache_safe:",
+        "    if before.usage is None or now.usage is None:",
+        "a call that could not read, because its prefix changed, is blamed on the cache",
+    ),
+    Mutant(
+        "cache-miss-adds-up-the-parts",
+        READS_NOTHING,
+        AGENT,
+        "    parts = reply.cost_by_model\n    if any(not _same_model(part.model, parts[0].model)",
+        "    parts = reply.cost_by_model[:0]\n    if any(not _same_model(part.model, parts[0].model)",
+        "two short prompts, to a model and its fallback, are taken for one long enough to cache",
     ),
     Mutant(
         "live-export-close-forgets-open-runs",

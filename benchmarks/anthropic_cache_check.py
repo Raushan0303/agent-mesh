@@ -1,7 +1,8 @@
 """The live check of Anthropic's prompt cache and of preserved thinking, through meshloop
-(L-P2, BAR-5): one cheap run on Claude Haiku 5.5, well under a cent.
+(L-P2, BAR-5): one cheap run on Claude Haiku 5.5, about a cent, and never past five
+(``MOST_USD``).
 
-It answers two questions with real calls, and writes the answers, every call's token counts
+It answers three questions with real calls, and writes the answers, every call's token counts
 and what the run cost to one JSON file.
 
 1. Is the prompt cache read when meshloop's ``AnthropicProvider`` sends the calls? An Agent on
@@ -11,7 +12,13 @@ and what the run cost to one JSON file.
    (the tools, the system prompt and the first user message, which every later call repeats
    byte for byte), and cache reads must be at least 0.9 of each of their prompts. A run id at
    the start of the system prompt keeps an earlier run's entry from serving the first call.
-2. What does the preserved-thinking check do after a keep-tail edit? A short conversation of
+2. Which layout of the prompt keeps the cache, and what does that save? The conversation of
+   question 1 is sent again, call by call, with one line in the system prompt that changes on
+   every call, as a date or a user's name would: once at its start, once at its end. The JSON has
+   what each layout's three prompts cost, next to what the same tokens cost with no cache (worked
+   out from the counts, not paid for). meshloop's own layout, where nothing before the end ever
+   changes, must save money, and must be the cheapest.
+3. What does the preserved-thinking check do after a keep-tail edit? A short conversation of
    the model's own: a first turn, then a tool round at effort "max", whose reply carries a
    signed thinking block. A control replays the tool round with no edit. Then the request
    after a keep-tail edit (the turns before the tool round summarized in one user message,
@@ -52,7 +59,9 @@ and ``ANTHROPIC_API_KEY`` are set. The key is never printed, logged or written: 
 the JSON are scrubbed of it and of its encoded forms. Spend is bounded by ``PAID_BUDGET_USD``:
 the cache check's Agent gets it as ``budget_usd`` and stops once its spend passes it (at
 most three calls of at most 256 output tokens each, so the overshoot is small), and each
-probe request is sent only when what was spent so far plus that request's worst case fits. The requests go to ``https://api.anthropic.com``
+request of the layouts and of the probe is sent only when what was spent so far plus that
+request's worst case fits. A larger ``PAID_BUDGET_USD`` than ``MOST_USD`` counts as
+``MOST_USD``. The requests go to ``https://api.anthropic.com``
 through a recording transport, so a proxy from the environment is not used.
 
 ``cost_usd`` in the JSON is this script's own count, over every HTTP exchange: priced from the
@@ -60,7 +69,7 @@ usage the API returned (5-minute and 1-hour cache writes apart, and the higher r
 prompt over 100K tokens), an exchange that broke off at its worst case, and an error that ran
 nothing at 0. ``provider_reported_usd`` is null: Anthropic's API reports tokens, never a cost.
 
-Exit status: 0 when the cache check passed and the probe got its answers, 1 when not, 2 when
+Exit status: 0 when the cache check and the layouts passed and the probe got its answers, 1 when not, 2 when
 it refused to run.
 """
 
@@ -81,7 +90,7 @@ import traceback
 import urllib.parse
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -100,6 +109,7 @@ from meshloop.types import (
     ModelRequest,
     ModelResponse,
     Price,
+    PriceTier,
     SystemMessage,
     ToolMessage,
     ToolSchema,
@@ -119,6 +129,7 @@ MINT_ATTEMPTS = 2  # a tool round at effort "max" that brings no thinking is sen
 RESULT = Path(__file__).resolve().parent / "results" / "anthropic_cache_check.json"
 DRY_RUN_KEY = "dry-run-placeholder-key"  # the dry run sends nothing, so no real key is read
 DRY_RUN_BUDGET = 0.03
+MOST_USD = 0.05  # no run may spend more, whatever PAID_BUDGET_USD says
 
 # USD per million tokens. Claude Haiku 5.5 has two rate cards, chosen by the prompt's length:
 # up to 100K tokens, and longer. Cache reads are 0.1x the card's input rate, 5-minute writes
@@ -338,18 +349,17 @@ def worst_case(prompt_tokens: int, max_tokens: int, ttl: str | None) -> float:
     return (prompt_tokens * rate_in + max_tokens * rates["output"]) / 1_000_000
 
 
-def meshloop_price(ttl: str, largest_prompt: int) -> tuple[Price, str]:
-    """The ``Price`` the Agent gets. It has one rate per kind of token, so the card is the one
-    for the longest prompt this run can send, and the write rate is the one for ``ttl``."""
-    card = card_for(largest_prompt)
-    rates = CARDS[card]
-    price = Price(
-        input=rates["input"],
-        output=rates["output"],
-        cache_read=rates["cache_read"],
-        cache_write=rates[f"cache_write_{ttl}"],
-    )
-    return price, card
+def meshloop_price(ttl: str) -> Price:
+    """The ``Price`` the Agent gets: both rate cards, with the write rate for ``ttl``."""
+
+    def rates(card: str) -> dict[str, float]:
+        kinds = ("input", "output", "cache_read")
+        return {kind: CARDS[card][kind] for kind in kinds} | {
+            "cache_write": CARDS[card][f"cache_write_{ttl}"]
+        }
+
+    longer = PriceTier(above_input_tokens=LONG_PROMPT, **rates("over_100k"))
+    return Price(**rates("up_to_100k"), tiers=(longer,))
 
 
 # ---- what was sent, and what came back -------------------------------------------------------
@@ -654,6 +664,7 @@ class Context:
     collector: Collector
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     ledger: Ledger = field(default_factory=Ledger)
+    conversation: tuple[Message, ...] = ()  # what the cache check's calls said, for the layouts
 
     def transport(self) -> Recorder:
         """A new recording transport, over the network or over the fake."""
@@ -709,6 +720,7 @@ async def cache_check(ctx: Context, price: Price) -> dict[str, Any]:
         result = await agent.arun(CHECKLIST)
     finally:
         await provider.aclose()  # the Agent leaves a provider it did not make open
+    ctx.conversation = result.messages
     events = [e for e in result.events if isinstance(e, ModelResponded)]
     calls = [e for e in ctx.ledger.exchanges if e.step == "cache" and e.complete]
     rows = []
@@ -802,7 +814,133 @@ async def cache_check(ctx: Context, price: Price) -> dict[str, Any]:
     }
 
 
-# ---- 2. the preserved-thinking probe ----------------------------------------------------------
+# ---- 2. the layouts -------------------------------------------------------------------------
+
+# Where a line that changes on every call goes, in the system prompt of call ``n``.
+LAYOUTS: dict[str, Callable[[str, int], str]] = {
+    "changes_at_the_start_of_system": lambda system, n: f"This is call {n}.\n\n{system}",
+    "changes_at_the_end_of_system": lambda system, n: f"{system}\n\nThis is call {n}.",
+}
+MESHLOOP_LAYOUT = "nothing_changes_before_the_end"  # what an Agent sends: the cache check's calls
+
+
+def prompts_of(conversation: Sequence[Message]) -> list[list[Message]]:
+    """What came after the system prompt in each call of ``conversation``: all before a reply.
+    Replies go without their ``provider_state``: a layout has another system prompt, and
+    reasoning is bound to the one it was written under. (Forced tool calls carry none.)"""
+    said: list[Message] = []
+    prompts = []
+    for message in conversation:
+        if isinstance(message, AssistantMessage):
+            prompts.append(list(said))
+            message = message.model_copy(update={"provider_state": None})
+        if not isinstance(message, SystemMessage):
+            said.append(message)
+    return prompts
+
+
+def layout_result(usages: Sequence[dict[str, Any]], ttl: str) -> dict[str, Any]:
+    """What a layout's prompts cost, and what the same tokens cost with no cache. Output tokens
+    are left out: a reply's length has nothing to do with the layout."""
+    paid = uncached = read = prompt = 0.0
+    for usage in usages:
+        usd, card = usage_cost(usage, ttl, output_tokens=0)
+        cached = _count(usage.get("cache_read_input_tokens"))
+        written = _count(usage.get("cache_creation_input_tokens"))
+        tokens = _count(usage.get("input_tokens")) + cached + written
+        paid += usd
+        uncached += tokens * CARDS[card]["input"] / 1_000_000
+        read += cached
+        prompt += tokens
+    return {
+        "calls": len(usages),
+        "prompt_tokens": int(prompt),
+        "cache_read_tokens": int(read),
+        "hit_rate": read / prompt if prompt else 0.0,
+        "prompt_usd": paid,
+        "prompt_usd_without_a_cache": uncached,
+        "saving": 1 - paid / uncached if uncached else 0.0,  # below 0: the cache cost extra
+    }
+
+
+async def layout_check(ctx: Context) -> dict[str, Any]:
+    """Send the cache check's conversation again under each of ``LAYOUTS``."""
+    ctx.ledger.step = "layouts"
+    record: dict[str, Any] = {
+        "how": (
+            "The cache check's three calls, sent again with one line of the system prompt that "
+            "is different in each call, at its start or at its end; the same tools, settings and "
+            "messages. Each layout has a run id of its own, so its first call is cold. "
+            f"{MESHLOOP_LAYOUT} is the cache check itself. saving: the part of the prompts' "
+            "uncached price that the cache saved."
+        ),
+        "layouts": {},
+    }
+    prompts = prompts_of(ctx.conversation)
+    own = [e.usage for e in ctx.ledger.exchanges if e.step == "cache" and e.complete]
+    record["layouts"][MESHLOOP_LAYOUT] = layout_result(own, ctx.ttl)
+    if len(prompts) != 3 or len(own) != 3:
+        record["skipped"] = "the cache check did not make three calls, so there is none to repeat"
+    else:
+        provider = AnthropicProvider(
+            api_key=ctx.key,
+            base_url=BASE_URL,
+            cache=ctx.ttl,
+            transport=ctx.transport(),
+            timeout_s=120,
+            max_retries=RETRIES,
+        )
+        try:
+            for name, place in LAYOUTS.items():
+                usages = await _send_layout(ctx, provider, name, place, prompts)
+                record["layouts"][name] = layout_result(usages, ctx.ttl)
+        except (OverBudget, ProviderError) as exc:
+            record["skipped"] = ctx.describe(exc)
+        finally:
+            await provider.aclose()
+    record["verdicts"] = layout_verdicts(record["layouts"])
+    record["passed"] = all(record["verdicts"].values())
+    return record
+
+
+async def _send_layout(
+    ctx: Context,
+    provider: AnthropicProvider,
+    name: str,
+    place: Callable[[str, int], str],
+    prompts: Sequence[Sequence[Message]],
+) -> list[dict[str, Any]]:
+    system = static_system(f"{ctx.run_id}-{name}")
+    start = len(ctx.ledger.exchanges)
+    for n, messages in enumerate(prompts, 1):
+        request = ModelRequest(
+            model=MODEL,
+            messages=(SystemMessage(content=place(system, n)), *messages),
+            tools=(next_step.schema,),
+            max_output_tokens=256,
+            reasoning_effort="low",
+            tool_choice="required",
+            parallel_tool_calls=False,
+        )
+        once = worst_case(len(render(request)) + SLACK_TOKENS, 256, ctx.ttl)
+        ctx.check_fits(once * (1 + RETRIES), f"layout {name}, call {n}")
+        await provider.complete(request)
+    return [e.usage for e in ctx.ledger.since(start) if e.complete]
+
+
+def layout_verdicts(layouts: dict[str, dict[str, Any]]) -> dict[str, bool]:
+    own = layouts[MESHLOOP_LAYOUT]
+    others = [layouts[name] for name in LAYOUTS if name in layouts]
+    return {
+        "every_layout_made_three_calls": len(others) == len(LAYOUTS)
+        and all(layout["calls"] == 3 for layout in (own, *others)),
+        "meshloop_layout_saves_money": own["saving"] > 0,
+        "meshloop_layout_is_the_cheapest": bool(others)
+        and all(own["saving"] > layout["saving"] for layout in others),
+    }
+
+
+# ---- 3. the preserved-thinking probe ----------------------------------------------------------
 
 
 def signed_thinking(message: AssistantMessage) -> int:
@@ -1480,15 +1618,7 @@ def _budget(text: str | None) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def _largest_prompt() -> int:
-    """A bound on the longest prompt this run can send, in tokens: the cache check's three
-    calls, or the probe's replay of a tool round of up to 4096 output tokens."""
-    cache = len(static_system("0" * 12).encode()) + len(CHECKLIST) + 3 * 256 + SLACK_TOKENS
-    probe = len(PROBE_SYSTEM) + len(PROBE_FIRST) + len(PROBE_ASK) + 1024 + 4096 + SLACK_TOKENS
-    return max(cache, probe) + len(json.dumps(PRICE_TOOL.model_dump()))
-
-
-def base_record(ctx: Context, price: Price, card: str) -> dict[str, Any]:
+def base_record(ctx: Context, price: Price) -> dict[str, Any]:
     import anthropic
 
     return {
@@ -1521,15 +1651,11 @@ def base_record(ctx: Context, price: Price, card: str) -> dict[str, Any]:
             "long_prompt_tokens": LONG_PROMPT,
             "passed_to_meshloop": {
                 MODEL: price.model_dump(),
-                "card": card,
-                "why": (
-                    "Price has one rate per kind of token, so it gets the card for the longest "
-                    f"prompt this run can send (at most {_largest_prompt()} tokens) and "
-                    f"the cache-write rate for cache={ctx.ttl!r}"
-                ),
+                "why": f"both cards, with the cache-write rates for cache={ctx.ttl!r}",
             },
         },
         "cache_check": None,
+        "layout_check": None,
         "thinking_probe": None,
         "exchanges": [],
         "cost_usd": None,
@@ -1551,6 +1677,10 @@ async def run_all(ctx: Context, record: dict[str, Any], price: Price) -> None:
     except Exception as exc:  # recorded; the probe runs all the same
         record["cache_check"] = {"error": ctx.describe(exc), "passed": False}
     try:
+        record["layout_check"] = await layout_check(ctx)
+    except Exception as exc:
+        record["layout_check"] = {"error": ctx.describe(exc), "passed": False}
+    try:
         probe = await thinking_probe(ctx)
         probe.update(probe_verdicts(probe))
         if ctx.dry_run:
@@ -1569,7 +1699,8 @@ def finish_record(record: dict[str, Any], ctx: Context, status: str) -> None:
     record["provider_reported_usd"] = None
     record["warnings"] = ctx.collector.records
     probe = record.get("thinking_probe") or {}
-    record["passed"] = bool(cache.get("passed")) and bool(probe.get("conclusive"))
+    layouts = record.get("layout_check") or {}
+    record["passed"] = all((cache.get("passed"), layouts.get("passed"), probe.get("conclusive")))
 
 
 def write_json(path: Path, record: dict[str, Any], forms: Sequence[str]) -> None:
@@ -1582,6 +1713,23 @@ def write_json(path: Path, record: dict[str, Any], forms: Sequence[str]) -> None
 
 def _usd(value: Any) -> str:
     return f"${value:.6f}" if isinstance(value, int | float) else "unknown"
+
+
+def _layout_lines(check: dict[str, Any]) -> list[str]:
+    if check.get("error"):
+        return [f"layouts: failed to run: {check['error']}"]
+    lines = [
+        f"  {name}: {layout['calls']} prompts, {_usd(layout['prompt_usd'])} against "
+        f"{_usd(layout['prompt_usd_without_a_cache'])} without a cache: saving "
+        f"{layout['saving']:.1%}, hit rate {layout['hit_rate']:.3f}"
+        for name, layout in check.get("layouts", {}).items()
+    ]
+    if check.get("skipped"):
+        lines.append(f"layouts: stopped early: {check['skipped']}")
+    if "verdicts" in check:
+        verdicts = ", ".join(f"{k} {'yes' if v else 'NO'}" for k, v in check["verdicts"].items())
+        lines.append(f"layouts: {'passed' if check['passed'] else 'FAILED'} ({verdicts})")
+    return lines
 
 
 def summary_lines(record: dict[str, Any]) -> list[str]:
@@ -1605,6 +1753,7 @@ def summary_lines(record: dict[str, Any]) -> list[str]:
     if "verdicts" in cache:
         verdicts = ", ".join(f"{k} {'yes' if v else 'NO'}" for k, v in cache["verdicts"].items())
         lines.append(f"cache check: {'passed' if cache['passed'] else 'FAILED'} ({verdicts})")
+    lines += _layout_lines(record.get("layout_check") or {})
     probe = record.get("thinking_probe") or {}
     if probe.get("error"):
         lines.append(f"thinking probe: failed to run: {probe['error']}")
@@ -1699,6 +1848,7 @@ def main(argv: Sequence[str] | None = None, *, fake: FakeAPI | None = None) -> i
             return 2
         budget = _budget(budget_text) or 0.0
         out = out or RESULT
+    budget = min(budget, MOST_USD)
     forms = secret_forms(key, os.environ.get("ANTHROPIC_AUTH_TOKEN"))
     collector = Collector(forms)
     ctx = Context(
@@ -1710,8 +1860,8 @@ def main(argv: Sequence[str] | None = None, *, fake: FakeAPI | None = None) -> i
         forms=forms,
         collector=collector,
     )
-    price, card = meshloop_price(args.ttl, _largest_prompt())
-    record = base_record(ctx, price, card)
+    price = meshloop_price(args.ttl)
+    record = base_record(ctx, price)
     if out is not None and not args.dry_run:
         write_json(out, record, forms)  # no stale result stands in for this run's, if it dies
     root = logging.getLogger()

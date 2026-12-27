@@ -3738,6 +3738,9 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-context-full": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-context-window": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-tool-output-stored": StopReason.ANSWER,
+    # ADR 0001, amended 2026-12-27; written by tests/sdk/data/golden_cost_shapes.py.
+    "golden-v1-shapes-cost-by-model": StopReason.ANSWER,
+    "golden-v1-shapes-defaults-cost-by-model": StopReason.ANSWER,
 }
 
 
@@ -3873,6 +3876,12 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     assert kinds("run_started", "limits", "max_context_tokens") == {"null", "int"}
     covers("model_responded", "finish_reason", values=["context_window"])
     assert all(values_at(records, "tool_output_stored", "text"))
+    # ADR 0001, amended: the other two parts of a request only a faulty provider can change.
+    covers("model_responded", "prefix_break", values=[None, "settings", "tools"])
+    split = [
+        part for parts in values_at(records, "model_responded", "cost_by_model") for part in parts
+    ]
+    assert {part["cost_usd"] is None for part in split} == {True, False}
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

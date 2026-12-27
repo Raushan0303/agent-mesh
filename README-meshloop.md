@@ -60,7 +60,11 @@ print(result.answer, result.cost_usd, result.prefix_breaks)
 - `result.cost_usd` is what the run spent, in USD, or None when that cannot be known.
 - `result.prefix_breaks` counts the model calls whose request did not start with the
   previous request, byte for byte. At each one, the provider could not reuse its prompt
-  cache past the first byte that changed.
+  cache past the first byte that changed. `result.prefix_break_causes` says what changed at
+  each of them, by call number.
+- `result.cache_hit_rate` is the share of the prompt tokens that the provider read from its
+  cache, from 0 to 1.
+- `result.cost_by_model` says what each model used and cost, for a run that more than one served.
 
 A budget needs a price for the model, because Groq does not report what a reply costs. The
 agent then prices each reply from its token counts. `max_output_tokens` lets the agent work
@@ -257,6 +261,32 @@ price and a provider that reports no cost, it raises `ConfigError` instead.
 A new call is made only while the spend is under the budget. So a run goes over its budget
 by its last call at most: one reservation for each attempt the provider made for that call.
 [DESIGN.md](DESIGN.md) gives the exact rules and their limits.
+
+Some models charge more for a long prompt. Give such a price its steps, and the budget holds past
+them too:
+
+```python
+from meshloop import Price
+from meshloop.types import PriceTier
+
+# Claude Haiku 5.5, USD per million tokens. The size of the whole prompt picks the rates.
+haiku = Price(
+    input=0.10,
+    output=0.50,
+    cache_read=0.01,
+    cache_write=0.125,
+    tiers=(
+        PriceTier(
+            above_input_tokens=100_000, input=0.50, output=2.50, cache_read=0.05, cache_write=0.625
+        ),
+    ),
+)
+```
+
+`budget_usd` bounds one run. For a limit per user and day,
+[examples/budget_across_runs.py](examples/budget_across_runs.py) is a few lines around `arun`; it also
+shows how the same question asked twice costs once. meshloop has no price table of its own and no
+semantic cache: [ADR 0001](adr/0001-usage-and-cost.md#non-goals) says why, and what to do instead.
 
 ## Streaming
 

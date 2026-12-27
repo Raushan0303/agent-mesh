@@ -1,6 +1,6 @@
 # 0001: How a run counts tokens and money
 
-- Status: accepted
+- Status: accepted; amended 2026-12-27 (prices with steps, cost per model, non-goals)
 - Date: 2026-12-24
 
 ## Context
@@ -88,3 +88,80 @@ field is a compatible change; changing what a field means is not.
   endpoint does not support it. Saving money with Claude's cache needs the native adapter,
   AnthropicProvider (`pip install 'meshloop[anthropic]'`), built on the official
   `anthropic` SDK as an optional extra.
+
+## Amendment, 2026-12-27: prices with steps, and what each model cost
+
+Each choice here is a default taken 2026-12-27, owner to confirm. No field changes its meaning, and
+a price without `tiers` computes what it did.
+
+**Prices with steps (C-5).** Claude Haiku 5.5 has two rate cards, chosen by prompt length: $0.10 input
+and $0.50 output per million tokens for a prompt of 100,000 tokens or fewer, and $0.50 and $2.50
+above. With one flat price, a budget at the lower card let a run spend five times as much as it said.
+
+- `Price(tiers=(PriceTier(above_input_tokens=..., input=..., output=..., ...), ...))`, in rising
+  order. A tier starts above its number: a prompt of exactly 100,000 tokens is on the lower card.
+- The whole prompt picks the card, cached tokens included, and the card holds for the whole call. The
+  inclusive `input_tokens` (option A) is that number, so nothing else had to be stored.
+- A reservation is the dearest call of up to that many prompt tokens. Were it only the card of the
+  largest prompt, a card that gets cheaper above a step would reserve too little.
+- Rule 2 above holds within each tier: a tier with no `cache_write` makes the cost of a write
+  there unknown. It is never taken from the card below.
+- *Rejected:* charging the known card when `prices=` gives a flat price. A price that changes under the
+  user is a guess about their contract. The agent warns instead, before the first call when there is a
+  budget.
+
+**The price of a dated name (COST-N1).** A model name with a date on it is the model without one, for
+a whole reply and for a part of one. Before, a part named `claude-haiku-5-5-20261101` had no price, the
+call's cost was unknown, and a run with a budget ended in `error`. When several names in `prices=` are
+the model that answered and their prices differ, the cost is unknown: neither one of them nor the sent
+model's price is charged in its place.
+
+**Cost per model (C-11).** `ModelResponded.cost_by_model` keeps what each model of a call used and cost.
+Only the sum was kept, so after a fallback nobody could say which model the money went to. It is
+written only for a call that says it was served in parts. The other way, computing it from today's
+`prices=`, would change an old run's numbers when a price changes.
+
+**Cache facts (C-1, C-12).** `ModelResponded.prefix_break` keeps which part of a request broke the
+prefix. It is in the log because a warning does not outlive its process, and because the request before
+is gone after a crash. The cache hit rate is not stored: it is a sum over what is.
+
+Logs from before load and fold as they did. Every reply is recorded with the two new fields from now
+on (null and an empty list, most of the time), so an older meshloop refuses a new log, as with every
+new field.
+
+## Non-goals
+
+### A budget across runs
+
+A limit per user, per day or per team needs to know whose run it is, when the count starts again, and
+what happens at the limit. The application knows these; an SDK would have to grow accounts to learn
+them. `budget_usd` bounds one run.
+
+*Instead:* set a run's `budget_usd` aside in your own database before it starts, and put
+`result.cost_usd` in its place when it is over.
+[examples/budget_across_runs.py](../examples/budget_across_runs.py) does it in one SQLite table, and its
+test starts many runs at once against one allowance. For a team that wants no code, a gateway in front
+of the model (LiteLLM, OpenRouter) has limits per key.
+
+### A built-in price table
+
+Prices change without a release of meshloop, differ by contract, region and batch, and a stale number
+makes a budget wrong without a word. So meshloop carries none. The one step it knows (Haiku 5.5's) is
+used to warn, never to charge.
+
+*Instead:* pass `prices=` from a file you own and date, or use a provider that reports each reply's cost
+(`reports_cost`): then no price is needed. A model with no price and no reported cost is refused at
+the start when there is a budget.
+
+### A semantic cache
+
+It gives one question's answer to another that looks like it. For an agent, that is a wrong answer
+that nothing notices: "refund order 41" is very near "refund order 42". It can also carry one user's
+data to another, and a cached answer did none of the side effects it speaks of.
+
+*Instead:* the provider's prompt cache already makes the repeated part of a prompt cheap, with no such
+risk, and `cache_hit_rate` shows it at work. For the same question asked twice, open the finished run
+again: its answer comes from the log, and no model is called. `question_id` in
+[examples/budget_across_runs.py](../examples/budget_across_runs.py) makes the run id from the user, the
+question, the day and what the agent asks the model with: its configuration, `temperature`,
+`reasoning_effort` and `max_output_tokens`.

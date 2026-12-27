@@ -39,6 +39,10 @@
     "result": "killed",
     "fingerprint": "1dd0ce487768e3a9"
   },
+  "cache-break-cause-from-the-wrong-end": {
+    "result": "killed",
+    "fingerprint": "c79f3a796f6ee66b"
+  },
   "cache-breaks-not-counted": {
     "result": "killed",
     "fingerprint": "ada23bc8991f8912"
@@ -46,6 +50,22 @@
   "cache-logged-prefix-ignored": {
     "result": "killed",
     "fingerprint": "35df4d1d0291426d"
+  },
+  "cache-miss-adds-up-the-parts": {
+    "result": "killed",
+    "fingerprint": "9b33e5c0f5564625"
+  },
+  "cache-miss-ignores-a-changed-prefix": {
+    "result": "killed",
+    "fingerprint": "3aa57011dc49836b"
+  },
+  "cache-miss-ignores-the-minimum": {
+    "result": "killed",
+    "fingerprint": "85492fafebe9bf5b"
+  },
+  "cache-miss-said-only-when-the-provider-says-it-caches": {
+    "result": "killed",
+    "fingerprint": "5201c90df948bcbb"
   },
   "cache-tokens-read-tokens-not-added": {
     "result": "killed",
@@ -706,6 +726,26 @@
   "stored-page-skips-a-character": {
     "result": "killed",
     "fingerprint": "9bd7e1ceb9d4b40f"
+  },
+  "tiers-cached-tokens-do-not-count": {
+    "result": "killed",
+    "fingerprint": "2c5c0647231e4fba"
+  },
+  "tiers-the-cost-ignores-them": {
+    "result": "killed",
+    "fingerprint": "a5b7be66fab46781"
+  },
+  "tiers-the-reservation-ignores-them": {
+    "result": "killed",
+    "fingerprint": "d8758b9277eb73d2"
+  },
+  "tiers-the-reservation-uses-the-last-step-only": {
+    "result": "killed",
+    "fingerprint": "17af4c1346f4b4ca"
+  },
+  "tiers-the-step-itself-is-past-it": {
+    "result": "killed",
+    "fingerprint": "39065f2f7d001f75"
   },
   "tool-error-loses-its-message": {
     "result": "killed",

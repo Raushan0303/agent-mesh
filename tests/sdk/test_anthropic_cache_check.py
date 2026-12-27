@@ -113,8 +113,8 @@ NO_KEY_IN_OUTPUT = (
 )
 COST_AND_BUDGET = (
     "the live cache check's cost is every exchange priced from its own usage, at its worst "
-    "case when the reply is lost; meshloop's budget stops the cache check, and no probe "
-    "request that could pass the budget is sent"
+    "case when the reply is lost; meshloop's budget stops the cache check, and no layout or "
+    "probe request that could pass the budget is sent"
 )
 VERDICT_BARS = (
     "the live cache check's verdicts hold the reference's bars: three calls whose reads "
@@ -151,6 +151,15 @@ def test_the_dry_run_sends_nothing_out_and_writes_what_the_lead_reads(tmp_path, 
         "output": 0.50,
         "cache_read": 0.01,
         "cache_write": 0.125,
+        "tiers": [
+            {
+                "above_input_tokens": 100_000,
+                "input": 0.50,
+                "output": 2.50,
+                "cache_read": 0.05,
+                "cache_write": 0.625,
+            }
+        ],
     }
     assert record["provider_reported_usd"] is None
     assert record["cost_usd"] > 0
@@ -175,7 +184,7 @@ def test_the_dry_run_sends_nothing_out_and_writes_what_the_lead_reads(tmp_path, 
         assert probe[arm]["diagnosis_header"]["name"] == "anthropic-thinking-prefix-mismatch"
         assert probe[arm]["diagnosis_header"]["fields"]["pattern"] == "tail_kept"
 
-    assert len(fake.requests) == len(record["exchanges"]) == 8
+    assert len(fake.requests) == len(record["exchanges"]) == 14
     out = capsys.readouterr().out
     assert out.splitlines()[0].startswith("anthropic_cache_check: claude-haiku-5-5, dry run")
     assert "result: passed" in out
@@ -211,7 +220,7 @@ def test_the_requests_are_the_documented_shapes(tmp_path):
     reference's probe keeps stream off; neither field is in the compared prefix)."""
     _, _, fake = dry_run(tmp_path)
     requests = fake.requests
-    cache, probe = requests[:3], requests[3:]
+    cache, probe = requests[:3], requests[9:]
 
     for sent in cache:
         body = sent["body"]
@@ -404,6 +413,94 @@ def test_a_probe_request_that_would_pass_the_budget_is_not_sent(tmp_path, monkey
     assert record["cache_check"]["passed"] is True
     assert "would pass the budget" in probe["skipped"] and probe["conclusive"] is False
     assert len(fake.requests) == 3 and record["cost_usd"] <= 0.0025
+    layouts = record["layout_check"]
+    assert "would pass the budget" in layouts["skipped"] and layouts["passed"] is False
+
+
+@pytest.mark.proof(COST_AND_BUDGET, env="anthropic")
+def test_no_run_may_spend_more_than_five_cents(tmp_path, monkeypatch):
+    """The wrapper's budget may be meant for a larger run, or be a typing error."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("PAID_BUDGET_USD", "25")
+    out = tmp_path / "result.json"
+    fake = check.FakeAPI()
+    assert check.main(["--out", str(out)], fake=fake) == 0
+    record = json.loads(out.read_text(encoding="utf-8"))
+    assert record["dry_run"] is False and record["budget_usd"] == check.MOST_USD == 0.05
+    assert record["cost_usd"] < 0.05
+
+
+# ---------------------------------------------------------------------------------------------
+# The layouts: where a line that changes may stand, and what the cache saves
+# ---------------------------------------------------------------------------------------------
+
+LAYOUT_SAVINGS = (
+    "the live cache check sends one conversation under three layouts, the same but for one "
+    "line, and passes only when meshloop's own saves money and is the cheapest"
+)
+OWN, AT_START, AT_END = (
+    "nothing_changes_before_the_end",
+    "changes_at_the_start_of_system",
+    "changes_at_the_end_of_system",
+)
+
+
+@pytest.mark.proof(LAYOUT_SAVINGS, env="anthropic")
+def test_one_run_says_which_layout_is_read_and_what_that_saves(tmp_path, capsys):
+    """The saving is against the same tokens at the input price, worked out from the API's own counts, so it needs no paid run without a cache. On the fake, as in the reference, a changed system prompt is never read: each of its calls pays the write rate, a quarter more than no cache at all."""
+    code, record, _ = dry_run(tmp_path)
+    check_ = record["layout_check"]
+    layouts = check_["layouts"]
+    assert code == 0 and check_["passed"] is True and all(check_["verdicts"].values())
+    assert list(layouts) == [OWN, AT_START, AT_END]
+    calls = record["cache_check"]["calls"]
+    prompts = sum(priced({**c["usage"], "output_tokens": 0}) for c in calls)
+    assert layouts[OWN]["prompt_usd"] == pytest.approx(prompts)
+    uncached = sum(c["prompt_tokens"] for c in calls) * RATES["input"] / 1e6
+    assert layouts[OWN]["prompt_usd_without_a_cache"] == pytest.approx(uncached)
+    assert layouts[OWN]["saving"] == pytest.approx(1 - prompts / uncached)
+    assert layouts[OWN]["saving"] > 0.5 and layouts[OWN]["hit_rate"] > 0.6
+    for name in (AT_START, AT_END):
+        assert layouts[name]["cache_read_tokens"] == 0
+        assert layouts[name]["saving"] == pytest.approx(-0.25)
+    assert f"{OWN}: 3 prompts" in capsys.readouterr().out
+
+
+@pytest.mark.proof(LAYOUT_SAVINGS, env="anthropic")
+def test_the_layouts_differ_in_one_line_of_the_system_prompt_only(tmp_path):
+    _, _, fake = dry_run(tmp_path)
+    bodies = [sent["body"] for sent in fake.requests]
+    own, at_start, at_end = bodies[:3], bodies[3:6], bodies[6:9]
+
+    def system(body: dict[str, Any]) -> list[str]:
+        [block] = body["system"]
+        lines = block["text"].split("\n")
+        return [line for line in lines if not line.startswith("Price desk handbook, run ")]
+
+    for layout, where in ((at_start, 0), (at_end, -1)):
+        changing = [system(body)[where] for body in layout]
+        assert changing == [f"This is call {n}." for n in (1, 2, 3)]
+        for body, same in zip(layout, own, strict=True):
+            rest = [line for line in system(body) if not line.startswith("This is call ") and line]
+            assert rest == [line for line in system(same) if line]
+            assert {k: v for k, v in body.items() if k != "system"} == {
+                k: v for k, v in same.items() if k != "system"
+            }
+    runs = {
+        body["system"][0]["text"].split("Price desk handbook, run ")[1][:60] for body in bodies[:9]
+    }
+    assert len(runs) == 3  # no layout reads what another one wrote
+
+
+@pytest.mark.proof(LAYOUT_SAVINGS, env="anthropic")
+def test_a_cache_that_is_never_read_fails_the_layouts(tmp_path):
+    """Every layout costs the same, so nothing was shown about them."""
+    code, record, _ = dry_run(tmp_path, fake=check.FakeAPI(caching=False))
+    verdicts = record["layout_check"]["verdicts"]
+    assert code == 1 and record["layout_check"]["passed"] is False
+    assert verdicts["every_layout_made_three_calls"] is True
+    assert verdicts["meshloop_layout_saves_money"] is False
+    assert verdicts["meshloop_layout_is_the_cheapest"] is False
 
 
 # ---------------------------------------------------------------------------------------------
@@ -889,7 +986,7 @@ def test_a_tool_round_without_a_signed_block_is_sent_once_more(tmp_path, how):
     assert probe["verdicts"]["minted_a_signed_thinking_block"] is True
     assert probe["control"]["outcome"] == "clean" and probe["arm_a"]["outcome"] == "rejected"
     assert probe["conclusive"] is True and code == 0
-    assert len(record["exchanges"]) == 9  # the cache check's 3, then 6 for the probe
+    assert len(record["exchanges"]) == 15  # the cache check's 3, the layouts' 6, the probe's 6
 
 
 @pytest.mark.proof(VERDICT_BARS, env="anthropic")
@@ -904,7 +1001,7 @@ def test_a_probe_that_never_gets_a_signed_block_stops_after_two_rounds(tmp_path)
     assert probe["skipped"] == "no tool round brought a signed thinking block and a tool call"
     assert "control" not in probe and probe["verdicts"]["minted_a_signed_thinking_block"] is False
     assert probe["conclusive"] is False and code == 1
-    assert len(fake.requests) == 3 + 1 + 2
+    assert len(fake.requests) == 3 + 6 + 1 + 2
 
 
 class StopsAfterTwo(check.FakeAPI):
@@ -939,6 +1036,7 @@ def test_a_cache_check_of_fewer_than_three_calls_fails(tmp_path):
     assert verdicts["three_calls"] is False
     assert all(v for k, v in verdicts.items() if k != "three_calls")
     assert cache["passed"] is False and record["passed"] is False and code == 1
+    assert "did not make three calls" in record["layout_check"]["skipped"]
 
 
 AUTH_TOKEN = "tok-AUTH-canary/0123+4567=="  # not shaped like an Anthropic key

@@ -80,9 +80,11 @@ from .events import (
 from .guard import TaintGate, add_note
 from .journal import Journal, LeasingJournal, MemoryJournal
 from .prompt import (
+    _rewritten_part,
     build_request,
     fingerprint,
     is_cache_safe,
+    prefix_break_cause,
     prefix_hash,
     render,
     response_format_for,
@@ -106,10 +108,13 @@ from .tools import (
 )
 from .types import (
     AssistantMessage,
+    ModelCost,
     ModelRequest,
     ModelResponse,
     NamedToolChoice,
+    PrefixPart,
     Price,
+    PriceTier,
     ReasoningEffort,
     RunLimits,
     StopReason,
@@ -165,11 +170,24 @@ _EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 _CACHE_WRITE_RATES = {"5m": 1.25, "1h": 2.0}
 # Models whose list price rises once a prompt passes a number of tokens: the model, the
 # last prompt size at the lower rate, and the rate above it (the Claude API reference,
-# models.md, read 2026-12-26). A Price is flat (ADR 0001), so such a prompt is priced at the
-# Price given; the agent warns when that is below the rate above the tier (cost.md C-5).
-_PRICE_TIERS: tuple[tuple[str, int, Price], ...] = (
-    ("claude-haiku-5-5", 100_000, Price(input=0.50, output=2.50)),
+# models.md, read 2026-12-27). They are never used as a price: a call is charged what prices=
+# says. The agent warns when that has no such step, so the cost it logs would be low (C-5).
+_PRICE_TIERS: tuple[tuple[str, PriceTier], ...] = (
+    (
+        "claude-haiku-5-5",
+        PriceTier(  # the cache write is a 5-minute one, the cheapest (prompt-caching.md)
+            above_input_tokens=100_000, input=0.50, output=2.50, cache_read=0.05, cache_write=0.625
+        ),
+    ),
 )
+# When a call reads nothing from the prompt cache (C-1). A provider that writes the entries
+# itself says so (``cache_ttl``): then the next call should read them, and one miss is news. A
+# server that caches on its own may miss now and then (another machine answers), so there it
+# takes a few misses in a row. The shortest prompt a provider caches, when it does not say
+# (``cache_minimum``): 4,096 tokens, the longest of the minimums in providers/anthropic.py.
+_CACHE_MISSES_TOLD = 1
+_CACHE_MISSES_UNTOLD = 3
+_CACHE_MINIMUM_UNTOLD = 4096
 # Before an idempotent call that this process already started is started again, the agent
 # waits: 0.5 s, then twice as long each time, at most 30 s, with jitter. The receiver may
 # still be working on the last attempt and would answer "key in use" (TOOLS-18).
@@ -376,6 +394,8 @@ class Agent:
                 an unknown cost, and the run then stops with ``error``; a warning says so when
                 the Agent is made.
             prices: USD per million tokens, by model name, for providers that report no cost.
+                A model that charges more for longer prompts needs ``Price(tiers=...)``: then
+                its cost and its reservations both use the rate of the prompt's size.
             approve: called for tools marked ``requires_approval``, and for each copy after
                 the first of a call that one reply asks for more than once (same tool, same
                 arguments) to a side-effecting tool that is not idempotent: ten identical
@@ -536,6 +556,7 @@ class Agent:
             )
         self.provider = provider
         self._fallbacks = _fallbacks_of(provider)  # read once, so a run never meets a bad one
+        self._cache = _cache_of(provider, self._wire_model)  # the same
         self.max_turns = max_turns
         self.budget_usd = budget_usd
         self.loop_limit = loop_limit
@@ -582,6 +603,7 @@ class Agent:
         )
         self._check_fallbacks()
         self._check_budget()
+        self._check_price_tiers()
         self._check_cache_prices()
         self._frozen = True
 
@@ -669,6 +691,53 @@ class Agent:
             self.model,
         )
 
+    def _check_price_tiers(self) -> None:
+        """What a budget must know about longer prompts, said before any money is spent: a
+        known step in the model's price that ``prices=`` leaves out, and a tier with no
+        cache-write rate under a price that has one. Neither is filled in: a price nobody
+        gave stays unknown (C-5; default taken 2026-12-27, owner to confirm)."""
+        if self.budget_usd is None:
+            return
+        longest = self.max_context_tokens or _MAX_COUNT  # no prompt can be longer
+        for name, price in self.prices.items():
+            if not self._may_serve(name):
+                continue  # a price list shared with other agents: no call here is charged at it
+            missing = _tier_missing(name, price, longest)
+            if missing is not None:
+                _warn_once(
+                    ("budget without the price tier", name),
+                    "budget_usd is set, but once a prompt passes %s tokens, the provider charges "
+                    "more for model %r (%s) than prices= gives for it (%s). Such a call would be "
+                    "priced low, and the run would stop too late. %s, or set "
+                    "max_context_tokens=%d.",
+                    f"{missing.above_input_tokens:,}",
+                    name,
+                    _rates_text(missing),
+                    _rates_text(price.rates(longest)),
+                    _tier_advice(missing),
+                    missing.above_input_tokens,
+                )
+            for tier in price.tiers or ():
+                if price.cache_write is not None and tier.cache_write is None:
+                    _warn_once(
+                        ("tier without a cache write price", name),
+                        "prices= gives model %r a cache_write price, but none for prompts above "
+                        "%s tokens, so a call that writes to the cache there has an unknown "
+                        "cost, and a run with budget_usd then stops with error. Add "
+                        "cache_write= to that PriceTier.",
+                        name,
+                        f"{tier.above_input_tokens:,}",
+                    )
+
+    def _may_serve(self, name: str) -> bool:
+        """Whether a call of this agent may be charged at the price ``name`` has in
+        ``prices=``, as far as can be told before a reply: it is the agent's own model or one
+        of its server-side fallbacks, or the API picks the fallback (``"default"``)."""
+        if self._fallbacks == "default":
+            return True
+        serving = (self._wire_model, self.model, *(self._fallbacks or ()))
+        return any(_same_model(name, model) for model in serving)
+
     def _check_cache_prices(self) -> None:
         """A cache-write price at the other lifetime's rate miscounts every write: Anthropic
         charges 1.25x input for a 5-minute entry and 2x for a 1-hour one (cost.md G6)."""
@@ -676,7 +745,8 @@ class Agent:
         if not isinstance(ttl, str) or ttl not in _CACHE_WRITE_RATES:
             return
         rate = _CACHE_WRITE_RATES[ttl]
-        for name, price in self.prices.items():
+        every = [(name, p) for name, price in self.prices.items() for p in _all_rates(price)]
+        for name, price in every:
             if price.cache_write is None or price.input <= 0:
                 continue
             ratio = price.cache_write / price.input
@@ -1126,6 +1196,7 @@ class Agent:
         request = self._request(state)
         rendered = render(request)
         sent_prefix = prefix_hash(request)  # before sending: what was sent, as built
+        broke = _what_broke(run, request, rendered)  # as well: a provider may edit the request
         # Write it down, then act (ADR 0007 A). Once this is stored the call counts as spent,
         # at its worst case, until its reply replaces that. If the write fails, nothing is sent.
         await run.append(
@@ -1159,9 +1230,14 @@ class Agent:
                 cache_safe=is_cache_safe(run.previous_render, rendered)
                 and (last is None or last.response.prefix_hash == sent_prefix),
                 lost_attempts=min(response.lost_attempts, _MAX_COUNT),
+                prefix_break=broke,
+                cost_by_model=self._cost_by_model(response, usage),
             )
         )
+        _warn_of_break(run, request)
+        self._check_cache_read(run)
         run.previous_render = rendered
+        run.previous_request = request
 
     async def _send(self, run_id: str, turn: int, request: ModelRequest) -> ModelResponse:
         """The provider's reply: from ``complete``, or with ``on_delta`` from ``stream``,
@@ -1255,7 +1331,8 @@ class Agent:
         model it is sent to, then each server-side fallback the provider turned on
         (``provider.fallbacks``). An entry with several prices is one model, not known
         which: ``"default"`` lets the API pick, so it can be any other model in ``prices=``.
-        None when one of them has no price."""
+        The agent's own model under another name (a dated one) is no other model: its price
+        says nothing about the fallback's. None when one of them has no price."""
         price = self._price(self._wire_model)
         if price is None:
             return None
@@ -1263,7 +1340,11 @@ class Agent:
         fallbacks = self._fallbacks
         if fallbacks == "default":
             own = (self.model, self._wire_model)
-            others = [other for name, other in self.prices.items() if name not in own]
+            others = [
+                other
+                for name, other in self.prices.items()
+                if not any(_same_model(name, model) for model in own)
+            ]
             if not others:
                 return None
             serving.append(others)
@@ -1305,17 +1386,28 @@ class Agent:
         at, or None when a part has no price. A call that several models served (a
         server-side fallback) has one part per model. Otherwise the whole call is one part,
         priced under the first name prices= knows: the model that answered, the wire model,
-        the agent's own model string."""
+        the agent's own model string. When prices= does know the model that answered, at
+        several prices that differ, the sent model's price is not an answer: it is None."""
         if response.usage_by_model:  # the parts add up to usage, so each one is plausible
             parts = []
             for part in response.usage_by_model:
                 price = self._price(part.model)
                 if price is None:
+                    self._say_unpriced(part.model, "part of a call")
                     return None
                 parts.append((part.model, part.usage, price))
             return parts
-        names = (response.model, self._wire_model, self.model)
-        name = next((n for n in names if n is not None and n in self.prices), None)
+        answered = response.model
+        if (
+            answered is not None
+            and self._priced_as(answered) is None
+            and _names_of(self.prices, answered)
+        ):
+            self._say_unpriced(answered, "a call")
+            return None
+        names = (answered, self._wire_model, self.model)
+        found = (self._priced_as(n) for n in names if n is not None)
+        name = next((n for n in found if n is not None), None)
         if name is None:
             return None
         self._check_answering_price(response.model, name)
@@ -1327,7 +1419,7 @@ class Agent:
         answering for Haiku is 40 times Haiku's input price (cost.md C-6). The price stays
         the lookup's, since a renamed model must keep working; this says so, once per pair
         of models. A dated name of the model that was sent is the same model."""
-        if answered is None or answered == priced_as:
+        if answered is None or _same_model(answered, priced_as):
             return
         if any(_same_model(answered, sent) for sent in (self._wire_model, self.model)):
             return
@@ -1343,10 +1435,72 @@ class Agent:
         )
 
     def _price(self, model: str) -> Price | None:
-        """The price for a model a provider named; the agent's own model may be priced
-        under the name the agent was given (``"openai/gpt-5"``) or the one sent."""
-        names = (model, self.model) if model == self._wire_model else (model,)
-        return next((self.prices[name] for name in names if name in self.prices), None)
+        """The price for a model a provider named (see ``_priced_as``)."""
+        name = self._priced_as(model)
+        return None if name is None else self.prices[name]
+
+    def _priced_as(self, model: str) -> str | None:
+        """The name in ``prices=`` that ``model`` is priced under, or None (``_priced_as``)."""
+        return _priced_as(self.prices, model, (self._wire_model, self.model))
+
+    def _say_unpriced(self, model: str, served: str) -> None:
+        names = _names_of(self.prices, model)
+        several = f"several prices for it that differ ({', '.join(map(repr, names))})"
+        _warn_once(
+            ("unpriced part", model),
+            "model %r served %s, and prices= has %s, so what the call cost is unknown. Add a "
+            "price for %r.",
+            model,
+            served,
+            several if names else "no price for it",
+            model,
+        )
+
+    def _cost_by_model(self, response: ModelResponse, usage: Usage | None) -> tuple[ModelCost, ...]:
+        """What each model of a call that several served used and cost, for the log (C-11). A
+        cost the provider reported is the whole call's, so then nobody knows the parts'."""
+        if usage is None:
+            return ()
+        parts = []
+        for part in response.usage_by_model:
+            price = self._price(part.model) if response.cost_usd is None else None
+            cost = price.cost(part.usage) if price is not None else None
+            known = cost if cost is not None and math.isfinite(cost) else None
+            parts.append(ModelCost(model=clean_text(part.model), usage=part.usage, cost_usd=known))
+        return tuple(parts)
+
+    def _check_cache_read(self, run: _Run) -> None:
+        """Warn, once per model, when calls that repeated a prompt long enough to be cached
+        read nothing of it back (C-1). Each such prompt was paid for in full again. Counted
+        from the log: the provider itself said how long the repeated prompt was, and how much
+        of it came from the cache."""
+        cache, turns = self._cache, run.state.turns
+        if cache is None or not turns:
+            return
+        misses = 0
+        for before, now in zip(reversed(turns[:-1]), reversed(turns), strict=False):
+            if not _read_nothing(before.response, now.response, cache.minimum):
+                break
+            misses += 1
+        if misses < cache.misses:
+            return
+        repeated = _one_prompt(turns[-2].response)
+        assert repeated is not None  # _read_nothing saw it
+        _warn_once(
+            ("cache read nothing", self._wire_model),
+            "prompt cache: call %d of run %r sent model %r the whole prompt of the call before "
+            "it again, %s tokens, and read nothing from the cache (cache_read_tokens 0), the "
+            "%s such call in a row. A prompt of %s tokens or more should be cached, so it was "
+            "paid for in full again: the entry expired between the calls, the server does not "
+            "cache or does not say what it reads, or something between here and the model "
+            "changes the prompt. Shown once per model.",
+            len(turns),
+            run.run_id,
+            self._wire_model,
+            f"{repeated:,}",
+            _ordinal(misses),
+            f"{cache.minimum:,}",
+        )
 
     async def _ask_approval(self, run: _Run, action: AskApproval) -> bool:
         """Decide every call in ``action``. False means the run pauses for a person."""
@@ -1746,8 +1900,10 @@ class _Run:
         self.started_here: set[str] = set()  # calls this drive has started (see _back_off)
         self._first_copies: dict[int, dict[str, ToolCall]] = {}  # by turn: see key_of
         self.previous_render: bytes | None = None
+        self.previous_request: ModelRequest | None = None
         if self.state.turns:  # resuming: rebuild what the last model call was sent
-            self.previous_render = render(agent._request(self.state, last=True))
+            self.previous_request = agent._request(self.state, last=True)
+            self.previous_render = render(self.previous_request)
 
     @classmethod
     async def open(cls, agent: Agent, run_id: str) -> _Run:
@@ -2397,33 +2553,192 @@ def _same_model(answered: str, sent: str) -> bool:
     return re.fullmatch(re.escape(short) + _SNAPSHOT_SUFFIX, long) is not None
 
 
+def _names_of(prices: Mapping[str, Price], model: str) -> list[str]:
+    """The names in ``prices`` that are ``model``: its own, prefixed or dated."""
+    return [name for name in prices if _same_model(model, name)]
+
+
+def _priced_as(prices: Mapping[str, Price], model: str, given: tuple[str, ...]) -> str | None:
+    """The name in ``prices`` that ``model`` is priced under, or None: its own; for the model
+    an agent was made for, however a provider spells it, one of the names it was ``given``
+    (the one sent, then the agent's: ``"openai/gpt-5"``); else one that is the same model
+    under a prefix or as a dated snapshot (COST-N1). When such names have different prices,
+    nobody can say which holds, so the price is unknown. The evals ask here too, so a budget
+    of theirs takes the prices an agent takes."""
+    if model in prices:
+        return model
+    if any(_same_model(model, name) for name in given):
+        own = next((name for name in given if name in prices), None)
+        if own is not None:
+            return own
+    same = _names_of(prices, model)
+    return same[0] if len({prices[name] for name in same}) == 1 else None
+
+
+@dataclass(frozen=True)
+class _Cache:
+    """What the agent expects of a provider's prompt cache: the shortest prompt it keeps, in
+    tokens, and how many misses in a row are worth a warning."""
+
+    minimum: int
+    misses: int
+
+
+def _cache_of(provider: Provider, model: str) -> _Cache | None:
+    """What ``provider`` says about its cache for ``model`` (``cache_ttl``,
+    ``cache_minimum``: see ``Provider``), or None when it caches nothing. An attribute of
+    another shape is the provider's own name for something else, and is not used."""
+    ttl = getattr(provider, "cache_ttl", "")  # "": it does not say
+    if ttl is None:
+        return None
+    told = isinstance(ttl, str) and ttl != ""
+    ask = getattr(provider, "cache_minimum", None)
+    minimum = ask(model) if callable(ask) else None
+    if type(minimum) is not int or minimum < 1:
+        minimum = _CACHE_MINIMUM_UNTOLD
+    return _Cache(minimum, _CACHE_MISSES_TOLD if told else _CACHE_MISSES_UNTOLD)
+
+
+def _read_nothing(before: ModelResponded, now: ModelResponded, minimum: int) -> bool:
+    """Whether ``now``'s request repeated all of ``before``'s, a prompt long enough to be
+    cached, and none of it came from the cache. Each model has a cache of its own, so a reply
+    from another model than the one before says nothing, nor does one that several served."""
+    if before.usage is None or now.usage is None or not now.cache_safe:
+        return False
+    prompt = _one_prompt(before)
+    if prompt is None or _one_prompt(now) is None:
+        return False
+    one = before.model is None or now.model is None or _same_model(before.model, now.model)
+    return one and prompt >= minimum and now.usage.cache_read_tokens == 0
+
+
+def _one_prompt(reply: ModelResponded) -> int | None:
+    """How long the prompt of ``reply``'s call was, in tokens. ``usage`` is a sum when the call
+    ran in parts, and each part read the prompt: then it is the longest part's. None when it is
+    not known, or when more than one model read it (a server-side fallback)."""
+    if reply.usage is None:
+        return None
+    parts = reply.cost_by_model
+    if any(not _same_model(part.model, parts[0].model) for part in parts):
+        return None
+    lengths = [part.usage.input_tokens for part in parts if part.usage is not None]
+    return max(lengths, default=reply.usage.input_tokens)
+
+
+def _ordinal(n: int) -> str:
+    return {1: "1st", 2: "2nd", 3: "3rd"}.get(n, f"{n}th")
+
+
+def _what_broke(run: _Run, request: ModelRequest, rendered: bytes) -> PrefixPart | None:
+    """The part of ``request`` that no longer repeats the call before it, or None: nothing
+    broke, or it cannot be told (C-12). The log's hash of what that call sent comes first: the
+    request is held here as it is now, and a provider may have edited it, or another agent
+    may have sent it."""
+    previous, last = run.previous_request, run.state.last_turn
+    if previous is None or last is None:
+        return None
+    if last.response.prefix_hash != prefix_hash(previous):
+        return _rewritten_part(last.response.prefix_hash, previous)
+    if is_cache_safe(run.previous_render, rendered):
+        return None
+    return prefix_break_cause(previous, request)
+
+
+def _warn_of_break(run: _Run, request: ModelRequest) -> None:
+    """Say which call broke the prompt cache, and what changed, when the last reply's call did.
+    A forced ``tool_choice`` that lets go is counted, but it is the agent's own doing (ADR
+    0009, 5), so it is no news."""
+    last, previous = run.state.turns[-1], run.previous_request
+    if last.response.cache_safe:
+        return
+    if last.response.prefix_break == "settings" and previous is not None:
+        let_go = previous.model_copy(update={"tool_choice": request.tool_choice})
+        changed = previous.tool_choice != request.tool_choice
+        if changed and prefix_break_cause(let_go, request) is None:
+            return
+    logger.warning(
+        "prompt cache: call %d of run %r does not repeat the call before it: %s. The provider "
+        "reads its cache only up to the first change, and what follows is paid for in full.",
+        last.number,
+        run.run_id,
+        _BROKE[last.response.prefix_break],
+    )
+
+
+_BROKE: dict[PrefixPart | None, str] = {
+    "system": "the system prompt changed",
+    "tools": "the tools changed (a tool, or the order of a schema's keys)",
+    "settings": "the settings that shape the reply changed (tool_choice, parallel_tool_calls, "
+    "output_type or reasoning_effort)",
+    "history": "an earlier message changed",
+    None: "its fixed part (the system prompt, the tools, the settings) is written differently",
+}
+
+
+def _all_rates(price: Price) -> tuple[Price | PriceTier, ...]:
+    return (price, *(price.tiers or ()))
+
+
+def _known_tier(model: str) -> PriceTier | None:
+    """The step in ``model``'s list price that meshloop knows of (``_PRICE_TIERS``)."""
+    for name, tier in _PRICE_TIERS:
+        if re.search(rf"(?:^|[/.]){re.escape(name)}(?:$|[-@:])", model) is not None:
+            return tier
+    return None
+
+
+def _tier_missing(model: str, price: Price, prompt: int) -> PriceTier | None:
+    """The known tier that a prompt of ``prompt`` tokens to ``model`` passes and that
+    ``price`` charges less for, or None: its cost is then low by up to the ratio of the two
+    rates (C-5)."""
+    tier = _known_tier(model)
+    if tier is None or prompt <= tier.above_input_tokens:
+        return None
+    given = price.rates(prompt)
+    low = given.input < tier.input or given.output < tier.output
+    for rate, known in ((given.cache_read, tier.cache_read), (given.cache_write, tier.cache_write)):
+        # A rate left out is never low: a read is then charged as input, a write is unknown.
+        low = low or (rate is not None and known is not None and rate < known)
+    return tier if low else None
+
+
+def _tier_advice(tier: PriceTier) -> str:
+    return (
+        f"Give the Price that step: tiers=(PriceTier(above_input_tokens="
+        f"{tier.above_input_tokens}, input={tier.input:g}, output={tier.output:g}, "
+        f"cache_read={tier.cache_read:g}, cache_write={tier.cache_write:g}),), where cache_write "
+        f"is for 5-minute entries ({2 * tier.input:g} for 1-hour ones)"
+    )
+
+
+def _rates_text(rates: Price | PriceTier) -> str:
+    text = f"${rates.input:g} input and ${rates.output:g} output per million tokens"
+    for kind, rate in (("read", rates.cache_read), ("write", rates.cache_write)):
+        if rate is not None:
+            text += f", ${rate:g} for a cache {kind}"
+    return text
+
+
 def _check_price_tier(model: str, usage: Usage, price: Price) -> None:
     """Warn, once per model, when a call's prompt passed a known price tier (Claude Haiku
-    5.5 above 100K prompt tokens) and the call was priced below the rate above it: the
-    cost in the log is low by up to the ratio of the two rates (cost.md C-5)."""
-    for name, last_low, above in _PRICE_TIERS:
-        if re.search(rf"(?:^|[/.]){re.escape(name)}(?:$|[-@:])", model) is None:
-            continue
-        if usage.input_tokens <= last_low:
-            continue
-        if price.input >= above.input and price.output >= above.output:
-            continue
-        _warn_once(
-            ("price tier", model),
-            "a reply from model %r had %s prompt tokens, past its price tier at %s: above it "
-            "the provider charges $%g input and $%g output per million tokens, but prices= "
-            "gives it $%g and $%g, so every call past the tier is priced low. Price it at the "
-            "higher rate (which overcounts shorter prompts), or keep prompts at or under %s "
-            "tokens.",
-            model,
-            f"{usage.input_tokens:,}",
-            f"{last_low:,}",
-            above.input,
-            above.output,
-            price.input,
-            price.output,
-            f"{last_low:,}",
-        )
+    5.5 above 100K prompt tokens) and the call was priced below the rate above it (C-5)."""
+    tier = _tier_missing(model, price, usage.input_tokens)
+    if tier is None:
+        return
+    given = price.rates(usage.input_tokens)
+    _warn_once(
+        ("price tier", model),
+        "a reply from model %r had %s prompt tokens, past its price tier at %s: above it "
+        "the provider charges %s, but prices= gives it %s, so calls past the tier are priced "
+        "low. %s, or keep prompts at or under %s tokens.",
+        model,
+        f"{usage.input_tokens:,}",
+        f"{tier.above_input_tokens:,}",
+        _rates_text(tier),
+        _rates_text(given),
+        _tier_advice(tier),
+        f"{tier.above_input_tokens:,}",
+    )
 
 
 def _warn_once(key: tuple[str, ...], message: str, *args: object) -> None:
