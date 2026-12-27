@@ -3942,12 +3942,17 @@ async def test_an_exporter_that_hangs_again_and_again_costs_a_run_one_timeout(si
 
     hook = Watched(tracer_provider=live.provider, journal=journal, timeout_s=HUNG_S)
 
-    @tool
-    async def slow_lookup(order: int) -> str:
-        """Look an order up, which takes longer than the exporter needs to give up."""
+    async def until_it_gave_up() -> None:
         while hook._held is not None and not hook._held.done():
             exporter.given_up.release()  # a job can send more than one span
             await asyncio.sleep(0.001)
+        while exporter.given_up.acquire(blocking=False):
+            pass  # one too many on a slow machine, and the next span would not hang
+
+    @tool
+    async def slow_lookup(order: int) -> str:
+        """Look an order up, which takes longer than the exporter needs to give up."""
+        await until_it_gave_up()
         return f"order {order}"
 
     steps = [calls(call("slow_lookup", {"order": n}, id=f"c{n}")) for n in range(6)]
@@ -3958,9 +3963,7 @@ async def test_an_exporter_that_hangs_again_and_again_costs_a_run_one_timeout(si
             for run_id in ("a", "b", "a"):  # the last one takes the id of a run that was deleted
                 journal._runs.pop(run_id, None)
                 assert (await agent.arun(QUESTION, run_id=run_id)).ok
-                while hook._held is not None and not hook._held.done():
-                    exporter.given_up.release()
-                    await asyncio.sleep(0.001)
+                await until_it_gave_up()
                 assert {run for run, _ in waits} == {run_id}
                 first, *later = [waited for _, waited in waits]
                 assert first == HUNG_S and len(later) >= 3, waits

@@ -4217,14 +4217,17 @@ STORED_STOP_REASONS_V1 = [
 def normalized_schema(node: typing.Any, *, names: bool = False) -> typing.Any:
     """The record schema, without what changes between pydantic versions or does not change
     the format: titles and descriptions (class names and docstrings), an "enum" that repeats
-    a "const", and 0.0 written for 0 (pydantic 2.7 does both). `names`: `node` maps field or
-    model names to schemas, and no name is dropped."""
+    a "const", 0.0 written for 0 (pydantic 2.7 does both), and "additionalProperties": true,
+    which says what its absence says (pydantic 2.7 leaves it out). `names`: `node` maps field
+    or model names to schemas, and no name is dropped."""
     if isinstance(node, dict):
         kept = {}
         for key, value in node.items():
             if not names and key in ("title", "description"):
                 continue
             if not names and key == "enum" and "const" in node and value == [node["const"]]:
+                continue
+            if not names and key == "additionalProperties" and value is True:
                 continue
             kept[key] = normalized_schema(value, names=key in ("properties", "$defs"))
         return kept
