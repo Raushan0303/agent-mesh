@@ -1,0 +1,1451 @@
+"""How far past ``budget_usd`` a run can get, and what happens to the work a spent budget stops.
+
+A model call is bounded by its worst case (tests/sdk/test_usage.py). These are the other ways to
+spend: many paid calls in one reply, a call whose process is killed, and agents side by side. The
+last part is what a raised budget does for an agent that had used up what its caller gave it.
+
+FakeLLM plays the models, and no test waits for a clock to be right.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+import json
+import logging
+import os
+import random
+import subprocess
+import sys
+import textwrap
+import threading
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Any, TypeVar
+
+import pytest
+
+import meshloop
+from meshloop import (
+    Agent,
+    ConfigError,
+    Hooks,
+    JsonlJournal,
+    MemoryJournal,
+    ModelRequest,
+    ModelResponse,
+    Price,
+    RunResult,
+    StopReason,
+    StorageError,
+    ToolContext,
+    ToolFinished,
+    _costs,
+    tool,
+)
+from meshloop._shares import Share
+from meshloop.events import (
+    ChildrenWaiting,
+    LimitsRaised,
+    Record,
+    RunFinished,
+    RunPaused,
+    RunStarted,
+    ToolReserved,
+    ToolSpent,
+)
+from meshloop.state import RunState
+from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.tools import ToolResult
+from meshloop.types import RunLimits, StopRun
+from meshloop.verify import Verdict, happened
+
+pytestmark = pytest.mark.asyncio
+
+QUEUE = (
+    "once the budget is spent, no call of the reply that is still waiting for its turn starts: "
+    "only those already running go on"
+)
+AT_ONCE = (
+    "what a tool reports while it runs is in the run's log at once, and counted once, so a process "
+    "killed later in that call loses none of it"
+)
+RESERVED = (
+    "a call whose tool says the most it can cost counts for that until it has ended, so a crash in "
+    "it, or calls beside it, pass the budget by at most one such call"
+)
+SHARES = (
+    "agents that run side by side together pass the budget of the run that called them by at most "
+    "one model call, as one agent alone would"
+)
+HELD = (
+    "an agent that waits for a person keeps what is left of its share, and no other call of that "
+    "reply starts or goes on until it is done, so agents that wait add nothing to that one call"
+)
+RAISED = (
+    "a run that a limit ended goes on only when the caller raises that limit, and repeats nothing"
+)
+
+T = TypeVar("T")
+FREE = Price(input=0, output=0)  # only what the script says a call cost
+
+
+async def bounded(awaitable: Awaitable[T], seconds: float = 20.0) -> T:
+    async with asyncio.timeout(seconds):
+        return await awaitable
+
+
+def events_of(result: RunResult, kind: type[T]) -> list[T]:
+    return [event for event in result.events if isinstance(event, kind)]
+
+
+def asking_for(name: str, times: int) -> ModelResponse:
+    """One reply that asks for ``name`` this many times."""
+    asked = (call(name, {"n": n}, id=f"c{n}") for n in range(times))
+    return calls(*asked, cost_usd=0.0)
+
+
+# ---- 1. The calls of one reply (HL-7) ----------------------------------------------------------
+
+
+@pytest.mark.proof(QUEUE)
+@pytest.mark.parametrize("acts", [False, True], ids=["reads", "acts"])
+@pytest.mark.parametrize("at_once", [1, 2, 7])
+async def test_a_paid_call_that_waits_its_turn_sees_what_the_others_spent(at_once: int, acts: bool):
+    """One reply asked for 60 paid searches with $0.05 to spend. All 60 ran, for $0.60: only the calls of the next reply looked at the budget. Now the five that spend it are the last to start, beside those that were running with them."""
+    ran: list[int] = []
+
+    async def search(n: int) -> ToolResult:
+        ran.append(n)
+        await asyncio.sleep(0)
+        return ToolResult("found", cost_usd=0.01)
+
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(asking_for("search", 60), reply("done", cost_usd=0.0)),
+        tools=[tool(search, description="Search.", side_effect=acts, idempotent=acts)],
+        prices={"fake": FREE},
+        budget_usd=0.05,
+        max_parallel_tools=at_once,
+        sequential_side_effects=False,
+    )
+    result = await bounded(agent.arun("go", run_id="r"))
+    assert result.stop_reason is StopReason.BUDGET
+    assert 5 <= len(ran) <= 5 + at_once - 1
+    assert result.cost_usd == pytest.approx(0.01 * len(ran))
+
+    # The others have no result, and run once the budget is raised: each call once in all.
+    done = await bounded(agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=1.0)))
+    assert done.ok and sorted(ran) == list(range(60))
+
+
+# ---- 2. What a killed call had spent (COST-N2) -------------------------------------------------
+
+
+def spent_in(folder: Path) -> float:
+    """What the run's file says tools have spent, read as another process would read it."""
+    lines = JsonlJournal(folder).path("r").read_text().splitlines()
+    events = [json.loads(line)["event"] for line in lines]
+    return sum(event["cost_usd"] for event in events if event["type"] == "tool_spent")
+
+
+def one_call(made: Any, journal: Any = None, **settings: Any) -> Agent:
+    """An agent whose model calls the tool once and then answers."""
+    script = (calls(call(made.name, id="c1"), cost_usd=0.0), reply("done", cost_usd=0.0))
+    settings = {"prices": {"fake": FREE}, **settings}
+    return Agent("fake", provider=FakeLLM(*script), tools=[made], journal=journal, **settings)
+
+
+@pytest.mark.proof(AT_ONCE)
+async def test_what_a_sync_tool_reports_is_in_the_log_before_its_next_line(tmp_path: Path):
+    seen: list[float] = []
+
+    @tool
+    def search(ctx: ToolContext) -> str:
+        """Search."""
+        for usd in (0.5, 0.25):
+            ctx.report_cost(usd)
+            seen.append(spent_in(tmp_path))
+        return "found"
+
+    result = await bounded(one_call(search, JsonlJournal(tmp_path)).arun("go", run_id="r"))
+    assert seen == [0.5, 0.75]
+    assert result.ok and result.cost_usd == pytest.approx(0.75)  # and none of it twice
+
+
+@pytest.mark.proof(AT_ONCE)
+async def test_what_an_async_tool_awaits_is_in_the_log_before_its_next_line(tmp_path: Path):
+    seen: list[float] = []
+
+    @tool
+    async def search(ctx: ToolContext) -> str:
+        """Search."""
+        for usd in (0.5, 0.25):
+            await ctx.report_cost(usd)
+            seen.append(spent_in(tmp_path))
+        return "found"
+
+    result = await bounded(one_call(search, JsonlJournal(tmp_path)).arun("go", run_id="r"))
+    assert seen == [0.5, 0.75] and result.cost_usd == pytest.approx(0.75)
+
+
+class Tells(MemoryJournal):
+    """Sets ``told`` once it holds what a tool spent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.told = asyncio.Event()
+
+    async def append(self, run_id: str, record: Record) -> None:
+        await super().append(run_id, record)
+        if isinstance(record.event, ToolSpent):
+            self.told.set()
+
+
+@pytest.mark.proof(AT_ONCE)
+async def test_what_async_code_reports_without_waiting_is_stored_while_the_call_runs():
+    journal = Tells()
+
+    @tool
+    async def search(ctx: ToolContext) -> str:
+        """Search."""
+        ctx.report_cost(0.5)
+        await journal.told.wait()  # for ever, if the amount came only with the result
+        return "found"
+
+    result = await bounded(one_call(search, journal).arun("go", run_id="r"))
+    assert result.ok and result.cost_usd == pytest.approx(0.5)
+
+
+ENV = {**os.environ, "PYTHONPATH": str(Path(meshloop.__file__).parent.parent)}
+KILLED = """
+    import asyncio, os, sys
+    from meshloop import Agent, JsonlJournal, Price, ToolContext, tool
+    from meshloop.testing import FakeLLM, call, calls, reply
+
+    @tool(idempotent=True)
+    def pay(ctx: ToolContext) -> str:
+        "Pay."
+        ctx.report_cost(5.0)
+        os._exit(9)
+
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(call("pay", id="c1"), cost_usd=0.0)),
+        tools=[pay],
+        journal=JsonlJournal(sys.argv[1]),
+        prices={"fake": Price(input=0, output=0)},
+        budget_usd=7.0,
+    )
+    start = {} if asyncio.run(agent.aget("r")) else {"input": "go"}
+    asyncio.run(agent.arun(run_id="r", **start))
+"""
+
+
+@pytest.mark.proof(AT_ONCE)
+async def test_a_process_that_dies_in_a_paid_call_leaves_what_it_spent(tmp_path: Path):
+    """The tool paid $5 and its process died, twice, under a budget of $7. The log knew of nothing, so a third attempt was made: $15. Now the $10 end the run, with the call put to a person."""
+
+    def dies() -> None:
+        script = [sys.executable, "-c", textwrap.dedent(KILLED), str(tmp_path)]
+        done = subprocess.run(
+            script, capture_output=True, text=True, timeout=60, check=False, env=ENV
+        )
+        assert done.returncode == 9, done.stderr
+
+    await asyncio.to_thread(dies)
+    await asyncio.to_thread(dies)
+    again: list[int] = []
+
+    @tool(idempotent=True)
+    def pay(ctx: ToolContext) -> str:
+        """Pay."""
+        again.append(1)
+        return "paid"
+
+    agent = one_call(pay, JsonlJournal(tmp_path), budget_usd=7.0)
+    result = await bounded(agent.arun(run_id="r"))
+    assert result.cost_usd == pytest.approx(10.0) and not again
+    assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
+
+
+@pytest.mark.proof(AT_ONCE)
+@pytest.mark.parametrize("reader", ["check", "hook"])
+async def test_what_a_call_spent_is_stored_before_its_result_is_looked_at(reader: str):
+    """A check of the outside world, or a hook that reads the result, can take minutes, and the process can die in them. The call is over, and what it cost is in the log first."""
+    journal, seen = Tells(), []
+
+    async def check(_args: dict[str, Any], _ctx: ToolContext) -> Verdict:
+        seen.append(journal.told.is_set())
+        return happened("paid")
+
+    class Reads(Hooks):
+        async def on_tool_result(self, call: Any, result: Any, ctx: ToolContext) -> None:
+            seen.append(journal.told.is_set())
+
+    checked = {"side_effect": True, "verify": check} if reader == "check" else {}
+
+    @tool(**checked)
+    async def pay() -> ToolResult:
+        """Pay."""
+        return ToolResult("paid", cost_usd=0.5)
+
+    hooks = [Reads()] if reader == "hook" else []
+    result = await bounded(one_call(pay, journal, hooks=hooks).arun("go", run_id="r"))
+    assert seen == [True] and result.ok and result.cost_usd == pytest.approx(0.5)
+
+
+@pytest.mark.proof(AT_ONCE)
+async def test_a_report_that_is_being_written_is_not_written_again():
+    """Two calls report at once and end. The log is slow: when both have their result it has written the first amount only, and the run looks for amounts that no result holds. It took the second one as well, so $0.75 was counted for $0.50."""
+    ended = asyncio.Event()
+    left = 2
+
+    class Slow(MemoryJournal):
+        async def append(self, run_id: str, record: Record, *args: Any, **kwargs: Any) -> None:
+            if isinstance(record.event, ToolSpent) and not ended.is_set():
+                await ended.wait()
+                for _ in range(20):  # the results of both calls ask for the log meanwhile
+                    await asyncio.sleep(0)
+            await super().append(run_id, record, *args, **kwargs)
+
+    @tool
+    async def search(n: int, ctx: ToolContext) -> str:
+        """Search."""
+        nonlocal left
+        ctx.report_cost(0.25)
+        for _ in range(5):  # the write of both amounts begins
+            await asyncio.sleep(0)
+        left -= 1
+        if not left:
+            ended.set()
+        return "found"
+
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(asking_for("search", 2), reply("done", cost_usd=0.0)),
+        tools=[search],
+        journal=Slow(),
+        prices={"fake": FREE},
+    )
+    result = await bounded(agent.arun("go"))
+    assert result.ok and result.cost_usd == pytest.approx(0.5)
+
+
+async def test_a_slow_log_does_not_hold_a_tool_up(monkeypatch: pytest.MonkeyPatch):
+    """The disk answers only once the tool has returned. The tool waits a moment for its first amount and for no other, and nothing is lost."""
+    monkeypatch.setattr(_costs, "_STORE_WAIT_S", 0.01)
+    returned = threading.Event()
+
+    class Slow(MemoryJournal):
+        async def append(self, run_id: str, record: Record) -> None:
+            if isinstance(record.event, ToolSpent):
+                assert await asyncio.to_thread(returned.wait, 20)
+            await super().append(run_id, record)
+
+    @tool
+    def search(ctx: ToolContext) -> str:
+        """Search."""
+        for _ in range(3):
+            ctx.report_cost(0.5)
+        returned.set()
+        return "found"
+
+    result = await bounded(one_call(search, Slow()).arun("go", run_id="r"))
+    assert result.ok and result.cost_usd == pytest.approx(1.5)
+
+
+async def test_a_log_that_cannot_be_written_is_the_runs_error_and_not_the_tools():
+    """The tool goes on, the caller of the run gets the StorageError, and the next arun writes the amount."""
+    went_on: list[int] = []
+
+    class Breaks(MemoryJournal):
+        broken = True
+
+        async def append(self, run_id: str, record: Record) -> None:
+            if isinstance(record.event, ToolSpent) and self.broken:
+                raise StorageError("no answer from the disk")
+            await super().append(run_id, record)
+
+    @tool
+    async def search(ctx: ToolContext) -> str:
+        """Search."""
+        await ctx.report_cost(0.5)
+        went_on.append(1)
+        return "found"
+
+    journal = Breaks()
+    agent = one_call(search, journal)
+    with pytest.raises(StorageError, match="no answer from the disk"):
+        await bounded(agent.arun("go", run_id="r"))
+    journal.broken = False
+    result = await bounded(agent.arun(run_id="r"))
+    assert result.ok and result.cost_usd == pytest.approx(0.5 * len(went_on))
+
+
+# ---- 3. The most a call can cost (HL-8) --------------------------------------------------------
+
+
+@pytest.mark.proof(RESERVED)
+@pytest.mark.parametrize("acts", [False, True], ids=["reads", "acts"])
+async def test_calls_that_say_their_most_pass_a_budget_by_one_of_them(acts: bool):
+    """60 searches of up to $0.02 each were asked for at once, with $0.05 to spend and nothing to stop them but what each one reports when it is over. Three start: what a running one can cost is counted before the next one asks."""
+    ran: list[int] = []
+
+    async def search(n: int) -> ToolResult:
+        ran.append(n)
+        await asyncio.sleep(0)
+        return ToolResult("found", cost_usd=0.02)
+
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(asking_for("search", 60)),
+        tools=[
+            tool(
+                search,
+                description="Search.",
+                side_effect=acts,
+                idempotent=acts,
+                max_cost_usd=0.02,
+            )
+        ],
+        prices={"fake": FREE},
+        budget_usd=0.05,
+        max_parallel_tools=None,
+        sequential_side_effects=False,
+    )
+    result = await bounded(agent.arun("go"))
+    assert result.stop_reason is StopReason.BUDGET and len(ran) == 3
+    assert result.cost_usd == pytest.approx(0.06)
+
+
+@pytest.mark.proof(RESERVED)
+async def test_a_call_cut_off_before_it_said_its_cost_counts_for_its_most():
+    """The process died in the middle of a paid read. Its next attempt cost $0.10, and the first may have cost up to $0.40: the run says $0.50."""
+    reached = asyncio.Event()
+
+    @tool(max_cost_usd=0.4)
+    async def search(ctx: ToolContext) -> ToolResult:
+        """Search."""
+        if not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+        return ToolResult("found", cost_usd=0.1)
+
+    agent = one_call(search, MemoryJournal(), budget_usd=10.0)
+    running = asyncio.ensure_future(agent.arun("go", run_id="r"))
+    await bounded(reached.wait())
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    left = await agent.aget("r")
+    assert left is not None and left.cost_usd == pytest.approx(0.4)
+    done = await bounded(agent.arun(run_id="r"))
+    assert done.ok and done.cost_usd == pytest.approx(0.5)
+    first, second = events_of(done, ToolReserved)
+    assert first.attempt_id != second.attempt_id
+
+
+@pytest.mark.proof(RESERVED)
+async def test_a_cut_off_call_that_its_check_found_still_counts_for_its_most():
+    """The process died in a paid side effect. The tool's check says that it happened, and not what it cost. It then counted for nothing."""
+    reached = asyncio.Event()
+
+    @tool(side_effect=True, max_cost_usd=0.5, verify=lambda args, ctx: happened("it is there"))
+    async def order(ctx: ToolContext) -> str:
+        """Order."""
+        reached.set()
+        await asyncio.Event().wait()
+        return "ordered"
+
+    agent = one_call(order, MemoryJournal(), budget_usd=10.0)
+    running = asyncio.ensure_future(agent.arun("go", run_id="r"))
+    await bounded(reached.wait())
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    done = await bounded(agent.arun(run_id="r"))
+    (found,) = events_of(done, ToolFinished)
+    assert done.ok and found.verified and done.cost_usd == pytest.approx(0.5)
+
+
+@pytest.mark.proof(RESERVED)
+async def test_a_call_that_timed_out_counts_for_its_most_and_one_that_ended_for_its_cost():
+    @tool(max_cost_usd=0.4, timeout_s=0.01)
+    async def slow(ctx: ToolContext) -> str:
+        """Search."""
+        await ctx.report_cost(0.1)  # a part of the 0.4, not on top of it
+        await asyncio.Event().wait()
+        return "late"
+
+    @tool(max_cost_usd=0.4)
+    async def quick(ctx: ToolContext) -> str:
+        """Search."""
+        ctx.report_cost(0.1)
+        return "found"
+
+    timed_out = await bounded(one_call(slow).arun("go"))
+    ended = await bounded(one_call(quick).arun("go"))
+    assert timed_out.cost_usd == pytest.approx(0.4) and ended.cost_usd == pytest.approx(0.1)
+    free = await bounded(
+        one_call(tool(lambda: "x", name="n", description="N.", max_cost_usd=0.0)).arun("go")
+    )
+    assert free.ok and not events_of(free, ToolReserved)  # nothing to set aside, no record
+
+
+@pytest.mark.parametrize("says", [None, 0.4], ids=["no most", "a most"])
+async def test_a_paid_call_whose_cut_off_attempt_nobody_can_count_is_logged(
+    says: float | None, caplog: pytest.LogCaptureFixture
+):
+    """A tool that never said it is a paid one was cut off, and its second attempt cost $0.10. Nobody knows what the first one had spent, so a WARNING says that, and what to set."""
+    reached = asyncio.Event()
+
+    @tool(idempotent=True, max_cost_usd=says)
+    async def buy(ctx: ToolContext) -> str:
+        """Buy."""
+        if not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+        await ctx.report_cost(0.1)
+        return "bought"
+
+    agent = one_call(buy, MemoryJournal(), budget_usd=10.0)
+    running = asyncio.ensure_future(agent.arun("go", run_id="r"))
+    await bounded(reached.wait())
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    with caplog.at_level(logging.WARNING):
+        done = await bounded(agent.arun(run_id="r"))
+    assert done.ok and done.cost_usd == pytest.approx(0.1 + (says or 0.0))
+    assert ("is in no log and no budget" in caplog.text) == (says is None)
+
+
+async def test_a_tool_that_costs_more_than_it_said_is_logged(caplog: pytest.LogCaptureFixture):
+    @tool(max_cost_usd=0.1)
+    def search(ctx: ToolContext) -> ToolResult:
+        """Search."""
+        ctx.report_cost(0.1)
+        return ToolResult("found", cost_usd=0.2)
+
+    with caplog.at_level(logging.WARNING):
+        result = await bounded(one_call(search).arun("go"))
+    assert result.cost_usd == pytest.approx(0.3)
+    assert "spent $0.3, and its max_cost_usd is $0.1" in caplog.text
+
+
+@pytest.mark.parametrize("wrong", [-1, float("nan"), float("inf"), "1", True])
+async def test_the_most_a_call_can_cost_is_an_amount(wrong: Any):
+    with pytest.raises(ConfigError, match="max_cost_usd"):
+        tool(lambda: "x", name="n", description="N.", max_cost_usd=wrong)
+
+
+# ---- 4. Agents side by side (COST-N4) ----------------------------------------------------------
+
+STEP = 0.01  # what one model call of an agent below costs
+# Its price and its longest reply say the same, so the worst case of a call is what it costs.
+AS_PRICED = {"prices": {"child": Price(input=0, output=1_000)}, "max_output_tokens": 10}
+
+
+class Team:
+    """A boss that hands ``agents`` tasks out in one reply, to a child that takes ``steps`` steps
+    (one tool call each; ``longer`` says which tasks take another number) and then answers. Every
+    model call of the child costs ``STEP``."""
+
+    def __init__(
+        self,
+        agents: int = 1,
+        steps: int = 0,
+        *,
+        acts: bool = False,
+        longer: Mapping[str, int] | None = None,
+        journal: MemoryJournal | None = None,
+        **settings: Any,
+    ) -> None:
+        self.done: list[str] = []  # each step done, as "task/step"
+        self.journal = journal or MemoryJournal()
+        self.agents, self.steps, self.longer = agents, steps, longer or {}
+
+        def step(name: str) -> str:
+            self.done.append(name)
+            return f"did {name}"
+
+        made = tool(step, description="Do a step.", side_effect=acts)
+        self.child = Agent(
+            "child",
+            provider=FakeLLM(*[self._works] * 200),
+            tools=[made],
+            journal=self.journal,
+            **{**AS_PRICED, **settings},
+        )
+
+    def _works(self, request: ModelRequest) -> ModelResponse:
+        task = str(request.messages[0].content)
+        done = sum(message.role == "tool" for message in request.messages)
+        if done < self.longer.get(task, self.steps):
+            return calls(call("step", {"name": f"{task}/{done}"}), cost_usd=STEP)
+        return reply(f"report on {task}", cost_usd=STEP)
+
+    def _asks(self, request: ModelRequest) -> ModelResponse:
+        if request.messages[-1].role == "tool":
+            return reply("done", cost_usd=0.0)
+        tasks = (call("child", {"input": f"t{n}"}, id=f"c{n}") for n in range(self.agents))
+        return calls(*tasks, cost_usd=0.0)
+
+    def boss(self, budget: float | None, **settings: Any) -> Agent:
+        return Agent(
+            "boss",
+            provider=FakeLLM(*[self._asks] * 9),
+            tools=[self.child.as_tool("child", "Works.")],
+            journal=self.journal,
+            prices={"boss": FREE},
+            budget_usd=budget,
+            **settings,
+        )
+
+    async def children(self) -> list[RunState]:
+        """The state of every child run, in no order."""
+        logs = [await self.journal.load(run) for run in self.journal.run_ids()]
+        states = [RunState.from_events([record.event for record in log]) for log in logs]
+        return [s for s in states if s.started is not None and s.started.parent_run_id]
+
+
+@pytest.mark.proof(SHARES)
+@pytest.mark.parametrize("budget", [0.001, 0.05, 0.075])
+async def test_agents_side_by_side_do_not_each_pass_the_budget(budget: float):
+    """Eight agents and a tenth of a cent: each was under its eighth of it when it called its model, so all eight called. They now pass the budget as one agent does: by its last call."""
+    team = Team(agents=8, steps=3)
+    result = await bounded(team.boss(budget).arun("go"))
+    assert result.stop_reason is StopReason.BUDGET
+    assert result.cost_usd is not None and budget <= result.cost_usd < budget + STEP + 1e-9
+    assert result.cost_usd == pytest.approx(sum(run.cost_usd for run in await team.children()))
+
+
+@pytest.mark.proof(SHARES)
+async def test_an_agent_stopped_by_its_share_goes_on_from_there_when_the_others_are_done():
+    """$0.11 for four agents that need $0.02 each is enough, and a share of $0.0275 is too: nobody is stopped. With one of them that needs $0.05, its share is not enough and the budget is: it stops, and goes on alone, in the same run, with what the others left."""
+    team = Team(agents=4, steps=1, longer={"t2": 4})
+    result = await bounded(team.boss(0.1101).arun("go"))
+    assert result.ok and result.cost_usd == pytest.approx(0.11)
+    assert sorted(team.done) == ["t0/0", "t1/0", "t2/0", "t2/1", "t2/2", "t2/3", "t3/0"]
+    runs = await team.children()
+    assert len(runs) == 4 and all(run.finished is not None for run in runs)
+    stopped = [e for run in runs for e in run.events if isinstance(e, RunFinished)]
+    assert [e.stop_reason for e in stopped].count(StopReason.BUDGET) == 1
+
+
+@pytest.mark.proof(SHARES)
+async def test_no_agent_starts_a_paid_tool_that_could_pass_its_share():
+    """Two agents have $0.05 each, and their tool costs up to $0.06. Neither starts it while the other runs; one after the other, each has enough."""
+    running = most = 0
+
+    @tool(max_cost_usd=0.06)
+    async def search(name: str) -> ToolResult:
+        """Search."""
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0)
+        running -= 1
+        return ToolResult("found", cost_usd=0.03)
+
+    def works(request: ModelRequest) -> ModelResponse:
+        if request.messages[-1].role == "tool":
+            return reply("report", cost_usd=0.0)
+        return calls(call("search", {"name": "x"}), cost_usd=0.0)
+
+    team = Team(agents=2, prices={"child": FREE})
+    team.child = Agent(
+        "child",
+        provider=FakeLLM(*[works] * 20),
+        tools=[search],
+        journal=team.journal,
+        prices={"child": FREE},
+    )
+    result = await bounded(team.boss(0.1).arun("go"))
+    assert result.ok and result.cost_usd == pytest.approx(0.06) and most == 1
+
+
+@pytest.mark.proof(RESERVED)
+@pytest.mark.parametrize("agents_first", [True, False])
+@pytest.mark.parametrize(
+    ("agents", "searches", "most", "budget"),
+    [(4, 8, 0.15, 1.0), (2, 8, 0.2, 0.5), (2, 2, 0.45, 0.5)],
+)
+async def test_agents_and_paid_calls_of_one_reply_do_not_each_get_the_whole_budget(
+    agents: int, searches: int, most: float, budget: float, agents_first: bool
+):
+    """One reply asked for four agents and eight searches of $0.15, with $1. The agents shared the dollar, and so did the searches: $2.05. The searches go first, and the agents share what they leave."""
+    team = Team(agents=agents, steps=200, max_turns=500)
+    paid = 0
+
+    @tool(max_cost_usd=most)
+    async def search(n: int, ctx: ToolContext) -> str:
+        """Search."""
+        nonlocal paid
+        paid += 1
+        await asyncio.sleep(0)
+        await ctx.report_cost(most)
+        return "found"
+
+    helpers = [call("child", {"input": f"t{n}"}, id=f"c{n}") for n in range(agents)]
+    searched = [call("search", {"n": n}, id=f"s{n}") for n in range(searches)]
+    asked = [*helpers, *searched] if agents_first else [*searched, *helpers]
+    boss = Agent(
+        "boss",
+        provider=FakeLLM(calls(*asked, cost_usd=0.0)),
+        tools=[team.child.as_tool("child", "Works."), search],
+        journal=team.journal,
+        prices={"boss": FREE},
+        budget_usd=budget,
+    )
+    result = await bounded(boss.arun("go"))
+    spent = paid * most + sum(state.cost_usd for state in await team.children())
+    assert result.stop_reason is StopReason.BUDGET and result.cost_usd == pytest.approx(spent)
+    assert paid > 1 and spent <= budget + most + 1e-9
+
+
+class Retries(FakeLLM):
+    """A provider that says how often it tries again, and always does."""
+
+    max_retries = 2
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        answer = await super().complete(request)
+        return answer.model_copy(update={"lost_attempts": self.max_retries})
+
+
+@pytest.mark.proof(SHARES)
+async def test_a_share_has_room_for_every_attempt_of_a_model_call():
+    """Each model call was sent three times, and all three may be billed. A share had room for one of them, so eight agents with $0.08 spent $0.24."""
+    team = Team(agents=8)
+    team.child = Agent(
+        "child",
+        provider=Retries(*[team._works] * 20),
+        journal=team.journal,
+        **AS_PRICED,
+    )
+    result = await bounded(team.boss(0.0801).arun("go"))
+    assert result.stop_reason is StopReason.BUDGET
+    assert result.cost_usd < 0.0801 + 3 * STEP
+
+
+async def test_no_side_effect_starts_before_an_agent_asked_for_earlier_is_done():
+    """Side effects run one after another, in the order asked. An agent used its share up, and the call after it, which was to act on what the agent had done, ran first."""
+    order: list[str] = []
+
+    def step(name: str) -> str:
+        order.append(name)
+        return "did it"
+
+    journal = MemoryJournal()
+    doer = Agent(
+        "child",
+        provider=FakeLLM(
+            calls(call("step", {"name": "first"}), cost_usd=STEP), reply("did", cost_usd=STEP)
+        ),
+        tools=[tool(step, description="Do.", side_effect=True)],
+        journal=journal,
+        **AS_PRICED,
+    )
+    asked = calls(
+        call("doer", {"input": "do"}, id="a"), call("step", {"name": "then"}, id="b"), cost_usd=0.0
+    )
+    lead = Agent(
+        "lead",
+        provider=FakeLLM(asked, reply("led", cost_usd=0.0)),
+        tools=[doer.as_tool("doer", "Does."), tool(step, description="Do.", side_effect=True)],
+        journal=journal,
+        prices={"lead": FREE},
+    )
+    other = Agent(
+        "other",
+        provider=FakeLLM(reply("ok", cost_usd=0.0)),
+        journal=journal,
+        prices={"other": FREE},
+    )
+    both = calls(
+        call("lead", {"input": "l"}, id="l"), call("other", {"input": "o"}, id="o"), cost_usd=0.0
+    )
+    top = Agent(
+        "top",
+        provider=FakeLLM(both, reply("done", cost_usd=0.0)),
+        tools=[lead.as_tool("lead", "Leads."), other.as_tool("other", "Helps.")],
+        journal=journal,
+        prices={"top": FREE},
+        budget_usd=0.03,
+        sequential_side_effects=False,
+    )
+    result = await bounded(top.arun("go"))
+    assert result.ok and order == ["first", "then"]
+
+
+async def test_an_agent_that_is_given_nothing_stays_as_it_was():
+    """Its caller has nothing left for it: it is asked how it stands, and its log does not change."""
+    team = Team(agents=2, steps=1)
+    stopped = await bounded(team.boss(0.001).arun("go", run_id="boss"))
+    share = Share(counted_usd=0.0, together=True, others=True, raised=True)
+    assert len(stopped.waiting_children) == 2
+    for waits in stopped.waiting_children:
+        log = await team.journal.load(waits.run_id)
+        asks = ToolContext(
+            "boss", waits.call_id, 1, waits.run_id, budget_left_usd=0.0, _share=share
+        )
+        result = await bounded(team.child.arun(run_id=waits.run_id, parent=asks))
+        assert result.stop_reason is StopReason.BUDGET
+        assert await team.journal.load(waits.run_id) == log
+
+
+async def test_an_agent_that_can_get_no_more_is_not_asked_for_ever():
+    """All that is left is a rounding error. An agent given that would do nothing, and be asked again, without an end."""
+    team = Team(steps=9)
+    stopped = await bounded(team.boss(0.02).arun("go", run_id="boss"))
+    (waits,) = stopped.waiting_children
+    short = await team.child.aget(waits.run_id)
+    assert short is not None and short.cost_usd == 0.02
+    child = team.child.as_tool("child", "Works.")
+    for left, goes_on in ((1e-12, False), (STEP, True)):
+        share = Share(counted_usd=0.02, together=False, others=False, raised=True)
+        asks = ToolContext("boss", "c0", 1, waits.run_id, budget_left_usd=left, _share=share)
+        assert child._may_get_more(short, asks) is goes_on
+
+
+async def test_an_agent_that_a_tool_stopped_is_over_whatever_is_left():
+    """A tool of each agent said that it had done enough, with the stop reason ``budget``. That is an end, and not a share that ran out: the agents are not gone on with."""
+    team = Team(agents=2)
+
+    def enough() -> StopRun:
+        return StopRun("that is enough", stop_reason=StopReason.BUDGET)
+
+    team.child = Agent(
+        "child",
+        provider=FakeLLM(*[calls(call("enough", {}, id="e"), cost_usd=STEP)] * 2),
+        tools=[tool(enough, description="Stop.")],
+        journal=team.journal,
+        **AS_PRICED,
+    )
+    result = await bounded(team.boss(1.0).arun("go"))
+    assert result.ok and not events_of(result, ChildrenWaiting)
+    assert [e.error for e in events_of(result, ToolFinished)] == ["exception"] * 2
+    assert len(await team.children()) == 2
+
+
+async def test_an_agent_short_of_money_and_of_turns_ends_at_its_turns():
+    """Two agents used their shares up, and their one model call. With more money each of them ends at ``max_turns``, and that is what the model reads."""
+    team = Team(agents=2, steps=1, max_turns=1)
+    result = await bounded(team.boss(0.031).arun("go"))
+    said = [e.output for e in events_of(result, ToolFinished)]
+    assert result.ok and len(said) == 2 and all("max_turns" in text for text in said), said
+
+
+async def test_a_share_is_in_the_childs_log_and_not_in_that_of_an_agent_alone():
+    """The rule holds whoever goes on with the child's run. A record without a share keeps the bytes it had before shares existed."""
+    side_by_side, alone = Team(agents=2), Team(agents=1)
+    await bounded(side_by_side.boss(1.0).arun("go"))
+    await bounded(alone.boss(1.0).arun("go"))
+    assert [run.share_usd for run in await side_by_side.children()] == [0.5, 0.5]
+    (run,) = await alone.children()
+    assert run.share_usd is None and run.started is not None
+    assert "share_usd" not in run.started.model_dump_json()
+
+
+class Tree:
+    """Agents that call agents. ``steps``: how many steps each task takes, by its name; the agent of
+    task "t" hands "t.0", "t.1" and so on out in its first reply, each to an agent of its own. Tasks
+    in ``gated`` ask a person before each step. A model call costs ``STEP``, or ``cost`` of a task,
+    and none can cost more than ``STEP``. Each step costs ``paid``, and says at most ``STEP``."""
+
+    def __init__(
+        self,
+        steps: Mapping[str, int],
+        *,
+        gated: tuple[str, ...] = (),
+        cost: Mapping[str, float] | None = None,
+        paid: float = 0.0,
+        **settings: Any,
+    ) -> None:
+        self.steps, self.gated, self.cost, self.paid = steps, gated, cost or {"t": 0.0}, paid
+        self.done: list[str] = []
+        self.spent = 0.0  # by every model call that was made, whatever a log says
+        self.journal = MemoryJournal()
+        self.settings = settings
+        self.depth = max(name.count(".") for name in steps)
+
+    def _works(self, request: ModelRequest) -> ModelResponse:
+        task = str(request.messages[0].content)
+        done = sum(message.role == "assistant" for message in request.messages)
+        cost = self.cost.get(task, STEP)
+        self.spent += cost
+        depth = task.count(".") + 1
+        below = [n for n in self.steps if n.startswith(f"{task}.") and n.count(".") == depth]
+        if below and done == 0:
+            asked = (call("agent", {"input": name}, id=f"a{name}") for name in below)
+            return calls(*asked, cost_usd=cost)
+        step = done - bool(below)
+        if step < self.steps[task]:
+            name = "gated" if task in self.gated else "step"
+            return calls(call(name, {"name": f"{task}/{step}"}, id=f"s{step}"), cost_usd=cost)
+        return reply("report", cost_usd=cost)
+
+    def agent(self, depth: int = 0, budget: float | None = None) -> Agent:
+        """The agent of a task at ``depth``; the top one has 0."""
+
+        def step(name: str) -> ToolResult:
+            self.done.append(name)
+            self.spent += self.paid
+            return ToolResult("did it", cost_usd=self.paid)
+
+        most: dict[str, Any] = {
+            "description": "Do a step.",
+            "max_cost_usd": STEP if self.paid else None,
+        }
+        tools: list[Any] = [tool(step, **most)]
+        if self.gated:  # such a tool acts, and so does an agent that has one
+            tools.append(tool(step, name="gated", requires_approval=True, **most))
+        if depth < self.depth:
+            tools.append(self.agent(depth + 1).as_tool("agent", "Works."))
+        return Agent(
+            "child",
+            provider=FakeLLM(*[self._works] * 500),
+            tools=tools,
+            journal=self.journal,
+            budget_usd=budget,
+            max_turns=50,
+            **AS_PRICED,
+            **self.settings,
+        )
+
+    async def run(self, budget: float, raised: float | None = None) -> RunResult:
+        """The top task's run, begun with ``budget``, or gone on with after a raise."""
+        if raised is None and "top" not in self.journal.run_ids():
+            return await bounded(self.agent(budget=budget).arun("t", run_id="top"))
+        raises = RunLimits(budget_usd=raised) if raised is not None else None
+        return await bounded(self.agent(budget=budget).arun(run_id="top", raise_limits=raises))
+
+    def in_full(self) -> list[str]:
+        return sorted(f"{task}/{n}" for task, steps in self.steps.items() for n in range(steps))
+
+
+@pytest.mark.proof(SHARES)
+async def test_agents_of_agents_side_by_side_pass_the_budget_by_one_call():
+    """Four agents, whose own replies are free, each called one that needs two calls of $0.01, with $0.0401 for all. Each share is enough for one call. It was not handed on, so each of the four was under the rule of an agent alone, and made the second one as well: $0.08."""
+    leads = [f"t.{n}" for n in range(4)]
+    tree = Tree(
+        {"t": 0} | dict.fromkeys(leads, 0) | {f"{lead}.0": 1 for lead in leads},
+        cost={"t": 0.0} | dict.fromkeys(leads, 0.0),
+    )
+    result = await tree.run(0.0401)
+    assert result.stop_reason is StopReason.BUDGET
+    assert tree.spent == pytest.approx(0.05) == result.cost_usd
+
+
+@pytest.mark.proof(SHARES)
+async def test_an_agent_that_goes_on_late_gets_what_is_left_and_not_its_old_share():
+    """Two agents had $0.027 each, too little for the three that each of them called. The first goes on alone and spends $0.05 of the $0.054. The second still had its $0.027 in its log, and spent it: $0.08 in all."""
+    first = {"t.0": 0, "t.0.0": 1, "t.0.1": 1, "t.0.2": 0}
+    tree = Tree(
+        {"t": 0, **first, "t.1": 0} | {f"t.1.{n}": 3 for n in range(3)},
+        cost={"t": 0.0, "t.0": 0.0, "t.1": 0.0},
+    )
+    result = await tree.run(0.054)
+    assert result.stop_reason is StopReason.BUDGET
+    assert tree.spent == pytest.approx(0.06) == result.cost_usd
+
+
+@pytest.mark.proof(HELD)
+async def test_what_an_agent_that_waits_for_a_person_may_still_spend_is_given_to_nobody_else():
+    """One of two agents waits for an approval with $0.04 of its $0.05 unspent. The other one used its share up, and went on with all the money there was, the $0.04 included. Then the person said yes, and it was spent a second time."""
+    tree = Tree({"t": 0, "t.0": 3, "t.1": 9}, gated=("t.0",), sequential_side_effects=False)
+    paused = await tree.run(0.1001)
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    (waits,) = (w for w in paused.waiting_children if w.stop_reason is StopReason.NEEDS_APPROVAL)
+    assert waits.holds_usd == pytest.approx(0.04, abs=1e-4)
+    for _ in range(3):
+        child = await tree.agent(1).aget(waits.run_id)
+        assert child is not None and child.pending_approvals
+        said = {asked.id: True for asked in child.pending_approvals}
+        await bounded(tree.agent(1).arun(run_id=waits.run_id, approvals=said))
+        assert tree.spent < 0.1001 + STEP
+    result = await tree.run(0.1001)
+    assert result.stop_reason is StopReason.BUDGET and tree.spent < 0.1001 + STEP
+    done = await tree.run(0.1001, raised=1.0)
+    assert done.ok and sorted(tree.done) == tree.in_full()
+
+
+async def say_yes(tree: Tree, rng: random.Random | None = None) -> int:
+    """A person approves what the agents of the tree wait for, and goes on with their runs: all of them, or with ``rng`` a few in any order. Returns how many."""
+    waiting = []
+    for run_id in tree.journal.run_ids():
+        stands = await tree.agent().aget(run_id)
+        if stands is not None and not stands.finished and stands.pending_approvals:
+            started = stands.events[0]
+            assert isinstance(started, RunStarted) and isinstance(started.input, str)
+            said = {asked.id: True for asked in stands.pending_approvals}
+            waiting.append((run_id, started.input.count("."), said))
+    if rng is not None:
+        waiting = rng.sample(waiting, rng.randint(1, len(waiting)) if waiting else 0)
+    for run_id, depth, said in waiting:
+        await bounded(tree.agent(depth).arun(run_id=run_id, approvals=said))
+    return len(waiting)
+
+
+@pytest.mark.proof(HELD)
+async def test_a_raise_is_shared_by_agents_that_both_wait_for_a_person():
+    """Two agents wait, and the caller's budget goes from $0.05 to $0.10. Each is given its part of the raise, and not what the other one still holds."""
+    tree = Tree({"t": 0, "t.0": 9, "t.1": 9}, gated=("t.0", "t.1"), sequential_side_effects=False)
+    assert (await tree.run(0.05)).stop_reason is StopReason.NEEDS_APPROVAL
+    assert (await tree.run(0.05, raised=0.1)).stop_reason is StopReason.NEEDS_APPROVAL
+    while await say_yes(tree):  # on their own, without their caller
+        assert tree.spent < 0.1 + STEP
+    result = await tree.run(0.05)
+    while result.stop_reason is StopReason.NEEDS_APPROVAL:
+        assert await say_yes(tree)
+        result = await tree.run(0.05)
+    assert result.stop_reason is StopReason.BUDGET and 0.1 <= tree.spent + 1e-9 < 0.1 + STEP
+
+
+class RefusesOnce(MemoryJournal):
+    """A log that refuses one record for each of ``refuses``, in that order: the first one it says
+    yes to."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refuses: list[Callable[[str, Record], bool]] = []
+
+    async def append(self, run_id: str, record: Record, *args: Any, **kwargs: Any) -> None:
+        if self.refuses and self.refuses[0](run_id, record):
+            self.refuses.pop(0)
+            raise StorageError("disk full for a moment")
+        await super().append(run_id, record, *args, **kwargs)
+
+
+@pytest.mark.proof(HELD)
+async def test_what_a_waiting_agent_has_spent_is_not_held_for_it_any_more():
+    """An agent waited and held $0.08. It went on, spent $0.03, and the process died: the log had what it spent, and not yet what it still held. It was then given the $0.08 again, on top."""
+    tree = Tree({"t": 0, "t.0": 20, "t.0.0": 1, "t.1": 0}, gated=("t.0.0",))
+    journal = tree.journal = RefusesOnce()
+    await tree.run(0.015)
+    paused = await tree.run(0.015, raised=0.1)
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    (waits,) = paused.waiting_children
+    assert waits.holds_usd == pytest.approx(0.08)
+    assert await say_yes(tree) == 1
+    steps = itertools.count()
+
+    def third_step(run_id: str, record: Record) -> bool:
+        return (
+            isinstance(record.event, ToolFinished) and run_id == waits.run_id and next(steps) == 3
+        )
+
+    journal.refuses = [
+        third_step,
+        lambda run_id, record: run_id == "top" and isinstance(record.event, ChildrenWaiting),
+    ]
+    with pytest.raises(StorageError):
+        await tree.run(0.015)
+    assert not journal.refuses and tree.spent > 0.05
+    result = await tree.run(0.015)
+    assert result.stop_reason is StopReason.BUDGET
+    assert result.cost_usd == pytest.approx(tree.spent) and tree.spent < 0.1 + STEP
+
+
+def beside_a_dear_tool(tree: Tree, budget: float, at_once: int | None = None) -> Agent:
+    """An agent whose one reply asks for "t.0", for a tool that costs $1 and says so only when it is done, and for "t.1"."""
+
+    def buy() -> ToolResult:
+        return ToolResult("bought", cost_usd=1.0)
+
+    asked = calls(
+        call("agent", {"input": "t.0"}, id="a0"),
+        call("buy", {}, id="b"),
+        call("agent", {"input": "t.1"}, id="a1"),
+        cost_usd=0.0,
+    )
+    return Agent(
+        "top",
+        provider=FakeLLM(asked, reply("done", cost_usd=0.0)),
+        tools=[tree.agent(1).as_tool("agent", "Works."), tool(buy, description="Buy.")],
+        journal=tree.journal,
+        prices={"top": FREE},
+        budget_usd=budget,
+        sequential_side_effects=False,
+        max_parallel_tools=at_once,
+    )
+
+
+@pytest.mark.proof(HELD)
+async def test_no_agent_starts_while_another_one_waits_for_a_person():
+    """One agent waited for an approval, and a tool beside it spent the whole budget, so the second agent of the reply never started. After a raise it does not start either, until the first one is done."""
+    tree = Tree({"t": 0, "t.0": 1, "t.1": 1}, gated=("t.0",))
+    top = beside_a_dear_tool(tree, 0.5, at_once=1)
+    assert not (await bounded(top.arun("go", run_id="top"))).ok
+    raised = RunLimits(budget_usd=2.0)
+    waits = await bounded(top.arun(run_id="top", raise_limits=raised))
+    assert waits.stop_reason is StopReason.NEEDS_APPROVAL
+    assert len(tree.journal.run_ids()) == 2  # the top one's, and that of the agent that waits
+    assert await say_yes(tree) == 1
+    assert (await bounded(top.arun(run_id="top"))).ok and sorted(tree.done) == tree.in_full()
+
+
+@pytest.mark.proof(HELD)
+async def test_an_agent_whose_log_cannot_be_read_keeps_its_whole_share():
+    """An agent's log failed in the middle of its run. Nobody can say what it has left, so all it was given stays its own."""
+
+    class Fails(MemoryJournal):
+        failed = ""
+
+        async def append(self, run_id: str, record: Record, *args: Any, **kwargs: Any) -> None:
+            if not self.failed and run_id != "top" and isinstance(record.event, ToolFinished):
+                self.failed = run_id
+            self._check(run_id)
+            await super().append(run_id, record, *args, **kwargs)
+
+        async def load(self, run_id: str) -> list[Record]:
+            self._check(run_id)
+            return await super().load(run_id)
+
+        def _check(self, run_id: str) -> None:
+            if run_id == self.failed:
+                raise StorageError("no such disk")
+
+    tree = Tree({"t": 0, "t.0": 1, "t.1": 1})
+    journal = tree.journal = Fails()
+    with pytest.raises(StorageError):
+        await tree.run(0.1)
+    result = await tree.agent().aget("top")
+    assert result is not None and not result.finished
+    (waits,) = result.waiting_children
+    assert waits.run_id == journal.failed and waits.holds_usd == pytest.approx(0.05)
+
+
+@pytest.mark.proof(HELD)
+@pytest.mark.parametrize("pairs", [1, 4, 8])
+async def test_agents_beside_others_that_wait_for_a_person_pass_the_budget_by_one_call(pairs: int):
+    """Each of eight agents ran one that waits for a person and one that always wants more. Those went on with what the waiting ones had left, each passed the budget by a call, and the next one still had its whole share: 8.4 calls too many."""
+    leads = [f"t.{n}" for n in range(1, pairs + 1)]
+    tree = Tree(
+        {"t": 0, "t.0": 40}
+        | dict.fromkeys(leads, 0)
+        | {f"{lead}.0": 1 for lead in leads}
+        | {f"{lead}.1": 40 for lead in leads},
+        gated=tuple(f"{lead}.0" for lead in leads),
+        cost={"t": 0.0} | dict.fromkeys(leads, 0.0) | {f"{lead}.0": 0.0001 for lead in leads},
+        sequential_side_effects=False,
+        max_parallel_tools=None,
+        loop_limit=None,
+    )
+    budget = 2 * (pairs + 1) * (0.01 * (pairs + 1) + 0.0004)
+    result = await tree.run(budget)
+    while result.stop_reason is StopReason.NEEDS_APPROVAL:
+        assert await say_yes(tree) and tree.spent < budget + STEP
+        result = await tree.run(budget)
+    assert result.stop_reason is StopReason.BUDGET
+    assert budget <= tree.spent < budget + STEP
+
+
+@pytest.mark.proof(HELD)
+async def test_an_agent_that_used_its_share_up_after_an_approval_goes_on():
+    """The person went on with an agent's run, which did its step and had no share left for the next call. Its caller took that for its end, and told the model that it had failed, with money left."""
+    tree = Tree({"t": 0, "t.0": 0, "t.1": 1}, gated=("t.1",), sequential_side_effects=False)
+    assert (await tree.run(0.031)).stop_reason is StopReason.NEEDS_APPROVAL
+    assert await say_yes(tree) == 1 and tree.done == ["t.1/0"] and tree.spent == 2 * STEP
+    result = await tree.run(0.031)
+    assert result.ok and not [e for e in events_of(result, ToolFinished) if e.error is not None]
+    assert tree.spent == pytest.approx(3 * STEP)
+
+
+@pytest.mark.parametrize("cents", range(1, 13))
+async def test_a_budget_that_is_spent_to_the_cent_is_spent(cents: int):
+    """Ten times $0.01 adds up to a little less than $0.10. The rest, a rounding error, bought one more call; or an agent that got it did nothing with it, and its caller read that it had failed."""
+    team = Team(agents=3, steps=3)
+    budget = cents / 100
+    first = await bounded(team.boss(budget).arun("go", run_id="boss"))
+    failed = [e for e in events_of(first, ToolFinished) if e.error is not None]
+    assert not failed and first.cost_usd == pytest.approx(budget, abs=1e-9)
+    assert first.stop_reason is StopReason.BUDGET  # $0.12 is what the three need in all
+    raised = RunLimits(budget_usd=1.0)
+    done = await bounded(team.boss(budget).arun(run_id="boss", raise_limits=raised))
+    assert done.ok and len(team.done) == 9 == len(set(team.done))
+
+
+def grown(rng: random.Random, name: str = "t", depth: int = 2) -> dict[str, int]:
+    """A random tree of tasks, each with its number of steps."""
+    tasks = {name: rng.randint(0, 3)}
+    for n in range(rng.randint(1, 3) if depth else 0):
+        tasks |= grown(rng, f"{name}.{n}", rng.randint(0, depth - 1))
+    return tasks
+
+
+@pytest.mark.proof(SHARES)
+@pytest.mark.parametrize("seed", range(40))
+async def test_random_trees_of_agents_stay_in_their_budget_and_do_their_work_once(seed: int):
+    """Random trees, budgets, raises and prices: no spend passes the budget by more than one call, the logs hold all of it, and once there is enough money every step was done once."""
+    rng = random.Random(seed)
+    steps = grown(rng)
+    tree = Tree(
+        steps,
+        cost={task: rng.choice([0.002, 0.005, STEP]) for task in steps},
+        max_parallel_tools=rng.choice([None, 1, 2]),
+    )
+    budget = first = rng.choice([0.001, 0.02, 0.05, 0.1])
+    result = await tree.run(first)
+    while result.stop_reason is StopReason.BUDGET:
+        assert tree.spent < budget + STEP + 1e-9
+        assert result.cost_usd == pytest.approx(tree.spent)
+        budget = max(budget, tree.spent) + rng.choice([0.001, 0.02, 0.1])
+        result = await tree.run(first, raised=budget)
+    assert result.ok, result.error
+    assert result.cost_usd == pytest.approx(tree.spent) and sorted(tree.done) == tree.in_full()
+    assert len(tree.journal.run_ids()) == len(steps)
+
+
+@pytest.mark.proof(HELD)
+@pytest.mark.parametrize("seed", range(40))
+async def test_random_trees_that_wait_for_people_stay_in_their_budget_too(seed: int):
+    """As above, with steps that a person approves, one or a few at a time and in any order, and paid steps in half of the trees. Whoever goes on with whichever run, the spend passes the budget by one call at most, and a step is done once."""
+    rng = random.Random(1000 + seed)
+    steps = {**grown(rng), "t": 1, "t.0": 1, "t.1": 2}  # at least two agents
+    below = sorted(steps.keys() - {"t"})
+    tree = Tree(
+        steps,
+        gated=tuple(rng.sample(below, rng.randint(1, len(below)))),
+        cost={task: rng.choice([0.002, 0.005, STEP]) for task in steps},
+        paid=rng.choice([0.0, 0.007]),
+        max_parallel_tools=rng.choice([None, 1, 2]),
+        sequential_side_effects=rng.random() < 0.3,
+    )
+    budget = first = rng.choice([0.02, 0.05, 0.1, 0.2])
+    result = await tree.run(first)
+    while not result.ok:
+        assert tree.spent < budget + STEP + 1e-9, result.error
+        if result.stop_reason is StopReason.NEEDS_APPROVAL:
+            assert await say_yes(tree, rng), result.error
+            assert tree.spent < budget + STEP + 1e-9
+            result = await tree.run(first)
+        else:
+            assert result.stop_reason is StopReason.BUDGET, result.error
+            budget = max(budget, tree.spent) + rng.choice([0.001, 0.02, 0.1])
+            result = await tree.run(first, raised=budget)
+    assert result.cost_usd == pytest.approx(tree.spent) and sorted(tree.done) == tree.in_full()
+    assert len(tree.journal.run_ids()) == len(steps)
+
+
+# ---- 5. A raise, and the agents (the raise of ADR 0012 across runs) ----------------------------
+
+
+@pytest.mark.proof(RAISED)
+@pytest.mark.parametrize("acts", [False, True], ids=["reads", "acts"])
+@pytest.mark.parametrize("agents", [1, 3])
+async def test_a_raise_goes_on_with_the_work_of_an_agent_that_the_budget_stopped(
+    agents: int, acts: bool
+):
+    """The budget ran out in the middle of a child's work. After a raise the parent called a new child, which did the same steps and paid for them again. The parent keeps the call open, and the raise goes on with the same run."""
+    team = Team(agents=agents, steps=4, acts=acts)
+    first = await bounded(team.boss(0.045).arun("go", run_id="boss"))
+    assert first.stop_reason is StopReason.BUDGET and team.done
+    raised = RunLimits(budget_usd=5.0)
+    result = await bounded(team.boss(0.045).arun(run_id="boss", raise_limits=raised))
+    assert result.ok, result.error
+    assert sorted(team.done) == [f"t{n}/{step}" for n in range(agents) for step in range(4)]
+    assert len(await team.children()) == agents
+    assert result.cost_usd == pytest.approx(agents * 5 * STEP)
+
+
+async def test_a_raise_of_too_little_stops_at_the_budget_again():
+    """Each raise buys what it pays for, and the last one ends it: nothing is done twice on the way."""
+    team = Team(steps=4)
+    result = await bounded(team.boss(0.01).arun("go", run_id="boss"))
+    for budget in (0.02, 0.03, 0.04, 0.05):
+        assert result.stop_reason is StopReason.BUDGET
+        (waits,) = result.waiting_children
+        assert result.finished and waits.stop_reason is StopReason.BUDGET
+        raised = RunLimits(budget_usd=budget)
+        result = await bounded(team.boss(0.01).arun(run_id="boss", raise_limits=raised))
+    assert result.cost_usd == pytest.approx(0.05)
+    assert team.done == ["t0/0", "t0/1", "t0/2", "t0/3"] and len(await team.children()) == 1
+
+
+def pays(team: Team) -> None:
+    """Makes the child pay three invoices, each approved by a person, and then answer."""
+
+    def pay(invoice: str) -> str:
+        team.done.append(invoice)
+        return "paid"
+
+    made = tool(pay, description="Pay.", requires_approval=True)
+    script = [
+        calls(call("pay", {"invoice": f"INV-{n}"}, id=f"p{n}"), cost_usd=STEP) for n in (1, 2, 3)
+    ]
+    team.child = Agent(
+        "child",
+        provider=FakeLLM(*script, reply("report", cost_usd=STEP)),
+        tools=[made],
+        journal=team.journal,
+        **AS_PRICED,
+    )
+
+
+async def test_a_raise_of_the_caller_reaches_an_agent_that_waits_for_a_person():
+    """The parent's budget went from $0.03 to $1 while its child waited for an approval. The child kept its three cents, and ended on them. It is told of the raise, and still waits, as before."""
+    team = Team()
+    pays(team)
+    paused = await bounded(team.boss(0.025).arun("go", run_id="boss"))
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    child = paused.waiting_children[0].run_id
+    raised = RunLimits(budget_usd=1.0)
+    still = await bounded(team.boss(0.025).arun(run_id="boss", raise_limits=raised))
+    assert still.stop_reason is StopReason.NEEDS_APPROVAL and team.done == []
+    waits = await team.child.aget(child)
+    assert waits is not None and waits.stop_reason is StopReason.NEEDS_APPROVAL
+    assert isinstance(waits.events[-1], RunPaused)
+    (given,) = events_of(waits, LimitsRaised)
+    assert given.by_parent and given.limits.budget_usd == pytest.approx(1.0)
+
+    # Asked again, it says nothing new: a parent that polls does not fill the child's log.
+    await bounded(team.boss(0.025).arun(run_id="boss"))
+    again = await team.child.aget(child)
+    assert again is not None and len(events_of(again, LimitsRaised)) == 1
+
+    for _ in range(3):  # with $0.025 it would have ended after the second payment
+        waits = await team.child.aget(child)
+        assert waits is not None and waits.pending_approvals
+        approvals = {asked.id: True for asked in waits.pending_approvals}
+        waits = await bounded(team.child.arun(run_id=child, approvals=approvals))
+    assert waits.ok and team.done == ["INV-1", "INV-2", "INV-3"]
+    done = await bounded(team.boss(0.025).arun(run_id="boss"))
+    assert done.ok and done.cost_usd == pytest.approx(4 * STEP)
+
+
+async def test_an_agent_that_ended_short_while_a_person_was_asked_about_it_goes_on_too():
+    """A person gave an agent that waited for approvals more than its share, and its caller's budget was spent on it. So the caller asked a person about it. The person went on with that agent's run, which then used up what it had. After the raise the caller read that as a failure, and half of the work was lost."""
+    tree = Tree({"t": 0, "t.0": 3, "t.1": 3}, gated=("t.0",), sequential_side_effects=False)
+    paused = await tree.run(0.025)
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    (child,) = [
+        waits.run_id
+        for waits in paused.waiting_children
+        if waits.stop_reason is StopReason.NEEDS_APPROVAL
+    ]
+    waits = await tree.agent(1).aget(child)
+    assert waits is not None
+    said = {asked.id: True for asked in waits.pending_approvals}
+    more = RunLimits(budget_usd=0.025)
+    waits = await bounded(tree.agent(1).arun(run_id=child, approvals=said, raise_limits=more))
+    # A person's own number ends the share: with $0.0125 it could not make this second call.
+    assert waits.stop_reason is StopReason.NEEDS_APPROVAL and waits.cost_usd == 2 * STEP
+
+    await tree.run(0.025)  # its caller reads what that has cost, which is more than it had
+    asks = await tree.run(0.025)
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    said = {asked.id: True for asked in waits.pending_approvals}
+    short = await bounded(tree.agent(1).arun(run_id=child, approvals=said))
+    assert short.stop_reason is StopReason.BUDGET and "t.0/1" in tree.done
+
+    result = await tree.run(0.025, raised=1.0)
+    assert result.stop_reason is StopReason.NEEDS_APPROVAL, result.error
+    assert await say_yes(tree) == 1
+    done = await tree.run(0.025)
+    assert done.ok and sorted(tree.done) == tree.in_full()
+
+
+async def test_a_pause_names_only_the_agents_that_a_person_was_asked_about():
+    """The process died with the budget spent and two agents cut off: one waits for a person, and one only ran short. The pause named both, which the log refuses, so the run could not go on."""
+    tree = Tree({"t": 0, "t.0": 1, "t.1": 3}, gated=("t.0",))
+    journal = tree.journal = RefusesOnce()
+    journal.refuses = [
+        lambda run_id, record: run_id == "top" and isinstance(record.event, ChildrenWaiting)
+    ]
+    top = beside_a_dear_tool(tree, 0.03)
+    with pytest.raises(StorageError):
+        await bounded(top.arun("go", run_id="top"))
+    asks = await bounded(top.arun(run_id="top"))
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    (paused,) = events_of(asks, RunPaused)
+    assert paused.call_ids == ("a0",)
+    assert await say_yes(tree) == 1
+    done = await bounded(top.arun(run_id="top", raise_limits=RunLimits(budget_usd=5.0)))
+    assert done.ok and sorted(tree.done) == tree.in_full()
+
+
+class FailsAtTheEnd(MemoryJournal):
+    """A log that refuses the end of a run once for each of ``times``, as a full disk would."""
+
+    times = 0
+
+    async def append(self, run_id: str, record: Record, *args: Any, **kwargs: Any) -> None:
+        if self.times and run_id != "boss" and isinstance(record.event, RunFinished):
+            self.times -= 1
+            raise StorageError("disk full for a moment")
+        await super().append(run_id, record, *args, **kwargs)
+
+
+@pytest.mark.proof(RAISED)
+async def test_an_agent_cut_off_twice_at_its_budget_is_asked_about_twice():
+    """The process of an agent was cut off as it had spent all its caller had. A person was asked, went on with the agent, and raised the caller. Then the same again. The second time nobody was asked: the caller returned stop_reason None at every arun, for ever."""
+    journal = FailsAtTheEnd()
+    team = Team(steps=6, acts=True, journal=journal)
+    boss = team.boss(0.03)
+
+    async def cut_off(**more: Any) -> None:
+        journal.times = 1
+        with contextlib.suppress(StorageError):
+            await bounded(boss.arun(run_id="boss", **more))
+
+    await cut_off(input="go")
+    for budget in (0.05, 0.06):
+        asks = await bounded(boss.arun(run_id="boss"))
+        assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN and len(asks.unknown_outcomes) == 1
+        (child,) = [run for run in journal.run_ids() if run != "boss"]
+        assert child in str(asks.error)  # the run to go on with
+        short = await bounded(team.child.arun(run_id=child))
+        assert short.stop_reason is StopReason.BUDGET
+        await cut_off(raise_limits=RunLimits(budget_usd=budget))
+    journal.times = 0
+    if (await bounded(boss.arun(run_id="boss"))).stop_reason is StopReason.OUTCOME_UNKNOWN:
+        await bounded(team.child.arun(run_id=child))
+    done = await bounded(boss.arun(run_id="boss", raise_limits=RunLimits(budget_usd=1.0)))
+    assert done.ok and team.done == [f"t0/{n}" for n in range(6)]
+
+
+async def test_an_agents_own_budget_stays_the_most_it_can_get():
+    """The child's own budget stopped it, not its caller's: that is an error the caller's model reads, and the caller's raise does not lift it."""
+    team = Team(steps=4, budget_usd=0.02)
+    first = await bounded(team.boss(1.0).arun("go", run_id="boss"))
+    (ended,) = events_of(first, ToolFinished)
+    assert first.ok and ended.error == "exception" and not events_of(first, ChildrenWaiting)
+    (run,) = await team.children()
+    assert run.cost_usd == pytest.approx(0.02)
+
+    # Its caller had less, was raised, and gives it no more than its own.
+    team = Team(steps=4, budget_usd=0.02)
+    await bounded(team.boss(0.01).arun("go", run_id="boss"))
+    raised = RunLimits(budget_usd=1.0)
+    result = await bounded(team.boss(0.01).arun(run_id="boss", raise_limits=raised))
+    (ended,) = events_of(result, ToolFinished)
+    (run,) = await team.children()
+    assert ended.error == "exception" and run.cost_usd == pytest.approx(0.02)
+
+
+@pytest.mark.proof(RAISED)
+async def test_an_ended_agent_is_not_raised_behind_its_callers_back():
+    """The child ended at a limit of its own, and the caller had read that and gone on. A raise of the child's run by hand made it pay an invoice that the caller had since given to somebody else."""
+    team = Team(steps=4, max_turns=2)
+    result = await bounded(team.boss(1.0).arun("go", run_id="boss"))
+    child = events_of(result, ToolFinished)[0].child_run_id
+    before = list(team.done)
+    with pytest.raises(ValueError, match="was started by call 'c0' of run 'boss'"):
+        await team.child.arun(run_id=child, raise_limits=RunLimits(max_turns=9))
+    assert team.done == before
+
+
+# ---- 6. Limits that count are per agent (HL-9) -------------------------------------------------
+
+
+async def test_the_limits_that_count_are_each_agents_own_and_the_budget_is_for_all():
+    """A decision, not an accident (DESIGN.md, "Agents that call agents"): max_tool_calls=1 of the caller says how often its own model may call. It does not count what the agent it called does; its budget does."""
+    team = Team(steps=5)
+    result = await bounded(team.boss(None, max_tool_calls=1).arun("go"))
+    assert result.ok and len(team.done) == 5
+    stopped = await bounded(Team(steps=5).boss(0.03, max_tool_calls=1).arun("go"))
+    assert stopped.stop_reason is StopReason.BUDGET

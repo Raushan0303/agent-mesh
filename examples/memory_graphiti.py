@@ -182,6 +182,8 @@ def build_agent(offline: bool) -> Agent:
 
 async def main(offline: bool = False) -> None:
     graphiti = build_graphiti(offline)
+    # An agent with a budget_usd that saves facts itself (memory_tools) also needs price= here, the
+    # price of the extraction model. Without it the cost of a save is unknown, and the run ends.
     memory = GraphitiMemory(graphiti, source_type="message")
     agent = build_agent(offline)
     try:

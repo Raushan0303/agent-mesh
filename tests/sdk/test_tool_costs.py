@@ -229,7 +229,7 @@ async def test_a_call_that_fails_after_it_spent_still_costs():
 
     result = await run(search)
     (ended,) = events_of(result, ToolFinished)
-    assert ended.error == "exception" and ended.cost_usd == pytest.approx(0.03)
+    assert ended.error == "exception" and result.cost_usd == pytest.approx(0.03)
     assert result.cost_usd == pytest.approx(0.03)
 
 
@@ -243,7 +243,7 @@ async def test_a_call_cut_off_by_its_timeout_still_costs():
 
     result = await run(search)
     (ended,) = events_of(result, ToolFinished)
-    assert ended.error == "timeout" and ended.cost_usd == pytest.approx(0.03)
+    assert ended.error == "timeout" and result.cost_usd == pytest.approx(0.03)
 
 
 async def test_a_side_effect_with_no_result_has_its_cost_stored_before_a_person_is_asked():
@@ -617,14 +617,13 @@ def reporting_agent(journal: Reporting, **settings: Any) -> Agent:
     return Agent("fake", provider=llm, tools=[look], journal=journal, prices=FREE, **settings)
 
 
-async def test_a_tool_that_never_stops_reporting_does_not_hold_the_run_up(
-    caplog: pytest.LogCaptureFixture,
-):
+async def test_a_tool_that_never_stops_reporting_does_not_hold_the_run_up():
     """Every write of a cost brings the next one. The run wrote costs for as long as the thread lived, and looked at neither its budget nor a cancel. It writes what there is, once at each step, and goes on."""
     journal = Reporting()
     result = await bounded(reporting_agent(journal).arun("go", run_id="r"))
     assert result.ok and len(events_of(result, ToolFinished)) == 2
-    assert "run has ended" in caplog.text  # the last of them is named, not lost
+    # "other" once, what each of the two calls said itself, and one more for each write of a cost.
+    assert result.cost_usd == pytest.approx(0.001 * (3 + journal.written))
 
 
 async def test_a_cancel_reaches_a_run_whose_tool_never_stops_reporting():
@@ -666,12 +665,11 @@ async def test_a_write_that_fails_loses_no_cost_and_counts_none_twice(
     ran: list[int] = []
 
     @tool
-    def look(ctx: ToolContext) -> str:
+    def look(ctx: ToolContext) -> ToolResult:
         """Look."""
         ran.append(1)
         ctx.report_cost(5.0)
-        ctx.report_cost(1.0, child_run_id="kid")
-        return "x" * 9_000
+        return ToolResult("x" * 9_000, cost_usd=1.0, child_run_id="kid")
 
     llm = FakeLLM(calls(call("look", id="c1")), reply("done"))
 
@@ -810,10 +808,9 @@ async def _stopped_with_a_cost_unstored(root: Path, child: str | None) -> Agent:
     """An agent whose run "r" stopped when storing $1 failed."""
 
     @tool
-    def look(ctx: ToolContext) -> str:
+    def look() -> ToolResult:
         """Look."""
-        ctx.report_cost(1.0, child_run_id=child)
-        return "ok"
+        return ToolResult("ok", cost_usd=1.0, child_run_id=child)
 
     agent = Agent(
         "fake",

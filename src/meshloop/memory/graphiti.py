@@ -44,6 +44,13 @@ Guarantees, on top of the ``Memory`` ones:
 * **Bad data is skipped, not fatal.** A fact with no text or no id is left out, a naive date is
   read as UTC, a date that is not a date becomes unknown, and a score that is not a finite
   number becomes None.
+* **What a write spent on models is told once.** With ``price=``, each episode carries what its
+  extraction cost (``Episode.cost_usd``), from the tokens Graphiti's own ``token_tracker``
+  counted, and ``memory_add`` puts it in the run's budget. Graphiti counts the tokens of a
+  ``Graphiti`` object, not of a write: when writes to several groups overlap, each token is
+  counted once, but it may be on the other write. Embeddings and rerankers are in no count of
+  Graphiti's, so they are not in it. Without ``price``, or with a client that counts no
+  tokens, the cost is unknown (None), and a run with a budget ends after its first save.
 * **No secrets in errors.** A Graphiti, database or model failure becomes
   ``MemoryBackendError`` naming the step and the error's type only.
 """
@@ -51,6 +58,7 @@ Guarantees, on top of the ``Memory`` ones:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -60,13 +68,13 @@ import logging
 import threading
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from ..errors import ConfigError
-from ..types import clean_text
+from ..types import Price, clean_text
 from .base import (
     Episode,
     Fact,
@@ -144,23 +152,67 @@ def _import_graphiti() -> _Graphiti:
         ) from None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Keyed:
-    """A keyed write in flight: the digest of its text, and the task that writes it."""
+    """A keyed write in flight: the digest of its text, the task that writes it, and whether a
+    caller was told what it cost."""
 
     digest: str
     task: asyncio.Task[Episode]
+    told: bool = False
+
+    async def wait(self) -> Episode:
+        """The write's episode or its error, with its cost for the first caller that gets it. A
+        caller that stops waiting leaves the write going, and its cost to the next one."""
+        try:
+            episode = await asyncio.shield(self.task)
+        except MemoryBackendError as exc:
+            if self.told:
+                raise MemoryBackendError(str(exc)) from None
+            self.told = True
+            raise
+        told, self.told = self.told, True
+        return episode.model_copy(update={"cost_usd": 0.0}) if told else episode
+
+
+@dataclass(slots=True)
+class _Bill:
+    """What one write has spent on models so far."""
+
+    usd: float | None = 0.0
+
+
+class _Tokens:
+    """The tokens one Graphiti object has used, handed out once: to the write that asks first."""
+
+    __slots__ = ("_running", "_told")
+
+    def __init__(self) -> None:
+        self._running = 0  # writes that extract now
+        self._told = (0, 0)
+
+    def begin(self, now: tuple[int, int]) -> None:
+        if not self._running:  # what the application used meanwhile is no write's
+            self._told = now
+        self._running += 1
+
+    def end(self, now: tuple[int, int]) -> tuple[int, int]:
+        self._running -= 1
+        before, self._told = self._told, now
+        used = (now[0] - before[0], now[1] - before[1])
+        return used if min(used) >= 0 else now  # the application reset Graphiti's counter
 
 
 class _Writes:
     """The writes on one Graphiti object in this process: a lock per group being written (a
-    lock nobody holds or waits for is dropped), and the keyed writes in flight."""
+    lock nobody holds or waits for is dropped), the keyed writes in flight, and the tokens."""
 
-    __slots__ = ("keyed", "locks")
+    __slots__ = ("keyed", "locks", "tokens")
 
     def __init__(self) -> None:
         self.locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self.keyed: dict[tuple[str, str], _Keyed] = {}
+        self.tokens = _Tokens()
 
     def lock(self, group: str) -> asyncio.Lock:
         lock = self.locks.get(group)
@@ -218,6 +270,7 @@ class GraphitiMemory:
         source_type: str = "text",
         context_episodes: int = 10,
         write_timeout_s: float | None = WRITE_TIMEOUT_S,
+        price: Price | None = None,
     ) -> None:
         """
         Args:
@@ -230,6 +283,8 @@ class GraphitiMemory:
                 (look-up, save, extraction, done mark). A write that takes longer is stopped
                 and raises ``MemoryBackendError``; its episode stays ``pending``. None: no
                 limit, so a stuck call blocks the group's later writes until it returns.
+            price: what the model that Graphiti extracts with costs. When Graphiti uses two
+                (its ``small_model``), give the dearer one: the cost is then never too low.
         """
         api = _import_graphiti()
         missing = [
@@ -256,8 +311,11 @@ class GraphitiMemory:
             raise ConfigError(
                 f"context_episodes must be an int of 0 or more, got {context_episodes!r}"
             )
+        if price is not None and not isinstance(price, Price):
+            raise ConfigError(f"price must be a Price, got {type(price).__name__}")
         self.graphiti = graphiti
         self._api = api
+        self._price = price
         self._source_type = api.episode_type(source_type)
         self._context_episodes = context_episodes
         self._write_timeout_s = (
@@ -284,14 +342,14 @@ class GraphitiMemory:
                 raise ValueError(
                     f"key {key!r} already holds a different episode in group {group!r}"
                 )
-            first = await asyncio.shield(running.task)
+            first = await running.wait()
             return first.model_copy(update={"created": False})
         task = asyncio.get_running_loop().create_task(
             self._write(text, group, at, source, key, digest)
         )
-        self._writes.keyed[slot] = _Keyed(digest, task)
+        keyed = self._writes.keyed[slot] = _Keyed(digest, task)
         task.add_done_callback(functools.partial(self._writes.finished, slot))
-        return await asyncio.shield(task)  # a caller that stops waiting leaves the write going
+        return await keyed.wait()
 
     async def _write(
         self,
@@ -302,13 +360,32 @@ class GraphitiMemory:
         key: str | None,
         digest: str | None,
     ) -> Episode:
-        """One write, in its group's turn, stopped once it has held the group too long."""
+        """One write, in its group's turn, with what it spent, whether it stored anything or not."""
+        bill = _Bill()
+        try:
+            episode = await self._in_turn(text, group, at, source, key, digest, bill)
+        except MemoryBackendError as exc:
+            exc.cost_usd = bill.usd
+            raise
+        return episode.model_copy(update={"cost_usd": bill.usd})
+
+    async def _in_turn(
+        self,
+        text: str,
+        group: str,
+        at: datetime,
+        source: str,
+        key: str | None,
+        digest: str | None,
+        bill: _Bill,
+    ) -> Episode:
+        """The write, stopped once it has held its group too long."""
         async with self._writes.lock(group):
             if self._write_timeout_s is None:
-                return await self._remember(text, group, at, source, key, digest)
+                return await self._remember(text, group, at, source, key, digest, bill)
             try:
                 async with asyncio.timeout(self._write_timeout_s) as deadline:
-                    return await self._remember(text, group, at, source, key, digest)
+                    return await self._remember(text, group, at, source, key, digest, bill)
             except TimeoutError:
                 if not deadline.expired():
                     raise
@@ -324,6 +401,7 @@ class GraphitiMemory:
         source: str,
         key: str | None,
         digest: str | None,
+        bill: _Bill,
     ) -> Episode:
         episode_id = episode_uuid(group, key) if key is not None else str(uuid.uuid4())
         stored = await self._find(episode_id, group) if key is not None else None
@@ -355,21 +433,43 @@ class GraphitiMemory:
                 episode_metadata=marks,
             )
             await self._call("save an episode", lambda: self.graphiti.nodes.episode.save(node))
-        await self._call(
-            "extract the facts of an episode",
-            lambda: self.graphiti.add_episode(
-                name=source,
-                episode_body=text,
-                source_description=source,
-                reference_time=at,
-                source=self._source_type,
-                uuid=episode_id,  # extract the episode saved above; create no second one
-                previous_episode_uuids=previous,
-                group_id=group,
-            ),
-        )
+        with self._billed(bill):
+            await self._call(
+                "extract the facts of an episode",
+                lambda: self.graphiti.add_episode(
+                    name=source,
+                    episode_body=text,
+                    source_description=source,
+                    reference_time=at,
+                    source=self._source_type,
+                    uuid=episode_id,  # extract the episode saved above; create no second one
+                    previous_episode_uuids=previous,
+                    group_id=group,
+                ),
+            )
         await self._mark_done(episode_id, group, {**marks, STATE: DONE})
         return Episode(id=episode_id, group=group, source=source, at=at, created=True)
+
+    @contextlib.contextmanager
+    def _billed(self, bill: _Bill) -> Iterator[None]:
+        """Puts on ``bill`` what the models used while this holds, however it ends."""
+        price, before = self._price, _tokens_of(self.graphiti)
+        if price is None or before is None:
+            bill.usd = None
+            yield
+            return
+        self._writes.tokens.begin(before)
+        stored = False
+        try:
+            yield
+            stored = True
+        finally:
+            now = _tokens_of(self.graphiti) or before
+            used = self._writes.tokens.end(now)
+            # No episode is extracted without a model, so this client counts no tokens.
+            uncounted = stored and now == (0, 0)
+            # Many calls as one: with price tiers this can only be too high.
+            bill.usd = None if uncounted else price.ceiling(*used)
 
     async def _mark_done(self, episode_id: str, group: str, marks: dict[str, Any]) -> None:
         """Record that the episode's facts are extracted, trying twice (the update is
@@ -462,6 +562,16 @@ class GraphitiMemory:
             return await call()
         except Exception as exc:
             raise MemoryBackendError(f"Graphiti could not {what} ({type(exc).__name__})") from None
+
+
+def _tokens_of(graphiti: Any) -> tuple[int, int] | None:
+    """The input and output tokens Graphiti has counted since it was made, or None."""
+    try:
+        total = graphiti.token_tracker.get_total_usage()
+        counted = (total.input_tokens, total.output_tokens)
+    except Exception:  # a stand-in, or a client of the application's that has no tracker
+        return None
+    return counted if all(type(n) is int and n >= 0 for n in counted) else None
 
 
 def _holds(stored: Any, text: str, digest: str | None) -> bool:

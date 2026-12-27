@@ -65,9 +65,9 @@ from meshloop.journal_sqlite import SqliteJournal
 from meshloop.prompt import render
 from meshloop.secrets import SecretRegistry
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.types import Deny
+from meshloop.types import Deny, RunLimits
 from tests.conformance import test_conformance as conformance
-from tests.sdk.data import golden_loop_shapes
+from tests.sdk.data import golden_loop_shapes, golden_money_shapes
 
 DATA = Path(__file__).parent / "data"
 SAME = (
@@ -910,6 +910,7 @@ ANOTHER_TOOL: dict[str, Tool] = {
     "key_valid_s": look_up(side_effect=True, idempotent=True, key_valid_s=60.0),
     "timeout_s": look_up(timeout_s=1.0),
     "max_output_chars": look_up(max_output_chars=300),
+    "max_cost_usd": look_up(max_cost_usd=0.5),
 }
 
 
@@ -1027,6 +1028,54 @@ async def test_a_person_who_reported_an_outcome_reports_it_again():
     await agent.arun(run_id="r", outcomes={"c1": "Charged: ch_1."})
     done = await areplay(agent, "r")
     assert paused.ok and paused.calls == 1 and done.ok and done.calls == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "made"),
+    [
+        ("golden-v1-shapes-child-share", golden_money_shapes.search),
+        ("golden-v1-shapes-share-raised", golden_money_shapes.pay),
+    ],
+)
+def test_the_run_of_an_agent_with_a_share_of_its_callers_budget_replays(name, made, tmp_path):
+    """What the calling run gave it, at the start and later, is in the log, so a replay ends the run at the same place and goes on with it there. A price that would have stopped it earlier is seen."""
+    run_id, journal = old_log(tmp_path, name)
+    settings: dict[str, Any] = {
+        "model": "fake",
+        "provider": Outside(),
+        "tools": [made],
+        "journal": journal,
+        "max_output_tokens": 500,
+    }
+    same = replay(Agent(**settings, prices=golden_money_shapes.PRICES), run_id)
+    assert same.ok and same.calls == 2, same
+    dearer = {"fake": Price(input=0.0, output=100.0)}  # one reply can pass the share
+    assert not replay(Agent(**settings, prices=dearer), run_id).ok
+
+
+@pytest.mark.asyncio
+async def test_a_raise_after_a_crash_replays_wherever_the_crash_fell():
+    """A run was cut off between two calls of one reply, and whoever went on with it raised its budget. The replay did not stop there, ran the second call first, and said that the agent had changed."""
+    asks = calls(call("lookup", {"order": "7"}, id="a"), call("lookup", {"order": "8"}, id="b"))
+    log = await asyncio.to_thread(recorded, asks, reply("Done."), budget_usd=1.0)
+    assert len(log) == 8
+    for cut in range(1, len(log)):
+        journal = MemoryJournal()
+        for record in log[:cut]:
+            await journal.append("r", record)
+        asked = any(record.event.type == "model_responded" for record in log[:cut])
+        script = [reply("Done.")] if asked else [asks, reply("Done.")]
+        goes_on = Agent(
+            **BASE,
+            provider=FakeLLM(*script),
+            tools=[answering(t, "delivered, $25") for t in (look_up(), pay())],
+            journal=journal,
+            budget_usd=1.0,
+        )
+        done = await goes_on.arun(run_id="r", raise_limits=RunLimits(budget_usd=2.0))
+        assert done.ok, (cut, done.error)
+        found = await areplay(today(budget_usd=1.0), await journal.load("r"))
+        assert found.ok, (cut, found.text())
 
 
 # ---- 6. Every setting and event has a place -----------------------------------------------------

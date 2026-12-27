@@ -45,12 +45,14 @@ import copy
 import dataclasses
 import functools
 import itertools
+import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
 from typing import Any, NoReturn, TypeVar
 
 from .._controls import HookTimeout
 from .._copies import first_copies
+from .._shares import Share
 from .._subagent import AgentTool
 from ..agent import (
     _MAX_COUNT,
@@ -86,6 +88,7 @@ from ..events import (
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
 )
@@ -176,6 +179,7 @@ TOOL_KEPT: tuple[str, ...] = (
     "key_valid_s",
     "timeout_s",
     "max_output_chars",
+    "max_cost_usd",
 )
 TOOL_REPLACED: tuple[str, ...] = ("verify",)
 # The events a replay can bring about again, and compares. A test checks that every event of the
@@ -204,8 +208,11 @@ COMPARED: frozenset[str] = frozenset(
 )
 # Events that only say again what the others show. A replay skips them in both logs, so a log
 # from before one existed still replays.
-# (What a call spent beside its result is given back all the same: a budget counts it.)
-NOT_COMPARED: frozenset[str] = frozenset({"run_paused", "run_picked_up", "tool_spent"})
+# (What a call spent beside its result is given back all the same: a budget counts it.
+# ``tool_reserved`` follows from the tool's own ``max_cost_usd``, so today's loop writes its own.)
+NOT_COMPARED: frozenset[str] = frozenset(
+    {"run_paused", "run_picked_up", "tool_reserved", "tool_spent"}
+)
 # Events of a run that no replay can play: what an agent run as a tool did meanwhile is in that
 # agent's log, not in this one.
 REFUSED: frozenset[str] = frozenset({"children_waiting"})
@@ -232,7 +239,7 @@ _IGNORED: dict[str, frozenset[str]] = {
     "compaction_failed": frozenset({"usage", "cost_usd", "error"}),
     "answer_rejected": frozenset({"feedback"}),  # the next request shows it
     "outcome_requested": frozenset({"note"}),
-    "tool_started": frozenset({"idempotency_key", "attempt_id"}),
+    "tool_started": frozenset({"idempotency_key", "attempt_id", "reserved_usd"}),
     "tool_finished": frozenset({"duration_ms", "cost_usd", "verdict_note"}),
     "tool_output_stored": frozenset({"duration_ms", "cost_usd", "verdict_note"}),
     "run_finished": frozenset({"error"}),
@@ -608,6 +615,8 @@ class _Recording:
         self.events: list[Event] = []
         # What calls spent beside their results, each with how many compared events it follows.
         self.spent: list[tuple[int, ToolSpent]] = []
+        # How many attempts of each read-only call set aside what they can cost.
+        self.reserved = Counter(e.call_id for e in events if isinstance(e, ToolReserved))
         for event in events:
             if self.compares(event):
                 self.events.append(event)
@@ -762,8 +771,10 @@ def _refuse_what_cannot_be_replayed(run_id: str, events: Sequence[Event]) -> Non
 def _new_drives(events: Sequence[Event]) -> list[int]:
     """The places in a log where a new step may be another process's: before a person decides
     what the run had paused for, before one, or the tool's check, says what a call did that was
-    cut off, and before a call starts again that started since the last such place. A hook is asked before anything of a step runs, so the
-    calls that are open when one ends the run were cut off too."""
+    cut off, before the limits are raised (only a new ``arun`` does that, and the run may have been
+    cut off in the middle of a step), and before a call starts again that started since the last
+    such place. A hook is asked before anything of a step runs, so the calls that are open when one
+    ends the run were cut off too."""
     places: list[int] = []
     started: set[str] = set()
     requested = {event.call.id for event in events if isinstance(event, ApprovalRequested)}
@@ -773,6 +784,7 @@ def _new_drives(events: Sequence[Event]) -> list[int]:
         told = (
             asked
             or _is_settled(event)
+            or isinstance(event, LimitsRaised)
             or (isinstance(event, ToolFinished) and event.reported)
             or (isinstance(event, ApprovalDecided) and event.call_id in requested)
         )
@@ -926,6 +938,7 @@ class _Player(Hooks):
         self.unpriced: list[int] = []
         self.counted = False
         self._unspent = list(recorded.spent)
+        self._reserved = Counter[str]()  # by call: see _announce
         self._asked_hooks = False  # since costs were last stored
         if agent._can_count:  # only then is the replay a provider that can count, too
             self.count_tokens = self._fits_as_then
@@ -958,6 +971,7 @@ class _Player(Hooks):
             "_key_too_old": self._key_too_old,
             "_send_back": self._send_back,
             "_store_late_costs": self._store_late_costs,
+            "_announce": self._announce,
         }.items():
             object.__setattr__(twin, name, value)
         return twin
@@ -973,7 +987,7 @@ class _Player(Hooks):
                     _input_of(recorded.started) if not done else None,
                     run_id=recorded.run_id,
                     cancel=self._cancel,
-                    parent=_parent_of(recorded.started) if not done else None,
+                    parent=self._parent(done),
                     **said,
                 )
             except BaseException as raised:
@@ -1008,6 +1022,8 @@ class _Player(Hooks):
         outcomes: dict[str, str] = {}
         asked = {e.call.id for e in self.tape.events if isinstance(e, ApprovalRequested)}
         for event in self._recorded.events[len(self.tape.events) :]:
+            if isinstance(event, LimitsRaised) and event.by_parent:
+                continue  # _parent
             if isinstance(event, LimitsRaised) and not (raised or approvals or outcomes):
                 raised = event.limits
             elif isinstance(event, ApprovalDecided) and event.call_id in asked and not outcomes:
@@ -1017,6 +1033,21 @@ class _Player(Hooks):
             else:
                 break
         return {"raise_limits": raised, "approvals": approvals, "outcomes": outcomes}
+
+    def _parent(self, done: int) -> ToolContext | None:
+        """The call that runs this agent, where it gives the run something: at its start, and
+        where it raised its limits. The person who raised them may have been that call too."""
+        event = self._recorded.events[done] if done < len(self._recorded.events) else None
+        if not done:
+            return _parent_of(self._recorded.started)
+        if not isinstance(event, LimitsRaised):
+            return None
+        given = event.share_usd if event.by_parent else None
+        budget = event.limits.budget_usd or self._agent._limits(self._state()).budget_usd
+        return _parent_of(self._recorded.started, budget, given, raised=event.by_parent)
+
+    def _state(self) -> RunState:
+        return RunState.from_events(self.tape.events)
 
     def _next(self) -> Event | None:
         """What the log says happened after all that the replay has done."""
@@ -1272,19 +1303,54 @@ class _Player(Hooks):
         attempt that was cut off or by a hook, so the budget counts it here too.
 
         What the log holds right before a call runs may be what a hook spent once it was decided
-        to run it. The next decision did not count that, so it waits for the hooks here too."""
+        to run it. The next decision did not count that, so it waits for the hooks here too.
+        Or it is what the call itself reported while it ran. Of a read-only one the log does not
+        say which, but it says that the call ran: so its amounts keep no call from starting here,
+        and are counted with its result."""
         turns, place, event = run.state.turns, len(self.tape.events), self._next()
         deciding = errors is None and not self._asked_hooks
         ran = event is not None and (isinstance(event, ToolStarted) or _ended_by_itself(event))
         if deciding and (ran or isinstance(event, StopRequested)):
             place -= 1
+        after_hooks = errors is None and self._asked_hooks
         self._asked_hooks = False
-        for event in self._now_spent(
-            place,
-            lambda e: e.turn <= len(turns) and turns[e.turn - 1].call(e.call_id) is not None,
-        ):
+
+        def is_due(spent: ToolSpent) -> bool:
+            if spent.turn > len(turns) or turns[spent.turn - 1].call(spent.call_id) is None:
+                return False
+            following = self._recorded.next_of(spent.call_id, self.tape.events)
+            return not (after_hooks and following is not None and _ended_by_itself(following))
+
+        for event in self._now_spent(place, is_due):
             cost = (event.cost_usd, event.child_run_id)
             await run.spend(event.turn, event.call_id, [cost], errors)
+
+    async def _announce(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        halted: Callable[[], bool],
+        errors: list[Exception],
+        started: ToolStarted | None = None,
+    ) -> bool:
+        """Around ``Agent._announce``: a read-only call that a crash cut off leaves nothing in the
+        log but what it had set aside, and that stays counted. A replay runs the call once, so it
+        sets as much aside here as the log says, before the call has its result."""
+        agent = self._agent
+        if not await Agent._announce(agent, run, call, turn, halted, errors, started):
+            return False
+        most = agent._most_of_tool(run.state, call)
+        if started is not None or not most:
+            return True
+        self._reserved[call.id] += 1
+        while self._reserved[call.id] < self._recorded.reserved[call.id]:
+            self._reserved[call.id] += 1
+            again = ToolReserved(
+                turn=turn, call_id=call.id, reserved_usd=most, attempt_id=uuid.uuid4().hex
+            )
+            await run.append(again, hook_errors=errors)
+        return True
 
     def _now_spent(self, place: int, wanted: Callable[[ToolSpent], bool]) -> list[ToolSpent]:
         """Takes the wanted amounts that the log holds before its compared event ``place``."""
@@ -1331,17 +1397,27 @@ def _input_of(started: RunStarted) -> RunInput:
     return [*parts, started.input[end:]]
 
 
-def _parent_of(started: RunStarted) -> ToolContext | None:
-    """The call that started the run, when an agent used as a tool made it. The run got a share
-    of what was left of the other run's budget, and only its log says how much."""
+def _parent_of(
+    started: RunStarted,
+    budget: float | None = None,
+    share: float | None = None,
+    *,
+    raised: bool | None = None,
+) -> ToolContext | None:
+    """The call that started the run, when an agent used as a tool made it. The run got a part
+    of what was left of the other run's budget, and only its log says how much: at its start, or,
+    with ``raised``, in the raise that comes next."""
     if started.parent_run_id is None or started.parent_call_id is None:
         return None
+    if raised is None:
+        budget, share = started.limits.budget_usd, started.share_usd
     return ToolContext(
         run_id=started.parent_run_id,
         call_id=started.parent_call_id,
         turn=1,
         idempotency_key=started.run_id,
-        budget_left_usd=started.limits.budget_usd,
+        budget_left_usd=budget if share is None else share,
+        _share=Share(0.0, share is not None, False, bool(raised)),
     )
 
 
@@ -1360,6 +1436,7 @@ class _AgentAsDescribed(Tool):
             key_valid_s=tool.key_valid_s,
             timeout_s=tool.timeout_s,
             max_output_chars=tool.max_output_chars,
+            max_cost_usd=tool.max_cost_usd,
         )
         self._parse = tool.parse
 

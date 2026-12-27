@@ -207,6 +207,26 @@ STOP_HOLDS = (
 )
 TOO_MANY = "no call of a reply that passes max_tool_calls runs, whoever continues the run"
 HANGS = "a hook or approve() that hangs ends in a clear outcome and lets go of the run's lease"
+QUEUE = (
+    "once the budget is spent, no call of the reply that is still waiting for its turn starts: "
+    "only those already running go on"
+)
+AT_ONCE = (
+    "what a tool reports while it runs is in the run's log at once, and counted once, so a process "
+    "killed later in that call loses none of it"
+)
+RESERVED = (
+    "a call whose tool says the most it can cost counts for that until it has ended, so a crash in "
+    "it, or calls beside it, pass the budget by at most one such call"
+)
+SHARES = (
+    "agents that run side by side together pass the budget of the run that called them by at most "
+    "one model call, as one agent alone would"
+)
+HELD = (
+    "an agent that waits for a person keeps what is left of its share, and no other call of that "
+    "reply starts or goes on until it is done, so agents that wait add nothing to that one call"
+)
 RAISED = (
     "a run that a limit ended goes on only when the caller raises that limit, and repeats nothing"
 )
@@ -399,6 +419,8 @@ KEY_LIFE = (
 
 AGENT = "src/meshloop/agent.py"
 CONTROLS = "src/meshloop/_controls.py"
+COSTS = "src/meshloop/_costs.py"
+SHARES_PY = "src/meshloop/_shares.py"
 SUBAGENT = "src/meshloop/_subagent.py"
 STATE = "src/meshloop/state.py"
 OTEL = "src/meshloop/otel.py"
@@ -450,10 +472,10 @@ MUTANTS: tuple[Mutant, ...] = (
         AGENT,
         """        if cancelled:
             return "cancelled", Finish(StopReason.CANCELLED)
-        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
+        if limits.budget_usd is not None and used_up(state.cost_usd, limits.budget_usd):
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
             return "budget", Finish(StopReason.BUDGET, error=spent)""",
-        """        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
+        """        if limits.budget_usd is not None and used_up(state.cost_usd, limits.budget_usd):
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
             return "budget", Finish(StopReason.BUDGET, error=spent)
         if cancelled:
@@ -1117,12 +1139,10 @@ MUTANTS: tuple[Mutant, ...] = (
         "once-tool-starts-alike",
         ONCE,
         AGENT,
-        """                        attempt_id=uuid.uuid4().hex,
-                    ),
-                    hook_errors=errors,""",
-        """                        attempt_id="the-same-every-time",
-                    ),
-                    hook_errors=errors,""",
+        """                    # records, so the journal refuses the second before its tool runs.
+                    attempt_id=uuid.uuid4().hex,""",
+        """                    # records, so the journal refuses the second before its tool runs.
+                    attempt_id="the-same-every-time",""",
         "two drivers write the same tool_started, so the journal takes the second for a retry",
     ),
     Mutant(
@@ -1870,8 +1890,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "child-budget-not-shared",
         CHILD_SPEND,
         AGENT,
-        "budget_left_usd=left / shares if left is not None else None,",
-        "budget_left_usd=left,",
+        "left_for_agents(state, self.agent._limits(state), call.id, shares)",
+        "left_for_agents(state, self.agent._limits(state), call.id, 1)",
         "each of four children side by side gets all that is left",
     ),
     Mutant(
@@ -2715,7 +2735,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "exact-budget-goes-on",
         EXACT_BUDGET,
         AGENT,
-        "        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:",
+        "        if limits.budget_usd is not None and used_up(state.cost_usd, limits.budget_usd):",
         "        if limits.budget_usd is not None and state.cost_usd > limits.budget_usd:",
         "a run that has spent exactly its budget pays for another step",
     ),
@@ -3107,8 +3127,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "stop-the-next-side-effect-starts",
         STOP_RUN,
         AGENT,
-        "            stopped = run.state.stop_request is not None\n",
-        "            stopped = False\n",
+        "            return self._stop(run.state, self._limits(run.state), cancelled=False) is not None\n",
+        "            return False\n",
         "a tool stopped the run, and the email the same reply asked for next still goes out",
     ),
     Mutant(
@@ -3182,9 +3202,200 @@ MUTANTS: tuple[Mutant, ...] = (
         "raise-an-ended-run-stays-ended",
         RAISED,
         AGENT,
-        "            if not records or (ended and raise_limits is None):\n",
+        "            if not records or (ended and raise_limits is None and parent is None):\n",
         "            if not records or ended:\n",
         "the raise is ignored without a word, and the old end comes back",
+    ),
+    Mutant(
+        "raise-behind-the-callers-back",
+        RAISED,
+        AGENT,
+        "        if parent is None and started is not None and started.parent_run_id is not None:\n",
+        "        if False:\n",
+        "an agent's run whose end its caller has read, and acted on, goes on all the same",
+    ),
+    # Layer 7: how far a budget can be passed (tests/sdk/test_budget_bounds.py). The queue.
+    Mutant(
+        "queue-looks-at-everything-but-money",
+        QUEUE,
+        AGENT,
+        "            return self._stop(run.state, self._limits(run.state), cancelled=False) is not None\n",
+        "            return run.state.stop_request is not None\n",
+        "a stop reaches the calls that wait, and what the ones before them spent does not",
+    ),
+    Mutant(
+        "queue-a-free-place-is-enough",
+        QUEUE,
+        AGENT,
+        "                    if queued and halted():",
+        "                    if queued and _is_set(cancel):",
+        "a call that waited for a place looks only at the cancel: 60 paid searches for a budget of 5",
+    ),
+    Mutant(
+        "queue-everybody-starts-at-once",
+        QUEUE,
+        AGENT,
+        "asyncio.Semaphore(self.max_parallel_tools or max(1, len(ready)))",
+        "asyncio.Semaphore(max(1, len(ready)))",
+        "max_parallel_tools does nothing, so no call waits and none sees the spend",
+    ),
+    # Layer 7: what a tool reports is stored while it runs.
+    Mutant(
+        "at-once-only-with-the-result",
+        AT_ONCE,
+        AGENT,
+        "            ctx._costs.at_once = run.at_once  # what it",
+        "            ctx._costs.at_once = None  # what it",
+        "what a call reported is in memory until it ends, and a kill takes it along",
+    ),
+    Mutant(
+        "at-once-the-thread-does-not-wait",
+        AT_ONCE,
+        TOOLS,
+        "        at_once.wait()\n",
+        "        at_once.soon()\n",
+        "a sync tool goes on before the log holds the amount",
+    ),
+    Mutant(
+        "at-once-await-does-not-wait",
+        AT_ONCE,
+        COSTS,
+        "        if self._at_once is not None:\n            yield",
+        "        if False:\n            yield",
+        "await ctx.report_cost() returns before the log holds the amount",
+    ),
+    Mutant(
+        "at-once-a-hook-comes-first",
+        AT_ONCE,
+        AGENT,
+        "        return self.toolbox.verifier(call.name) is not None or any(map(_reads_results, self.hooks))\n",
+        "        return False\n",
+        "a check or a hook that hangs after the call holds back what the call has spent",
+    ),
+    Mutant(
+        "at-once-two-writers-take-the-same-amount",
+        AT_ONCE,
+        AGENT,
+        "        async with run.storing:  # after what is being stored at once: it would be counted twice\n",
+        "        async with contextlib.AsyncExitStack():\n",
+        "an amount whose write is under way is written by the end of the step as well",
+    ),
+    # Layer 7: a call whose tool says the most it can cost.
+    Mutant(
+        "reserved-nobody-looks-at-the-others",
+        RESERVED,
+        AGENT,
+        "            if halted() or self._past_share(run.state, most) is not None:\n",
+        "            if self._past_share(run.state, most) is not None:\n",
+        "calls side by side set their most aside and never see that the budget is spoken for",
+    ),
+    Mutant(
+        "reserved-a-lost-attempt-costs-nothing",
+        RESERVED,
+        STATE,
+        "            self._lost_tool_cost += lost.left\n",
+        "            pass\n",
+        "a call is cut off and runs again, and what its first attempt may have spent is forgotten",
+    ),
+    Mutant(
+        "reserved-a-timeout-settles-it",
+        RESERVED,
+        STATE,
+        "        if not cut_off:\n            self._tool_holds",
+        "        if True:\n            self._tool_holds",
+        "a call cut off by its deadline reported nothing, so it counts as free",
+    ),
+    Mutant(
+        "reserved-the-budget-does-not-count-it",
+        RESERVED,
+        STATE,
+        "        return self._lost_cost + calls + self.tool_reserved_usd\n",
+        "        return self._lost_cost + calls\n",
+        "the reservation is in the log and in no sum",
+    ),
+    Mutant(
+        "reserved-agents-start-beside-paid-calls",
+        RESERVED,
+        AGENT,
+        "            apart += [paid, rest] if agents and paid else [others]\n",
+        "            apart += [others]\n",
+        "the agents of a reply share all that is left, and so do its paid calls",
+    ),
+    # Layer 7: agents side by side share what is left.
+    Mutant(
+        "shares-the-next-call-is-not-counted",
+        SHARES,
+        AGENT,
+        "fits(state.cost_usd + most, share)",
+        "fits(state.cost_usd, share)",
+        "each of the agents may pass its share by a call, so together they pass by one each",
+    ),
+    Mutant(
+        "shares-an-agent-stopped-by-its-share-is-over",
+        SHARES,
+        SUBAGENT,
+        "        if self._is_short(result) and self._may_get_more(result, ctx):\n",
+        "        if False:\n",
+        "an agent that its share stopped ends with an error, and its work is paid for again",
+    ),
+    Mutant(
+        "shares-are-not-handed-on",
+        SHARES,
+        AGENT,
+        "        together = shares > 1 or state.share_usd is not None\n",
+        "        together = shares > 1\n",
+        "an agent that one with a share calls spends as if it were alone, and may pass that share",
+    ),
+    Mutant(
+        "shares-an-old-one-stays",
+        SHARES,
+        SHARES_PY,
+        "        other = other or not fits(now.budget_usd, budget)\n",
+        "        pass\n",
+        "an agent that goes on late spends its first share, though the others have used that money",
+    ),
+    Mutant(
+        "shares-a-retry-is-free",
+        SHARES,
+        AGENT,
+        "        return most * self._attempts if most is not None else None\n",
+        "        return most\n",
+        "a share has room for one attempt of a call that the provider sends three times",
+    ),
+    # Layer 7: agents beside others that wait for a person.
+    Mutant(
+        "held-the-others-go-on",
+        HELD,
+        AGENT,
+        "        if waiting:\n            return [waiting]\n",
+        "",
+        "each agent that ran short goes on alone, and passes the budget by its last call, while the "
+        "one that waits still has its whole share",
+    ),
+    Mutant(
+        "held-an-agent-that-can-go-on-is-over",
+        HELD,
+        SUBAGENT,
+        "        return self.agent._more_for(RunState.from_events(list(result.events)), ctx) is not None\n",
+        "        return False\n",
+        "an agent uses its share up once the person has answered, and its caller, which has more "
+        "for it, reads that it failed",
+    ),
+    Mutant(
+        "held-money-is-given-twice",
+        HELD,
+        SHARES_PY,
+        "    free = left - sum(state.child_holds.values())\n",
+        "    free = left\n",
+        "what an agent that waits for a person may still spend goes to another one as well",
+    ),
+    Mutant(
+        "held-a-hold-does-not-shrink",
+        HELD,
+        STATE,
+        "            self.child_holds[event.call_id] = max(0.0, held - max(0.0, more))\n",
+        "            pass\n",
+        "after a crash an agent gets what it held before, on top of what it has spent since",
     ),
     # Layer 1: A bug in on_tool_result.
     Mutant(
@@ -3215,8 +3426,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "kept-back-the-next-side-effect-starts",
         KEPT_BACK,
         AGENT,
-        "            return _is_set(cancel) or stopped or run.result_hook_failed\n",
-        "            return _is_set(cancel) or stopped\n",
+        "            if _is_set(cancel) or run.result_hook_failed:\n",
+        "            if _is_set(cancel):\n",
         "the hook that cleans results is broken, and the reply's next email goes out",
     ),
     Mutant(

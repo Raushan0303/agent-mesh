@@ -81,6 +81,11 @@ class Episode(Frozen):
 
     ``created`` is False when an earlier call with the same key had already remembered this
     episode, so this call changed nothing. ``at`` must be timezone-aware and is kept in UTC.
+
+    ``cost_usd`` is what storing it cost in calls to models, for a backend that makes any: the
+    ``memory_add`` tool counts it in the run's cost and budget. None: it made calls and cannot
+    say what they cost, so a run with a budget cannot go on. A backend must tell each amount to one
+    caller only, so a repeat of a key that made no calls says 0.
     """
 
     id: str = Field(min_length=1)
@@ -88,6 +93,7 @@ class Episode(Frozen):
     source: str
     at: datetime
     created: bool
+    cost_usd: float | None = Field(default=0.0, ge=0, allow_inf_nan=False)
 
     @field_validator("at")
     @classmethod

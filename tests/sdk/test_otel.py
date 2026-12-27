@@ -1314,6 +1314,7 @@ EVENT_SPANS = {
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
     "tool_finished": "an execute_tool span, or a reported or verified outcome on the segment",
     "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
+    "tool_reserved": "nothing of its own: what it holds is in the cost of the segment",
     "tool_spent": "nothing of its own: its amount is in the cost of the segment",
     "children_waiting": "ends the segment: the run waits for agents its tools run",
     "approval_requested": "an event; the last of a pause ends the segment",

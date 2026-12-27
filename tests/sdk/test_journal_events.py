@@ -85,6 +85,7 @@ from meshloop.events import (
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
     VerdictKind,
@@ -278,6 +279,14 @@ OTHER_SHAPES = [
     ),
     pytest.param(AnswerRejected(turn=3, feedback="Answer with JSON."), id="answer_rejected"),
     pytest.param(LimitsRaised(limits=RunLimits(budget_usd=2.5)), id="limits_raised"),
+    pytest.param(
+        LimitsRaised(limits=RunLimits(), by_parent=True, share_usd=0.25),
+        id="limits_raised by the run that called this one",
+    ),
+    pytest.param(
+        ToolReserved(turn=1, call_id="call_9", reserved_usd=0.25, attempt_id="d4" * 16),
+        id="tool_reserved",
+    ),
     pytest.param(
         ModelRequested(turn=3, reserved_usd=None, attempt_id="c3" * 16),
         id="model_requested whose worst case cannot be bounded",
@@ -635,6 +644,7 @@ async def test_the_test_data_has_one_of_every_event_type():
         "answer_rejected",
         "limits_raised",
         "run_picked_up",
+        "tool_reserved",
         "tool_spent",
         "children_waiting",
     }
@@ -3939,6 +3949,11 @@ GOLDEN_ENDINGS = {
     # Agents called by agents, a tool's cost and outside input: golden_agent_shapes.py.
     "golden-v1-shapes-tool-costs": StopReason.ANSWER,
     "golden-v1-shapes-child-run": StopReason.ANSWER,
+    # A tool's own bound, and the shares of agents side by side: golden_money_shapes.py.
+    "golden-v1-shapes-agents-share": StopReason.ANSWER,
+    "golden-v1-shapes-child-share": StopReason.ANSWER,
+    "golden-v1-shapes-share-raised": StopReason.ANSWER,
+    "golden-v1-shapes-share-held": StopReason.ANSWER,
 }
 
 
@@ -4127,7 +4142,14 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     covers("tool_output_stored", "cost_usd", values=[0.005])
     assert values_at(records, "tool_spent", "child_run_id")
     waiting = [c for found in values_at(records, "children_waiting", "children") for c in found]
-    assert [c["stop_reason"] for c in waiting] == ["needs_approval", None]
+    assert {c["stop_reason"] for c in waiting} == {"needs_approval", None, "budget"}
+    # A tool's own bound, and what agents side by side may spend. False and null are not stored.
+    assert all(values_at(records, "tool_reserved", "reserved_usd"))
+    assert kinds("tool_started", "reserved_usd") == {"float"}
+    assert kinds("run_started", "share_usd") == {"float"}
+    covers("limits_raised", "by_parent", values=[True])
+    assert kinds("limits_raised", "share_usd") == {"float"}
+    assert {type(c["holds_usd"]) for c in waiting if "holds_usd" in c} == {float}
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 

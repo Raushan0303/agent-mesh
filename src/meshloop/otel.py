@@ -116,6 +116,7 @@ from .events import (
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
 )
@@ -1286,7 +1287,7 @@ class _Trace:
                 pass  # what follows shows it: another model call, or a new segment
             case RunPickedUp():
                 pass  # the segment it begins is what a trace shows of it
-            case ToolSpent():
+            case ToolSpent() | ToolReserved():
                 pass  # money only: the segment's cost holds it, read from the fold
             case ChildrenWaiting():
                 pass  # the segment ends here, with the reason (see _maybe_end)

@@ -325,6 +325,7 @@ TOOL_IN_KEY: Mapping[str, object] = MappingProxyType(
         "max_output_chars": 20_000,
         "verify": None,
         "key_valid_s": 86_400.0,
+        "max_cost_usd": None,
     }
 )
 # Not in the key: a function tool's function is code (ADR 0005, Limits). Its name, docstring
@@ -338,7 +339,7 @@ def agent_key(agent: Agent) -> str:
     covers) and of every other setting that changes what its runs do (``IN_KEY``): the turn
     and output limits, the loop limit, its own budget, when and how it compacts, the
     temperature, the reasoning effort, its prices, whether it has an approve function, each
-    tool's timeout and output limit and whether it has a check (``verify``), and its
+    tool's timeout, output limit and ``max_cost_usd`` and whether it has a check (``verify``), and its
     provider's settings that change the request (``THROUGH_PROVIDER``). Not covered
     (``NOT_IN_KEY``): how its provider reaches the model, its metadata and journal, and the
     code of its tools, hooks and approve function."""

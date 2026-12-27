@@ -378,8 +378,24 @@
   "LimitsRaised": {
    "additionalProperties": false,
    "properties": {
+    "by_parent": {
+     "default": false,
+     "type": "boolean"
+    },
     "limits": {
      "$ref": "#/$defs/RunLimits"
+    },
+    "share_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     },
     "type": {
      "const": "limits_raised",
@@ -956,6 +972,18 @@
     "run_id": {
      "type": "string"
     },
+    "share_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "system": {
      "anyOf": [
       {
@@ -1265,6 +1293,37 @@
    ],
    "type": "object"
   },
+  "ToolReserved": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "call_id": {
+     "type": "string"
+    },
+    "reserved_usd": {
+     "minimum": 0,
+     "type": "number"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_reserved",
+     "default": "tool_reserved",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "reserved_usd",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
   "ToolSpent": {
    "additionalProperties": false,
    "properties": {
@@ -1326,6 +1385,18 @@
     "name": {
      "type": "string"
     },
+    "reserved_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "turn": {
      "type": "integer"
     },
@@ -1374,6 +1445,18 @@
    "properties": {
     "call_id": {
      "type": "string"
+    },
+    "holds_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     },
     "note": {
      "anyOf": [
@@ -1445,6 +1528,7 @@
      "stop_requested": "#/$defs/StopRequested",
      "tool_finished": "#/$defs/ToolFinished",
      "tool_output_stored": "#/$defs/ToolOutputStored",
+     "tool_reserved": "#/$defs/ToolReserved",
      "tool_spent": "#/$defs/ToolSpent",
      "tool_started": "#/$defs/ToolStarted"
     },
@@ -1474,6 +1558,9 @@
     },
     {
      "$ref": "#/$defs/ToolStarted"
+    },
+    {
+     "$ref": "#/$defs/ToolReserved"
     },
     {
      "$ref": "#/$defs/ToolFinished"

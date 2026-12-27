@@ -139,6 +139,8 @@ def _tool(name: str, world: World, dice: random.Random) -> Tool:
         settings["key_valid_s"] = dice.choice([None, 86_400.0, 1e-9])
     if dice.random() < 0.6 and (asks or acts or idempotent):
         settings["verify"] = check
+    if dice.random() < 0.3:
+        settings["max_cost_usd"] = 0.004
     return tool(
         name=name,
         description="Does something.",
@@ -191,7 +193,7 @@ def _maker(world: World, dice: random.Random, *, helper: bool = False) -> Callab
         "system": "You help.",
         "prices": {"m": Price(input=1, output=2)},
         "hook_timeout_s": 0.01,
-        "max_turns": 3 if helper else 6,
+        "max_turns": 3 if helper else (12 if compacts else 6),  # a summary needs old turns
         "budget_usd": budget,
         "max_output_tokens": 200 if budget else dice.choice([None, 200]),
         "loop_limit": dice.choice([None, 2, 3]),

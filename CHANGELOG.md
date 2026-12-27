@@ -5,6 +5,65 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: how far a run can pass its budget
+
+Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
+
+- Once the budget is spent, no call of a reply that still waits for its turn starts. Before, only the
+  next reply looked at the budget: one reply that asked for 500 paid searches with $0.05 to spend ran
+  all 500. Now the run goes over by the calls that were running at that moment, and those that never
+  started run after a raise (HL-7).
+- What a tool reports with `ctx.report_cost(usd)` is in the run's log before the call returns, and not
+  only with the tool's result: a process killed later in that call lost it. In an async tool, write
+  `await ctx.report_cost(usd)`; without the `await` it still works, and is stored a moment later. Each
+  report of a sync tool now waits for one write of the log, for at most 5 seconds (COST-N2).
+- `tool(max_cost_usd=0.05)`, new: the most one call can cost. The run counts that much as spent from
+  before the call starts until it has ended, so a call that a crash or a timeout cut off counts for its
+  most, and calls side by side pass the budget by one of them at most. A tool that spends more is
+  logged as a WARNING. Without it, what a killed call had not reported yet is still lost (HL-8).
+- Agents side by side (`as_tool`) get an equal share of what is left, and make no model call that could
+  take them past it. Before, each of them could pass the budget by one call: eight of them spent $0.48
+  of a $0.001 budget, and now $0.06. One that its share stopped goes on when the others are done, one
+  at a time, in the same run (COST-N4). The agents that such an agent calls itself get parts of its
+  share, under the same rule. What an agent that waits for a person has left of its share
+  (`WaitingChild.holds_usd`) is given to no other, and no other call of that reply starts or goes on
+  until it is done.
+- A share has room for every attempt that the provider may make for one call: its `max_retries`, a new
+  optional attribute of a provider (both built-in ones have it). A provider that retries and does not
+  say so counts as one that does not.
+- A reply that asks for agents and for tools with a `max_cost_usd` runs those tools first, and the
+  agents share what is left. Before, each side had the whole budget: $2.05 spent of $1.00.
+- A run whose agent was cut off a second time at a spent budget says `outcome_unknown` again, and names
+  the run to go on with.
+- `replay` no longer says that a run changed when its limits were raised after a crash.
+- A budget is spent when the cost is within a rounding error of it. Ten calls of $0.01 add up to a
+  little less than $0.10, and that rest bought an eleventh.
+- A paid call that was cut off and has run again is logged as a WARNING when its tool names no
+  `max_cost_usd`: what the first attempt had not reported is in no budget.
+- An agent that its caller's budget stopped is no longer over: `raise_limits=` on the caller goes on
+  with that same run. Before, the model read an error, asked again, and paid for the work again. Its
+  runs are in `result.waiting_children` with the stop reason `budget`.
+- A raise of the caller's budget also reaches an agent that waits for a person: it is written in that
+  agent's own log. An agent's own `budget_usd` stays the most it can get.
+- `raise_limits=` on the run of an agent that ended is refused (`ValueError`) when its caller has read
+  how it ended: raise the caller's instead. Before, that run went on behind its caller's back.
+- `arun(run_id=..., parent=ctx)` on a run that has ended goes on with it when `ctx` has more budget
+  for it than it had. In every other case it returns the result, as before.
+- `memory_add` counts what the backend spent on the model calls of a write: `Episode.cost_usd` and
+  `MemoryBackendError.cost_usd` (0 by default; None says that nobody knows). `GraphitiMemory(price=...)`
+  works it out from the tokens that Graphiti counts. **Without `price=` it is unknown, so a run with a
+  budget ends with `error` after its first save.** The cost of embeddings, of a reranker and of a
+  search is not counted. `memory_tools(add_max_cost_usd=...)` is `max_cost_usd` for a save (COST-N3).
+- `RunResult.cost_by_model` holds the calls that wrote a summary too, so its sum is the cost of the
+  run's model replies. What tools spent and lost attempts are in no part of it (COST-N5).
+- Tool costs that add up to more than a float can hold make the cost unknown; it was infinite.
+- `max_turns`, `max_tool_calls` and `loop_limit` do not reach the agents a run calls: each has its own.
+  README-meshloop.md and DESIGN.md now say so, and why (HL-9).
+- New in the log: the event `tool_reserved`, `tool_started.reserved_usd`, `run_started.share_usd`,
+  `limits_raised.by_parent` and `share_usd`, and `holds_usd` of an agent in `children_waiting`,
+  which may give the reason `budget`. The new fields are written only when they are used, and older
+  logs load and fold as they did. An older meshloop refuses a log that holds one of them.
+
 ### Changed: a failed side effect
 
 - A side effect that fails is an ordinary error only when its failure proves that nothing was done.

@@ -14,7 +14,7 @@ guarantees that have no proof row yet.
 
 ## The log
 
-Twenty-two event types (`src/meshloop/events.py`), stored as numbered records
+Twenty-three event types (`src/meshloop/events.py`), stored as numbered records
 `{"v": 1, "seq": n, "at": <unix seconds>, "event": {...}}`:
 
 | Event | Written when | Why it exists |
@@ -27,6 +27,7 @@ Twenty-two event types (`src/meshloop/events.py`), stored as numbered records
 | `context_compacted` | the summary is there | the summary, the side effects those turns did (`actions`, from the log), and the call's cost: every later request is built from it |
 | `compaction_failed` | the summary call failed, or its reply was not usable | as `model_failed`, and for a reply that came and was not usable (`replied`) its tokens and cost; the run goes on without the summary if it can |
 | `tool_started` | right before a side-effecting tool runs, once per attempt | an intent record: a crash after this leaves a trace. Its random `attempt_id` makes two drivers' starts differ, so the journal refuses the second before its tool runs |
+| `tool_reserved` | right before a read-only call runs whose tool says the most it can cost (`max_cost_usd=`); a side effect has the amount in its `tool_started` | that amount (`reserved_usd`) and a random `attempt_id`: a call that a crash cuts off still counts for it |
 | `tool_finished` | after each tool call, or when a person reports what a cut-off call did | exactly the text the model will read, or an error kind; `stop` when the tool returned `StopRun` |
 | `tool_output_stored` | right before the `tool_finished` of a result too long to show whole (`offload_over_chars`) | the whole text and its handle; `tool_finished` then holds a preview, and `read_result` pages the text back |
 | `approval_requested` | a call needs a person's decision | the question, once per call |
@@ -36,7 +37,7 @@ Twenty-two event types (`src/meshloop/events.py`), stored as numbered records
 | `run_paused` | last, each time the run stops to wait for a person | the calls it waits for, and whether for a decision or for an outcome |
 | `stop_requested` | a `before_tool` hook returned `StopRun` | the run ends with this reason, whoever continues it |
 | `answer_rejected` | an answer did not match `output_type` and may be tried again (`output_retries`) | the message the model reads next, so a resume sends the same one |
-| `limits_raised` | the caller raised limits of the run (`raise_limits=`) | the new limits, which hold from here on. The one event that may follow `run_finished` |
+| `limits_raised` | the caller raised limits of the run (`raise_limits=`) | the new limits, which hold from here on, and for an agent's run whether its caller gave them (`by_parent`, `share_usd`). The one event that may follow `run_finished` |
 | `run_finished` | last | the stop reason. A finished run is not continued, unless a limit ended it and the caller raises that limit |
 
 `seq` numbers a run's events from 0 with no gaps. Writing the event already stored at a `seq` again is a
@@ -167,6 +168,10 @@ state by construction: there is no separate replay mode.
      (bad_arguments)` at once and can fix the call (T-21). A person then approves only calls that
      can run. A check that says something else the second time never skips the person: the call is
      refused, not run.
+   - Then `share` (9b): this run's agent runs beside others, on an equal share of what their caller
+     had left, and its next call (a tool with `max_cost_usd`, a summary, a reply) could take it past
+     that: stop with `budget`. Its caller goes on with it later
+     ([Agents that call agents](#agents-that-call-agents)).
 10. Calls wait for results: run them. In a reply cut off by the output-token limit (finish_reason
     "length") or by the model's context window ("context_window"), the last call may be incomplete
     even when its arguments read as whole JSON. A call cut before any input reads "{}". So that call never runs: it gets an `Error (bad_arguments)`
@@ -188,8 +193,10 @@ state by construction: there is no separate replay mode.
     comes while the `before_tool` hooks are asked, or during the wait before a cut-off call is tried
     again, keeps that first call from starting too. This step may then record nothing, and the next
     decision reads the cancel (6, or 4 for the cut-off call).
-    Nor does the next batch start once the calls before it have spent the budget, or while an agent
-    that one of them runs is waiting.
+    Nor does the next batch start while an agent that one of them runs is waiting. And no call that
+    waits for its turn, in the same batch or a later one, starts once one of the stops of steps 5 to
+    7c holds, so what the calls before it spent counts (HL-7). It gets no result: the next decision
+    ends the run, and after a raise the call runs.
     `Agent(sequential_side_effects=False)` runs every call of a reply at once (ADR 0009;
     default taken 2026-12-26, owner to confirm). Proof: "the side effects of one reply run one at a
     time, in the order asked, and none starts after one whose outcome is unknown".
@@ -205,11 +212,11 @@ state by construction: there is no separate replay mode.
 Limits in 5, 7, 7c, 8, 11, 13 and 14 are the stricter of those in `run_started` and the Agent's own, but
 for a limit the caller raised ([Raising a limit](#raising-a-limit)), which is what the log says.
 
-The order is written once, as `_DECISION_ORDER` in `agent.py` (19 steps: the last is "call the
+The order is written once, as `_DECISION_ORDER` in `agent.py` (20 steps: the last is "call the
 model"), and `_decide` names the step that decided. `tests/sdk/test_decision_order.py` reaches
 every step with a log made for it, so a step added without a test fails CI. It also holds a
-table of every pair of steps (153; "call the model" decides only when nothing else holds): for
-the 110 pairs that can hold at once, a log where both do, which the earlier step must decide;
+table of every pair of steps (171; "call the model" decides only when nothing else holds): for
+the 128 pairs that can hold at once, a log where both do, which the earlier step must decide;
 for the other 43, the reason they cannot meet (for example, a final reply has no calls, and the
 log refuses a model request while a call has no result). A pair missing from the table fails
 CI. Among them: a final answer or a refusal before every stop (1 and 2 before 5 to 7), a model
@@ -283,6 +290,9 @@ await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=2.0))
   that ended another way (`answer`, `cancelled`, a `StopRun`), and when the run would stop again at
   once: the agent decides once on the log as it would be, so a budget still under what was spent is
   refused. The same raise sent twice changes nothing.
+- A raise of a budget reaches the agents that the run had called, and goes on with their work. The
+  run of such an agent, once it has ended, refuses a raise of its own: its caller has read how it
+  ended, and may have acted on that ([Agents that call agents](#agents-that-call-agents)).
 - `loop_limit` cannot be raised: the same call with the same result, once more, is not progress.
 
 Proof: "a run that a limit ended goes on only when the caller raises that limit, and repeats
@@ -325,11 +335,24 @@ Proof: "spend stays within the budget plus the last call's worst case, crashes i
 
 The bound has limits, and they are stated here:
 
-- It is about model calls. What a tool spends is known only once the tool says so, so a run can pass
-  its budget by what the calls that ran together cost as well, and by what a thread spends after its
-  call timed out. A tool that needs a bound of its own
-  reads `ToolContext.budget_left_usd` first. A run of another agent has one: its budget is what is
-  left, so it passes that by its own last call at most.
+- It is about model calls. What a tool spends is known only once the tool says so. Nothing starts
+  once the spend has reached the budget, so tool calls pass it by what those that were running then
+  cost: at most `max_parallel_tools` (16) of them, or every call of a reply with `None`. Proof: "once
+  the budget is spent, no call of the reply that is still waiting for its turn starts: only those
+  already running go on". On top comes what a thread spends after its call timed out.
+- A tool can say the most one call costs (`tool(max_cost_usd=...)`). Then what running calls can
+  cost is counted before the next one starts (`tool_reserved`, or `tool_started` for a side effect),
+  and they pass the budget by one call at most. An attempt whose end nobody saw (a crash, a timeout)
+  stays counted at its most, or at what it reported when that is more. This is careful: the attempt
+  may have cost less. Proof: "a call whose tool says the most it can cost counts for that until it
+  has ended, so a crash in it, or calls beside it, pass the budget by at most one such call". A tool
+  that spends more than it said is logged as a WARNING, and the bound is off by the difference.
+- A paid tool that says no such amount leaves nothing behind for what it had not yet reported when
+  its process died: the run cannot know that it was going to cost anything. If the call runs again,
+  and turns out to be a paid one, the Agent logs a WARNING that says so.
+- Agents that run side by side pass the budget by one model call together, as one alone does
+  ([Agents that call agents](#agents-that-call-agents)). What their own tools cost comes on top, by
+  the rules above for each of them.
 - It holds as long as the record that reports a provider's lost attempts (the reply, or
   `model_failed`) reaches the log. If a crash loses that record as well, those attempts are not
   charged; the request itself still is, once, and the breaker (5 requests per turn) bounds how
@@ -907,6 +930,14 @@ at once. `MemoryContext` waits at most `recall_timeout_s` and then starts the ru
 recorded block that says memory was unavailable; `strict=True` raises `MemoryBackendError`
 (import it from `meshloop.memory`) instead, before the run's first event.
 
+What a backend spends on models to store a fact is the run's money (COST-N3): `Episode.cost_usd` says
+it, and `memory_add` reports it, also for a write that failed. `GraphitiMemory(price=...)` works it
+out from the tokens Graphiti counted. Without a price it is unknown (`None`), so a run with a budget
+ends with `error` after its first save rather than go on uncounted (default taken 2026-12-27, owner
+to confirm). Not counted: Graphiti's embeddings and rerankers, which it has no count of, so also what
+a recall spends on its query; and a write whose every waiting call was cut off, unless
+`memory_tools(add_max_cost_usd=...)` says the most one can cost.
+
 ## Tools
 
 `@tool` turns a function into a tool. The schema the model sees comes from the type hints, and the
@@ -1302,7 +1333,9 @@ A child's run ends the call in one of these ways:
   moment later, since a scan goes on with the child. Continue the child, or cancel it. A poll that
   finds nothing new writes nothing, and is not counted as a start of the call. Several children can
   wait at once: a person's answer comes before a provider's return.
-- **It ended without an answer** (its budget, `max_turns`, an error, a refusal). The model reads an
+- **It used up what the parent gave it** of the parent's budget. There is no result either. The call
+  stays open, and the parent goes on with the same run once it has more to give (see **Money**).
+- **It ended without an answer** (a limit of its own, an error, a refusal). The model reads an
   error, with the side effects the child had already done and their results. A model often reads an
   error as "try again", and a new call is a new run, so after a child that had acted
   (`partly_done`) every later call of that tool in the run waits for a person. Only an agent run as
@@ -1328,9 +1361,56 @@ provider, bound its run.
 **Money.** The child's cost, whether its run is over or not, is part of the parent's `cost_usd` and
 counts in its budget. It is stored as the child's total so far (`child_run_id` on the record), and a
 later total replaces it, so nothing is counted twice. The child starts with the smaller of its own
-budget and what the parent has left; agents that run side by side get an equal share each. With
-nothing left, it does not start. Proof: "what an agent run as a tool spends counts in the budget of
-the run that called it, however its run ends".
+budget and what the parent has left. With nothing left, it does not start. Proof: "what an agent run
+as a tool spends counts in the budget of the run that called it, however its run ends".
+
+Agents that run side by side get an equal share each (`run_started.share_usd`), and a stricter rule.
+A run alone makes a call while its spend is under its budget, so its last call may pass it. Eight
+agents under that rule passed the parent's budget eight times (COST-N4). So an agent with a share
+makes no model call, and starts no tool with a `max_cost_usd`, whose worst case could take it past
+that share. It ends with `budget` instead (step 9b). A share can be too small for a call that the
+budget has room for, so that is not its end: when the others are done, the parent goes on with one
+such run at a time, and gives it all that is left, now under the rule of a run alone. That can be
+less than its share was, when the others spent the rest. So the work is done as far as the money goes,
+and only the last call can pass the budget. An agent with a share hands on parts of that share, under
+the same rule, also to one agent alone; when such an agent needs more, it ends with `budget` itself,
+and the parent sees to it.
+
+The rule of a run alone is safe only while nobody else can spend. An agent that waits for a person
+can: that person may go on with its run at any time. So it keeps what is left of its share
+(`WaitingChild.holds_usd`), and until it is done the parent starts no other call of that reply and
+goes on with none that ran short. This holds work back that would often have fitted. The first
+version let the others go on with the money that nobody held, and each of them passed it by a call
+while the next one still had its whole share: 8 calls too many with eight agents that waited.
+
+Calls of the same reply that say their most (`max_cost_usd`) run before its agents, which then share
+what is left. Side by side, each side was given the whole budget: a run spent $2.05 of $1.00. The
+price is that the agents wait for those calls. Tools that do not say their most still run beside the
+agents, and what they cost comes on top.
+
+Proof: "agents that run side by side together pass the budget of the run that called them by at most
+one model call, as one agent alone would". One model call means all its attempts: a share must have
+room for `1 + max_retries` of them. Both built-in providers say theirs. A provider that retries and
+has no `max_retries` counts as one that does not, and then the attempts after the first one come on
+top, for each agent. And: "an agent that waits for a person keeps what is left of its share, and no
+other call of that reply starts or goes on until it is done, so agents that wait add nothing to that
+one call". A model call whose worst case nobody knows (no price, or no `max_output_tokens`) follows
+the rule of a run alone, and the Agent warns when it is made. What a person gives an agent's open
+run by hand (`raise_limits=`) replaces its share, and is that person's decision: the parent counts
+it, and does not bound it.
+
+When the parent has nothing left either, it ends with `budget`, and its log keeps those calls open:
+`waiting_children` names them, with the reason `budget`. A raise of the parent's budget goes on with
+the same runs. It is written into each child's log (`limits_raised` with `by_parent`), so it holds
+whoever continues the child, and it also reaches a child that waits for a person. The child's own
+`budget_usd` stays the most it can get. A child's run that has ended refuses `raise_limits=` from
+anyone but its parent: raised by itself, one paid an invoice that its parent had already given to
+somebody else. While it is open, a person may raise it.
+
+`budget_usd` is the one limit that covers the tree. `max_turns`, `max_tool_calls`, `loop_limit` and
+`max_context_tokens` are each agent's own, a non-goal (HL-9): they stop a loop that has gone wrong, and
+a loop is one agent's. `max_tool_calls=5` of a caller says how often its own model may call; counted
+over the tree, it would end the caller for work it had asked for once. *Instead*: set them on each agent.
 
 **Outside text.** The parent's model may have read a stranger's text before it wrote the task. The
 task then counts as outside text for the child (`run_started.outside`, source `"parent"`), so a
@@ -1358,8 +1438,9 @@ What this does not do:
   is not stopped. The guard is per tool name.
 - The calls of one reply were all asked for before any of them failed, so a failed child does not
   hold back a second hand-over of the same reply.
-- The money of a tool call whose process dies in the middle of it is lost, unless it was spent by a
-  child's run, whose log has it.
+- A tool of your own that runs an agent with `arun(parent=ctx)` gets all that is left, not a share,
+  also when several of its calls run at once. Give the inner agents a `budget_usd`, or the tool a
+  `max_cost_usd`.
 
 ## MCP
 
@@ -1501,9 +1582,17 @@ unknown as soon as one call's is, and with `budget_usd` set an unknown cost stop
 
 A tool can say what it spent (C-9, HL-1): `ToolResult(output, cost_usd=...)` as its return value, or
 `ctx.report_cost(usd)` as it spends. The second counts even when the call then fails, times out or
-is cut off. The cost is stored with the call's result, and in a `tool_spent` record when there is no
-result to hold it. The fold adds it to `cost_usd`, so the budget counts it, and `ctx.budget_left_usd`
-shows the next call what is left. A hook may report on the context it gets, too.
+is cut off. It is written to the log at once (`tool_spent`), while the call runs: in a sync tool,
+`report_cost` returns when the log holds the amount, and in async code `await ctx.report_cost(usd)`
+does. (Without the `await` it is written a moment later, and what comes within 50 ms is one record.)
+So a process that is killed later in the call loses none of it. Proof: "what a tool reports while it
+runs is in the run's log at once, and counted once, so a process killed later in that call loses
+none of it". The price is one write per report: report what a request cost, not each token. A log
+that takes more than 5 seconds does not hold the tool up; the amount then waits as below. The cost
+of a `ToolResult` comes when the call is over, and is stored with its result, or before it when a
+check of the tool or an `on_tool_result` hook still has to read that. The fold adds each to
+`cost_usd`, so the budget counts it, and `ctx.budget_left_usd` shows the next call what is left. A
+hook may report on the context it gets, too.
 
 Python cannot stop a thread, so a sync tool that timed out may go on spending while the model has its
 result. Each run hears of every amount, whichever thread reports it (`_costs.py`), and `arun` writes
@@ -1522,6 +1611,9 @@ run's total that is lower than what the log says by now is older, and is not wri
 These are not counted:
 
 - What comes in after the run has ended, whose log takes nothing more. A WARNING gives the amount.
+- What a call had not reported when its process was killed, and the cost of a `ToolResult` it had not
+  returned. With `max_cost_usd`, the call counts for its most instead
+  ([Budget reservations](#budget-reservations-and-crashes)).
 - What is not in the log when the process ends, or when another process goes on with the run. If an
   `arun` left it behind, the WARNING has named it. If a thread reported it after that, nothing has.
 - What is reported on a copy of a context (`copy`, `pickle`), which is tied to no run. A WARNING says
@@ -1568,7 +1660,8 @@ not the one sent (a router, a gateway's fallback) and has no price is priced at 
 price, and the agent warns once per pair of models (L-K2a).
 
 When several models served one call (server-side fallbacks), `model_responded.cost_by_model` keeps
-what each one used and cost, and `result.cost_by_model` adds them up over the run's replies (C-11).
+what each one used and cost, and `result.cost_by_model` adds them up over the run's replies, summaries
+included (C-11, COST-N5). What tools spent and lost attempts are in no model's part.
 An attempt whose reply was lost, in a call that was answered in the end too, is in `cost_usd` and in
 no model's part: nobody knows who served it. When the provider reports one cost for the whole call,
 the parts have tokens and no cost.
@@ -1934,7 +2027,10 @@ stop reason, and the `approval_decided.note`, `retry` and `by`, `tool_finished.s
 `limits.max_tool_calls` fields. Then came the `tool_spent`
 and `children_waiting` events, `run_started.parent_run_id`, `parent_call_id` and `outside`,
 `tool_finished.partly_done`, and `cost_usd` and `child_run_id` on `tool_finished` and
-`tool_output_stored`, and last `run_started.outside_tools` (the definitions of MCP tools).
+`tool_output_stored`, and `run_started.outside_tools` (the definitions of MCP tools). Last came the
+`tool_reserved` event, `tool_started.reserved_usd`, `run_started.share_usd`, `by_parent` and
+`share_usd` on `limits_raised`, and `holds_usd` in `children_waiting`. Those five fields are stored
+only when they say something, so other records keep their bytes.
 `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
@@ -2154,7 +2250,7 @@ with `setup.world` None, so no world is made; worlds are made only for trials th
 the concurrency limit. The agent's key places every `Agent` parameter in one of four lists, and
 a test walks the signature, so a new parameter is placed on purpose: in the fingerprint; in the
 key by value (limits, the agent's own budget, temperature, reasoning effort, prices, approvals,
-each tool's timeout, output limit and `key_valid_s`), where a setting at its default adds nothing;
+each tool's timeout, output limit, `key_valid_s` and `max_cost_usd`), where a setting at its default adds nothing;
 in the key
 through its provider (each setting of a provider meshloop ships that changes the request:
 Anthropic's thinking, cache and fallbacks, an OpenAI-compatible server's extra body fields); or
@@ -2362,6 +2458,11 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A summary does not hide a repeated side effect from the loop check ([Compaction](#compaction)) | after a summary, the same side effect asked for again still counts as a loop, and a result that is read again because the summary took it out does not |
 | A long tool result is kept whole ([Tools](#tools)) | a tool result stored whole in the log is read back exactly, and a crash after it is stored never runs the tool again |
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
+| Paid calls that wait their turn see a spent budget ([Budget reservations](#budget-reservations-and-crashes)) | once the budget is spent, no call of the reply that is still waiting for its turn starts: only those already running go on |
+| What a tool reports survives its process ([Usage and cost](#usage-and-cost)) | what a tool reports while it runs is in the run's log at once, and counted once, so a process killed later in that call loses none of it |
+| A tool's own bound is counted before it runs ([Budget reservations](#budget-reservations-and-crashes)) | a call whose tool says the most it can cost counts for that until it has ended, so a crash in it, or calls beside it, pass the budget by at most one such call |
+| Agents side by side share a budget ([Agents that call agents](#agents-that-call-agents)) | agents that run side by side together pass the budget of the run that called them by at most one model call, as one agent alone would |
+| Agents that wait keep their money, and the rest waits ([Agents that call agents](#agents-that-call-agents)) | an agent that waits for a person keeps what is left of its share, and no other call of that reply starts or goes on until it is done, so agents that wait add nothing to that one call |
 | An agent run as a tool does its work once ([Agents that call agents](#agents-that-call-agents)) | an agent run as a tool does its work once: a pause, an outage, a crash or a failure of its run never starts a second one |
 | A child's spend is in its parent's budget ([Agents that call agents](#agents-that-call-agents)) | what an agent run as a tool spends counts in the budget of the run that called it, however its run ends |
 | `TaintGate` holds across a hand-over ([Agents that call agents](#agents-that-call-agents)) | outside text that one agent read still stops a side effect of the agent it hands a task to, until a person decides |

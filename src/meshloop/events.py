@@ -56,6 +56,13 @@ def _check_stop_run(reason: StopReason) -> None:
         raise ValueError(f"a hook or a tool cannot stop a run with {reason.value!r}")
 
 
+def _without_defaults(fields: dict[str, Any], **values: object) -> dict[str, Any]:
+    """``fields`` as they are stored, without each of these that has no value. A record that does
+    not use a field added later keeps the bytes it had, so an older meshloop still reads it."""
+    unused = {name for name, value in values.items() if value is None}
+    return {name: value for name, value in fields.items() if name not in unused}
+
+
 class OutsideTool(Frozen):
     """A tool whose definition somebody else can change (an MCP server's), as it was when the
     run started: what the model was told, its flags, ``source``, which says whose tool it is (the
@@ -114,6 +121,16 @@ class RunStarted(Frozen):
 
     # Empty in logs written before it: such a run cannot go on once its server has changed.
     outside_tools: tuple[OutsideTool, ...] = ()
+    # The run's part of what was left of its parent's budget, when other agents ran beside it. It
+    # makes no call that could take its cost past this, so that together they cannot pass it
+    # (DESIGN.md, "Agents that call agents"). None: it had no such part, and nothing is stored.
+    share_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _store_a_share_only_when_there_is_one(
+        self, stored: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        return _without_defaults(stored(self), share_usd=self.share_usd)
 
 
 class ModelRequested(Frozen):
@@ -268,6 +285,32 @@ class ToolStarted(Frozen):
     # Random per start. Two drivers that both reach this call write different records, so
     # the second write conflicts before its tool runs. Empty in logs written before it.
     attempt_id: str = ""
+    # The most this attempt can cost, when its tool says so (``tool_reserved`` says what for).
+    # None is not stored, so other records keep the bytes they had.
+    reserved_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _store_a_reservation_only_when_there_is_one(
+        self, stored: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        return _without_defaults(stored(self), reserved_usd=self.reserved_usd)
+
+
+class ToolReserved(Frozen):
+    """A read-only call of a tool that says what one call can cost at most
+    (``tool(max_cost_usd=...)``) is about to run. Written before it runs, so that a process that
+    dies in the middle of it leaves the amount behind. (A side effect has its ``tool_started`` for
+    that, which holds the amount.)
+
+    Until the call has a result of its own, the run counts ``reserved_usd`` as spent, or what the
+    call has reported since when that is more. An attempt whose end nobody saw stays counted so.
+    ``attempt_id`` is random per attempt, as in ``tool_started``."""
+
+    type: Literal["tool_reserved"] = "tool_reserved"
+    turn: int
+    call_id: str
+    reserved_usd: float = Field(ge=0, allow_inf_nan=False)
+    attempt_id: str = Field(min_length=1)
 
 
 class ToolFinished(Frozen):
@@ -334,10 +377,11 @@ class ToolOutputStored(Frozen):
 
 
 class ToolSpent(Frozen):
-    """Money a tool call spent that no result of it holds: its attempt was cut off, or the agent
-    it runs waits, or it spent on more than one thing, or a hook spent it. Written as soon as the
-    agent hears of it, so the budget counts it whatever becomes of the call. That can be in a
-    later turn, when a thread that passed its timeout goes on.
+    """Money a tool call spent that no result of it holds: it was reported while the call was
+    running, or its attempt was cut off, or the agent it runs waits, or it spent on more than one
+    thing, or a hook spent it. Written as soon as the agent hears of it, so the budget counts it
+    whatever becomes of the call. That can be in a later turn, when a thread that passed its
+    timeout goes on.
 
     ``cost_usd`` is added to what the run has spent. With ``child_run_id`` it is all that run
     has cost so far, and replaces what was counted for it before. None: an unknown amount."""
@@ -352,13 +396,24 @@ class ToolSpent(Frozen):
 class WaitingChild(Frozen):
     """A run that a tool call started (``Agent.as_tool``) and that is not over. ``stop_reason``
     is why it waits, as its own ``RunResult`` says: ``needs_approval``, ``outcome_unknown``,
-    ``provider_unavailable``. None: nobody knows, since another caller is driving it or going on
-    with it raised an exception, and ``note`` says which."""
+    ``provider_unavailable``. ``budget``: it has used up what this run gave it, and goes on when
+    this run has more to give, which needs nobody. None: nobody knows, since another caller is
+    driving it or going on with it raised an exception, and ``note`` says which.
+
+    ``holds_usd``: what that run may still spend of what it was given, when this run has other agents
+    that are not over. They are not given it. None, and not stored, when there is no other."""
 
     call_id: str  # the call, in this run
     run_id: str = Field(min_length=1)  # the run it started
     stop_reason: StopReason | None
     note: str | None
+    holds_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _store_what_it_holds_only_when_it_does(
+        self, stored: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        return _without_defaults(stored(self), holds_usd=self.holds_usd)
 
 
 class ChildrenWaiting(Frozen):
@@ -458,16 +513,31 @@ class LimitsRaised(Frozen):
     """The caller raised limits of this run (``arun(raise_limits=...)``). ``limits`` holds the
     new values; None means that limit was left alone. From here on they are the run's limits,
     whoever continues it. The one event that may follow ``run_finished``, when a limit ended the
-    run: the run is open again, with its log, its call ids and its idempotency keys."""
+    run: the run is open again, with its log, its call ids and its idempotency keys.
+
+    ``by_parent``: the run whose tool call started this one says what it gives it from here on, so
+    that it goes on. That can be less than before, when other agents have spent the rest since.
+    ``share_usd`` is then what ``run_started.share_usd`` was, and None ends the share. Both are
+    stored only for such a raise."""
 
     type: Literal["limits_raised"] = "limits_raised"
     limits: RunLimits
+    by_parent: bool = False
+    share_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _raises_something(self) -> LimitsRaised:
-        if self.limits == RunLimits():
+        if self.limits == RunLimits() and not self.by_parent:
             raise ValueError("limits_raised names no limit")
         return self
+
+    @model_serializer(mode="wrap")
+    def _store_what_a_parent_gave_only_when_it_did(
+        self, stored: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        return _without_defaults(
+            stored(self), by_parent=self.by_parent or None, share_usd=self.share_usd
+        )
 
 
 class RunPickedUp(Frozen):
@@ -508,6 +578,7 @@ Event = Annotated[
     | ContextCompacted
     | CompactionFailed
     | ToolStarted
+    | ToolReserved
     | ToolFinished
     | ToolOutputStored
     | ToolSpent
@@ -597,6 +668,7 @@ __all__ = [
     "ToolErrorKind",
     "ToolFinished",
     "ToolOutputStored",
+    "ToolReserved",
     "ToolSpent",
     "ToolStarted",
     "VerdictKind",

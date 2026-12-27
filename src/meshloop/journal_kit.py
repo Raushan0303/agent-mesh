@@ -57,6 +57,7 @@ from .events import (
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
     WaitingChild,
@@ -166,6 +167,7 @@ def _sample(run_id: str) -> list[Record]:
         ToolStarted(turn=1, call_id="c1", name="send", idempotency_key="k1", attempt_id="a3"),
         ToolFinished(turn=1, call_id="c2", name="look", output="", error="exception"),
         RunPickedUp(pickups=1, child_records=0, attempt_id="p1"),
+        ToolReserved(turn=1, call_id="c1", reserved_usd=0.5, attempt_id="b1"),
         ToolSpent(turn=1, call_id="c1", cost_usd=0.25, child_run_id=None),
         ChildrenWaiting(turn=1, children=(waiting,)),
         ToolOutputStored(
