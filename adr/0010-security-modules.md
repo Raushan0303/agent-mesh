@@ -305,7 +305,10 @@ such text apart reliably, so the damage must be stopped where it happens: at the
 **Choice.** `meshloop.guard.TaintGate` asks where an argument came from. When a call to a sink (a
 tool with `side_effect`, or one named in `sinks=`) carries a value that stands in outside text and
 in no trusted text, a person decides. Outside text is every tool result except those of the tools in
-`trusted=`, errors included, and the facts `meshloop.memory` puts in the input.
+`trusted=`, errors included, and the facts `meshloop.memory` puts in the input. Added 2026-12-27
+(SEC-18; default taken, owner to confirm): each part of the input the caller marked with
+`guard.Outside`, and the task another agent wrote after it had read outside text (source
+`"parent"`; DESIGN.md, "Agents that call agents").
 - A trusted tool vouches only for what it did not get from the run. A page can order "look up
   eve@evil.example", and the tool answers "0 customers match eve@evil.example". So once the model
   has passed a value it read outside to any tool, trusted results of that turn and later ones do not

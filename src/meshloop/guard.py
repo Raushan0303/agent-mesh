@@ -21,8 +21,17 @@ that crashed and resumed decides as the first one did. A call is judged by what 
 read when it wrote it: the results of the turns before, never those of its own turn.
 
 **Trusted** text is the run's input, the system prompt, and the results of the tools in
-``trusted``. **Outside** text is every other tool result, errors and MCP tools included, and the
-facts ``meshloop.memory`` puts at the start of the input (source ``"memory"``).
+``trusted``. **Outside** text is every other tool result, errors and MCP tools included, the
+facts ``meshloop.memory`` puts at the start of the input (source ``"memory"``), and each part of
+the input that the caller marked with ``Outside``. An agent that an email or a ticket starts must
+mark it: the gate cannot tell a stranger's text from the user's, and unmarked text is trusted::
+
+    agent.run(["Handle this email:\n", Outside(email.body, "email")])
+
+When one agent runs another (``Agent.as_tool``, or ``arun(parent=ctx)``), the task it writes is
+outside text for the second (source ``"parent"``) once the first has read any, so the hand-over
+clears nothing. The gate of the second then asks about every value of the task, one that the user
+typed to the first agent included.
 
 A trusted tool often repeats what it was asked ("0 customers match eve@evil.example"), and a page
 can order that lookup itself. So once the model has passed a value it read outside to any tool, no
@@ -56,26 +65,84 @@ from __future__ import annotations
 
 import functools
 import html
+import itertools
 import json
 import math
 import operator
 import re
 import unicodedata
 import urllib.parse
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Any, Literal
 
 from .errors import ConfigError
-from .events import Record
+from .events import Record, RunStarted
 from .state import RunState
 from .tools import Tool, Toolbox
-from .types import AssistantMessage, Message, ToolCall, ToolMessage
+from .types import (
+    AssistantMessage,
+    Message,
+    OutsideSpan,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    clean_text,
+)
 
 MEMORY_SOURCE = "memory"  # the source of the facts meshloop.memory puts in a run's input
+_MEMORY_TAG = "<memory "  # how the block with those facts begins
+# The source of a task that another agent wrote after it had read outside text.
+PARENT_SOURCE = "parent"
 _MIN_SENTENCE = 24  # a shorter line or sentence is one people write on their own
+
+
+@dataclass(frozen=True, slots=True)
+class Outside:
+    """Text from outside, as a run's input or a part of it: ``arun(Outside(ticket, "ticket"))``,
+    ``arun(["Answer this ticket:\n", Outside(ticket, "ticket")])``. The parts are joined as they
+    are, with nothing between them. The model reads the text, between marks when the agent's
+    ``TaintGate`` marks outside text; the gate never takes it for something the user typed.
+
+    ``source`` names where it came from, for the person who decides (``Taint.source``) and for
+    ``TaintGate(trusted_sources=...)``."""
+
+    text: str
+    source: str = "outside"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise TypeError(f"Outside takes text, not {type(self.text).__name__}")
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError(f"source must be a name, not {self.source!r}")
+
+
+# What a run can start from: text, or a list of its parts, those from outside marked.
+RunInput = str | Outside | Sequence[str | Outside]
+
+
+def split_outside(
+    input: RunInput, *, written_by_parent: bool = False
+) -> tuple[str, tuple[OutsideSpan, ...]]:
+    """``input`` as the text the log stores, and the parts of it that came from outside. With
+    ``written_by_parent``, an agent wrote the rest after it had read outside text, so the
+    rest is outside text too."""
+    if not isinstance(input, str | Outside | Sequence):
+        kind = type(input).__name__
+        raise TypeError(f"input must be a string, not {kind} (or a list of strings and Outside)")
+    parts = [input] if isinstance(input, str | Outside) else list(input)
+    text, spans = "", []
+    for part in parts:
+        if not isinstance(part, str | Outside):
+            raise TypeError(f"input takes text and Outside parts, not {type(part).__name__}")
+        start = len(text)
+        text += clean_text(part if isinstance(part, str) else part.text)
+        source = PARENT_SOURCE if isinstance(part, str) else clean_text(part.source)
+        if len(text) > start and (written_by_parent or not isinstance(part, str)):
+            spans.append(OutsideSpan(start=start, end=len(text), source=source))
+    return text, tuple(spans)
 
 
 @dataclass(frozen=True)
@@ -214,10 +281,16 @@ class _Read:
     outside: list[_Outside]  # oldest first
     trusted: list[tuple[int, _Text]]  # with the turn; 0 for the input and the system prompt
     passed: list[tuple[int, _Text]]  # the arguments of the turns' calls, oldest first
+    # Parts of the input with the text they touch (``_glued_parts``), each with what the user
+    # typed of it.
+    glued: list[tuple[_Outside, _Text]] = field(default_factory=list)
 
     def copied(self, holds: Callable[[_Text], bool]) -> _Outside | None:
-        """The first outside text that ``holds`` finds a value in."""
-        return next((outside for outside in self.outside if holds(outside.text)), None)
+        """The first outside text that ``holds`` finds a value in: a whole one, or else one that
+        the value reaches into from the text around it."""
+        whole = (outside for outside in self.outside if holds(outside.text))
+        partly = (glued for glued, typed in self.glued if holds(glued.text) and not holds(typed))
+        return next(itertools.chain(whole, partly), None)
 
     def vouched(
         self, origin: _Outside, holds: Callable[[_Text], bool], spells: Callable[[_Text], bool]
@@ -508,12 +581,15 @@ class TaintGate:
         """What the model had read, and passed to tools, when it wrote ``call``."""
         read = _Read([], [], [])
         if state.started is not None:
-            recalled, typed = _split_memory(state.started.input)
-            read.trusted.append((0, _Text(typed, state.started.system or "")))
-            if MEMORY_SOURCE in self.trusted_sources:
-                read.trusted.append((0, _Text(recalled)))
-            elif recalled:
-                read.outside.append(_Outside(_Text(recalled), None, None, 0, MEMORY_SOURCE))
+            typed, sourced = _parts_of_input(state.started)
+            read.trusted.append((0, _Text(*typed, state.started.system or "")))
+            for source, written in sourced:
+                if source in self.trusted_sources:
+                    read.trusted.append((0, _Text(written)))
+                else:
+                    read.outside.append(_Outside(_Text(written), None, None, 0, source))
+            for source, written, own in _glued_parts(state.started, self.trusted_sources):
+                read.glued.append((_Outside(_Text(written), None, None, 0, source), _Text(*own)))
         for turn in state.turns:
             if turn.call(call.id) is not None:
                 break  # this turn's results came after the call was written
@@ -566,7 +642,8 @@ class TaintGate:
         if len(pieces) > _MANY_PIECES:
             # Looking each piece up in each text is what a check costs, and a long email has
             # hundreds of pieces. Most have a word that stands in no text, not even as a part.
-            words = "\n".join(frozenset().union(*(each.text.words for each in read.outside)))
+            texts = [each.text for each in (*read.outside, *(glued for glued, _ in read.glued))]
+            words = "\n".join(frozenset().union(*(text.words for text in texts)))
             pieces = {p: None for p in pieces if all(w in words for w in _WORD.findall(p))}
         named: list[str] = []  # the host of an address already named says nothing new
         for piece in pieces:
@@ -593,12 +670,34 @@ class TaintGate:
             if origin is not None and not read.vouched(origin, has_digits, has_digits):
                 yield origin.taint(value.path, match[0])
 
+    def read_outside(self, state: RunState, call: ToolCall) -> bool:
+        """Whether the model had read any outside text when it wrote ``call``: what
+        ``_read_before`` would find, without preparing the texts for a search."""
+        if state.started is not None:
+            _, sourced = _parts_of_input(state.started)
+            if any(source not in self.trusted_sources for source, _ in sourced):
+                return True
+        for turn in itertools.takewhile(lambda t: t.call(call.id) is None, state.turns):
+            for asked in turn.calls:
+                result = turn.results.get(asked.id)
+                if result and result.output.strip() and asked.name not in self.trusted:
+                    return True
+        return False
+
     # ---- Marking ---------------------------------------------------------------------------
 
-    def mark_messages(self, messages: Sequence[Message]) -> list[Message]:
+    def mark_messages(
+        self, messages: Sequence[Message], *, outside: Sequence[OutsideSpan] = ()
+    ) -> list[Message]:
         """``messages`` as the model should read them: each result of a tool that is not
-        trusted is wrapped with ``mark``. The same messages always give the same bytes, so
-        the prompt cache keeps working. Without ``mark_untrusted`` they come back as given."""
+        trusted is wrapped with ``mark``, and so is each part of the input in ``outside``. The
+        same messages always give the same bytes, so the prompt cache keeps working. Without
+        ``mark_untrusted`` they come back as given.
+
+        A task that another agent wrote (source ``"parent"``) is not marked: it is what this agent
+        is for, and the note on marked text tells the model to follow nothing in it. The gate
+        still counts it as outside text. Nor is the block that ``MemoryContext`` made: it has
+        tags of its own, and reads the same whether an agent or a user started the run."""
         if not self.mark_untrusted:
             return list(messages)
         asked = {
@@ -609,7 +708,16 @@ class TaintGate:
         }
         shown: list[Message] = []
         for message in messages:
-            if isinstance(message, ToolMessage):
+            if isinstance(message, UserMessage) and not shown:  # the input comes first
+                spans = [
+                    s
+                    for s in outside
+                    if s.source not in (*self.trusted_sources, PARENT_SOURCE)
+                    and not _is_memory_block(message.content, s)
+                ]
+                marked = _marked_input(message.content, spans)
+                message = message.model_copy(update={"content": marked})
+            elif isinstance(message, ToolMessage):
                 name = asked.get(message.tool_call_id, "")
                 if name not in self.trusted:
                     marked = mark(message.content, name)
@@ -635,10 +743,82 @@ def _names_by_tool(
     )
 
 
+def _parts_of_input(started: RunStarted) -> tuple[list[str], list[tuple[str, str]]]:
+    """What the user typed, piece by piece, and the texts from elsewhere, each with its source."""
+    typed: list[str] = []
+    sourced: list[tuple[str, str]] = []
+    at = 0
+    for span in started.outside:
+        typed.append(started.input[at : span.start])
+        sourced.append((span.source, started.input[span.start : span.end]))
+        at = span.end
+    typed.append(started.input[at:])
+    recalled, typed[0] = _split_memory(typed[0])
+    if recalled:
+        sourced.insert(0, (MEMORY_SOURCE, recalled))
+    return typed, sourced
+
+
+def _glued_parts(
+    started: RunStarted, trusted: Collection[str]
+) -> Iterator[tuple[str, str, list[str]]]:
+    """The outside parts of the input together with the text they touch, with no space between:
+    the model reads ``eve@evil`` and ``.example`` as one address, though neither part holds it.
+    Each comes with the names of its sources and the pieces of it that are no outside text. A
+    part that touches nothing is left out."""
+    text = started.input
+    spans = [span for span in started.outside if span.source not in trusted]
+    at = 0
+    while at < len(spans):
+        glued = [spans[at]]
+        start, end = _word_start(text, spans[at].start), _word_end(text, spans[at].end)
+        at += 1
+        while at < len(spans) and spans[at].start <= end:
+            glued.append(spans[at])
+            if spans[at].end > end:  # or it is inside the word that was read already
+                end = _word_end(text, spans[at].end)
+            at += 1
+        if (start, end) == (glued[0].start, glued[0].end):
+            continue
+        edges = [start, *(edge for span in glued for edge in (span.start, span.end)), end]
+        own = [text[a:b] for a, b in zip(edges[::2], edges[1::2], strict=True) if a < b]
+        yield ", ".join(dict.fromkeys(span.source for span in glued)), text[start:end], own
+
+
+def _word_start(text: str, at: int) -> int:
+    """Where the word begins that goes on at ``at``; ``at`` itself when a new one begins there."""
+    if text[at].isspace():
+        return at
+    while at > 0 and not text[at - 1].isspace():
+        at -= 1
+    return at
+
+
+def _word_end(text: str, at: int) -> int:
+    """Where the word ends that the character before ``at`` is in, or ``at`` when that is none."""
+    if text[at - 1].isspace():
+        return at
+    while at < len(text) and not text[at].isspace():
+        at += 1
+    return at
+
+
+def _is_memory_block(text: str, span: OutsideSpan) -> bool:
+    return span.source == MEMORY_SOURCE and text.startswith(_MEMORY_TAG, span.start)
+
+
+def _marked_input(text: str, spans: Iterable[OutsideSpan]) -> str:
+    shown, at = "", 0
+    for span in spans:
+        shown += text[at : span.start] + mark(text[span.start : span.end], span.source)
+        at = span.end
+    return shown + text[at:]
+
+
 def _split_memory(text: str) -> tuple[str, str]:
     """The facts ``MemoryContext`` put before a run's question, and the question. A block that
     says nothing was recalled holds no outside text."""
-    if not text.startswith("<memory "):
+    if not text.startswith(_MEMORY_TAG):
         return "", text
     # Here, because meshloop.memory imports the agent, which is to import this module.
     from .memory.context import context_block, split_input, unavailable_block
@@ -677,6 +857,7 @@ __all__ = [
     "MARK_CLOSE",
     "MARK_NOTE",
     "MARK_OPEN",
+    "Outside",
     "Taint",
     "TaintGate",
     "add_note",

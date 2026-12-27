@@ -38,6 +38,7 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     Event,
     ModelFailed,
     ModelRequested,
@@ -48,7 +49,9 @@ from .events import (
     RunStarted,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
+    WaitingChild,
 )
 from .journal import Journal, LeasingJournal, read_after
 from .testing import FakeLLM, call, calls, reply
@@ -131,6 +134,7 @@ def _sample(run_id: str) -> list[Record]:
     """A log with every kind of event in it, in an order a run could write them."""
     send = ToolCall(id="c1", name="send", arguments='{"to": "ada"}')
     look = ToolCall(id="c2", name="look", arguments="{}")
+    waiting = WaitingChild(call_id="c1", run_id="child", stop_reason=None, note=AWKWARD)
     events: list[Event] = [
         RunStarted(run_id=run_id, input=AWKWARD, model="m", fingerprint="f", system=AWKWARD),
         ModelRequested(turn=1, reserved_usd=0.1 + 0.2, attempt_id="a1"),  # 0.30000000000000004
@@ -153,6 +157,8 @@ def _sample(run_id: str) -> list[Record]:
         ToolFinished(turn=1, call_id="c2", name="look", output="", error="exception"),
         OutcomeRequested(turn=1, call=send, note=AWKWARD),
         CancelRequested(),
+        ToolSpent(turn=1, call_id="c1", cost_usd=0.25, child_run_id=None),
+        ChildrenWaiting(turn=1, children=(waiting,)),
         ToolOutputStored(
             turn=1, call_id="c1", name="send", handle="h", text=AWKWARD, duration_ms=1.5
         ),

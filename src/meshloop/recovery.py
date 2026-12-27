@@ -17,7 +17,8 @@ unless the old configuration stays available until those runs have ended.
 
     stranded = await recovery.deploy_check(journal, new_agents)  # [] means go ahead
 
-Give ``deploy_check`` every agent of the release, those that a tool runs included.
+Give ``deploy_check`` every agent of the release. It finds those behind ``Agent.as_tool`` by
+itself; an agent that a tool of your own runs must be in the list.
 
 What this is not: a queue, a timer or a scheduler. meshloop is a durable log with resume and
 this scan; who calls it, when, and on how many machines is the application's choice.
@@ -36,11 +37,12 @@ from typing import Protocol, cast
 from ._copies import first_copies
 from .agent import MODEL_ATTEMPTS, Agent, AwaitOutcome, Finish
 from .errors import ConfigError, LogError, RunBusyError
-from .events import ModelFailed, ModelRequested, Record, RunStarted
+from .events import ModelFailed, ModelRequested, Record, RunStarted, WaitingChild
 from .journal import Journal, LeasingJournal
 from .result import RunResult
 from .state import RunState
 from .tools import _exception_text, _redact_urls, idempotency_key
+from .types import StopReason
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,7 @@ __all__ = ["deploy_check", "scan"]
 # more than four hours after the first.
 _WAIT_GROWTH = 6
 
+_FOR_A_PERSON = (StopReason.NEEDS_APPROVAL, StopReason.OUTCOME_UNKNOWN)
 _NOT_CONTINUED = "run %r was not continued: %s"  # the run id, what went wrong
 
 
@@ -100,6 +103,10 @@ async def scan(
     call its tool again does not wait: one whose tool is a side effect and not idempotent
     pauses at once, to ask a person what the call did. From then on the child is continued as
     a run of its own.
+
+    A run that paused because an agent it runs (``Agent.as_tool``) waits is continued once that
+    child's log says that it no longer does: a person decided and the child went on, or the
+    ``outage_wait`` of the child's own failures is over.
 
     Each run is continued by the agent whose fingerprint is the one its log stores, under the
     run's lease. So two scans at the same moment, or a scan beside a worker that is still
@@ -180,13 +187,14 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
     deploy of these agents would strand. Runs that wait for a person count too, since the
     answer may come after the deploy, and so does a run whose log cannot be read.
 
-    Pass every agent of the release, also one that only a tool of another agent runs: a child
-    run it cannot continue would fail inside its parent's tool. Make the agents as the new
-    release will (they need no ``journal=``) and run this against the live journal before the
-    release. When it lists runs, let them finish on the old version first, or give the new
-    release an agent with the old configuration as well. It only reads, so a run that starts
-    after it is not covered: start none on the old version once you have checked."""
-    known = {agent.fingerprint for agent in agents}
+    Pass every agent of the release, also one that only a tool of your own runs: a child run it
+    cannot continue would fail inside its parent's tool. (The agents behind ``Agent.as_tool`` are
+    found through the agents that have them.) Make the agents as the new release will (they need
+    no ``journal=``) and run this against the live journal before the release. When it lists
+    runs, let them finish on the old version first, or give the new release an agent with the old
+    configuration as well. It only reads, so a run that starts after it is not covered: start
+    none on the old version once you have checked."""
+    known = {agent.fingerprint for agent in _with_their_agents(agents)}
     stranded = []
     for run_id in await _unfinished(journal)(paused=True):
         try:
@@ -198,6 +206,14 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
         if started is None or started.fingerprint not in known:
             stranded.append(run_id)
     return stranded
+
+
+def _with_their_agents(agents: Sequence[Agent]) -> list[Agent]:
+    """``agents``, and every agent behind a tool of one of them, however deep."""
+    found = list(agents)
+    for agent in found:  # it grows while it is read; an agent cannot be a tool of itself
+        found += [tool.agent for tool in agent._agent_tools()]
+    return found
 
 
 def _unfinished(journal: Journal) -> _Unfinished:
@@ -302,6 +318,29 @@ def _outage_left(records: Sequence[Record], outage_wait: float) -> float:
     return max(0.0, outage_wait * _WAIT_GROWTH ** (requests - 1) - elapsed)
 
 
+async def _children_left(journal: Journal, state: RunState, outage_wait: float) -> float:
+    """How many seconds a run that waits for its agents must still be left alone: until the
+    first of them may go on, by its own log. 0: go on now. Infinite: they all wait for a person."""
+    if not state.child_waits:
+        return 0.0
+    return min([await _child_left(journal, w, outage_wait) for w in state.child_waits.values()])
+
+
+async def _child_left(journal: Journal, child: WaitingChild, outage_wait: float) -> float:
+    records = await journal.load(child.run_id)
+    if not records:  # in a journal of its own: only what the parent last heard is known here
+        return math.inf if child.stop_reason in _FOR_A_PERSON else 0.0
+    state = _state(records)
+    if state.finished is not None:
+        return 0.0
+    if state.child_waits:
+        return await _children_left(journal, state, outage_wait)
+    undecided = any(call_id not in state.decisions for call_id in state.requested)
+    if undecided or any(c.id in state.outcome_requests for c in state.cut_off_calls()):
+        return math.inf
+    return _outage_left(records, outage_wait)
+
+
 def _warn(message: str, run_id: str, exc: BaseException) -> None:
     """Log what went wrong with a run, under this module's name. The secrets of a URL in the
     error are redacted, and the traceback, redacted too, goes out at DEBUG only: Python prints
@@ -334,13 +373,17 @@ async def _continue(
                 len(agents),
             )
             return None
-        if (left := _outage_left(records, outage_wait)) > 0:
+        state = _state(records)
+        if (left := await _children_left(journal, state, outage_wait)) == math.inf:
+            return None  # an agent it runs waits for a person
+        if (left := max(left, _outage_left(records, outage_wait))) > 0:
             logger.info("run %r waits %.0f s more after an outage of its model", run_id, left)
             return None
         # Its last record need not be the pause: another call of the turn may have ended after
         # it, or a person may have decided only some of the calls.
         found = await agent.aget(run_id)
-        if found is None or found.paused or found.finished:
+        waits = found is not None and found.paused and not state.child_waits
+        if found is None or waits or found.finished:
             return None  # finished: by another worker, since this scan listed it
         if _calls_to_repeat(records, agents):
             await _check_free(journal, agents, run_id)

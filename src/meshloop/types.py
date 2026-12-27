@@ -233,6 +233,21 @@ def _stricter(a: _N | None, b: _N | None) -> _N | None:
     return min(a, b)
 
 
+class OutsideSpan(Frozen):
+    """A part of a run's input that came from outside (``guard.Outside``): the characters from
+    ``start`` up to ``end``, and ``source``, the caller's name for where they came from."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=1)
+    source: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _holds_some_text(self) -> OutsideSpan:
+        if self.end <= self.start:
+            raise ValueError(f"an outside part ends after it starts, not at {self.end}")
+        return self
+
+
 class ToolSchema(Frozen):
     """What the model sees of a tool: its name, its description and its JSON schema."""
 

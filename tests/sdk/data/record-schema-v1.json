@@ -104,6 +104,31 @@
    },
    "type": "object"
   },
+  "ChildrenWaiting": {
+   "additionalProperties": false,
+   "properties": {
+    "children": {
+     "items": {
+      "$ref": "#/$defs/WaitingChild"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "children_waiting",
+     "default": "children_waiting",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "children"
+   ],
+   "type": "object"
+  },
   "ModelFailed": {
    "additionalProperties": false,
    "properties": {
@@ -293,6 +318,29 @@
    ],
    "type": "object"
   },
+  "OutsideSpan": {
+   "additionalProperties": false,
+   "properties": {
+    "end": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "source": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "start": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "start",
+    "end",
+    "source"
+   ],
+   "type": "object"
+  },
   "ProviderState": {
    "additionalProperties": false,
    "properties": {
@@ -422,6 +470,37 @@
      "default": "",
      "type": "string"
     },
+    "outside": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/OutsideSpan"
+     },
+     "type": "array"
+    },
+    "parent_call_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "parent_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "reset_tool_choice": {
      "default": false,
      "type": "boolean"
@@ -497,6 +576,30 @@
     "call_id": {
      "type": "string"
     },
+    "child_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": 0
+    },
     "duration_ms": {
      "default": 0,
      "type": "number"
@@ -526,6 +629,10 @@
     "output": {
      "type": "string"
     },
+    "partly_done": {
+     "default": false,
+     "type": "boolean"
+    },
     "reported": {
      "default": false,
      "type": "boolean"
@@ -552,6 +659,30 @@
    "properties": {
     "call_id": {
      "type": "string"
+    },
+    "child_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": 0
     },
     "duration_ms": {
      "minimum": 0,
@@ -582,6 +713,51 @@
     "handle",
     "text",
     "duration_ms"
+   ],
+   "type": "object"
+  },
+  "ToolSpent": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "child_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_spent",
+     "default": "tool_spent",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "cost_usd",
+    "child_run_id"
    ],
    "type": "object"
   },
@@ -643,6 +819,45 @@
     }
    },
    "type": "object"
+  },
+  "WaitingChild": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "run_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "stop_reason": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/StopReason"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "call_id",
+    "run_id",
+    "stop_reason",
+    "note"
+   ],
+   "type": "object"
   }
  },
  "additionalProperties": false,
@@ -664,6 +879,7 @@
      "approval_decided": "#/$defs/ApprovalDecided",
      "approval_requested": "#/$defs/ApprovalRequested",
      "cancel_requested": "#/$defs/CancelRequested",
+     "children_waiting": "#/$defs/ChildrenWaiting",
      "model_failed": "#/$defs/ModelFailed",
      "model_requested": "#/$defs/ModelRequested",
      "model_responded": "#/$defs/ModelResponded",
@@ -672,6 +888,7 @@
      "run_started": "#/$defs/RunStarted",
      "tool_finished": "#/$defs/ToolFinished",
      "tool_output_stored": "#/$defs/ToolOutputStored",
+     "tool_spent": "#/$defs/ToolSpent",
      "tool_started": "#/$defs/ToolStarted"
     },
     "propertyName": "type"
@@ -697,6 +914,12 @@
     },
     {
      "$ref": "#/$defs/ToolOutputStored"
+    },
+    {
+     "$ref": "#/$defs/ToolSpent"
+    },
+    {
+     "$ref": "#/$defs/ChildrenWaiting"
     },
     {
      "$ref": "#/$defs/ApprovalRequested"

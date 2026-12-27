@@ -72,7 +72,7 @@ from meshloop import (
     tool,
 )
 from meshloop.agent import CANCELLED_INSIDE, MODEL_ATTEMPTS
-from meshloop.events import Event
+from meshloop.events import ChildrenWaiting, Event, ToolSpent, WaitingChild
 from meshloop.otel import (
     DEFAULT_MAX_CONTENT_CHARS,
     DURATION_BUCKETS,
@@ -544,6 +544,29 @@ def test_the_end_of_a_log_ends_a_pause_that_was_not_yet_complete():
     last = fold(log)[-1]
     assert isinstance(last, _Close) and last.end_ns == ns(T0 + 60)
     assert last.attributes["meshloop.run.stop_reason"] == "needs_approval"
+
+
+@pytest.mark.parametrize("reason", [StopReason.NEEDS_APPROVAL, StopReason.PROVIDER_UNAVAILABLE])
+def test_a_run_that_waits_for_an_agent_ends_its_segment_with_that_agents_reason(reason):
+    """The wait of a child's run is the wait of its caller: the segment ends there, with the reason and with what the child has cost, and the next one starts when the run goes on."""
+    log = records(
+        started(),
+        replied(1, C2, cost=0.25),
+        tool_started(C2),
+        ToolSpent(turn=1, call_id=C2.id, cost_usd=0.5, child_run_id="child"),
+        ChildrenWaiting(
+            turn=1,
+            children=(WaitingChild(call_id=C2.id, run_id="child", stop_reason=reason, note=None),),
+        ),
+        tool_finished(C2, output="refunded"),
+        replied(2, text=ANSWER, cost=0.25),
+        RunFinished(stop_reason="answer", answer=ANSWER),
+    )
+    waited, done = closes(fold(log))
+    assert waited.attributes["meshloop.run.stop_reason"] == reason.value
+    assert waited.end_ns == ns(T0 + 120)
+    assert waited.attributes["meshloop.usage.cost_usd"] == pytest.approx(0.75)
+    assert done.attributes["meshloop.run.stop_reason"] == "answer"
 
 
 def test_a_second_start_of_a_call_shows_the_first_was_cut_off():
@@ -1106,6 +1129,8 @@ EVENT_SPANS = {
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
     "tool_finished": "an execute_tool span, or a reported outcome on the segment",
     "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
+    "tool_spent": "nothing of its own: its amount is in the cost of the segment",
+    "children_waiting": "ends the segment: the run waits for agents its tools run",
     "approval_requested": "an event; the last of a pause ends the segment",
     "approval_decided": "an event",
     "outcome_requested": "an event; the last of a pause ends the segment",
@@ -2067,8 +2092,9 @@ def ancestors(span: Any, by_id: dict[int, Any]) -> list[Any]:
 @pytest.mark.proof(ROOT_CLAIM)
 @pytest.mark.parametrize("path", GOLDENS, ids=lambda path: path.stem)
 async def test_every_trace_has_one_root_that_every_span_hangs_from(sinks, tmp_path, path):
-    """Langfuse builds a trace from its root span, and LangSmith drops a span whose parent never arrives. So each frozen golden log exports with exactly one span that has no parent: the run span, zero-length at the run's start, with the run context's ids and langsmith.is_root, named for the run. Every other span reaches it through sent parents. The cost goes out under gen_ai.usage.cost and operation.cost on the generations (the chat spans) only, the spans Langfuse documents a cost for, each with its call's cost, reservations included. So either key summed over the trace is RunResult.cost_usd, and a call whose cost the log cannot tell has neither."""
+    """Langfuse builds a trace from its root span, and LangSmith drops a span whose parent never arrives. So each frozen golden log exports with exactly one span that has no parent: the run span, zero-length at the run's start, with the run context's ids and langsmith.is_root, named for the run. Every other span reaches it through sent parents. The cost goes out under gen_ai.usage.cost and operation.cost on the generations (the chat spans) only, the spans Langfuse documents a cost for, each with its call's cost, reservations included. So either key summed over the trace is RunResult.cost_usd, less what tools reported that they spent (ADR 0004), and a call whose cost the log cannot tell has neither."""
     log = await stored(path, tmp_path)
+    state = RunState.from_events([record.event for record in log])
     result = await reported(path.stem, tmp_path)
     after = sinks()
     export_run(log, tracer_provider=after.provider, agent_name="refunds")
@@ -2091,12 +2117,13 @@ async def test_every_trace_has_one_root_that_every_span_hangs_from(sinks, tmp_pa
     for key in ("gen_ai.usage.cost", "operation.cost"):
         costed = [s for s in spans if key in s.attributes]
         assert all(s.attributes["gen_ai.operation.name"] == "chat" for s in costed)
-        if result.cost_usd is None:
+        if result.cost_usd is None and not state.tool_cost_unknown:
             assert len(costed) < model_calls(log)
         else:
             assert len(costed) == model_calls(log)
             total = sum(s.attributes[key] for s in costed)
-            assert total == pytest.approx(result.cost_usd, rel=1e-12, abs=1e-15)
+            models = state.cost_usd - state.tool_cost_usd
+            assert total == pytest.approx(models, rel=1e-12, abs=1e-15)
 
 
 @pytest.mark.proof(ROOT_CLAIM)

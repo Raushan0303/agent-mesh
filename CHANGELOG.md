@@ -7,6 +7,46 @@ change is listed under "Unreleased".
 
 ### Added
 
+- `Agent.as_tool(name, description)`: an agent as a tool of another one. Each call is one run of
+  that agent, whose id is the call's idempotency key, so a pause, an outage, a crash or a poll never
+  starts a second one. A child that waits (an approval, an unknown outcome, its provider) pauses the
+  parent with the same stop reason, and `RunResult.waiting_children` names it. One that ends without
+  an answer is an error that says what it had done; if it had changed the outside world, the next
+  call of that tool waits for a person. While the child's run is open, a person's report about the
+  call is refused, and the error names the run to continue or cancel. It replaces the hand-written
+  pattern README used to show: there, a paused child read as `null`, and the model asked again and
+  paid twice. Defaults taken 2026-12-27, owner to confirm (DESIGN.md, "Agents that call agents").
+- `arun(parent=ctx)`: the run a tool of your own starts names its parent (`run_started.parent_run_id`,
+  `parent_call_id`), gets the smaller of its own budget and what the parent has left, and treats the
+  task as outside text when the parent's model had read any.
+- A tool can report what it spent: `meshloop.tools.ToolResult(output, cost_usd=...)`, or
+  `ToolContext.report_cost(usd)`, which counts even if the call then fails or times out, and also
+  what a sync tool's thread spends after that, or a hook. It is in `RunResult.cost_usd` and in the
+  budget, and `ToolContext.budget_left_usd` shows what is left. Runs with a budget whose tools report
+  costs therefore stop sooner (C-9, HL-1). An amount that comes after the run has ended is logged as
+  a WARNING.
+- A tool's cost is kept until the log holds it. A write that fails or is cancelled used to take the
+  amount with it, and the run went past its budget: now the next `arun` in the process writes it,
+  once, also if the failed write had landed. A tool that never stops reporting no longer holds up
+  the run. What is reported on `dataclasses.replace(ctx, ...)` counts, as on the context itself. A
+  process made by `os.fork()` gets a new lock for this, so a report there cannot hang; it reaches no
+  run, and is logged.
+- One failed write of a child run's first record is no question for a person any more: the next `arun`
+  of the parent starts the child, which had done nothing yet.
+- The taint gate reads an input with many marked parts in one long word once. 2,000 parts held the
+  event loop up for seconds.
+- `meshloop.guard.Outside`: marks a run's input, or a part of it, as text from outside, so the taint
+  gate asks before a side effect uses a value from it: `arun(["Answer:\n", Outside(email, "email")])`.
+  A value split over two parts is found as well. `MemoryContext.arun` takes it too, and the facts it
+  recalls keep the source `"memory"` in a run that another agent started (SEC-18).
+- `meshloop.recovery`: `scan` continues a run that waited for another agent's run once that one no
+  longer waits, and `deploy_check` finds the agents behind `as_tool` by itself.
+- `meshloop.evals`: what an agent run as a tool costs is counted once in a report and in the suite's
+  budget, and an outage or an unknown outcome inside it is an error of the trial, never a failure.
+- New in the log: the events `tool_spent` and `children_waiting`, and fields on `run_started`,
+  `tool_finished` and `tool_output_stored` (DESIGN.md, "Schema policy"). Older logs load and fold as
+  they did. An older meshloop refuses the logs of runs started from now on: do not roll back over
+  open runs.
 - `meshloop.otel`: a trace keeps its root when the process that began the run is killed before its
   first spans go out. The process that goes on with the run sees in the log that a segment was cut
   off in the middle of work or of writing a pause, or ended at a provider outage, and sends the

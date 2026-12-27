@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .events import Event, ModelResponded, ToolFinished
+from .events import Event, ModelResponded, ToolFinished, WaitingChild
 from .types import Frozen, Message, StopReason, ToolCall, Usage
 
 
@@ -34,6 +34,10 @@ class RunResult(Frozen):
     With ``stop_reason="outcome_unknown"`` a person must say what each one did
     (``outcomes=``). With ``stop_reason=None`` they are running now, or a crash cut them
     off and the next ``arun`` decides: run an idempotent call again, or pause.
+    ``waiting_children``: the runs of other agents (``Agent.as_tool``) that this run waits for.
+    ``stop_reason`` is then why they wait, and what they wait for is in their own logs: continue
+    each one with its own agent (``child.arun(run_id=...)``), then this run. For
+    ``provider_unavailable`` continuing this run is enough, since that continues the child.
     """
 
     run_id: str
@@ -48,6 +52,7 @@ class RunResult(Frozen):
     prefix_breaks: int
     pending_approvals: tuple[ToolCall, ...] = ()
     unknown_outcomes: tuple[ToolCall, ...] = ()
+    waiting_children: tuple[WaitingChild, ...] = ()
     messages: tuple[Message, ...]
     events: tuple[Event, ...]
 
@@ -63,5 +68,6 @@ class RunResult(Frozen):
     @property
     def paused(self) -> bool:
         """True when the run waits for a person: decisions (``approvals=``) or the outcome of
-        a call that was cut off (``outcomes=``)."""
+        a call that was cut off (``outcomes=``), its own or those of a run it started
+        (``waiting_children``)."""
         return self.stop_reason in (StopReason.NEEDS_APPROVAL, StopReason.OUTCOME_UNKNOWN)

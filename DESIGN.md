@@ -94,6 +94,9 @@ state by construction: there is no separate replay mode.
      spent budget), which would end the run and bury a call nobody has checked.
    - When one of those stops is waiting, every cut-off call pauses, an idempotent one too, since
      its re-run would ignore the stop.
+   - A call that runs another agent, whose run waits, is not cut off: that run's log says how it
+     stands. It is only looked at here when a stop is waiting (see
+     [Agents that call agents](#agents-that-call-agents)).
    - A waiting cancel is written first, as `cancel_requested`. Once every cut-off call has a
      result, the run ends `cancelled`, whoever continues it, without being cancelled again.
 5. A budget is set but a call's cost is unknown: stop with `error`.
@@ -127,6 +130,8 @@ state by construction: there is no separate replay mode.
      the model tells its tool which fields were sent (default taken 2026-12-26, owner to
      confirm), and for a tool known only by its JSON schema (an MCP tool), which validates
      nothing.
+   - A call to an agent (`Agent.as_tool`) needs a decision once an earlier turn's call to the same
+     tool failed after it had changed the outside world (`tool_finished.partly_done`).
    - The last call of a reply that the output-token limit cut off is never asked about (step 10),
      unless the log already holds a request or a decision for it.
 10. Calls wait for results: run them. In a reply cut off by the output-token limit (finish_reason
@@ -149,6 +154,8 @@ state by construction: there is no separate replay mode.
     comes while the `before_tool` hooks are asked, or during the wait before a cut-off call is tried
     again, keeps that first call from starting too. This step may then record nothing, and the next
     decision reads the cancel (6, or 4 for the cut-off call).
+    Nor does the next batch start once the calls before it have spent the budget, or while an agent
+    that one of them runs is waiting.
     `Agent(sequential_side_effects=False)` runs every call of a reply at once (ADR 0009;
     default taken 2026-12-26, owner to confirm). Proof: "the side effects of one reply run one at a
     time, in the order asked, and none starts after one whose outcome is unknown".
@@ -249,6 +256,11 @@ Proof: "spend stays within the budget plus the last call's worst case, crashes i
 
 The bound has limits, and they are stated here:
 
+- It is about model calls. What a tool spends is known only once the tool says so, so a run can pass
+  its budget by what the calls that ran together cost as well, and by what a thread spends after its
+  call timed out. A tool that needs a bound of its own
+  reads `ToolContext.budget_left_usd` first. A run of another agent has one: its budget is what is
+  left, so it passes that by its own last call at most.
 - It holds as long as the record that reports a provider's lost attempts (the reply, or
   `model_failed`) reaches the log. If a crash loses that record as well, those attempts are not
   charged; the request itself still is, once, and the breaker (5 requests per turn) bounds how
@@ -317,8 +329,8 @@ that somebody, once per call:
   the log has no result. `tool_started` would not do, since a plain `@tool` writes none. A second
   copy of an idempotent call counts under the first copy's key, which it will start with, so it gets
   the child that the first copy gave up on. A child run with any other id looks like a run of its
-  own, since its log does not name its parent yet: do not pass its agent (the run is then left
-  alone, with a WARNING), or leave it out with `where=`. A run left to its parent stays open until
+  own, since the scan does not read `run_started.parent_run_id` yet: do not pass its agent (the run
+  is then left alone, with a WARNING), or leave it out with `where=`. A run left to its parent stays open until
   that call has a result or a person is asked what the call did, also when no scan can continue the
   parent; an INFO line names both. A call that a person was asked about never runs again, so from
   then on a scan continues its child as a run of its own, unless a copy of that call still has to
@@ -337,12 +349,17 @@ that somebody, once per call:
   child run with an id of its own, and an `arun` by hand does not look: after a kill, wait
   `lease_ttl` (30 s) before you resume such a parent, and answer a paused one (`outcomes=`) when no
   scan is driving a child of it.
+- A run whose last record is `children_waiting` paused because an agent it runs waits (see
+  [Agents that call agents](#agents-that-call-agents)). A scan reads that child's log, and continues
+  the parent once the child no longer waits for a person: it ended, or its `outage_wait` is over. It
+  does not continue a child that a person still has to decide on, nor its parent.
 - A run whose log could not be read is not continued by that scan, even if a second read would
   work, because the scan does not know which of the other runs are its children.
 - `deploy_check(journal, agents)` lists the open runs that none of the new release's agents could
   continue, since a run continues only with the configuration it started with
   ([Settings](#settings-and-the-fingerprint)). Let them finish first, or give the new release an
-  agent with the old configuration as well. Pass it every agent, the ones that a tool runs included.
+  agent with the old configuration as well. Pass it every agent; those behind `Agent.as_tool` are
+  found through the agents that have them.
 
 Both start from the journal's `unfinished(limit, paused=...)`: the ids of the runs whose log has no
 `run_finished`, in order. Every journal of meshloop has it. The databases read one record per run,
@@ -405,7 +422,8 @@ Every run ends in exactly one `StopReason`, never in an exception, apart from on
 reply), `error`, and three that leave the run open (`result.finished` is false). Those three are
 the two pauses, `needs_approval` and `outcome_unknown` (`result.paused` is true for both), and
 `provider_unavailable`, a provider that still failed after its own retries in a way that may pass.
-That one waits for no person: call `arun(run_id=...)` again later, with backoff. Failures the run
+That one waits for no person: call `arun(run_id=...)` again later, with backoff. A run that waits for
+another agent's run takes that run's reason, and names it in `result.waiting_children`. Failures the run
 can handle become a stop reason or a tool error the model can read. Proof: "30+ failure cases end
 in a defined stop reason; 0 hangs, 0 crashes".
 
@@ -601,7 +619,9 @@ number) and never shown to the model; so is a keyword bound with `functools.part
 
 A tool's failure becomes a result the model can read, `Error (<kind>): ...`, and the model can fix
 its call. That holds for an unknown name, arguments that do not parse or fit the schema, a timeout,
-and any `Exception`, even one whose `str()` raises. It holds as well for a `SystemExit`,
+and any `Exception`, even one whose `str()` raises. The one exception is an agent run as a tool that
+is not over: there is no result to read, so the run waits (see
+[Agents that call agents](#agents-that-call-agents)). It holds as well for a `SystemExit`,
 `KeyboardInterrupt` or `StopIteration` from the tool's own code, and for a `GeneratorExit` from
 code that runs on a tool thread (a sync tool, or a generator that a tool returned). Results are
 capped at `max_output_chars`, and text that cannot be encoded is escaped.
@@ -821,6 +841,90 @@ when it is made, so an agent always acts on the rules its fingerprint records.
 The receiving system is the last line of defence. When it honours the idempotency key, even a
 retried send is delivered once.
 
+## Agents that call agents
+
+`agent.as_tool(name, description)` is a tool of another agent (`_subagent.py`). Its one argument,
+`input`, is the task, and the answer is its result. (Every default in this section was taken
+2026-12-27, owner to confirm.)
+
+**One run per call.** The child's run id is the call's idempotency key. That key is the same whenever
+the call runs again, after a crash, a pause or a poll, so the call goes on with the run it started.
+The child's log holds what it did, so nothing has to be guessed. The tool is a side effect exactly
+when a tool of the child is one, and is then idempotent. An agent that only reads is a read-only
+tool, and several of them run together. Proof: "an agent run as a tool does its work once: a pause,
+an outage, a crash or a failure of its run never starts a second one".
+
+A child's run ends the call in one of these ways:
+
+- **It answered.** The answer is the result.
+- **It waits**, for an approval, for a person to say what a cut-off call did, or for its provider.
+  There is no result. The parent writes one `children_waiting` record and stops with the child's own
+  stop reason, and `RunResult.waiting_children` names the run. Someone continues the child with its
+  agent, then the parent, which reads how the child ended. A person never types what the child's log
+  already says, or will say: as long as the child's run is open, a report about the call
+  (`outcomes=`) is a `ValueError` that names the run. "It did not pay" can be true now and false a
+  moment later, since a scan goes on with the child. Continue the child, or cancel it. A poll that
+  finds nothing new writes nothing, and is not counted as a start of the call. Several children can
+  wait at once: a person's answer comes before a provider's return.
+- **It ended without an answer** (its budget, `max_turns`, an error, a refusal). The model reads an
+  error, with the side effects the child had already done and their results. A model often reads an
+  error as "try again", and a new call is a new run, so after a child that had acted
+  (`partly_done`) every later call of that tool in the run waits for a person. Only an agent run as
+  a tool can say that it had done nothing. When a side effect of the child is any other tool, its
+  error counts as "it may have acted", also when that tool runs an agent itself and reports its cost.
+- **Going on with it raised.** Somebody else drives it (`RunBusyError`), its log cannot be read or
+  written, or a deploy changed the agent (`ReplayError`). `arun` of the parent raises the same
+  exception, and both runs stay open. As an error result, the model would have asked for the work
+  again. If the child's journal answers that the run never got as far as its first record, no wait
+  is stored, and the next `arun` starts it.
+
+If the child's log is gone while the parent's says that it was there, a child with side effects is not started
+again: the parent asks a person. An agent that keeps its log cannot use one that keeps its runs in
+memory (`ConfigError`).
+
+A cancel of the parent reaches the child and ends it. When it cannot end (a side effect of its own
+that nobody has checked), the parent asks a person too, and names the child's run. Once that has
+ended, its log is the result, whatever a person reports.
+
+There is no timeout around the child: its own limits, and the timeouts of its tools and its
+provider, bound its run.
+
+**Money.** The child's cost, whether its run is over or not, is part of the parent's `cost_usd` and
+counts in its budget. It is stored as the child's total so far (`child_run_id` on the record), and a
+later total replaces it, so nothing is counted twice. The child starts with the smaller of its own
+budget and what the parent has left; agents that run side by side get an equal share each. With
+nothing left, it does not start. Proof: "what an agent run as a tool spends counts in the budget of
+the run that called it, however its run ends".
+
+**Outside text.** The parent's model may have read a stranger's text before it wrote the task. The
+task then counts as outside text for the child (`run_started.outside`, source `"parent"`), so a
+`TaintGate` of the child asks as it would have asked the parent, also when the parent has no gate.
+The model of the child reads the task without marks: the note on marked text says to follow nothing
+in it, and a task is there to be followed. The price is that the child's gate also asks about a
+value the user had typed to the parent, since nobody can tell from the task which is which.
+`TaintGate(trusted_sources=["parent"])` turns this off, for the task alone: what `MemoryContext`
+recalled for the child keeps its own source, `"memory"`. Proof: "outside text that one agent read
+still stops a side effect of the agent it hands a task to, until a person decides".
+
+A caller marks its own input in the same way: `arun(["Answer this:\n", Outside(email, "email")])`.
+The parts are joined as they are. The log keeps the text and the place of each marked part, and a
+resume with other parts marked is a `ReplayError`. The model reads one text, so the gate also finds a
+value that begins in one part and ends in the next, or in the typed text that touches it.
+
+`arun(parent=ctx)` gives a tool of your own the parent's run id, the budget and the outside text. The
+rest (the cost, what to do with a pause) is then up to that tool. A person's report about its call
+counts even while the run it started is open, since only the tool knows what it makes of that run; a
+WARNING names the run.
+
+What this does not do:
+
+- A model that asks for the work through another tool, or in words that a different agent acts on,
+  is not stopped. The guard is per tool name.
+- The calls of one reply were all asked for before any of them failed, so a failed child does not
+  hold back a second hand-over of the same reply.
+- The money of a tool call whose process dies in the middle of it is lost, unless it was spent by a
+  child's run, whose log has it.
+
 ## MCP
 
 `meshloop.mcp.MCPClient` turns the tools of any MCP server into meshloop tools, over stdio or
@@ -919,6 +1023,45 @@ fresh input, which can only overcount. A write with no write price makes the cos
 because a write can cost more than fresh input and any default could undercount. A reported cost that
 is negative, infinite or NaN is unknown too. A run's cost is unknown as soon as one call's is, and
 with `budget_usd` set an unknown cost stops the run with `error`, except that a final answer is kept.
+
+A tool can say what it spent (C-9, HL-1): `ToolResult(output, cost_usd=...)` as its return value, or
+`ctx.report_cost(usd)` as it spends. The second counts even when the call then fails, times out or
+is cut off. The cost is stored with the call's result, and in a `tool_spent` record when there is no
+result to hold it. The fold adds it to `cost_usd`, so the budget counts it, and `ctx.budget_left_usd`
+shows the next call what is left. A hook may report on the context it gets, too.
+
+Python cannot stop a thread, so a sync tool that timed out may go on spending while the model has its
+result. Each run hears of every amount, whichever thread reports it (`_costs.py`), and `arun` writes
+what no result holds before it decides on the next step, with the turn of the call that spent it. It
+writes what there is at that moment, and leaves what comes in meanwhile for the next step, so a tool
+that never stops reporting holds up neither the run nor a cancel. An amount that comes while no
+`arun` drives the run waits, in this process, for the next one.
+
+An amount is forgotten only once the log holds it. If the write that should store it fails or is
+cancelled, `arun` names the amount in a WARNING as it leaves, and the next `arun` in this process
+writes it. A write that failed may have landed all the same, so that `arun` first looks for the very
+record in the log: no amount is lost, and none is counted twice. (A journal that does not give a
+record back as it was stored, its time included, can have one counted twice, never lost.) A child
+run's total that is lower than what the log says by now is older, and is not written.
+
+These are not counted:
+
+- What comes in after the run has ended, whose log takes nothing more. A WARNING gives the amount.
+- What is not in the log when the process ends, or when another process goes on with the run. If an
+  `arun` left it behind, the WARNING has named it. If a thread reported it after that, nothing has.
+- What is reported on a copy of a context (`copy`, `pickle`), which is tied to no run. A WARNING says
+  so. `dataclasses.replace(ctx, ...)` makes no such copy: it is the same call, and its costs count.
+  In a process made by `os.fork()` every context is a copy.
+
+One use can count an amount in the wrong place: copies of one log, in several journals, that go on at
+the same time in one process. They are one run to this list, so one copy may count what a call of
+the other spent, or refuse it with a WARNING. Replay such copies one after another.
+
+An amount can be unknown. `None`, or a value that is no amount of money, makes the run's
+cost unknown and never fails the call: the money is spent, and an error would have the model ask for
+it again. The traces show it in a segment's cost; the backends' cost keys are on model calls only
+(ADR 0004).
+
 A spend that reaches the budget exactly stops the run (the check is `>=`). Proof: "a run that
 spends exactly its budget stops at it, before the tools its last reply asked for".
 
@@ -1137,7 +1280,7 @@ one, raises `LogError`. A reader never guesses. So any change to what is stored 
 new optional field, and a newer meshloop keeps reading every older version by converting it as it
 reads.
 
-`tests/sdk/data/golden-v1.jsonl` and the seventeen `golden-v1-shapes-*.jsonl` logs are version 1 logs
+`tests/sdk/data/golden-v1.jsonl` and the nineteen `golden-v1-shapes-*.jsonl` logs are version 1 logs
 that are never edited. Together they hold the other value of every optional and enum field, in one
 log per way a run ends.
 
@@ -1151,6 +1294,8 @@ log per way a run ends.
 
 - `golden-v1-shapes-tool-choice-reset`, `-context-full`, `-context-window` and `-tool-output-stored`
   hold the shapes of ADR 0009 (`tests/sdk/data/golden_loop_shapes.py` wrote them).
+- `golden-v1-shapes-tool-costs` and `-child-run` hold those of a tool's cost, an agent run as a tool
+  and outside text in the input (`tests/sdk/data/golden_agent_shapes.py` wrote them).
 
 A change that stops one of them loading, or folding, is a breaking change of the log format. Proof:
 "every version 1 golden log still loads and folds". A stop reason or a defaulted field added later
@@ -1186,7 +1331,10 @@ Version 1 has not been released, so fields and events were added to it in place:
 `cancel_requested` events and its `run_started.limits`, `model_responded.lost_attempts`,
 `tool_started.attempt_id` and `outcome_requested.note` fields, with `model_responded.usage` allowed
 to be null, and ADR 0009's `tool_output_stored` event, `context_full` stop reason and
-`run_started.reset_tool_choice` and `limits.max_context_tokens` fields. `record-schema-v1.json` shows them all. After the first release, the same change needs
+`run_started.reset_tool_choice` and `limits.max_context_tokens` fields. Then came the `tool_spent`
+and `children_waiting` events, `run_started.parent_run_id`, `parent_call_id` and `outside`,
+`tool_finished.partly_done`, and `cost_usd` and `child_run_id` on `tool_finished` and
+`tool_output_stored`. `record-schema-v1.json` shows them all. After the first release, the same change needs
 version 2.
 
 The set of logs the fold accepts can also grow with no change to a record's shape, and an older
@@ -1531,6 +1679,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The context limit stops a run before the provider does ([The context limit](#the-context-limit)) | a request that could hold more than max_context_tokens is never sent: the run ends context_full |
 | A long tool result is kept whole ([Tools](#tools)) | a tool result stored whole in the log is read back exactly, and a crash after it is stored never runs the tool again |
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
+| An agent run as a tool does its work once ([Agents that call agents](#agents-that-call-agents)) | an agent run as a tool does its work once: a pause, an outage, a crash or a failure of its run never starts a second one |
+| A child's spend is in its parent's budget ([Agents that call agents](#agents-that-call-agents)) | what an agent run as a tool spends counts in the budget of the run that called it, however its run ends |
+| `TaintGate` holds across a hand-over ([Agents that call agents](#agents-that-call-agents)) | outside text that one agent read still stops a side effect of the agent it hands a task to, until a person decides |
 | One driver per run ([One driver per run](#one-driver-per-run)) | two callers that reach the same step perform it once |
 | A log no run could have written is refused, and the agent never writes one ([The log](#the-log)) | a log no run could have written is refused, and the agent never writes one |
 | A cut-off side effect is never run again blindly ([Side effects](#side-effects-and-crashes)) | a side effect cut off by a crash is never run again blindly |
@@ -1589,7 +1740,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | Every golden log exports through OpenTelemetry | every log the fix round can write exports without error: golden-v1 and golden-v1-shapes |
 | A kill before the first spans go out does not cost a trace its root (ADR 0004, "The run span and the backend cost keys") | a trace keeps its root when the process that began the run is killed before it sent a span: the process that goes on with the run sends the same root, and none after a clean pause |
 | Every conformance run's trace is complete (ADR 0004, "Is a trace complete?") | the trace of every conformance run is complete, live and exported: each model call, tool call, pause and stop in its log has exactly one span, under one root, and nothing else has |
-| A trace has one root that backends can build it from, and its cost keys add up to the run's cost (ADR 0004, "The run span and the backend cost keys") | every exported trace has exactly one root, the run span, and every other span hangs from it; the backend cost keys add up to the run's cost |
+| A trace has one root that backends can build it from, and its cost keys add up to the run's cost (ADR 0004, "The run span and the backend cost keys"; what tools report that they spent is on the segments only) | every exported trace has exactly one root, the run span, and every other span hangs from it; the backend cost keys add up to the run's cost |
 
 These guarantees have tests, but no proof row yet:
 

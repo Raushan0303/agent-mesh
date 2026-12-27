@@ -102,6 +102,18 @@ RESUME = "a crash at any write resumes without repeating work the log records"
 BUDGET = "spend stays within the budget plus the last call's worst case, crashes included"
 OUTAGE = "a provider outage leaves the run open; 5 requests for one turn with no reply end it"
 ONCE = "two callers that reach the same step perform it once"
+CHILD_ONCE = (
+    "an agent run as a tool does its work once: a pause, an outage, a crash or a failure of its "
+    "run never starts a second one"
+)
+CHILD_SPEND = (
+    "what an agent run as a tool spends counts in the budget of the run that called it, however "
+    "its run ends"
+)
+HANDOVER = (
+    "outside text that one agent read still stops a side effect of the agent it hands a task to, "
+    "until a person decides"
+)
 FENCE = (
     "a worker paused past its lease is fenced out: none of its writes land, so it never "
     "repeats a side effect that the run's new driver already ran"
@@ -273,6 +285,7 @@ STORED = (
 PINNED = "a run that meshloop f4814ea paused, today's meshloop continues to its end"
 
 AGENT = "src/meshloop/agent.py"
+SUBAGENT = "src/meshloop/_subagent.py"
 STATE = "src/meshloop/state.py"
 OTEL = "src/meshloop/otel.py"
 TYPES = "src/meshloop/types.py"
@@ -981,8 +994,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "config-input-not-checked",
         CONFIG,
         AGENT,
-        "            if input is not None and clean_text(input) != started.input:",
-        "            if False:",
+        "                if text != started.input:",
+        "                if False:",
         "a run continues under another input than the one it started with",
     ),
     # Layer 3: a resume runs under the stricter limits.
@@ -1267,8 +1280,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "run-mode-forgets-memory",
         RUN_MODE,
         GUARD,
-        "            elif recalled:",
-        "            elif False:",
+        "        sourced.insert(0, (MEMORY_SOURCE, recalled))",
+        "        pass",
         "facts from memory do not count as outside text",
     ),
     Mutant(
@@ -1294,6 +1307,123 @@ MUTANTS: tuple[Mutant, ...] = (
         "return self.holds(value) or (bool(words) and self.words.issuperset(words))",
         "return self.holds(value)",
         "an address passed on in two arguments is cleared when the tool joins them",
+    ),
+    # Agents called by agents.
+    Mutant(
+        "child-a-new-run-each-time",
+        CHILD_ONCE,
+        SUBAGENT,
+        "        run_id = ctx.idempotency_key\n        try:",
+        '        run_id = __import__("uuid").uuid4().hex\n        try:',
+        "a call that runs again starts the agent's work again",
+    ),
+    Mutant(
+        "child-a-wait-is-a-result",
+        CHILD_ONCE,
+        SUBAGENT,
+        "        if not result.finished:",
+        "        if False:",
+        "a child that waits reads as a failed one, and the model asks again",
+    ),
+    Mutant(
+        "child-another-try-asks-nobody",
+        CHILD_ONCE,
+        AGENT,
+        "                    or self._after_half_done(state, c, turn)",
+        "                    or False",
+        "a child paid and then failed, and the next call pays again unasked",
+    ),
+    Mutant(
+        "child-open-and-reported",
+        CHILD_ONCE,
+        AGENT,
+        "        if not ours:\n            logger.warning(",
+        "        if True:\n            logger.warning(",
+        "a report takes the place of a child that then goes on, and pays as well",
+    ),
+    Mutant(
+        "child-a-named-run-did-nothing",
+        CHILD_ONCE,
+        SUBAGENT,
+        "isinstance(agent.toolbox.get(result.name), AgentTool)",
+        "result.child_run_id is not None",
+        "a tool that paid through an agent, and then raised, reads as if it had done nothing",
+    ),
+    Mutant(
+        "child-spend-not-in-the-cost",
+        CHILD_SPEND,
+        STATE,
+        "        return self._reply_cost + self.reserved_usd + self.tool_cost_usd",
+        "        return self._reply_cost + self.reserved_usd",
+        "the parent's cost and budget leave the child's spend out",
+    ),
+    Mutant(
+        "child-spend-added-at-each-report",
+        CHILD_SPEND,
+        STATE,
+        "            self._child_costs[event.child_run_id] = event.cost_usd",
+        "            before = self._child_costs.get(event.child_run_id) or 0.0\n"
+        "            self._child_costs[event.child_run_id] = before + (event.cost_usd or 0.0)",
+        "a child that waited and then ended is counted twice",
+    ),
+    Mutant(
+        "child-budget-its-own-alone",
+        CHILD_SPEND,
+        AGENT,
+        "limits=agent.limits.stricter(RunLimits(budget_usd=left)),",
+        "limits=agent.limits,",
+        "a child may spend its whole budget when its parent has a cent left",
+    ),
+    Mutant(
+        "child-budget-not-shared",
+        CHILD_SPEND,
+        AGENT,
+        "budget_left_usd=left / shares if left is not None else None,",
+        "budget_left_usd=left,",
+        "each of four children side by side gets all that is left",
+    ),
+    Mutant(
+        "child-spend-lost-while-it-waits",
+        CHILD_SPEND,
+        SUBAGENT,
+        "        ctx.report_cost(result.cost_usd, child_run_id=result.run_id)\n"
+        "        if not result.finished:",
+        "        if result.finished:\n"
+        "            ctx.report_cost(result.cost_usd, child_run_id=result.run_id)\n"
+        "        if not result.finished:",
+        "what a waiting child has spent is in no record of its parent",
+    ),
+    Mutant(
+        "handover-the-task-is-trusted",
+        HANDOVER,
+        AGENT,
+        "written_by_parent=parent is not None and parent.read_outside",
+        "written_by_parent=False",
+        "a task written after a hostile mail counts as typed by the user",
+    ),
+    Mutant(
+        "handover-only-a-guarded-parent",
+        HANDOVER,
+        AGENT,
+        "read_outside=gate.read_outside(self.state, call),",
+        "read_outside=self.agent.guard is not None and gate.read_outside(self.state, call),",
+        "a parent without a gate hands outside text on as trusted",
+    ),
+    Mutant(
+        "handover-the-gate-reads-no-marks",
+        HANDOVER,
+        GUARD,
+        "        sourced.append((span.source, started.input[span.start : span.end]))",
+        "        typed.append(started.input[span.start : span.end])",
+        "the gate takes the marked parts of an input for typed text",
+    ),
+    Mutant(
+        "handover-the-parents-input-forgotten",
+        HANDOVER,
+        GUARD,
+        "            if any(source not in self.trusted_sources for source, _ in sourced):",
+        "            if False:",
+        "an email that was the parent's input is trusted by the child",
     ),
     Mutant(
         "gated-the-agent-does-not-ask",

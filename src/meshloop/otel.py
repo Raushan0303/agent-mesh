@@ -82,6 +82,7 @@ from .events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     Event,
     ModelFailed,
     ModelRequested,
@@ -92,11 +93,12 @@ from .events import (
     RunStarted,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
 )
 from .journal import Journal
 from .providers import PRESETS
-from .state import RunState
+from .state import RunState, waiting_reason
 from .types import (
     AssistantMessage,
     Message,
@@ -1047,6 +1049,8 @@ class _Trace:
                 if self._all_outcomes_asked(event.call.id):
                     return self._close(StopReason.OUTCOME_UNKNOWN)
                 self.phase, self.pause = "pausing", StopReason.OUTCOME_UNKNOWN
+            case ChildrenWaiting():  # one record for the whole pause
+                return self._close(waiting_reason(event.children))
         return []
 
     def _outage(self, event: ModelFailed) -> bool:
@@ -1176,6 +1180,10 @@ class _Trace:
                 ops.append(_Mark(CANCEL_REQUESTED, at, where))
             case ToolOutputStored():
                 pass  # the call's own tool_finished follows it, and is the tool's span
+            case ToolSpent():
+                pass  # money only: the segment's cost holds it, read from the fold
+            case ChildrenWaiting():
+                pass  # the segment ends here, with the reason (see _maybe_end)
             case _:
                 assert_never(event)
         return ops

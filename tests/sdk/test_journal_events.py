@@ -65,6 +65,7 @@ from meshloop.events import (
     ApprovalDecided,
     ApprovalRequested,
     CancelRequested,
+    ChildrenWaiting,
     Event,
     ModelFailed,
     ModelRequested,
@@ -76,7 +77,9 @@ from meshloop.events import (
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
+    ToolSpent,
     ToolStarted,
+    WaitingChild,
     dump_record,
     load_record,
 )
@@ -85,7 +88,14 @@ from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls
 from meshloop.tools import idempotency_key
-from meshloop.types import AssistantMessage, RunLimits, StopReason, ToolCall, Usage
+from meshloop.types import (
+    AssistantMessage,
+    OutsideSpan,
+    RunLimits,
+    StopReason,
+    ToolCall,
+    Usage,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -107,7 +117,8 @@ SYSTEM = "You buy office supplies."
 # model asks for two tools, a person approves the email, both tools start, a crash cuts the
 # email off, the resumed run asks a person what happened, the person reports it, the
 # provider is down for the next call, and a later arun gets the answer. (OTHER_SHAPES has
-# the rest: a cancel that waits for a cut-off call cannot end in an answer.)
+# the rest: a cancel that waits for a cut-off call cannot end in an answer, and no call of this
+# run spends anything or runs an agent.)
 RUN_LOG: list[Event] = [
     RunStarted(
         run_id="run-1",
@@ -243,6 +254,54 @@ OTHER_SHAPES = [
         id="model_responded refused, with no usage and a lost attempt",
     ),
     pytest.param(CancelRequested(), id="cancel_requested"),
+    pytest.param(
+        ToolSpent(turn=1, call_id="call_2", cost_usd=0.002, child_run_id=None),
+        id="tool_spent by an attempt that was cut off",
+    ),
+    pytest.param(
+        ToolSpent(turn=1, call_id="call_2", cost_usd=None, child_run_id="run-2"),
+        id="tool_spent, an unknown amount, by a run it started",
+    ),
+    pytest.param(
+        ChildrenWaiting(
+            turn=1,
+            children=(
+                WaitingChild(
+                    call_id="call_1",
+                    run_id="run-2",
+                    stop_reason=StopReason.NEEDS_APPROVAL,
+                    note=None,
+                ),
+                WaitingChild(call_id="call_2", run_id="run-3", stop_reason=None, note="busy"),
+            ),
+        ),
+        id="children_waiting",
+    ),
+    pytest.param(
+        ToolFinished(
+            turn=1,
+            call_id="call_2",
+            name="billing",
+            output="Error (exception): the agent ended with budget and no answer.",
+            error="exception",
+            cost_usd=None,
+            child_run_id="run-2",
+            partly_done=True,
+        ),
+        id="tool_finished of an agent that failed after it had acted",
+    ),
+    pytest.param(
+        RunStarted(
+            run_id="run-2",
+            input="Handle this: hello",
+            model="fake",
+            fingerprint="3f" * 32,
+            parent_run_id="run-1",
+            parent_call_id="call_2",
+            outside=(OutsideSpan(start=13, end=18, source="email"),),
+        ),
+        id="run_started by a call of another run, with outside text",
+    ),
     pytest.param(
         OutcomeRequested(turn=1, call=EMAIL, note="it passed its 30 s timeout"),
         id="outcome_requested with a note",
@@ -463,7 +522,11 @@ async def test_the_test_data_has_one_of_every_event_type():
     union = typing.get_args(Event)[0]  # Event is Annotated[A | B | ..., Field(discriminator=...)]
     tags = {member.model_fields["type"].default for member in typing.get_args(union)}
     assert tags == {case.values[0].type for case in EVENT_CASES}
-    assert tags - {event.type for event in RUN_LOG} == {"cancel_requested"}
+    assert tags - {event.type for event in RUN_LOG} == {
+        "cancel_requested",
+        "tool_spent",
+        "children_waiting",
+    }
 
 
 async def test_a_record_is_one_json_envelope_around_its_event():
@@ -488,6 +551,9 @@ async def test_a_record_is_one_json_envelope_around_its_event():
                 "max_context_tokens": None,
             },
             "reset_tool_choice": False,
+            "parent_run_id": None,
+            "parent_call_id": None,
+            "outside": [],
         },
     }
 
@@ -3738,6 +3804,9 @@ GOLDEN_ENDINGS = {
     "golden-v1-shapes-context-full": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-context-window": StopReason.CONTEXT_FULL,
     "golden-v1-shapes-tool-output-stored": StopReason.ANSWER,
+    # Agents called by agents, a tool's cost and outside input: golden_agent_shapes.py.
+    "golden-v1-shapes-tool-costs": StopReason.ANSWER,
+    "golden-v1-shapes-child-run": StopReason.ANSWER,
 }
 
 
@@ -3873,6 +3942,17 @@ async def test_the_golden_logs_hold_every_value_version_1_can_store(tmp_path):
     assert kinds("run_started", "limits", "max_context_tokens") == {"null", "int"}
     covers("model_responded", "finish_reason", values=["context_window"])
     assert all(values_at(records, "tool_output_stored", "text"))
+    # Agents called by agents, what tools spend, and outside text in the input.
+    assert kinds("run_started", "parent_run_id") == {"null", "str"}
+    assert kinds("run_started", "parent_call_id") == {"null", "str"}
+    covers("run_started", "outside", values=[[], [{"start": 22, "end": 43, "source": "email"}]])
+    assert kinds("tool_finished", "cost_usd") == {"null", "float"}
+    assert kinds("tool_finished", "child_run_id") == {"null", "str"}
+    covers("tool_finished", "partly_done", values=[True, False])
+    covers("tool_output_stored", "cost_usd", values=[0.005])
+    assert values_at(records, "tool_spent", "child_run_id")
+    waiting = [c for found in values_at(records, "children_waiting", "children") for c in found]
+    assert [c["stop_reason"] for c in waiting] == ["needs_approval", None]
     assert kinds("run_finished", "answer") == {"null", "str"}
     assert kinds("run_finished", "error") == {"null", "str"}
 
