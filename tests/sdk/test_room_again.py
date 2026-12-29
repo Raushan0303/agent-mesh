@@ -11,6 +11,7 @@ import asyncio
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import Awaitable
 from typing import Any, TypeVar
 
@@ -22,6 +23,7 @@ from meshloop import (
     MemoryJournal,
     ModelRequested,
     ModelResponded,
+    Price,
     ProviderError,
     Record,
     RunFinished,
@@ -33,14 +35,15 @@ from meshloop import (
     tool,
 )
 from meshloop import agent as agent_module
-from meshloop._compaction import cut_last_results, next_compaction
+from meshloop._compaction import Compact, cut_last_results, next_compaction, why_unusable
 from meshloop.context import DEFAULT_INSTRUCTION, Compaction
+from meshloop.evals.replay import areplay
 from meshloop.events import CompactionFailed, CompactionRequested, ContextCompacted, LimitsRaised
 from meshloop.guard import MARK_CLOSE, mark
 from meshloop.prompt import render
 from meshloop.recovery import _outage_left
 from meshloop.state import RunState
-from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.testing import FakeLLM, call, calls, recorded_steps, refusal, reply
 from meshloop.tools import idempotency_key
 from meshloop.types import (
     AssistantMessage,
@@ -57,8 +60,14 @@ pytestmark = pytest.mark.asyncio
 T = TypeVar("T")
 
 GOES_ON = (
-    "a run that ended context_full goes on with compaction or a larger limit, also when it never "
-    "had a limit and its server refused the request, and it repeats nothing"
+    "a run that ended context_full goes on with a larger limit, or with compaction when a summary "
+    "can make room, also when it never had a limit and its server refused the request, and it "
+    "repeats nothing"
+)
+ASKS_ON = (
+    "a run that would end for want of room asks for a summary of fewer turns when the call for more "
+    "does not fit, and asks again after a reply that was empty, a tool call or cut off, at most 3 "
+    "times for a turn"
 )
 WINDOW = 12_000
 SETTINGS = Compaction(max_summary_tokens=300)
@@ -456,7 +465,7 @@ async def test_a_full_run_names_the_last_error_when_a_crash_took_the_last_try():
         state,
         summary_tokens=300,
         fires=lambda: False,
-        ask=lambda through, cut: None,
+        ask=lambda through, cut, most: None,
         too_long=True,
         refused=False,
     )
@@ -473,8 +482,9 @@ async def test_an_old_failure_of_a_summary_is_forgotten():
     await desk.run(server, raise_limits=ROOM, **compacts(1_000))
     events = [record.event for record in await desk.log()]
     came = next(i for i, e in enumerate(events) if isinstance(e, ContextCompacted))
-    assert RunState.from_events(events[: came - 1]).failed_summary is not None
-    assert RunState.from_events(events[: came + 1]).failed_summary is None
+    assert RunState.from_events(full.events).failed_summaries
+    assert RunState.from_events(raised).failed_summaries == []
+    assert RunState.from_events(events[: came + 1]).failed_summaries == []
 
     broken = Summaries(broken=True)
     early = Compaction(trigger=0.3, max_summary_tokens=300)
@@ -483,8 +493,8 @@ async def test_an_old_failure_of_a_summary_is_forgotten():
     answered = next(
         i for i, e in enumerate(late.events) if i > failed and isinstance(e, ModelResponded)
     )
-    assert RunState.from_events(late.events[: failed + 1]).failed_summary is not None
-    assert RunState.from_events(late.events[: answered + 1]).failed_summary is None
+    assert RunState.from_events(late.events[: failed + 1]).failed_summaries
+    assert RunState.from_events(late.events[: answered + 1]).failed_summaries == []
 
 
 # ---- 2. One long result is what does not fit ----------------------------------------------------
@@ -506,7 +516,7 @@ async def test_only_a_run_that_would_end_asks_for_a_summary_with_a_cut_result(
     state = RunState.from_events([e for e in result.events if not isinstance(e, RunFinished)])
     asked: list[tuple[int, bool]] = []
 
-    def ask(through: int, cut: bool) -> None:
+    def ask(through: int, cut: bool, most: int) -> None:
         asked.append((through, cut))
 
     settings = Compaction(keep_turns=1, max_summary_tokens=20)
@@ -574,7 +584,248 @@ async def test_only_the_last_results_are_cut_and_the_marks_around_them_stay():
     assert cut_last_results(messages[:1]) is None
 
 
-# ---- 3. The provider's count --------------------------------------------------------------------
+# ---- 3. The turns are small, or the summary is no use ---------------------------------------------
+
+
+@pytest.mark.proof(ASKS_ON)
+@pytest.mark.parametrize("refused", [True, False], ids=["its server refused", "it had this limit"])
+@pytest.mark.parametrize(
+    ("window", "tokens"),
+    [(32_000, 100), (32_000, 500), (32_000, 1_000), (131_072, 300), (131_072, 1_000)],
+)
+async def test_a_full_run_with_small_turns_goes_on(window: int, tokens: int, refused: bool):
+    """CTX-R7: the two turns that the default settings keep were smaller than the summary itself, so the call for it did not fit, and no shorter one was tried. The way out that the README names ended in a ValueError."""
+    desk = Desk(page=tokens * 4)
+    server = Server(pages=5_000, window=window)
+    options: dict[str, Any] = {"max_output_tokens": 4_000, "max_turns": 5_000}
+    options["max_context_tokens"] = None if refused else window
+    full = await desk.run(server, "Mail ann, then read.", **options)
+    assert full.stop_reason is StopReason.CONTEXT_FULL and server.refused == refused
+
+    server.pages = server.turn + 30  # and on it goes for a while
+    options.update(max_context_tokens=window, compaction=Compaction())
+    room = RunLimits(max_context_tokens=window)
+    result = await desk.run(server, raise_limits=room, **options)
+    assert result.answer == "All read." and len(desk.mails) == 1
+    assert server.refused == refused
+    first, *later = [e for e in result.events if isinstance(e, CompactionRequested)]
+    assert full.turns - 12_000 // tokens < first.through_turn < full.turns  # as many as fit
+    assert len(result.compactions) == 1 + len(later) <= 1 + 30 * tokens // 10_000
+
+
+@pytest.mark.proof(ASKS_ON)
+async def test_the_longest_summary_call_that_fits_is_found_in_a_few_steps():
+    """Each step builds a request, so a run of thousands of turns cannot try them one by one. Turns up to the last one that carries signed reasoning are never left behind a summary."""
+    desk, server = Desk(page=100), Server(pages=80)
+    result = await desk.run(server, "Mail ann, then read.", max_turns=99)
+    events = [e for e in result.events if not isinstance(e, RunFinished)]
+    signed = ProviderState(dialect="anthropic-messages", data="{}")
+
+    def longest(room: int, signs: int = 0) -> tuple[int | None, int]:
+        """What is asked for when a call for over ``room`` turns does not fit, and in how many
+        steps, when turn ``signs`` carries reasoning."""
+        log = [
+            e.model_copy(
+                update={"message": e.message.model_copy(update={"provider_state": signed})}
+            )
+            if isinstance(e, ModelResponded) and e.turn == signs
+            else e
+            for e in events
+        ]
+        asked: list[int] = []
+
+        def ask(through: int, cut: bool, most: int) -> Compact | None:
+            asked.append(through)
+            return Compact(through, most) if through <= room else None
+
+        found = next_compaction(
+            SETTINGS,
+            RunState.from_events(log),
+            summary_tokens=20,
+            fires=lambda: False,
+            ask=ask,
+            too_long=True,
+            refused=False,
+        )
+        return (found.through if isinstance(found, Compact) else None), len(asked)
+
+    for room in (20, 47, 60, 78):
+        assert longest(room)[0] == room
+        assert longest(room)[1] < 12
+    assert longest(50, signs=40)[0] == 50
+    assert longest(39, signs=40)[0] is None
+
+
+CALLED = calls(call("mail", {"to": "bob"}, id="x"), text="Page 2 is read.")
+CUT = reply("Ann has", finish_reason="length")
+USELESS = {
+    "a tool call": CALLED,
+    "no text": reply("  "),
+    "cut off": CUT,
+    "declined": refusal("No."),
+    "filtered": reply("Ann", finish_reason="content_filter"),
+}
+AT_THE_LIMIT = Compaction(trigger=1.0, max_summary_tokens=300)
+TIGHT: dict[str, Any] = {"max_context_tokens": WINDOW, "compaction": AT_THE_LIMIT}
+
+
+class Useless(Server):
+    """The first replies to a summary call are these, and then come summaries."""
+
+    def __init__(self, *useless: ModelResponse, **settings: Any) -> None:
+        super().__init__(**settings)
+        self.useless = list(useless)
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        response = await super().complete(request)
+        if request.messages[-1] == ASKS and self.useless:
+            return self.useless.pop(0).model_copy(update={"usage": response.usage})
+        return response
+
+
+def summary_calls(server: Server) -> list[ModelRequest]:
+    return [r for r in server.requests if r.messages[-1] == ASKS]
+
+
+@pytest.mark.proof(ASKS_ON)
+@pytest.mark.parametrize("useless", ["a tool call", "no text", "cut off"])
+async def test_a_reply_that_is_no_summary_does_not_end_the_run(useless: str):
+    """CTX-R8: at the point where the next request no longer fits, one empty reply ended the run, though a turn has three tries. Each try is a call like any other: in the log, and in the cost."""
+    prices = {"fake": Price(input=1.0, output=2.0)}
+    desk, server = Desk(), Useless(USELESS[useless])
+    options = {**TIGHT, "prices": prices, "budget_usd": 5.0}
+    result = await desk.run(server, "Mail ann, then read.", **options)
+    assert result.answer == "All read." and len(desk.mails) == 1
+    first, second = summary_calls(server)[:2]
+    asked, failed, again, came = result.events[
+        (at := next(i for i, e in enumerate(result.events) if isinstance(e, CompactionRequested))) :
+    ][:4]
+    assert isinstance(asked, CompactionRequested) and isinstance(failed, CompactionFailed)
+    assert isinstance(again, CompactionRequested) and isinstance(came, ContextCompacted)
+    assert asked.turn == again.turn and failed.replied and at > 0
+    assert result.cost_usd == pytest.approx(
+        sum((len(render(r)) // 4 + 2 * 20) / 1e6 for r in server.requests)
+    )
+    # A cut-off summary gets more room, and a model that called a tool cannot do so again.
+    assert (first.max_output_tokens, second.max_output_tokens) == (
+        300,
+        600 if useless == "cut off" else 300,
+    )
+    assert second.tool_choice == ("none" if useless == "a tool call" else first.tool_choice)
+    replayed = await areplay(desk.agent(server, **options), "r")
+    assert replayed.ok, replayed.text()
+
+
+@pytest.mark.proof(ASKS_ON)
+@pytest.mark.parametrize(
+    ("useless", "tries"),
+    [("a tool call", 3), ("no text", 3), ("cut off", 2), ("declined", 1), ("filtered", 1)],
+)
+async def test_a_model_that_writes_no_summary_is_asked_a_few_times(useless: str, tries: int):
+    """The run ends then, and says why. A summary that was cut off is asked for once more, with twice the room; a model that declined is not pressed. The same raise twice buys the same replies only once."""
+    desk, server = Desk(), Useless(*[USELESS[useless]] * 99)
+    full = await desk.run(server, "Mail ann, then read.", **TIGHT)
+    assert full.stop_reason is StopReason.CONTEXT_FULL
+    assert len(summary_calls(server)) == tries
+    failed = [e for e in full.events if isinstance(e, CompactionFailed)]
+    assert len(failed) == tries and (full.error or "").endswith(failed[-1].error)
+    replayed = await areplay(desk.agent(server, **TIGHT), "r")
+    assert replayed.ok, replayed.text()
+
+    await desk.run(server, raise_limits=ROOM, **TIGHT)
+    assert len(summary_calls(server)) == 2 * tries
+    before = await desk.log()
+    await desk.run(server, raise_limits=ROOM, **TIGHT)
+    assert await desk.log() == before and len(summary_calls(server)) == 2 * tries
+
+
+async def test_a_summary_that_was_cut_off_is_asked_for_again_when_more_room_does_not_fit():
+    """Signed reasoning needs the whole conversation in the call, and that leaves no room for a longer summary. The next one may still be short enough."""
+    desk, server = Desk(page=1_200), Useless(CUT, pages=60, signs=True)
+    options = {**TIGHT, "max_output_tokens": 1_200, "max_turns": 99}
+    result = await desk.run(server, "Mail ann, then read.", **options)
+    assert result.answer == "All read.", result.error
+    assert [r.max_output_tokens for r in summary_calls(server)][:2] == [300, 300]
+
+
+@pytest.mark.proof(ASKS_ON)
+@pytest.mark.parametrize("useless", ["a tool call", "no text", "cut off"])
+async def test_a_crash_between_two_tries_changes_nothing(useless: str):
+    """What is asked next is read from the log, so another process asks the same. A log of an earlier version that stops after its one failed try goes on in the same way."""
+    whole = Desk()
+    server = Useless(USELESS[useless], USELESS[useless])
+    done = await whole.run(server, "Mail ann, then read.", **TIGHT)
+    records = await whole.log()
+    first = next(i for i, r in enumerate(records) if isinstance(r.event, CompactionRequested))
+    calls_before = sum(isinstance(r.event, ModelRequested) for r in records[:first])
+    for kept in range(first, first + 5):
+        desk = Desk()
+        desk.journal = MemoryJournal()
+        for record in records[:kept]:
+            await desk.journal.append("r", record)
+        ended = sum(isinstance(r.event, CompactionFailed) for r in records[:kept])
+        later = Useless(*[USELESS[useless]] * (2 - ended))
+        later.turn = calls_before
+        result = await desk.run(later, **TIGHT)
+        # A call that the crash cut off is one of the three tries, and has no reply to go by.
+        lost = isinstance(records[kept - 1].event, CompactionRequested)
+        if done.ok and not lost:
+            assert later.requests == server.requests[calls_before + ended :]
+        tries = Counter(e.turn for e in result.events if isinstance(e, CompactionRequested))
+        assert max(tries.values()) <= 3
+
+
+async def test_the_log_s_words_for_a_useless_reply_stay_and_a_replay_hears_them_again():
+    """What a run tries next follows from these words, so a log written by one version must be read the same by the next. A replay gets a reply that is of no use for the same reason."""
+    words = {name: why_unusable(response) for name, response in USELESS.items()}
+    assert words == {
+        "a tool call": "the reply was not a usable summary: the model asked for a tool call",
+        "no text": "the reply was not a usable summary: it has no text",
+        "cut off": "the reply was not a usable summary: it was cut off "
+        "(Compaction(max_summary_tokens=...) bounds it)",
+        "declined": "the reply was not a usable summary: the model declined",
+        "filtered": "the reply was not a usable summary: the provider's content filter stopped it",
+    }
+    for why in words.values():
+        assert why is not None
+        (step,) = recorded_steps([no_use(why)])
+        assert isinstance(step, ModelResponse) and why_unusable(step) == why
+
+
+def no_use(why: str) -> CompactionFailed:
+    return CompactionFailed(
+        turn=3,
+        error=why,
+        status=None,
+        retryable=False,
+        replied=True,
+        lost_attempts=0,
+        usage=Usage(input_tokens=1, output_tokens=1),
+        cost_usd=0.1,
+        model=None,
+    )
+
+
+async def test_a_turn_without_a_summary_counts_once_however_often_it_asked():
+    """Three such turns in a row stop the early summaries, so one turn with three tries must not count as three."""
+    result = await Desk().run(Server(pages=1), "Mail ann.", max_context_tokens=WINDOW)
+    log = [e for e in result.events if not isinstance(e, RunFinished)][:-2]
+    turn = RunState.from_events(log).last_turn
+    assert turn is not None
+    asked = CompactionRequested(
+        turn=turn.number + 1, through_turn=1, reserved_usd=None, attempt_id="a"
+    )
+    failed = no_use("the reply was not a usable summary: it has no text").model_copy(
+        update={"turn": turn.number + 1}
+    )
+    counts = [
+        RunState.from_events([*log, *[asked, failed] * tries]).failed_compactions
+        for tries in range(4)
+    ]
+    assert counts == [0, 1, 1, 1]
+
+
+# ---- 4. The provider's count --------------------------------------------------------------------
 
 
 class Shelf(Server):

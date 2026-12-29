@@ -246,8 +246,9 @@ class ContextCompacted(Frozen):
 
 class CompactionFailed(Frozen):
     """The summary call for ``turn`` failed, or its reply was not usable (no text, a tool call,
-    a refusal, cut off), which is never retryable. The run goes on without the summary when the
-    next request still fits.
+    a refusal, cut off), which is never retryable: it does not pause the run. The run goes on
+    without the summary while the next request fits, and may ask again when it does not. ``error``
+    says why in fixed words, since that decides what is asked next.
 
     The first fields are those of ``model_failed``. ``replied``: a reply did come, so what it
     cost is known as for any reply: ``usage``, ``cost_usd`` and ``model`` describe it, as in

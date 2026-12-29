@@ -29,6 +29,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from typing import Any
 
+from ._compaction import unusable_again
 from .errors import ProviderError
 from .events import (
     CompactionFailed,
@@ -171,13 +172,17 @@ def _as_it_came(event: Answered) -> ModelResponse | ProviderError:
             usage_by_model=_parts(event),
             lost_attempts=event.lost_attempts,
         )
-    # A summary, or a reply that could not be one. The log does not hold such a reply, only what
-    # it cost, so it comes back empty: that is no summary either.
-    summary = event.summary if isinstance(event, ContextCompacted) else None
+    # A summary, or a reply that could not be one. The log does not hold such a reply, only why it
+    # was no use and what it cost: what the run did next follows from the why.
+    message, finish_reason = (
+        (AssistantMessage(content=event.summary), "stop")
+        if isinstance(event, ContextCompacted)
+        else unusable_again(event.error)
+    )
     return ModelResponse(
-        message=AssistantMessage(content=summary),
+        message=message,
         usage=event.usage,
-        finish_reason="stop",
+        finish_reason=finish_reason,
         model=event.model,
         cost_usd=event.cost_usd,
         lost_attempts=event.lost_attempts,

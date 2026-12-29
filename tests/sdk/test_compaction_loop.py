@@ -577,7 +577,7 @@ async def test_an_unusable_summary_is_not_used_and_its_tool_call_never_runs(bad,
 
 
 async def test_a_model_that_never_writes_a_usable_summary_is_not_paid_for_ever():
-    """Three bad summaries in a row, and the run stops asking: it goes on until its next request does not fit. Then it has nothing to lose, asks once more, and says why no summary made room."""
+    """Three bad summaries in a row, and the run stops asking: it goes on until its next request does not fit. Then it has nothing to lose but the price of the call, so it asks in all of that turn's tries, and says why no summary made room."""
     clerk, asked = Clerk(30), 0
 
     async def always_bad(request: ModelRequest) -> ModelResponse:
@@ -592,7 +592,7 @@ async def test_a_model_that_never_writes_a_usable_summary_is_not_paid_for_ever()
     result = await bounded(agent.arun(TASK))
     assert result.stop_reason is StopReason.CONTEXT_FULL
     assert "no summary made room: the reply was not a usable summary" in (result.error or "")
-    assert asked == COMPACTION_ATTEMPTS + 1
+    assert asked == 2 * COMPACTION_ATTEMPTS
 
 
 async def test_a_summary_call_that_keeps_timing_out_is_not_paid_for_on_every_turn():
