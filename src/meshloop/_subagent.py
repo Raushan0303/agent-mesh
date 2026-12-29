@@ -29,7 +29,8 @@ import math
 import time
 from typing import TYPE_CHECKING, Any
 
-from ._shares import left_to_spend, stopped_by_its_caller
+from ._shares import NOTHING, Share, left_to_spend, stopped_by_its_caller
+from .errors import StorageError
 from .events import ToolFinished, WaitingChild
 from .result import RunResult
 from .state import RunState
@@ -73,7 +74,7 @@ _PARAMETERS: dict[str, Any] = {
 _NOT_RUN = ("unknown_tool", "bad_arguments", "denied", "blocked")
 # The note of a wait for a run that stopped without a word: only its process can tell more.
 CUT_OFF = "it is running, or cut off"
-# The note of a wait for a run that is in no log yet: the budget was spent before it began.
+# The note of a wait for a run that may not act yet: the budget was spent before it began.
 NOT_STARTED = "it has not started yet"
 _SHOWN_CALLS = 10  # how many finished side effects an error names
 _SHOWN_CHARS = 300  # how much of each one's arguments, and of its result
@@ -162,7 +163,9 @@ class AgentTool(Tool):
         did_something = result.cost_usd is None or result.cost_usd > share.counted_usd
         if share.together or left == 0.0 or did_something:
             return True
-        return self.agent._more_for(RunState.from_events(list(result.events)), ctx) is not None
+        # This log need not say yet that it waits for the run. Once it does, there is more to give.
+        told = dataclasses.replace(ctx, _share=dataclasses.replace(share, known=True))
+        return self.agent._more_for(RunState.from_events(list(result.events)), told) is not None
 
     async def short(self, ctx: ToolContext) -> tuple[float | None, WaitingChild] | None:
         """For a call whose run used up what it was given: its cost, and the wait to store. None
@@ -229,19 +232,43 @@ class AgentTool(Tool):
                 _exception_text(exc),
             )
 
-    async def never_start(self, call: ToolCall, ctx: ToolContext) -> str | None:
-        """Begin the call's run and end it at once, as cancelled, so that it can do nothing any
-        more. For a calling run that stops before this one has begun. An earlier process may not be
-        dead, only frozen, and about to begin it: it then finds a run that is over. Returns why it
-        could not be done, if so (that process has the run's lease by now, say): nobody knows then
-        what the call will do."""
-        free = dataclasses.replace(ctx, budget_left_usd=None)  # no budget is needed to do nothing
+    async def idle(self, ctx: ToolContext, *, kept: bool) -> bool:
+        """Whether the call's run is open and has had no reply yet, so that it did nothing. ``kept``:
+        only one that ``never_start`` began. False when its log cannot be read."""
+        try:
+            result = await self.agent.aget(ctx.idempotency_key)
+        except Exception:
+            return False
+        if result is None or result.finished:
+            return False
+        state = RunState.from_events(list(result.events))
+        return state.share_usd == NOTHING or not (kept or state.turns)
+
+    async def never_start(self, call: ToolCall, ctx: ToolContext, *, for_good: bool) -> str | None:
+        """Begin the call's run as one that may not act, and end it. For a calling run that stops
+        before this one has done anything. An earlier process may not be dead, only frozen, and about
+        to begin it: it then finds a run that is over. The first record alone keeps the run from
+        acting (``_shares.NOTHING``), so a crash after it changes nothing. ``for_good``: it ends as
+        cancelled. Otherwise it ends at its budget, and goes on once the calling run has more to give.
+
+        Returns why it could not be done, if so (that process has the run's lease by now, say):
+        nobody knows then what the call will do. Raises when a later try can tell: a write failed, or
+        the run may not act and only its end is missing."""
+        share = ctx._share or Share(0.0, together=False, others=False, raised=False)
+        nothing = dataclasses.replace(
+            ctx,
+            budget_left_usd=None,  # no budget is needed to do nothing
+            _cancel=_cancelled() if for_good else None,
+            _share=dataclasses.replace(share, never=True),
+        )
         try:
             task = self.parse(call.arguments)["input"]
             await self.agent.arun(
-                task, run_id=ctx.idempotency_key, parent=free, cancel=_cancelled()
+                task, run_id=ctx.idempotency_key, parent=nothing, cancel=nothing._cancel
             )
         except Exception as exc:
+            if isinstance(exc, StorageError) or await self.idle(ctx, kept=True):
+                raise
             return _redact_urls(_exception_text(exc))  # it is stored, as a result would be
         return None
 

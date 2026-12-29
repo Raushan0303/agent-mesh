@@ -99,13 +99,14 @@ _NO_LIMIT = Edit(
 _IN_ORDER = (
     Edit(
         RECOVERY,
-        "            for run_id in mine\n        }\n",
-        "            for run_id in ()\n        }\n",
+        "one(run_id, firsts[run_id])) for run_id in mine}\n",
+        "one(run_id, firsts[run_id])) for run_id in ()}\n",
     ),
+    Edit(RECOVERY, "        for pickup in firsts.values():\n", "        for pickup in ():\n"),
     Edit(
         RECOVERY,
-        "for run_id in sorted(suspects, key=lambda r: (suspects[r], r)):",
-        "for run_id in mine:",
+        "        order = sorted(suspects, key=lambda r: (suspects[r], r))\n        if order:\n",
+        "        order, suspects = mine, dict.fromkeys(mine, 0)\n        if order:\n",
     ),
 )
 

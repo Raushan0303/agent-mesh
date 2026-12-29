@@ -46,6 +46,7 @@ from meshloop import (
     Usage,
     tool,
 )
+from meshloop.errors import LogError
 from meshloop.evals.replay import areplay
 from meshloop.events import ChildrenWaiting, OutcomeRequested, RunStarted, ToolSpent
 from meshloop.journal_sqlite import SqliteJournal
@@ -401,8 +402,14 @@ NEVER_BEGAN = (
     "starts, and a cancel ends it. With a journal of its own a person is asked"
 )
 LATE_START = (
-    "a cancel ends an agent run as a tool before it can begin: a process that was only frozen, and "
-    "wakes up later to start it, finds a run that is over and does nothing"
+    "a cancel, a hook that stops the calling run, or its spent budget keeps an agent run as a tool, "
+    "one that acts and shares the journal, from beginning later: a process that was only frozen, "
+    "and wakes up to start it, finds a run that is over and does nothing"
+)
+ONE_RECORD = (
+    "when a run stops before an agent it runs has begun, a crash or a refused write at any point of "
+    "the stop leaves no agent that may act: neither a scan nor an arun of that agent makes it act, "
+    "and nobody is asked"
 )
 POOR: dict[str, Any] = {"budget_usd": 0.01, "prices": {"boss": FREE}, "max_output_tokens": 9}
 
@@ -485,40 +492,156 @@ async def test_a_cancel_ends_a_call_whose_agent_never_began(settings):
 NEVER_RAN = ["run_started", "run_finished"]
 
 
-@pytest.mark.proof(LATE_START)
-@pytest.mark.parametrize("landed", [True, False])
-async def test_a_crash_while_an_agent_is_kept_from_beginning_is_no_question(landed):
-    """The process dies at each write of the cancel in turn, those of the agent's log too. A scan
-    comes by, and the cancel is sent again."""
-    writes, died = 0, True
-    while died:
-        writes += 1
-        desk = await cut_off_before_the_child_began()
-        store, left, died = desk.journal.append, writes, False
+class Switched(Hooks):
+    """An operator stops all runs."""
 
-        async def dies(run_id: str, record: Any, store: Any = store) -> None:
-            nonlocal left, died
+    def before_tool(self, call: Any, ctx: ToolContext) -> StopRun:
+        return StopRun("the operator stopped all runs")
+
+
+STOPS: dict[str, dict[str, Any]] = {
+    "a cancel": {},
+    "a kill switch": {"hooks": [Switched()]},
+    "a spent budget": POOR,
+}
+STOPPED = {"a cancel": "cancel_requested", "a kill switch": "stop_requested"}
+
+
+@pytest.mark.proof(ONE_RECORD)
+@pytest.mark.parametrize("fault", ["death before", "death after", "refusal"])
+@pytest.mark.parametrize("why", STOPS)
+async def test_a_fault_at_any_write_of_a_stop_leaves_no_agent_that_may_act(why, fault):
+    """The process dies at each write of the stop in turn, those of the agent's log too, or one write
+    is refused. Between the agent's first record and its last, its run was open like any other: the
+    caller asked a person, and the next scan went on with that run, which paid after the stop. Now
+    scans come by, and somebody goes on with the agent's run itself. Nothing is paid, and nobody is
+    asked."""
+    settings, writes, went_wrong, half_open = STOPS[why], 0, True, 0
+    while went_wrong:
+        writes += 1
+        desk = await cut_off_before_the_child_began(**(POOR if settings is POOR else {}))
+        child = desk.journal._runs["boss"][-2].event.idempotency_key
+        store, left, went_wrong = desk.journal.append, writes, False
+
+        async def fails(run_id: str, record: Any, store: Any = store) -> None:
+            nonlocal left, went_wrong
             left -= 1
-            if left == 0 and landed:
+            if left == 0 and fault == "death after":
                 await store(run_id, record)
-            died = died or left == 0
-            if died:
-                raise StorageError("this process was killed")
+            went_wrong = went_wrong or left == 0
+            if left == 0 or (went_wrong and fault != "refusal"):
+                raise StorageError("no space left on device")
             await store(run_id, record)
 
-        desk.journal.append = dies
+        desk.journal.append = fails
+        stop = {"cancel": cancelled()} if why == "a cancel" else {}
         with contextlib.suppress(StorageError):
-            await desk.again(cancel=cancelled())
+            await bounded(desk.boss(**settings).arun(run_id="boss", **stop))
         desk.journal.append = store
-        if "cancel_requested" in [r.event.type for r in desk.journal._runs["boss"]]:
-            await scan(desk.journal, [desk.boss(), desk.billing()], outage_wait=0)
-        ended = await desk.again(cancel=cancelled())
-        assert ended.stop_reason is StopReason.CANCELLED and not events_of(ended, OutcomeRequested)
-        (result,) = events_of(ended, ToolFinished)
-        assert ended.cost_usd == 0.02 and desk.payments == [], writes
-        assert [r.event.type for r in desk.journal._runs[result.child_run_id]] == NEVER_RAN
-        assert (await areplay(desk.boss(), desk.journal._runs["boss"])).ok
-    assert writes > 5
+        written = [record.event.type for record in desk.journal._runs["boss"]]
+        half_open += [r.event.type for r in desk.journal._runs.get(child, [])] == NEVER_RAN[:1]
+        if why in STOPPED and STOPPED[why] not in written:
+            continue  # it never was stopped
+        if child in desk.journal._runs:
+            await bounded(desk.billing().arun(run_id=child))
+        for _ in range(2):
+            boss = desk.boss(**POOR) if why == "a spent budget" else desk.boss()
+            await scan(desk.journal, [desk.billing(), boss], outage_wait=0)
+        ended = await boss.aget("boss")
+        reason = StopReason.BUDGET if why == "a spent budget" else StopReason.CANCELLED
+        assert ended.stop_reason is reason and not events_of(ended, OutcomeRequested), writes
+        assert desk.payments == [] and ended.cost_usd == 0.02, writes
+        log = [r.event.type for r in desk.journal._runs[child]]
+        assert log[-1] == "run_finished" and "model_requested" not in log, writes
+        assert (await areplay(boss, desk.journal._runs["boss"])).ok
+        assert (await areplay(desk.billing(), desk.journal._runs[child])).ok
+        if why == "a spent budget":  # it was only put off: a raise starts it
+            more = RunLimits(budget_usd=5.0)
+            done = await bounded(boss.arun(run_id="boss", raise_limits=more))
+            assert done.ok and len(desk.payments) == 1
+            assert (await areplay(desk.billing(), desk.journal._runs[child])).ok
+    assert writes > 4 and half_open == 1  # the moment between the two records was among them
+
+
+@pytest.mark.proof(ONE_RECORD)
+async def test_a_stop_ends_an_agent_that_had_begun_and_done_nothing_yet():
+    """The process died right after the agent's first record, and then an operator stops the caller.
+    It asked a person about that agent, and a scan went on with the agent, which paid."""
+    desk = Desk()
+    hangs = Hangs()
+    desk.llm = FakeLLM(hangs)
+    await killed(desk.run(), hangs)
+    child = events_of(await desk.boss().aget("boss"), ToolStarted)[0].idempotency_key
+    desk.llm = FakeLLM(calls(call("pay", {"bill": "b1"}, id="p1")), reply("Paid."))
+    ended = await bounded(desk.boss(hooks=[Switched()]).arun(run_id="boss"))
+    assert ended.stop_reason is StopReason.CANCELLED and not events_of(ended, OutcomeRequested)
+    assert await scan(desk.journal, workers(desk), outage_wait=0) == []
+    assert (await desk.billing().aget(child)).stop_reason is StopReason.CANCELLED
+    assert desk.payments == []
+
+
+def frozen_before_the_agent(desk: Desk, child: str, reads: int) -> tuple[asyncio.Event, ...]:
+    """Whoever reads the log of ``child`` for the ``reads``-th time is frozen there, for longer than
+    its leases: the events say that it is, and let it go on."""
+    frozen, wakes, load = asyncio.Event(), asyncio.Event(), desk.journal.load
+
+    async def slow(run_id: str) -> Any:
+        nonlocal reads
+        if run_id == child:
+            reads -= 1
+            if reads == 0:
+                frozen.set()
+                await wakes.wait()
+        return await load(run_id)
+
+    desk.journal.load = slow
+    desk.journal.lease = lambda run_id: contextlib.nullcontext()
+    return frozen, wakes
+
+
+@pytest.mark.proof(LATE_START)
+async def test_a_frozen_process_that_still_sees_money_starts_no_agent():
+    """It was about to begin the agent with $5 to spend. Another process, with a stricter budget, ends
+    the caller there, and what the first one has to give is an old number. Taken for more money, it
+    opened the agent's run again, which paid. A raise is what gives it more."""
+    desk = await cut_off_before_the_child_began()
+    child = desk.journal._runs["boss"][-2].event.idempotency_key
+    frozen, wakes = frozen_before_the_agent(desk, child, 1)
+    first = asyncio.create_task(desk.boss(**{**POOR, "budget_usd": 5.0}).arun(run_id="boss"))
+    await bounded(frozen.wait())
+    ended = await bounded(desk.boss(**POOR).arun(run_id="boss"))
+    assert ended.stop_reason is StopReason.BUDGET and not events_of(ended, OutcomeRequested)
+    wakes.set()
+    with pytest.raises(LogError):  # another caller took the run
+        await bounded(first)
+    assert desk.payments == []
+    more = RunLimits(budget_usd=5.0)
+    done = await bounded(desk.boss(**POOR).arun(run_id="boss", raise_limits=more))
+    assert done.ok and len(desk.payments) == 1
+
+
+@pytest.mark.proof(LATE_START)
+@pytest.mark.parametrize("why", ["a cancel", "a kill switch"])
+@pytest.mark.parametrize("reads", [1, 2])
+async def test_a_process_that_had_raised_the_budget_starts_no_agent_after_a_stop(why, reads):
+    """The caller had ended at its budget. A process raises it, and is frozen just before it goes on
+    with the agent. Another one stops the caller. The first wakes up with money for the agent, whose
+    run had ended only at its budget: it opened that run again, and paid."""
+    desk = await cut_off_before_the_child_began(**POOR)
+    child = desk.journal._runs["boss"][-2].event.idempotency_key
+    await bounded(desk.boss(**POOR).arun(run_id="boss"))
+    frozen, wakes = frozen_before_the_agent(desk, child, reads)
+    raising = desk.boss(**POOR).arun(run_id="boss", raise_limits=RunLimits(budget_usd=5.0))
+    first = asyncio.create_task(raising)
+    await bounded(frozen.wait())
+    stop = {"cancel": cancelled()} if why == "a cancel" else {}
+    ended = await bounded(desk.boss(**{**POOR, **STOPS[why]}).arun(run_id="boss", **stop))
+    assert ended.stop_reason is StopReason.CANCELLED and not events_of(ended, OutcomeRequested)
+    wakes.set()
+    with pytest.raises(LogError):  # another caller took the run
+        await bounded(first)
+    assert desk.payments == []
+    assert (await areplay(desk.billing(), desk.journal._runs[child])).ok
 
 
 @pytest.mark.proof(LATE_START)
@@ -565,7 +688,8 @@ def dies(request):
 after = dies if sys.argv[2] == "killed" else reply("The bill is paid.")
 short = {"lease_ttl": 2.0, "renew_every": 0.3, "busy_timeout": 0.3}
 desk = desk_in(Path(sys.argv[1]), sys.argv[3], after, **short)
-asyncio.run(desk.boss(on_event=freeze).arun("Pay my bill once.", run_id="boss"))
+rich = {**POOR, "budget_usd": 5.0} if sys.argv[4] == "a budget" else {}
+asyncio.run(desk.boss(on_event=freeze, **rich).arun("Pay my bill once.", run_id="boss"))
 """
 
 
@@ -585,46 +709,108 @@ def desk_in(folder: Path, store: str, after: Any, **lease: Any) -> Desk:
     return Desk(after, journal=journal("runs.db"), own_journal=own, pay=pay)
 
 
-def first_process(folder: Path, how: str, store: str) -> subprocess.Popen[bytes]:
+async def one_more(desk: Desk, event: Any) -> None:
+    """Another record in the caller's log."""
+    async with desk.journal.lease("boss"):
+        last = (await desk.journal.load("boss"))[-1]
+        following = last.model_copy(update={"seq": last.seq + 1, "event": event})
+        await desk.journal.append("boss", following)
+
+
+def process(code: str, *arguments: str) -> subprocess.Popen[bytes]:
     root = Path(__file__).resolve().parents[2]
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root / "src"), str(root)])}
-    return subprocess.Popen(
-        [sys.executable, "-c", FIRST_PROCESS, str(folder), how, store],
-        cwd=root,
-        env=environment,
-        stderr=subprocess.DEVNULL,
-    )
+    command = [sys.executable, "-c", code, *arguments]
+    return subprocess.Popen(command, cwd=root, env=environment, stderr=subprocess.DEVNULL)
+
+
+def first_process(
+    folder: Path, how: str, store: str, money: str = "no budget"
+) -> subprocess.Popen[bytes]:
+    return process(FIRST_PROCESS, str(folder), how, store, money)
 
 
 @pytest.mark.proof(LATE_START)
+@pytest.mark.proof(NEVER_BEGAN)
 @pytest.mark.skipif(sys.platform == "win32", reason="no process can be frozen there")
+@pytest.mark.parametrize("money", ["no budget", "a budget"])
 @pytest.mark.parametrize("store", ["", "runs.db"], ids=["one object", "two objects on one file"])
-async def test_a_process_that_was_frozen_finds_the_agent_ended_and_pays_nothing(tmp_path, store):
+@pytest.mark.parametrize("why", ["a cancel", "a spent budget"])
+async def test_a_process_that_was_frozen_finds_the_agent_ended_and_pays_nothing(
+    tmp_path, why, store, money
+):
     """It is stopped (SIGSTOP) right after the log says that the call starts, for longer than its
-    lease. Another process cancels the run, whose log then says that nothing was done. The first
-    one wakes up, and paid the bill."""
-    first = first_process(tmp_path, "frozen", store)
+    lease. Another process cancels the run, or ends it at a budget that is spent by then. The first
+    one wakes up, and paid the bill. Its own view of the budget (``money``) is an old one."""
+    spent = POOR if why == "a spent budget" else {}
+    first = first_process(tmp_path, "frozen", store, money)
     try:
         _, status = await asyncio.to_thread(os.waitpid, first.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)
         desk = desk_in(tmp_path, store, reply("The bill is paid."))
+        stop = {} if spent else {"cancel": cancelled()}
+        by_a_hook = ToolSpent(turn=1, call_id="ask1", cost_usd=0.02, child_run_id=None)
         async with asyncio.timeout(30):
             while True:
                 try:
-                    ended = await desk.again(cancel=cancelled())
+                    if spent and len(await desk.journal.load("boss")) == 4:
+                        await one_more(desk, by_a_hook)
+                    ended = await bounded(desk.boss(**spent).arun(run_id="boss", **stop))
                     break
                 except RunBusyError:  # its lease has not run out yet
                     await asyncio.sleep(0.1)
-        assert ended.stop_reason is StopReason.CANCELLED and not events_of(ended, OutcomeRequested)
+        assert ended.stop_reason is (StopReason.BUDGET if spent else StopReason.CANCELLED)
+        assert not events_of(ended, OutcomeRequested)
         os.kill(first.pid, signal.SIGCONT)
         assert await asyncio.to_thread(first.wait, 30) != 0  # another caller took the run
     finally:
         first.kill()
         first.wait()
     assert not (tmp_path / "payments").exists()
-    (result,) = events_of(ended, ToolFinished)
-    child = await desk.journal.load(result.child_run_id)
-    assert [record.event.type for record in child] == NEVER_RAN
+    child = events_of(ended, ToolStarted)[0].idempotency_key
+    assert [record.event.type for record in await desk.journal.load(child)] == NEVER_RAN
+    if spent:  # it was only put off
+        more = RunLimits(budget_usd=5.0)
+        pays = calls(call("pay", {"bill": "b1"}, id="p1"), cost_usd=0.0)
+        desk.llm = FakeLLM(pays, reply("The bill is paid.", cost_usd=0.0))
+        done = await bounded(desk.boss(**spent).arun(run_id="boss", raise_limits=more))
+        assert done.ok and (tmp_path / "payments").read_text() == "b1\n"
+
+
+STOPPED_PROCESS = """
+import asyncio, os, signal, sys
+from pathlib import Path
+from tests.sdk.test_agent_as_tool import *
+
+def dies(run_id, record):
+    if run_id != "boss" and record.event.type == "run_started":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+desk = desk_in(Path(sys.argv[1]), "", reply("The bill is paid."))
+desk.settings["on_event"] = dies
+boss = desk.boss(hooks=[Switched()])
+asyncio.run(scan(desk.journal, [boss, desk.billing()], outage_wait=0))
+"""
+
+
+@pytest.mark.proof(ONE_RECORD)
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGKILL there")
+async def test_a_kill_right_after_the_agents_first_record_starts_no_payment(tmp_path):
+    """Three processes. The first dies before the agent began. The second stops the run, and is killed
+    (SIGKILL) between the two records that end the agent. The third is a plain scan: it paid."""
+    desk = desk_in(tmp_path, "", reply("The bill is paid."))
+    before = await cut_off_before_the_child_began()
+    for record in before.journal._runs["boss"][:-1]:
+        await desk.journal.append("boss", record)
+    child = before.journal._runs["boss"][-2].event.idempotency_key
+    second = process(STOPPED_PROCESS, str(tmp_path))
+    assert await asyncio.to_thread(second.wait, 30) == -signal.SIGKILL
+    assert [record.event.type for record in await desk.journal.load(child)] == NEVER_RAN[:1]
+    for _ in range(2):
+        await scan(desk.journal, workers(desk), outage_wait=0)
+    ended = await desk.boss().aget("boss")
+    assert ended.stop_reason is StopReason.CANCELLED and not events_of(ended, OutcomeRequested)
+    assert not (tmp_path / "payments").exists()
 
 
 @pytest.mark.proof(NEVER_BEGAN)
@@ -643,11 +829,7 @@ async def test_the_lost_journal_of_an_agent_that_paid_is_a_question_for_a_person
     if why == "a cancel":
         asks = await desk.again(cancel=cancelled())
     else:
-        events = [record.event for record in await desk.journal.load("boss")]
-        spent = ToolSpent(turn=1, call_id="ask1", cost_usd=0.02, child_run_id=None)
-        last = (await desk.journal.load("boss"))[-1]
-        late = last.model_copy(update={"seq": len(events), "event": spent})
-        await desk.journal.append("boss", late)
+        await one_more(desk, ToolSpent(turn=1, call_id="ask1", cost_usd=0.02, child_run_id=None))
         asks = await bounded(desk.boss(**POOR).arun(run_id="boss"))
     assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
     assert "whose log is gone or cannot be read" in str(asks.error)

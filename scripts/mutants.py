@@ -146,6 +146,10 @@ ONE_BY_ONE = (
     "one before has got something done, also when several workers scan at once; and no run is set "
     "aside while a worker drives it"
 )
+LONG_STEP = (
+    "a healthy run that takes hours over one step does not hold up the runs that may have caused a "
+    "crash, but for one that the next crash would set aside"
+)
 NOT_A_FAULT = (
     "a worker that dies again and again soon after each start ends no open run: a scan waits longer "
     "each time before it repeats a model call that ended with its process, and sets the run aside "
@@ -157,8 +161,14 @@ NEVER_BEGAN = (
     "starts, and a cancel ends it. With a journal of its own a person is asked"
 )
 LATE_START = (
-    "a cancel ends an agent run as a tool before it can begin: a process that was only frozen, and "
-    "wakes up later to start it, finds a run that is over and does nothing"
+    "a cancel, a hook that stops the calling run, or its spent budget keeps an agent run as a tool, "
+    "one that acts and shares the journal, from beginning later: a process that was only frozen, "
+    "and wakes up to start it, finds a run that is over and does nothing"
+)
+ONE_RECORD = (
+    "when a run stops before an agent it runs has begun, a crash or a refused write at any point of "
+    "the stop leaves no agent that may act: neither a scan nor an arun of that agent makes it act, "
+    "and nobody is asked"
 )
 CHECKED = (
     "a side effect whose tool has a check is checked after it ran and before a person is asked, "
@@ -2422,22 +2432,6 @@ MUTANTS: tuple[Mutant, ...] = (
         "a tool that paid through an agent, and then raised, reads as if it had done nothing",
     ),
     Mutant(
-        "child-that-never-began-is-asked-about-at-a-cancel",
-        LATE_START,
-        AGENT,
-        "            if unstarted and action.stopping is not None and isinstance(child, AgentTool):\n",
-        "            if False:\n",
-        "a cancelled run waits for a person to say what an agent did that never ran",
-    ),
-    Mutant(
-        "child-that-never-began-is-asked-about-at-the-budget",
-        NEVER_BEGAN,
-        AGENT,
-        "            if not spent or not await self._never_started(run.state, call, ctx):\n",
-        "            if True:\n",
-        "a spent budget settles the call, and a raise no longer starts the agent",
-    ),
-    Mutant(
         "child-whose-log-is-gone-counts-as-never-begun",
         NEVER_BEGAN,
         AGENT,
@@ -2465,31 +2459,77 @@ MUTANTS: tuple[Mutant, ...] = (
         "late-start-is-not-kept-from-paying",
         LATE_START,
         AGENT,
-        "                free = await child.never_start(call, ctx)  # the run stops, so it never may\n"
-        "                seen = await self._look(call, ctx)\n",
-        '                said = "Error (exception): the agent never started. It had changed nothing."\n'
-        '                seen = ToolOutcome(output=said, error="exception", duration_ms=0.0)\n',
-        "the log says that nothing was done, and then a frozen process wakes up and pays",
+        "                    free = await self._keep_from_acting(run.state, call, child, ctx)\n",
+        "                    free = None\n",
+        "a stop asks a person about an agent that never ran, and a frozen process may still start it",
     ),
     Mutant(
-        "late-start-goes-on-with-the-agent",
+        "late-start-after-a-spent-budget",
         LATE_START,
-        SUBAGENT,
-        "task, run_id=ctx.idempotency_key, parent=free, cancel=_cancelled()",
-        "task, run_id=ctx.idempotency_key, parent=free, cancel=None",
-        "a cancel starts the agent it was to keep from starting, and it pays",
+        AGENT,
+        "        if stop is None:\n            return None\n        spent =",
+        '        if stop is None or stop[0] == "budget":\n            return None\n        spent =',
+        "a run ends at its budget, and then a frozen process wakes up and pays",
     ),
     Mutant(
         "late-start-needs-a-budget",
         LATE_START,
         SUBAGENT,
-        "        free = dataclasses.replace(ctx, budget_left_usd=None)",
-        "        free = ctx",
+        "            budget_left_usd=None,  # no budget is needed to do nothing\n",
+        "",
         "with a spent budget the agent cannot be ended before it begins, so a person is asked",
     ),
     Mutant(
-        "late-start-by-another-object-of-the-journal",
+        "late-start-with-the-money-of-a-frozen-process",
         LATE_START,
+        SHARES_PY,
+        "    if share is None or not left or not share.known:\n",
+        "    if share is None or not left:\n",
+        "a process that was frozen opens the run again with a budget that is long spent, and it pays",
+    ),
+    Mutant(
+        "late-start-after-a-raise",
+        LATE_START,
+        AGENT,
+        "            or (not spent and await child.short(ctx) is not None)\n",
+        "",
+        "a process that had raised the budget wakes up after a cancel, and its agent pays",
+    ),
+    Mutant(
+        "half-begun-may-act",
+        ONE_RECORD,
+        AGENT,
+        "                    share_usd=NOTHING\n                    if _may_not_act(parent)\n",
+        "                    share_usd=None\n                    if _may_not_act(parent)\n",
+        "a crash between the two records leaves an open run like any other, and a scan drives it",
+    ),
+    Mutant(
+        "half-begun-goes-on",
+        ONE_RECORD,
+        AGENT,
+        "        if state.share_usd == NOTHING:\n",
+        "        if False:\n",
+        "nobody reads that the run may not act, so whoever goes on with it lets it pay",
+    ),
+    Mutant(
+        "half-begun-is-a-question",
+        ONE_RECORD,
+        SUBAGENT,
+        "            if isinstance(exc, StorageError) or await self.idle(ctx, kept=True):\n",
+        "            if False:\n",
+        "one refused write, and a person is asked about an agent that never ran",
+    ),
+    Mutant(
+        "half-begun-is-left-open",
+        ONE_RECORD,
+        AGENT,
+        "            or await child.idle(ctx, kept=spent)\n",
+        "",
+        "after a crash between the two records nobody ends the agent, and a person is asked",
+    ),
+    Mutant(
+        "child-of-another-object-of-the-journal-is-asked-about",
+        NEVER_BEGAN,
         AGENT,
         "        if not same_store(tool.agent.journal, self.journal):\n",
         "        if tool.agent.journal is not self.journal:\n",
@@ -3765,6 +3805,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "set_aside lists a run while another worker is about to finish it",
     ),
     Mutant(
+        "long-step-holds-up-the-others",
+        LONG_STEP,
+        RECOVERY,
+        "            await asyncio.wait({others}, timeout=_HEAD_START_S)\n",
+        "            await others\n",
+        "one model call that takes an hour holds up every run of the last scan",
+    ),
+    Mutant(
+        "long-step-beside-a-last-pickup",
+        LONG_STEP,
+        RECOVERY,
+        "                await others\n",
+        "                pass\n",
+        "a run on its last pickup is set aside for a crash that a run beside it may have caused",
+    ),
+    Mutant(
         "crash-loop-asks-at-once",
         NOT_A_FAULT,
         RECOVERY,
@@ -4341,7 +4397,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "held-an-agent-that-can-go-on-is-over",
         AGENT_WAITS,
         SUBAGENT,
-        "        return self.agent._more_for(RunState.from_events(list(result.events)), ctx) is not None\n",
+        "        return self.agent._more_for(RunState.from_events(list(result.events)), told) is not None\n",
         "        return False\n",
         "an agent uses its share up once the person has answered, and its caller, which has more "
         "for it, reads that it failed",

@@ -80,6 +80,10 @@ PICKUP_LIMIT = 3
 # How often a scan looks whether a run that may have killed one has got something done.
 _LOOK_S = 1.0
 
+# How long those runs wait at most for the healthy ones to get something done first. Longer than most
+# model calls take to answer, and short beside a tool that works for hours.
+_HEAD_START_S = 10.0
+
 # How long a scan that is being stopped may take to write that its pickup does not count.
 _TAKE_BACK_S = 5.0
 
@@ -201,8 +205,9 @@ async def scan(
     the pickup (``run_picked_up``). Only something done starts the count again: a model's reply, a
     tool's result, a person's decision. That a call starts, or what it has spent, does not: a run
     that kills its process can write that each time. The runs whose last pickup came to nothing
-    go on after all the others, and the next one starts only once the one before has got something
-    done, so the next crash counts against one of them. After ``pickup_limit`` pickups in a row a
+    go on one after another, the next one once the one before has got something done. They start once
+    each of the other runs has got something done, or after 10 seconds. One that the next crash would
+    set aside waits for those without a limit. After ``pickup_limit`` pickups in a row a
     run is set aside: no scan picks it up, a WARNING names it each time, and ``set_aside`` lists
     it. ``try_again`` puts it back, and ``arun(run_id=...)`` drives it at any time. A pickup
     counts only when nobody came back from it: when the continuation raises
@@ -274,6 +279,8 @@ async def scan(
             except _IsSuspect as exc:
                 suspects[run_id] = exc.args[0]
                 return None
+            finally:
+                pickup.seen.set()
 
     # Every log is read for its cut-off calls before any run goes on: once a parent has gone on,
     # its log no longer says whose child the other run was. A run whose log could not be read is
@@ -293,17 +300,29 @@ async def scan(
                 parents[run_id],
             )
     mine = [run_id for run_id in calls if run_id not in parents and run_id not in waiting]
+    firsts = {run_id: _Pickup(pickup_limit, suspect=False) for run_id in mine}
     async with asyncio.TaskGroup() as group:
-        tasks = {
-            run_id: group.create_task(one(run_id, _Pickup(pickup_limit, suspect=False)))
-            for run_id in mine
-        }
-    # Then the runs that may have killed a scan, which were left out above, once no other run is left
-    # to go down with them: the one with the fewest pickups first, and the next one once that has
-    # got something done. So a crash counts against one run only, and a run that takes hours does
-    # not hold up the rest.
-    async with asyncio.TaskGroup() as group:
-        for run_id in sorted(suspects, key=lambda r: (suspects[r], r)):
+        tasks = {run_id: group.create_task(one(run_id, firsts[run_id])) for run_id in mine}
+        # Then the runs that may have killed a scan, which are left out above, so that they take no
+        # healthy one down with them: once each of those has got something done, or has had a while
+        # to. The one with the fewest pickups goes first, and the next one once that has got something
+        # done. So a run that takes hours does not hold up the rest. One that the next crash would set
+        # aside waits as long as it takes, since that crash has to be its own.
+        for pickup in firsts.values():
+            await pickup.seen.wait()
+
+        async def ahead() -> None:
+            for run_id in mine:
+                if run_id not in suspects:
+                    await firsts[run_id].came_to_something(journal, run_id, tasks[run_id])
+
+        order = sorted(suspects, key=lambda r: (suspects[r], r))
+        if order:
+            others = group.create_task(ahead())
+            await asyncio.wait({others}, timeout=_HEAD_START_S)
+        for run_id in order:
+            if pickup_limit is not None and suspects[run_id] + 1 >= pickup_limit:
+                await others
             pickup = _Pickup(pickup_limit, suspect=True)
             tasks[run_id] = group.create_task(one(run_id, pickup))
             await pickup.came_to_something(journal, run_id, tasks[run_id])
@@ -507,6 +526,7 @@ class _Pickup:
         self.limit, self.suspect = limit, suspect
         self.child_records = 0
         self.written: RunPickedUp | None = None
+        self.seen = asyncio.Event()  # the scan has gone on with the run by now, or left it
 
     async def count(self, run: _Run) -> None:
         """Count this pickup in the run's log, before anything else happens. Called under the
@@ -520,6 +540,7 @@ class _Pickup:
         self.check(last, before)
         self.written = self._event(before + 1)
         await run.append(self.written)
+        self.seen.set()
 
     def check(self, last: RunPickedUp | None, before: int) -> None:
         """Whether the run may go on now, when ``before`` pickups in a row came to nothing and

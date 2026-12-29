@@ -90,7 +90,7 @@ from ._offload import OFFLOAD_LEAST, ReadResult
 from ._outside import as_started, gone_quiet, outside_tools
 from ._redact import mask_known
 from ._repeats import held_back, out_of_view
-from ._shares import Share, fits, given_by_parent, left_for_agents, used_up
+from ._shares import NOTHING, Share, fits, given_by_parent, left_for_agents, used_up
 from ._subagent import NOT_STARTED, AgentTool, NoBudgetLeft
 from ._verdicts import (
     Checked,
@@ -1504,6 +1504,8 @@ class Agent:
         if limits.budget_usd is not None and used_up(state.cost_usd, limits.budget_usd):
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
             return "budget", Finish(StopReason.BUDGET, error=spent)
+        if state.share_usd == NOTHING:
+            return "budget", Finish(StopReason.BUDGET, error=NOT_STARTED)
         asked = state.stop_request
         if asked is not None:
             return "stop_run", Finish(asked.stop_reason, error=asked.reason)
@@ -2513,17 +2515,21 @@ class Agent:
             child = self.toolbox.get(call.name)
             shares = agents if isinstance(child, AgentTool) else 1
             ctx = run.context(call, action.turn, shares=shares)
+            free: str | None = None
             if isinstance(child, AgentTool):
                 if run.state.cancel_requested:
                     await child.stop(ctx)
-                elif await self._stays_open(run, call, action.turn, child, ctx, errors):
+                try:
+                    free = await self._keep_from_acting(run.state, call, child, ctx)
+                except Exception as exc:  # nobody needs asking: the next arun tries again
+                    errors.append(exc)
+                    continue
+                if not run.state.cancel_requested and await self._stays_open(
+                    run, call, action.turn, child, ctx, errors
+                ):
                     continue
             seen = await self._look(call, ctx)
             unstarted = seen is None and await self._never_started(run.state, call, ctx)
-            free: str | None = None
-            if unstarted and action.stopping is not None and isinstance(child, AgentTool):
-                free = await child.never_start(call, ctx)  # the run stops, so it never may
-                seen = await self._look(call, ctx)
             if seen is not None:
                 if seen.waiting is None:  # its agent's run ended: nobody needs asking
                     await self._record(run, call, action.turn, seen, _of_last_start(run, ctx))
@@ -2543,6 +2549,26 @@ class Agent:
         _raise_first(errors, run.run_id)
         return waiting
 
+    async def _keep_from_acting(
+        self, state: RunState, call: ToolCall, child: AgentTool, ctx: ToolContext
+    ) -> str | None:
+        """Before this run stops: see to it that the agent ``call`` runs, when it has done nothing
+        yet, never does anything, whoever goes on with its run (``AgentTool.never_start``, which says
+        what is returned and raised). At a spent budget only one that never began, and only until
+        there is more to give: any other has its own part of that budget. One that only ran short is
+        ended for good too, or a process that was about to give it more could still go on with it."""
+        stop = self._stop(state, self._limits(state), cancelled=state.cancel_requested)
+        if stop is None:
+            return None
+        spent = stop[0] == "budget"
+        if (
+            await self._never_started(state, call, ctx)
+            or await child.idle(ctx, kept=spent)
+            or (not spent and await child.short(ctx) is not None)
+        ):
+            return await child.never_start(call, ctx, for_good=not spent)
+        return None
+
     async def _stays_open(
         self,
         run: _Run,
@@ -2553,23 +2579,13 @@ class Agent:
         errors: list[Exception],
     ) -> bool:
         """For a call that runs an agent, before a person is asked about it. True: that agent has
-        used up what it was given, or never started and there is nothing left to give it, so nobody
-        needs asking. The call stays open, and goes on when there is more to give: now, or after a
-        raise of this run's budget, when that is spent."""
+        used up what it was given, or was given nothing before it began, so nobody needs asking. The
+        call stays open, and goes on when there is more to give: now, or after a raise of this run's
+        budget, when that is spent."""
         stop = self._stop(run.state, self._limits(run.state), cancelled=False)
         short = await child.short(ctx) if stop is None or stop[0] == "budget" else None
         if short is None:
-            spent = stop is not None and stop[0] == "budget"
-            if not spent or not await self._never_started(run.state, call, ctx):
-                return False
-            wait = WaitingChild(
-                call_id=call.id,
-                run_id=ctx.idempotency_key,
-                stop_reason=StopReason.BUDGET,
-                note=NOT_STARTED,
-            )
-            await self._write_waits(run, turn, {call.id: wait}, errors)
-            return True
+            return False
         cost, waits = short
         await run.spend(turn, call.id, [(cost, waits.run_id)], errors)
         await self._write_waits(run, turn, {call.id: waits}, errors)
@@ -3628,7 +3644,9 @@ class _Run:
                     parent_call_id=parent.call_id if parent is not None else None,
                     outside=outside,
                     outside_tools=outside_tools(agent.toolbox),
-                    share_usd=left if _is_shared(parent) else None,
+                    share_usd=NOTHING
+                    if _may_not_act(parent)
+                    else (left if _is_shared(parent) else None),
                 )
             )
         if raised is not None:
@@ -3660,7 +3678,7 @@ class _Run:
                     f"run {self.run_id!r} does not exist yet, so it has no calls to decide "
                     f"(got {named})"
                 )
-            if parent is not None and parent.budget_left_usd == 0.0:
+            if parent is not None and parent.budget_left_usd == 0.0 and not _may_not_act(parent):
                 raise NoBudgetLeft(
                     f"run {self.run_id!r} was not started: run {parent.run_id!r}, which asked "
                     "for it, has no budget left"
@@ -3688,6 +3706,10 @@ class _Run:
                         f"run {self.run_id!r} already exists with other parts of its input marked "
                         "as text from outside"
                     )
+            if _may_not_act(parent) and state.share_usd != NOTHING:
+                assert parent is not None
+                if not _is_set(parent._cancel):  # with a cancel it ends, whatever it has done
+                    raise RunBusyError(f"run {self.run_id!r} was begun by another process just now")
             if parent is not None and started.parent_run_id is not None:
                 asked = (started.parent_run_id, started.parent_call_id)
                 # A copy of that call in the same reply has its key, which is the id of this run.
@@ -4069,6 +4091,7 @@ class _Run:
         # Who has a share hands on no more than that, also to one agent alone.
         together = shares > 1 or state.share_usd is not None
         others = any(other.id != call.id for other in state.turns[turn - 1].pending)
+        known = any(child.run_id == key for child in state.child_waits.values())
         return ToolContext(
             run_id=self.run_id,
             call_id=call.id,
@@ -4079,7 +4102,7 @@ class _Run:
             read_outside=gate.read_outside(self.state, call, self.agent.toolbox),
             _costs=self.costs.call(turn, call.id),
             _cancel=cancel,
-            _share=Share(counted, together, others, state.raised.budget_usd is not None),
+            _share=Share(counted, together, others, state.raised.budget_usd is not None, known),
         )
 
     def key_of(self, call: ToolCall, turn: int) -> str:
@@ -4119,6 +4142,11 @@ class _Run:
 def _is_shared(parent: ToolContext | None) -> bool:
     """Whether the call ``parent`` runs its agent beside others, which share a budget."""
     return parent is not None and parent._share is not None and parent._share.together
+
+
+def _may_not_act(parent: ToolContext | None) -> bool:
+    """Whether the call begins the run only so that nobody else can (``AgentTool.never_start``)."""
+    return parent is not None and parent._share is not None and parent._share.never
 
 
 def _only_unusable(exc: BaseException) -> bool:

@@ -58,8 +58,8 @@ from typing import Any, NamedTuple, NoReturn, TypeVar
 
 from .._controls import HookTimeout
 from .._copies import first_copies
-from .._shares import Share
-from .._subagent import AgentTool
+from .._shares import NOTHING, Share
+from .._subagent import AgentTool, _cancelled
 from ..agent import (
     _MAX_COUNT,
     _OLD_COPY,
@@ -1745,13 +1745,15 @@ def _parent_of(
         return None
     if raised is None:
         budget, share = started.limits.budget_usd, started.share_usd
+    never = share == NOTHING
     return ToolContext(
         run_id=started.parent_run_id,
         call_id=started.parent_call_id,
         turn=1,
         idempotency_key=started.run_id,
-        budget_left_usd=budget if share is None else share,
-        _share=Share(0.0, share is not None, False, bool(raised)),
+        budget_left_usd=budget if share is None or never else share,
+        _cancel=_cancelled() if never else None,  # one that had begun was ended for good
+        _share=Share(0.0, share is not None, False, bool(raised), never=never),
     )
 
 

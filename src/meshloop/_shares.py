@@ -45,6 +45,12 @@ if TYPE_CHECKING:
 _ROUNDING = 1e-9
 
 
+# The share of a run that may not act: it is begun only so that nobody else can begin it, when its
+# caller stops first (``AgentTool.never_start``). Its first record says so, hence whoever goes on with
+# the run ends it. No other run has this share: with nothing left to give, none is begun.
+NOTHING = 0.0
+
+
 def used_up(cost: float, budget: float) -> bool:
     """Whether ``cost`` has reached ``budget``, however the sums were rounded."""
     return cost >= budget * (1 - _ROUNDING)
@@ -63,6 +69,8 @@ class Share:
     together: bool  # other agents run beside it, or beside the run that calls it
     others: bool  # other agents that this reply asked for are not over
     raised: bool  # the caller's own budget was raised at some time
+    known: bool = True  # the caller's log says that it waits for this run
+    never: bool = False  # the run may not act (NOTHING)
 
 
 def given_by_parent(
@@ -74,8 +82,18 @@ def given_by_parent(
 
     A run that is open gets more only once its caller was given more. One that ended goes on only if
     what it had been given is what ended it. Its limit is then what there is for it now, which can be
-    less than it had before: other agents may have spent the rest since."""
-    if share is None or not left or now.budget_usd is None:
+    less than it had before: other agents may have spent the rest since.
+
+    Only a caller whose log says that it waits for the run may give it more. A process that was
+    frozen just before it began the run does not know that another one has stopped the caller since:
+    what it has ``left`` is long spent."""
+    if share is not None and share.never and stopped_by_its_caller(state, own):
+        return LimitsRaised(
+            limits=RunLimits(), by_parent=True, share_usd=NOTHING
+        )  # to end for good
+    if share is None or not left or not share.known:
+        return None
+    if now.budget_usd is None and state.share_usd != NOTHING:
         return None
     if state.started is None or state.started.parent_run_id is None:
         return None
@@ -83,8 +101,8 @@ def given_by_parent(
         return None
     total = share.counted_usd + left
     budget = total if own.budget_usd is None else min(total, own.budget_usd)
-    other = not fits(budget, now.budget_usd)
-    if state.finished is not None:
+    other = now.budget_usd is None or not fits(budget, now.budget_usd)
+    if state.finished is not None and now.budget_usd is not None:
         other = other or not fits(now.budget_usd, budget)
     before, after = state.share_usd, total if share.together else None
     freer = before is not None and (after is None or not fits(after, before))

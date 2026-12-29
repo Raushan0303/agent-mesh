@@ -549,6 +549,54 @@ async def test_a_long_run_does_not_hold_up_the_others_that_may_be_to_blame(monke
     assert [(r.run_id, r.answer) for r in results] == [(name, "done") for name in names]
 
 
+LONG_STEP = (
+    "a healthy run that takes hours over one step does not hold up the runs that may have caused a "
+    "crash, but for one that the next crash would set aside"
+)
+
+
+@pytest.mark.proof(LONG_STEP)
+@pytest.mark.parametrize("limit", [PICKUP_LIMIT, None])
+async def test_a_healthy_run_in_a_long_step_holds_up_only_a_run_on_its_last_pickup(
+    monkeypatch, limit
+):
+    """Run z got something done since its last pickup, so it goes on with the first, and its model then
+    takes hours over one reply. All runs of the last scan that had not were held up as long as that.
+    Run c is on its last pickup: were it at work beside z when the process dies, it would be set
+    aside for what z may have done."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.1)
+    journal = MemoryJournal()
+    for name, times in {"a": 1, "b": 1, "c": PICKUP_LIMIT - 1, "z": 0}.items():
+        await crashed(journal, name, f"email {name}", ASKED)
+        await picked_up(journal, name, times)
+    order: list[str] = []
+    answers, suspects_done = asyncio.Event(), asyncio.Event()
+
+    class Slow(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            name = str(request.messages[1].content)[-1]
+            if name not in order:
+                order.append(name)
+            elif name == ("b" if limit else "c"):  # its second request: it is about to end
+                suspects_done.set()
+            if name == "z":
+                await answers.wait()
+            return await super().complete(request)
+
+    scanning = asyncio.create_task(
+        scan(journal, [make_agent(journal, provider=Slow())], outage_wait=0, pickup_limit=limit)
+    )
+    async with asyncio.timeout(HANG_S):
+        await suspects_done.wait()
+    await asyncio.sleep(0.3)  # many looks later
+    assert await journal.unfinished() == (["c", "z"] if limit else ["z"])
+    assert order == (["z", "a", "b"] if limit else ["z", "a", "b", "c"])
+    answers.set()
+    async with asyncio.timeout(HANG_S):
+        assert [result.run_id for result in await scanning] == ["a", "b", "c", "z"]
+
+
 @pytest.mark.proof(ONE_BY_ONE)
 @pytest.mark.parametrize("when", ["before it is read again", "before its lease is taken"])
 async def test_a_run_that_another_worker_picked_up_meanwhile_goes_on_with_the_last(when):
