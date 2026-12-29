@@ -247,6 +247,22 @@
     "result": "killed",
     "fingerprint": "16938cf5ad1c75af"
   },
+  "child-that-never-began-is-asked-about-at-a-cancel": {
+    "result": "killed",
+    "fingerprint": "94ff689e334bc64d"
+  },
+  "child-that-never-began-is-asked-about-at-the-budget": {
+    "result": "killed",
+    "fingerprint": "470cefa061e8745f"
+  },
+  "child-whose-journal-is-silent-counts-as-never-begun": {
+    "result": "killed",
+    "fingerprint": "dbb7cc0b726b1cc7"
+  },
+  "child-whose-log-is-gone-counts-as-never-begun": {
+    "result": "killed",
+    "fingerprint": "9d5042f86cee37b6"
+  },
   "children-left-out-of-the-export": {
     "result": "killed",
     "fingerprint": "c83e11df596037c2"
@@ -391,6 +407,38 @@
     "result": "killed",
     "fingerprint": "0a7bba3daa04cffa"
   },
+  "counted-a-failed-write-is-taken-for-done": {
+    "result": "killed",
+    "fingerprint": "83fc63e705bd48b6"
+  },
+  "counted-not-until-the-raise-is-known": {
+    "result": "killed",
+    "fingerprint": "80bc7523cc88c6ba"
+  },
+  "counted-only-after-its-own-raise": {
+    "result": "killed",
+    "fingerprint": "0831a8db4e75250e"
+  },
+  "counted-twice-when-the-write-had-landed": {
+    "result": "killed",
+    "fingerprint": "2754f35f13713dbc"
+  },
+  "counted-until-somebody-reads-an-old-end": {
+    "result": "killed",
+    "fingerprint": "0c2b60ea8e6b8436"
+  },
+  "crash-loop-asking-is-progress": {
+    "result": "killed",
+    "fingerprint": "fff87dafdd6588a7"
+  },
+  "crash-loop-asks-at-once": {
+    "result": "killed",
+    "fingerprint": "6e2a03120da62091"
+  },
+  "crash-loop-forgets-the-child": {
+    "result": "killed",
+    "fingerprint": "21d30b6c6761a0eb"
+  },
   "crashed-shares-an-agent-that-went-on-is-still-short": {
     "result": "killed",
     "fingerprint": "c9e039d27f11f4a2"
@@ -401,11 +449,11 @@
   },
   "crashed-shares-nobody-asks-the-agents": {
     "result": "killed",
-    "fingerprint": "64c4470de656a98f"
+    "fingerprint": "b4975a2870bc58c4"
   },
   "crashed-shares-the-run-ends-before-it-asks": {
     "result": "killed",
-    "fingerprint": "1fabf83a37987a47"
+    "fingerprint": "7b499ac0f2376168"
   },
   "crashed-shares-what-they-spent-is-not-counted": {
     "result": "killed",
@@ -698,6 +746,26 @@
   "golden-without-the-call-settings": {
     "result": "killed",
     "fingerprint": "2b875c47f1b62d2b"
+  },
+  "handed-on-a-gate-that-trusts-the-task": {
+    "result": "killed",
+    "fingerprint": "9330dd391f4acd50"
+  },
+  "handed-on-agents-are-not-looked-into": {
+    "result": "killed",
+    "fingerprint": "2f8435d53760c0bb"
+  },
+  "handed-on-any-gate-will-do": {
+    "result": "killed",
+    "fingerprint": "dbc97daac49e6c2d"
+  },
+  "handed-on-gates-below-do-not-count": {
+    "result": "killed",
+    "fingerprint": "788a5642ed20ae1a"
+  },
+  "handed-on-only-the-next-agent": {
+    "result": "killed",
+    "fingerprint": "90afdac823b404fe"
   },
   "handover-only-a-guarded-parent": {
     "result": "killed",
@@ -1045,7 +1113,7 @@
   },
   "on-event-the-last-record-shown-again": {
     "result": "killed",
-    "fingerprint": "e03178a14b748343"
+    "fingerprint": "9071851ff8e3a6aa"
   },
   "once-journal-takes-a-different-event": {
     "result": "killed",
@@ -1099,6 +1167,18 @@
     "result": "killed",
     "fingerprint": "0fd1ac41fec5b2ae"
   },
+  "other-argument-an-empty-always-ask-will-do": {
+    "result": "killed",
+    "fingerprint": "2b8d2c6e5331096d"
+  },
+  "other-argument-any-name-in-sinks-will-do": {
+    "result": "killed",
+    "fingerprint": "bbaba3ce8b5b87e8"
+  },
+  "other-argument-one-url-of-two-will-do": {
+    "result": "killed",
+    "fingerprint": "1dfd167b7bdcfd00"
+  },
   "outage-breaker-off": {
     "result": "killed",
     "fingerprint": "f43b76c6c9d8f617"
@@ -1145,19 +1225,35 @@
   },
   "poison-count-never-rises": {
     "result": "killed",
-    "fingerprint": "7f3e18248d168027"
+    "fingerprint": "f77f5a37b747e9c2"
   },
   "poison-counts-a-run-that-only-stopped": {
     "result": "killed",
     "fingerprint": "1899fda3879e6532"
   },
+  "poison-counts-a-scan-stopped-in-a-paid-tool": {
+    "result": "killed",
+    "fingerprint": "7d1f8efe77351320"
+  },
   "poison-goes-on-beside-the-others": {
     "result": "killed",
     "fingerprint": "fa2c12364fe2d1ae"
   },
+  "poison-hides-behind-a-call-that-starts": {
+    "result": "killed",
+    "fingerprint": "b166de94d49da74d"
+  },
+  "poison-hides-behind-the-wait-of-an-agent": {
+    "result": "killed",
+    "fingerprint": "ee3ad2fdc5906b1f"
+  },
+  "poison-hides-in-a-child": {
+    "result": "killed",
+    "fingerprint": "2b6bf58fcaf2a00c"
+  },
   "poison-ignores-the-progress-of-a-child": {
     "result": "killed",
-    "fingerprint": "9947babbd3715d47"
+    "fingerprint": "9643adabf82fadf1"
   },
   "poison-is-never-set-aside": {
     "result": "killed",
@@ -1194,6 +1290,14 @@
   "raise-too-little-opens-the-run": {
     "result": "killed",
     "fingerprint": "e16eda9e09af7243"
+  },
+  "redirected-is-followed": {
+    "result": "killed",
+    "fingerprint": "aa09bd34ae3a57b3"
+  },
+  "redirected-reads-as-not-sent": {
+    "result": "killed",
+    "fingerprint": "c347f12496f98581"
   },
   "registered-only-the-plain-form": {
     "result": "killed",
@@ -1275,25 +1379,57 @@
     "result": "killed",
     "fingerprint": "115251de3c96ef77"
   },
+  "room-cut-off-summary-gets-no-more": {
+    "result": "killed",
+    "fingerprint": "d843c48824316e59"
+  },
   "room-needs-a-larger-number": {
     "result": "killed",
-    "fingerprint": "e289617f727bbd34"
+    "fingerprint": "872789baca4b09fe"
   },
   "room-needs-an-old-limit": {
     "result": "killed",
-    "fingerprint": "61eaf6da860c60e8"
+    "fingerprint": "69f40385ac9014c5"
+  },
+  "room-no-shorter-summary": {
+    "result": "killed",
+    "fingerprint": "4a9e61574832a2c8"
   },
   "room-one-long-result-is-the-end": {
     "result": "killed",
-    "fingerprint": "cf335beff4b04c82"
+    "fingerprint": "94bfa2b49f0e3dab"
+  },
+  "room-one-useless-reply-is-the-end": {
+    "result": "killed",
+    "fingerprint": "5223788fdfdc129c"
+  },
+  "room-only-one-shorter-try": {
+    "result": "killed",
+    "fingerprint": "9d6832555a1b0d8e"
   },
   "room-refusal-is-for-ever": {
     "result": "killed",
-    "fingerprint": "8f24dbc04acb3d20"
+    "fingerprint": "581225221c38d7b6"
+  },
+  "room-refused-larger-size-is-the-end": {
+    "result": "killed",
+    "fingerprint": "e875d4d37dacd72d"
+  },
+  "room-signed-turn-is-left-behind": {
+    "result": "killed",
+    "fingerprint": "0aeff7bf4065aa89"
+  },
+  "room-signed-turn-is-never-asked": {
+    "result": "killed",
+    "fingerprint": "8bb545302beb53d7"
   },
   "room-tries-are-used-up-for-ever": {
     "result": "killed",
-    "fingerprint": "a9ca8e38f790dad3"
+    "fingerprint": "3adda2bf29c890e5"
+  },
+  "room-useless-reply-uses-up-no-try": {
+    "result": "killed",
+    "fingerprint": "1a6da3df672de75a"
   },
   "root-cost-keys-on-segments-too": {
     "result": "killed",
@@ -1399,13 +1535,25 @@
     "result": "killed",
     "fingerprint": "fe8ed36bbb6473b7"
   },
+  "spent-below-a-blocked-agent-goes-on": {
+    "result": "killed",
+    "fingerprint": "4c964fa8c3e99822"
+  },
+  "spent-below-a-blocked-call-is-left-out": {
+    "result": "killed",
+    "fingerprint": "ea1f5c35d1223b4f"
+  },
+  "spent-below-an-answer-is-left-out": {
+    "result": "killed",
+    "fingerprint": "c14e2390b0ab1e13"
+  },
   "spent-below-is-left-out": {
     "result": "killed",
-    "fingerprint": "14d49f483ae9edaf"
+    "fingerprint": "ac61492d37e36352"
   },
   "spent-below-one-level-only": {
     "result": "killed",
-    "fingerprint": "57757cc2ec59e927"
+    "fingerprint": "2cdfcc4966b700e1"
   },
   "stop-a-tools-stop-is-only-text": {
     "result": "killed",
@@ -1521,15 +1669,15 @@
   },
   "tool-cost-not-on-its-span": {
     "result": "killed",
-    "fingerprint": "91a4dd1d646602a2"
+    "fingerprint": "fd498b7c8f4b42c3"
   },
   "tool-cost-of-an-attempt-counted-again": {
     "result": "killed",
-    "fingerprint": "b8ac1eef73d769cf"
+    "fingerprint": "960a27c927f6e70a"
   },
   "tool-cost-under-a-backend-key": {
     "result": "killed",
-    "fingerprint": "22a862a82e337350"
+    "fingerprint": "0a75f7f9b7a11f2e"
   },
   "tool-error-loses-its-message": {
     "result": "killed",
@@ -1539,13 +1687,41 @@
     "result": "killed",
     "fingerprint": "799e1ae2a188f8de"
   },
+  "tool-late-cost-on-no-span": {
+    "result": "killed",
+    "fingerprint": "241653a4471992cc"
+  },
+  "tool-reservation-of-a-cut-off-read-on-no-span": {
+    "result": "killed",
+    "fingerprint": "01a34275aea729d0"
+  },
   "tool-unknown-lists-no-tools": {
     "result": "killed",
     "fingerprint": "4340f368e7d7154d"
   },
+  "trace-adds-up-a-blocked-call-hides-its-run": {
+    "result": "killed",
+    "fingerprint": "6991056bb41f5229"
+  },
+  "trace-adds-up-a-lost-model-call-shown-at-each-end": {
+    "result": "killed",
+    "fingerprint": "f851aa2caf7611b9"
+  },
+  "trace-adds-up-a-raised-call-under-its-old-id": {
+    "result": "killed",
+    "fingerprint": "70095364a91b110f"
+  },
+  "trace-adds-up-late-money-in-a-model-call": {
+    "result": "killed",
+    "fingerprint": "1cb2d7ef96511d42"
+  },
+  "trace-adds-up-only-calls-that-started": {
+    "result": "killed",
+    "fingerprint": "1093eff793a7809a"
+  },
   "trace-complete-cost-without-reservations": {
     "result": "killed",
-    "fingerprint": "a9ee62f2196960da"
+    "fingerprint": "50468ad2f0fa81c5"
   },
   "trace-complete-cut-off-attempt-left-out": {
     "result": "killed",
