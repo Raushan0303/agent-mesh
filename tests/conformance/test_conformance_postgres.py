@@ -30,6 +30,7 @@ except ImportError:  # the postgres extra is not installed
     pytest.skip("needs psycopg: pip install 'meshloop[postgres]'", allow_module_level=True)
 
 from meshloop import Journal
+from meshloop.journal import same_store
 from meshloop.journal_postgres import PostgresJournal
 from tests.conformance import test_conformance as suite
 from tests.conformance import test_recovery as recovery
@@ -154,3 +155,26 @@ test_the_look_at_a_childs_lease_cannot_disturb_another_scan = (
 test_deploy_check_lists_the_open_runs_a_release_would_strand = (
     recovery.test_deploy_check_lists_the_open_runs_a_release_would_strand
 )
+test_a_run_that_a_worker_drives_right_now_is_not_set_aside = (
+    recovery.test_a_run_that_a_worker_drives_right_now_is_not_set_aside
+)
+test_an_agent_on_another_object_of_the_same_store_is_kept_from_beginning = (
+    recovery.test_an_agent_on_another_object_of_the_same_store_is_kept_from_beginning
+)
+
+
+async def test_two_objects_are_one_store_only_for_one_database_schema_and_client() -> None:
+    """A run of another client is out of reach, so "no such run" says nothing about it."""
+    async with fresh_database() as db:
+        keys = {name: db.key(name) for name in ("ada", "bob")}
+
+        def journal(client: str) -> PostgresJournal:
+            return PostgresJournal(
+                db.as_app(), schema=db.schema, tenant=client, tenant_key=keys[client]
+            )
+
+        same = same_store(journal("ada"), journal("ada"))
+        client = same_store(journal("ada"), journal("bob"))
+        other = PostgresJournal(db.as_app(), schema="elsewhere")
+        schema = same_store(PostgresJournal(db.as_app(), schema=db.schema), other)
+    assert (same, client, schema) == (True, False, False)

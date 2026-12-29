@@ -149,7 +149,7 @@ from .events import (
     WaitingChild,
 )
 from .guard import RunInput, TaintGate, add_note, split_outside, warn_about_tools
-from .journal import Journal, LeasingJournal, MemoryJournal
+from .journal import Journal, LeasingJournal, MemoryJournal, same_store
 from .prompt import (
     _rewritten_part,
     build_request,
@@ -298,11 +298,6 @@ _OLD_COPY = (
     "was not run as well, because what makes the two one action may be forgotten (their shared "
     "idempotency key, or the run it started), and it could be done twice. Use the result of the "
     "earlier call."
-)
-_DID_NOT_START = ToolOutcome(
-    output="Error (exception): the run stopped before the agent had started. It did nothing.",
-    error="exception",
-    duration_ms=0.0,
 )
 _NOT_APPROVED = ToolOutcome(
     output="Error (blocked): this call needs a person's approval, and nobody was asked, because "
@@ -2525,8 +2520,10 @@ class Agent:
                     continue
             seen = await self._look(call, ctx)
             unstarted = seen is None and await self._never_started(run.state, call, ctx)
-            if unstarted and action.stopping is not None:
-                seen = _DID_NOT_START  # the run stops, so it never will
+            free: str | None = None
+            if unstarted and action.stopping is not None and isinstance(child, AgentTool):
+                free = await child.never_start(call, ctx)  # the run stops, so it never may
+                seen = await self._look(call, ctx)
             if seen is not None:
                 if seen.waiting is None:  # its agent's run ended: nobody needs asking
                     await self._record(run, call, action.turn, seen, _of_last_start(run, ctx))
@@ -2541,7 +2538,7 @@ class Agent:
                 why = left.attempt or self._why_asking(run.state, call, action, said)
                 note = "; ".join(filter(None, (why, left.check))) or None
                 if isinstance(child, AgentTool):
-                    note = _child_note(ctx, seen, note, unstarted=unstarted)
+                    note = _child_note(ctx, seen, note, unstarted=unstarted, free=free)
                 await run.append(OutcomeRequested(turn=action.turn, call=call, note=note))
         _raise_first(errors, run.run_id)
         return waiting
@@ -3063,10 +3060,13 @@ class Agent:
         return False
 
     async def _never_started(self, state: RunState, call: ToolCall, ctx: ToolContext) -> bool:
-        """Whether ``call`` runs an agent whose run never began: that agent's journal answers that
-        it has no such run, and this log does not say that it was there."""
+        """Whether ``call`` runs an agent whose run has not begun: its journal answers that it has no
+        such run, and this log does not say that it was there. Only when both agents keep their runs
+        in one store. A store of its own may have lost that run's log, while this one was kept."""
         tool = self.toolbox.get(call.name)
         if not isinstance(tool, AgentTool) or _was_there(state, call, ctx):
+            return False
+        if not same_store(tool.agent.journal, self.journal):
             return False
         return not await tool._may_have_started(ctx)
 
@@ -4655,17 +4655,25 @@ def _was_there(state: RunState, call: ToolCall, ctx: ToolContext) -> bool:
 
 
 def _child_note(
-    ctx: ToolContext, seen: ToolOutcome | None, why: str | None, *, unstarted: bool
+    ctx: ToolContext,
+    seen: ToolOutcome | None,
+    why: str | None,
+    *,
+    unstarted: bool,
+    free: str | None = None,
 ) -> str:
     """What a person who is asked about a call that runs an agent should know: which run to
-    look at. Its log says what it did, and once it has ended nobody needs to report it."""
+    look at. Its log says what it did, and once it has ended nobody needs to report it.
+    ``free``: why a run that had not begun could not be kept from it."""
     note = f"it runs an agent, as run {ctx.idempotency_key}"
-    if unstarted:
-        note += ", which never began: its journal has no such run"
-    elif seen is None:
-        note += ", whose log is gone or cannot be read"
-    else:
+    if seen is not None:
         note += ": go on with that run, then with this one, which reads how it ended"
+    elif free is not None:
+        note += f", which had not begun and may do so now ({free}): go on with this run later"
+    elif unstarted:
+        note += ", which never began: its journal has no such run"
+    else:
+        note += ", whose log is gone or cannot be read"
     return f"{note}; {why}" if why else note
 
 

@@ -61,7 +61,7 @@ from meshloop.events import (
     ToolSpent,
     ToolStarted,
 )
-from meshloop.journal import LeasingJournal
+from meshloop.journal import LeasingJournal, same_store
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.recovery import (
     PICKUP_LIMIT,
@@ -493,6 +493,179 @@ async def test_the_runs_that_may_be_to_blame_go_on_last_and_alone(open_journal):
     assert at_work[4:] == [1] * 6
 
 
+ONE_BY_ONE = (
+    "after a crash, the runs that may have caused it go on one after another, each as soon as the "
+    "one before has got something done, also when several workers scan at once; and no run is set "
+    "aside while a worker drives it"
+)
+
+
+@pytest.mark.proof(ONE_BY_ONE)
+@pytest.mark.parametrize("in_a_child", [False, True])
+async def test_a_long_run_does_not_hold_up_the_others_that_may_be_to_blame(monkeypatch, in_a_child):
+    """One deploy, soon after a scan began, leaves every run it had picked up as one that may have
+    killed it. Then one of them that takes hours held up all the others. It is no longer to blame
+    once it has got something done, itself or in the agent that it runs."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    journal, names = Mortal(), ["a", "b", "c"]
+    workers, deploys = Workers(journal), True
+    unproven: set[str] = set()  # at work, and nothing done yet in this scan
+    others_done, seen = asyncio.Event(), 0
+
+    class Watched(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            nonlocal seen
+            task, last = str(request.messages[1].content), request.messages[-1]
+            if request.model == "boss":
+                if last.role == "tool":
+                    return reply("done")
+                return calls(call("work", {"input": task}, id="c1"))
+            if deploys:
+                await workers.die()
+            if last.role != "tool":
+                assert not unproven, "two at work, and either may be the one that kills"
+                unproven.add(task)
+                await asyncio.sleep(0.05)  # several looks: the next one must not start yet
+                unproven.discard(task)
+                return calls(call("email", {"to": task}, id="c1"))
+            seen += 1
+            if task == "a":
+                await others_done.wait()  # it takes hours
+            elif seen == len(names):
+                others_done.set()
+            return reply("done")
+
+    worker = make_agent(journal, provider=Watched())
+    agent = worker
+    if in_a_child:
+        ask = worker.as_tool("work", "Works.")
+        agent = Agent("boss", tools=[ask], system="v1", provider=Watched(), journal=journal)
+    for name in names:
+        await workers.run(lambda name=name: agent.arun(name, run_id=name))
+        await picked_up(journal, name, 1)
+    deploys = False
+    async with asyncio.timeout(HANG_S):
+        results = await scan(journal, [agent, worker], at_once=3, outage_wait=0)
+    assert [(r.run_id, r.answer) for r in results] == [(name, "done") for name in names]
+
+
+@pytest.mark.proof(ONE_BY_ONE)
+@pytest.mark.parametrize("when", ["before it is read again", "before its lease is taken"])
+async def test_a_run_that_another_worker_picked_up_meanwhile_goes_on_with_the_last(when):
+    """Three workers scan at the same moment. The first dies in one run, and another it had picked
+    up is healthy. The second worker had read both logs before that, so it drove them side by side
+    again, and so did the third: the healthy run was set aside with the one that kills."""
+    order: list[str] = []
+
+    class AnotherWorker(MemoryJournal):
+        """Picks b up, and dies, when this scan has come as far as ``when``."""
+
+        loads = 0
+
+        async def load(self, run_id: str) -> list[Record]:
+            if run_id == "b":
+                self.loads += 1
+                if self.loads == 2 and when == "before it is read again":
+                    await self.die()
+            return await super().load(run_id)
+
+        def lease(self, run_id: str) -> contextlib.AbstractAsyncContextManager[None]:
+            return self.taken(run_id)
+
+        @contextlib.asynccontextmanager
+        async def taken(self, run_id: str) -> AsyncIterator[None]:
+            if run_id == "b" and when == "before its lease is taken" and self.loads == 2:
+                self.loads += 1
+                await self.die()
+            async with super().lease(run_id):
+                yield
+
+        async def die(self) -> None:
+            log = await super().load("b")
+            event = RunPickedUp(pickups=1, child_records=0, attempt_id="another")
+            await self.append("b", Record(seq=len(log), at=1.0, event=event))
+
+    class Watched(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            order.append(str(request.messages[1].content)[-1])
+            return await super().complete(request)
+
+    journal = AnotherWorker()
+    for name in "abc":
+        await crashed(journal, name, f"email {name}", RETURNED)
+    results = await scan(journal, [make_agent(journal, provider=Watched())], at_once=1)
+    assert [result.run_id for result in results] == ["a", "b", "c"]
+    assert order == ["a", "c", "b"]
+
+
+@pytest.mark.proof(ONE_BY_ONE)
+async def test_a_run_that_a_worker_drives_right_now_is_not_set_aside(open_journal, caplog):
+    """Its third pickup is in the log from the moment that worker goes on with it. Another scan said
+    then that the run was set aside, and ``set_aside`` listed it, while it was about to finish."""
+    await crashed(open_journal(), "run-1", "email ada", ASKED)
+    await picked_up(open_journal(), "run-1", PICKUP_LIMIT - 1)
+    at_work, go_on = asyncio.Event(), asyncio.Event()
+
+    class Slow(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            at_work.set()
+            await go_on.wait()
+            return await super().complete(request)
+
+    first, second = open_journal(), open_journal()
+    driving = asyncio.create_task(scan(first, [make_agent(first, provider=Slow())]))
+    await at_work.wait()
+    assert await counted(second) == PICKUP_LIMIT
+    with caplog.at_level(logging.INFO, logger="meshloop.recovery"):
+        assert await scan(second, [make_agent(second)], outage_wait=0) == []
+    assert "is left alone" in caplog.text and "set aside" not in caplog.text
+    assert await set_aside(second) == []
+    driving.cancel()  # and when it is over with nothing done, the lease is free again
+    await asyncio.gather(driving, return_exceptions=True)
+    await picked_up(second, "run-1", 1)
+    assert [found.run_id for found in await set_aside(second)] == ["run-1"]
+
+
+async def test_a_process_that_may_only_read_lists_the_runs_that_are_set_aside(monkeypatch):
+    """A page for the people on call opens the store without the right to write a lease."""
+    journal = MemoryJournal()
+    await crashed(journal, "run-1", "email ada", ASKED)
+    await picked_up(journal, "run-1", PICKUP_LIMIT)
+
+    @contextlib.asynccontextmanager
+    async def refused(_run_id: str) -> AsyncIterator[None]:
+        raise StorageError("attempt to write a readonly database")
+        yield
+
+    monkeypatch.setattr(journal, "lease", refused)
+    assert [found.run_id for found in await set_aside(journal)] == ["run-1"]
+
+
+async def test_a_scan_over_many_runs_that_wait_reads_each_log_twice_and_folds_it_twice(monkeypatch):
+    """Most open runs wait for something, and a scan every minute looks at all of them. Working out
+    a state from its log is most of that: eight times for each run took 6.5 s for 1,000 runs."""
+    journal = MemoryJournal()
+    agent = make_agent(journal, provider=Down())
+    names = [f"run-{n}" for n in range(5)]
+    for name in names:
+        await agent.arun(f"email {name}", run_id=name)
+    folds, loads = [], []
+    fold, load = RunState.from_records, journal.load
+
+    async def loaded(run_id: str) -> list[Record]:
+        loads.append(run_id)
+        return await load(run_id)
+
+    def folded(records: Sequence[Record]) -> RunState:
+        folds.append(records[0].event.run_id)
+        return fold(records)
+
+    monkeypatch.setattr(RunState, "from_records", staticmethod(folded))
+    monkeypatch.setattr(journal, "load", loaded)
+    assert await scan(journal, [agent]) == []
+    assert sorted(folds) == sorted(loads) == sorted(names * 2)
+
+
 @pytest.mark.proof(DONE_COUNTS)
 async def test_only_something_done_starts_the_count_again(open_journal):
     """A long run that a deploy stops every day gets a little further each time: with a reply in
@@ -897,7 +1070,7 @@ async def test_a_run_that_ends_its_process_politely_counts_like_one_that_kills_i
     agent = make_agent(journal, hooks=[Exits()])
     # Not through scan(): asyncio lets a SystemExit in a task end the whole test process.
     with pytest.raises(SystemExit):
-        await _continue(journal, [agent], "run-1", None, 0.0, PICKUP_LIMIT)
+        await _continue(journal, [agent], "run-1", None, 0.0, _Pickup(PICKUP_LIMIT, suspect=False))
     assert await counted(journal) == 1
 
 
@@ -918,7 +1091,7 @@ async def test_a_pickup_that_cannot_be_taken_back_counts_and_stops_nobody(caplog
     journal.dead = False
     assert await counted(journal) == 1
     # Another worker holds the run, or has moved it on: its log is not this scan's to change.
-    pickup = _Pickup(PICKUP_LIMIT, 0)
+    pickup = _Pickup(PICKUP_LIMIT, suspect=True)
     async with journal.lease("run-1"):
         run = await _Run.open(make_agent(journal), "run-1")
         await pickup.count(run)
@@ -1208,6 +1381,40 @@ async def test_a_parent_waits_as_long_as_the_child_that_its_cut_off_call_started
     loop.clock.now += 60
     (result,) = await scan(loop.journal, agents)
     assert (result.run_id, result.answer) == ("zz-parent", "the child said: fine")
+
+
+@pytest.mark.proof(NOT_A_FAULT)
+@pytest.mark.parametrize("before", ["a crash", "an outage"])
+async def test_a_caller_waits_for_the_agent_of_its_agent_too(monkeypatch, before):
+    """Three levels. After an outage of the one in the middle, the caller's log says that it waits
+    for that one. A scan then asked how that one stood, and not the agent that it runs, so quick
+    restarts used up the requests of the last one."""
+    loop = Loop(monkeypatch)
+
+    class HandsOn(Model):
+        async def complete(_, request: ModelRequest) -> ModelResponse:
+            if any(m.role == "tool" for m in request.messages):
+                return reply(str(request.messages[-1].content))
+            first = loop.clock.now == loop.began
+            if request.model == "mid" and before == "an outage" and first:
+                raise ProviderError("overloaded", status=503, retryable=True)
+            return calls(call("ask", {"input": "go"}, id="c1"))
+
+    def above(name: str, agent: Agent) -> Agent:
+        tools = [agent.as_tool("ask", "Works.")]
+        return Agent(name, tools=tools, provider=HandsOn(), journal=loop.journal)
+
+    top = above("top", above("mid", loop.agent))
+    await loop.workers.run(lambda: top.arun("go", run_id="top"))
+    loop.clock.now += 60
+    for _ in range(12):  # restarted every second
+        loop.clock.now += 1
+        await loop.workers.run(lambda: scan(loop.journal, [top], pickup_limit=None))
+    assert len(loop.asked) == 2 and "top" in await loop.journal.unfinished()
+    loop.mended = True
+    loop.clock.now += 60
+    (result,) = await scan(loop.journal, [top])
+    assert (result.run_id, result.answer) == ("top", "fine")
 
 
 async def test_a_call_for_a_summary_that_ended_with_its_process_waits_too(monkeypatch):
@@ -1864,3 +2071,55 @@ async def test_a_run_whose_log_cannot_be_read_is_listed_and_not_continued(tmp_pa
         assert await scan(journal, [make_agent(journal)]) == []
     assert "'hurt' cannot be read" in caplog.text and "'hurt' was not continued" in caplog.text
     assert {record.name for record in caplog.records} == {"meshloop.recovery"}
+
+
+# ---- One store, or two ------------------------------------------------------------------------
+
+
+async def test_an_agent_on_another_object_of_the_same_store_is_kept_from_beginning(open_journal):
+    """The caller and the agent it runs often have a journal object each, on one directory, file or
+    database. "No such run" then means as much as with one object: a cancel ends that run before it
+    begins, and a process that was only frozen finds it ended."""
+
+    class Boss(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            return calls(call("ask", {"input": "email ada"}, id="c1"))
+
+    def boss(journal: LeasingJournal, below: LeasingJournal) -> Agent:
+        tools = [make_agent(below).as_tool("ask", "Works.")]
+        return Agent("boss", tools=tools, provider=Boss(), journal=journal, max_turns=1)
+
+    memory, first = MemoryJournal(), open_journal()
+    await boss(memory, memory).arun("go", run_id="boss")
+    records = (await memory.load("boss"))[:STARTED]
+    for record in records:
+        await first.append("boss", record)
+    sent.clear()
+    started = records[-1].event
+    assert isinstance(started, ToolStarted)
+    cancel = asyncio.Event()
+    cancel.set()
+    ended = await boss(open_journal(), open_journal()).arun(run_id="boss", cancel=cancel)
+    assert ended.stop_reason is StopReason.CANCELLED
+    late = await make_agent(open_journal()).arun("email ada", run_id=started.idempotency_key)
+    assert late.stop_reason is StopReason.CANCELLED and sent == []
+
+
+async def test_two_journals_are_one_store_only_when_both_name_the_same_place(tmp_path):
+    """When nothing says that they are one, they are two, and a person is asked what an agent did."""
+    here, link = tmp_path / "here", tmp_path / "link"
+    here.mkdir()
+    link.symlink_to(here, target_is_directory=True)
+
+    class Mine(JsonlJournal):
+        """May keep its runs anywhere."""
+
+    memory = MemoryJournal()
+    assert same_store(memory, memory) and not same_store(memory, MemoryJournal())
+    assert same_store(JsonlJournal(here), JsonlJournal(link))
+    assert not same_store(JsonlJournal(here), JsonlJournal(tmp_path / "there"))
+    assert not same_store(JsonlJournal(here), Mine(here))
+    file = SqliteJournal(here / "runs.db")
+    assert same_store(file, SqliteJournal(link / "runs.db"))
+    assert not same_store(file, SqliteJournal(here / "other.db"))
+    assert not same_store(file, JsonlJournal(here))

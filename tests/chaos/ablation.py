@@ -93,16 +93,19 @@ _ONE_WRITER = (
 )
 _NO_LIMIT = Edit(
     RECOVERY,
-    "        if self.limit is not None and pickups >= self.limit:\n",
+    "        if self.limit is not None and before >= self.limit:\n",
     "        if False:\n",
 )
 _IN_ORDER = (
-    Edit(RECOVERY, "for run_id in mine if not pickups[run_id]}", "for run_id in ()}"),
     Edit(
         RECOVERY,
-        "    for run_id in sorted(mine, key=lambda run_id: pickups[run_id]):\n"
-        "        if pickups[run_id]:\n",
-        "    for run_id in mine:\n        if True:\n",
+        "            for run_id in mine\n        }\n",
+        "            for run_id in ()\n        }\n",
+    ),
+    Edit(
+        RECOVERY,
+        "for run_id in sorted(suspects, key=lambda r: (suspects[r], r)):",
+        "for run_id in mine:",
     ),
 )
 

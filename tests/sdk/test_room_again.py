@@ -41,7 +41,7 @@ from meshloop.evals.replay import areplay
 from meshloop.events import CompactionFailed, CompactionRequested, ContextCompacted, LimitsRaised
 from meshloop.guard import MARK_CLOSE, mark
 from meshloop.prompt import render
-from meshloop.recovery import _outage_left
+from meshloop.recovery import _Log, _outage_left
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, recorded_steps, refusal, reply
 from meshloop.tools import idempotency_key
@@ -320,7 +320,7 @@ async def test_after_a_raise_recovery_waits_out_an_outage_as_the_first_time():
     records = await desk.log()
     assert isinstance(records[-1].event, CompactionFailed)
     now = [*records[:-1], records[-1].model_copy(update={"at": time.time()})]
-    assert 3_500 < _outage_left(now, 3_600) <= 3_600
+    assert 3_500 < _outage_left(_Log(now), 3_600) <= 3_600
 
 
 async def test_a_raise_sent_twice_does_not_pay_twice():

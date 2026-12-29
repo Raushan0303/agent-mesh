@@ -132,9 +132,9 @@ each start does not end your open runs. `scan(..., outage_wait=0)` asks again at
 know that the provider is back, or that the worker stays up.
 
 A run whose tool kills the process would kill every `scan` that continues it. So `scan` takes the
-runs it may be last, one at a time, and after 3 pickups with nothing done (no reply, no result, no
-decision) it sets the run aside. That a paid tool was started again, or has reported a cost, is
-nothing done.
+runs it may be last, one after another: the next one starts once the one before has got something
+done. After 3 pickups with nothing done (no reply, no result, no decision) it sets a run aside. That
+a paid tool was started again, or has reported a cost, is nothing done.
 `await meshloop.recovery.set_aside(journal)` lists such runs, and `try_again(journal, run_id)` puts
 one back once its cause is fixed. Look at that list: nobody else will. A run that only raises an
 exception, during an outage say, is never set aside: each scan tries it again.
@@ -328,7 +328,8 @@ the service refused it. "I did not find it" is not that, and the model would do 
 ## An agent that uses another agent
 
 `as_tool` turns an agent into a tool of another one. The model gives it a task, and its answer is
-the tool's result. Give both agents the same journal.
+the tool's result. Give both agents the same journal: only then can your run tell, after a crash,
+that the other agent never started. With two journals it has to ask a person.
 
 ```python
 from meshloop import Agent, JsonlJournal, tool

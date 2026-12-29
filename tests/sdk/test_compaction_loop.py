@@ -49,7 +49,7 @@ from meshloop.context import (
 from meshloop.events import CompactionFailed, CompactionRequested, ContextCompacted
 from meshloop.guard import MARK_CLOSE, TaintGate, mark
 from meshloop.prompt import prefix_hash, render
-from meshloop.recovery import _outage_left
+from meshloop.recovery import _Log, _outage_left
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
 from meshloop.tools import Tool, Toolbox
@@ -681,7 +681,7 @@ async def test_an_outage_at_the_summary_leaves_the_run_open_and_it_goes_on_later
     assert (result.stop_reason, result.finished) == (StopReason.PROVIDER_UNAVAILABLE, False)
     assert result.error == "the call for a summary failed: HTTP 503: overloaded"
     records = await journal.load("r")
-    assert _outage_left(records, outage_wait=60.0) > 0
+    assert _outage_left(_Log(records), outage_wait=60.0) > 0
     failed = records[-1].event
     assert isinstance(failed, CompactionFailed)
     assert (failed.status, failed.retryable, failed.lost_attempts) == (503, True, 1)
