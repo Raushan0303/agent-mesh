@@ -652,7 +652,9 @@ and the raise goes on with that same work.
 
 A run that ended `context_full` goes on the same way. Give its agent `compaction=Compaction()`
 ([Long runs](#long-runs)) and pass `raise_limits=RunLimits(max_context_tokens=...)` with the size of the model's
-window, also when the run had no such limit or already had this one.
+window, also when the run had no such limit or already had this one. When no summary can make room, that is a
+`ValueError` that says why, and nothing is written: the task fills the window by itself, or the server refused
+a conversation whose signed reasoning (Claude's thinking) has to stay whole. Then only a larger window helps.
 
 A tool that spends money says so, and its cost counts too. Report each paid request as soon as it is
 paid: `ctx.report_cost(usd)` returns once the run's log holds the amount, so a crash a moment later
@@ -901,18 +903,29 @@ Compaction shortens the prompt and never the log: `result.messages` is the whole
 summary, the oldest side effects only as a count. When the model asks again for a side effect that a summary
 took out of its sight, the call does not run: the model gets the earlier result, and is told that asking once
 more runs it. So work that is meant to be done twice still is, and a refund is not made again because it was
-forgotten. Two calls are the same unless they give an argument two different values: a refund whose `note` is
-worded in another way is another call, so a tool that must never act twice should check for itself or have
-`requires_approval`. Reading something again after a summary is no loop for `loop_limit`. A summary is a paid
+forgotten. Reading something again after a summary is no loop for `loop_limit`. A summary is a paid
 call, counted in `result.cost_usd` and in `budget_usd`. It can leave out something the model needs later, so try
 it on your own task before you rely on it.
+
+**What this does not stop:** a side effect that is asked for again in other words. Two calls are the same unless
+they give an argument two different values, so a refund whose `note` or `reason` is worded in another way is
+another call, and it runs. An agent used as a tool has only free text for its arguments, so every new wording of
+the same task is another call: the agent starts a new run and may act again. When something must never be done
+twice:
+
+- let the tool itself check by what it acts on, such as the order number: "already refunded" is a good result;
+- leave free text out of the arguments of a tool that acts, or give the tool `requires_approval`;
+- put that check, or the approval, on the tool that acts *inside* an agent that you use as a tool, and not on the
+  words that the agent is given.
 
 The conversation has the window less `max_output_tokens` and a margin of 2,048 tokens. A summary may be an
 eighth of that long, at most 4,000 tokens; `Compaction(max_summary_tokens=)` sets another size, such as a larger
 one for a model that thinks before it writes. The defaults work in windows from about 8,000 tokens up when
 `max_output_tokens` is at most half of the window. In less room, keep the reply and the tool results short. A
-setting that leaves no room for a summary is a `ConfigError`, and a run that still ends `context_full` says why
-no summary made room.
+setting that leaves no room for a summary is a `ConfigError`. A reply that is no summary (empty, a tool call, cut
+off) is asked for again only when the run would end without one: at most 3 paid calls for a turn, and after one
+that was cut off the next may be twice as long. A run that still ends `context_full` says why no summary made
+room.
 
 The size of a request is what the provider counted last and an estimate of what is new. Behind a router that
 answers with changing models, or on a server that reports no usage, the estimate is rougher, and a run may

@@ -81,13 +81,29 @@ have to be an object of the caller's own shape. So it costs what it costs, once 
 `"rent_or_buy"` rule prices it so (COST-N7). A tool call in its reply never
 runs. A reply that is empty, cut off, declined or a tool call is not used (`compaction_failed`). It was
 answered all the same, so the event says so (`replied`) and holds its tokens and its cost. Only an attempt
-without a reply counts at the reservation.
+without a reply counts at the reservation. After a tool call, the next call for that summary has the tool choice
+`"none"`: a model that answers the same question in the same way would call it again. On Claude's API that one
+call reads the conversation as new text.
 
 **8. It cannot spend for ever.** A summary is asked for only when the turns it would newly replace are at
-least twice its largest size. A turn asks at most 3 times. A turn that used up its tries, however each one
-ended (an error, a crash, an unusable reply), is one that failed, and after 3 of them in a row the run asks no
-more. It asks once again only when it would end otherwise. So at most 12 summary calls in a row fail,
+least twice its largest size. A turn asks at most 3 times. While the next request still fits, only an outage or a
+crash is tried again: one unusable reply, or one call that the server refused, ends the turn's tries, since the
+run can go on without a summary. Such a turn, or one that used up its tries, is one that failed, and after 3 of
+them in a row the run asks no more until it would end otherwise. So at most 12 summary calls in a row fail,
 however many turns the run has. The breaker, the budget and `max_turns` hold as before; a summary is no turn.
+
+*When the run would end otherwise, it asks again after an unusable reply* (CTX-R8), inside the same 3 tries. The
+first version ended the run there after one empty reply, though the same question asked again brought a summary.
+After a summary that was cut off, the next may have twice the largest size, or the same size when no call with
+the larger one fits; a second cut ends the tries. A model that declined, or a provider's filter, is not asked
+again, and neither is a server that refused the call. Each try is reserved, logged and paid for as any call, so
+the budget bounds them. What to try next is read from the log (the words of `compaction_failed.error`, which are
+fixed), so no new field was needed and a resumed run tries the same.
+
+*Older logs.* One that holds a single failed summary folds as it did. A run that goes on from it has the rest
+of its 3 tries. One that ended `context_full` after it stays ended until a raise. **A replay of that last kind now
+reads as changed**: today's agent asks again where the recorded run ended. Record such a case again. A replay in
+which the run went on without a summary does not change.
 
 **9. When the run would end otherwise**, the turns the policy would keep may be summarized too. After a
 server said "too long", or a reply filled the window, the whole conversation is not sent again as it is to be
@@ -98,6 +114,16 @@ cut says what it left out, and the log keeps them whole. When that does not fit 
 too short to cut), all turns but the newest are summarized: that call holds no more than the request the newest
 turn answered. The newest turn is then kept as it is, so this is not done when it carries signed reasoning. A
 reply that filled the window by itself leaves nothing to cut, so that run ends.
+
+When all of these are too long, the turns are small: leaving out one or two of them does not make room for the
+summary and the instruction (CTX-R7: with the default settings, turns of about 100 to 1,000 tokens after a
+server's refusal). Then the longest prefix whose call fits is summarized, and the turns after it are kept. It is
+found by halving, so a run of 1,000 turns builds about 10 requests to find it. It never leaves a turn with signed
+reasoning behind the summary, and it too has to be worth its call (point 8). Each summary covers more turns than
+the last one, so this cannot go round in circles.
+
+*A recorded run that ended `context_full` where such a summary would have fitted now replays as changed*, at its
+end.
 
 **10. Off by default.** `Agent(compaction=Compaction())` turns it on, and needs `max_context_tokens`. It
 changes what the model knows and adds paid calls, and nobody should get either by upgrading. Compaction is
@@ -157,7 +183,9 @@ the call will run if it makes it again.
   the log only. The result is stored as `tool_finished` with `error="blocked"` and `repeats`, the id of the
   earlier call. No hook sees the call, since nothing of it happens.
 - *What it does not know*: that two values mean the same. A refund with another wording in its `note` is
-  another call. Give such a tool `requires_approval`, or let it check by the order number itself. An
+  another call. An agent that runs as a tool has only free text to go by, so every new wording of its task is
+  another call and another run (CTX-R9). Give a tool that acts `requires_approval`, or let it check by the order
+  number itself, also inside such an agent. An
   action that failed did nothing, and one whose outcome is unknown stops the run before any summary.
 - *Not chosen*: to hold back every later repeat until a person says yes. That stops honest work in runs that
   compact and not in the same runs with a larger window.
@@ -172,11 +200,15 @@ request that a server refused is sent once more under the new limit, since a ser
 window; when it is refused again, that cost nothing (CTX-R4). A raise under which the run would end again at
 once is a `ValueError` and writes nothing.
 
+One case stays shut: signed reasoning, a server that refused the request, and last results too short to cut. No
+summary can be asked for there, so only a larger window helps.
+
 The raise also gives the turn its tries back, for summaries and for the request itself. A run whose summaries
 were cut off goes on with a larger `max_summary_tokens`, and one whose summary calls got a 400 goes on once that
 is put right, in the same window (CTX-R2). A summary that was paid for and not usable is not bought again by the
 same raise sent twice: `compaction_failed.request_hash` names the call, and nothing is written when the next one
-would be the same. It takes the caller's word because a resume that says nothing never opens a run that ended.
+would be the same as one of those since the last reply. It takes the caller's word because a resume that says
+nothing never opens a run that ended.
 
 ## Also decided here: the limit itself
 
@@ -252,7 +284,8 @@ a real model loses in its own summaries, on a real task, was not measured.
   prompt, the warning says so.
 - `Compaction(max_summary_tokens=)` is an eighth of the conversation's room by default, at most 4,000 (it was
   2,000 while nothing used it): a model that thinks spends them on its reasoning too, and a summary cut off there is paid
-  for and not used. In a small window a thinking model may need more: set it.
+  for and not used. In a small window a thinking model may need more: set it. A run that would end gets twice as
+  much once (point 8), but it has paid for the summary that was cut off, and does so again at the next one.
 - The defaults are tested in windows from 8,192 tokens up, with up to half of the window for the reply, and in
   one of 6,000 with 500 for the reply. In a smaller room one tool result of a few thousand characters may be all
   that fits, and a run can end `context_full` after a few summaries. When less than 512 tokens are left for the
@@ -262,7 +295,8 @@ a real model loses in its own summaries, on a real task, was not measured.
   same giant result after every summary is stopped by `max_turns` and the budget only.
 - With signed reasoning the whole conversation has to fit once more, in the summary call. The trigger (0.8 of
   the limit) leaves that room. A run that a server has already refused as too long has it only when its last
-  results are long enough to cut.
+  results are long enough to cut. And an early summary that was no use is not asked for again in that turn: when
+  the next turn brings more than the room that is left, no call holds the whole conversation, and the run ends.
 - A server that cuts a long prompt silently (Ollama does, at `num_ctx`) never says "too long". Set
   `max_context_tokens` to the size it was started with.
 - Three provider outages in a row at a hard limit end the run `context_full`.

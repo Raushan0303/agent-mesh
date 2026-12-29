@@ -360,7 +360,7 @@ STEPS: dict[str, Case] = {
     "breaker": Case(breaker_log, stops(StopReason.ERROR)),
     "compact": Case(
         lambda: Log().turn(1).turn(2),
-        lambda action: action == Compact(through=2),
+        lambda action: action == Compact(through=2, most=action.most),
         settings=COMPACTS,
     ),
     "context_full": Case(

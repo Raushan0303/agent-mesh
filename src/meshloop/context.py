@@ -400,8 +400,9 @@ class Compaction(Frozen):
       earlier, once re-reading the old turns has cost as much as compacting would
       (see ``fires``). It needs a price for the model.
     * ``max_summary_tokens``: the summary call's ``max_output_tokens``. A model that thinks
-      spends them on its reasoning too, and a summary that is cut off is not used. None: an
-      eighth of the room the conversation has, from 256 to 4,000 (``summary_tokens``).
+      spends them on its reasoning too, and a summary that is cut off is not used: a run that
+      would end then asks once for one of up to twice as many. None: an eighth of the room the
+      conversation has, from 256 to 4,000 (``summary_tokens``).
     * ``instruction``: the message that asks for the summary (``DEFAULT_INSTRUCTION``).
     """
 

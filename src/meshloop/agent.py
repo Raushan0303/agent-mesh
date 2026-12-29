@@ -65,6 +65,7 @@ from ._compaction import (
     Compact,
     actions_done,
     call_hash,
+    called_a_tool,
     cut_last_results,
     next_compaction,
     why_unusable,
@@ -1552,9 +1553,7 @@ class Agent:
         if isinstance(following, CallModel):
             most = self._reservation(state, self._request(state))
         elif isinstance(following, Compact) and self.compaction is not None:
-            asked = self._summary_request(
-                state, self.compaction, following.through, cut=following.cut
-            )
+            asked = self._summary_request(state, self.compaction, following)
             if asked is None:  # not even a cut one fits: no call is made
                 return None
             most = self._reservation(state, asked, following.through + 1)
@@ -1705,20 +1704,20 @@ class Agent:
         settings = self.compaction
         if settings is None:
             return None
-        most = settings.summary_tokens(limit - self._reply_room)
+        largest = settings.summary_tokens(limit - self._reply_room)
 
         def fires() -> bool:
             return settings._fires(
                 state,
                 _estimate(*measured),
                 max_context_tokens=max(1, limit - self._reply_room),
-                summary_tokens=most,
+                summary_tokens=largest,
                 price=self._price(self._wire_model),
                 summary_rereads=_summary_rereads(measured[0]),
             )
 
-        def ask(through: int, cut: bool) -> Compact | None:
-            asked = self._summary_request(state, settings, through, cut=cut)
+        def ask(through: int, cut: bool, most: int) -> Compact | None:
+            asked = self._summary_request(state, settings, Compact(through, most, cut=cut))
             if asked is None:
                 return None
             size = self._measured(state, asked, through + 1)
@@ -1730,12 +1729,12 @@ class Agent:
                 tokens -= _MARGIN_TOKENS
             if tokens > limit:
                 return None
-            return Compact(through, estimate=None if surely else tokens, cut=cut)
+            return Compact(through, most, estimate=None if surely else tokens, cut=cut)
 
         return next_compaction(
             settings,
             state,
-            summary_tokens=most,
+            summary_tokens=largest,
             fires=fires,
             ask=ask,
             too_long=too_long,
@@ -1957,31 +1956,32 @@ class Agent:
         return lambda text, compacted: guard.mark_summary(state, compacted, text)
 
     def _summary_request(
-        self, state: RunState, settings: Compaction, through: int, *, cut: bool
+        self, state: RunState, settings: Compaction, action: Compact
     ) -> ModelRequest | None:
-        """The call that asks for a summary of turns 1 to ``through``: the request that turn
-        ``through + 1`` answered or will, with the instruction behind it. Same system prompt,
+        """The call that asks for a summary of turns 1 to ``action.through``: the request that the
+        turn after them answered or will, with the instruction behind it. Same system prompt,
         tools and messages, so it reads the provider's cache; the turns that are kept anyway
         are not sent. It asks for free text: no output schema, and no forced tool call. A server
         that writes the schema into the prompt then reads nothing from its cache (ADR 0011, 7).
+        After a reply that called a tool, the next call for this summary allows none.
 
-        ``cut``: with the last results cut to their ends; None when that makes no room: they are
-        short, or the reply before them filled the window by itself."""
-        request = self._request(state, through=through)
+        ``action.cut``: with the last results cut to their ends; None when that makes no room: they
+        are short, or the reply before them filled the window by itself."""
+        request = self._request(state, through=action.through)
         messages: Sequence[Message] = request.messages
-        if cut:
+        if action.cut:
             shorter = cut_last_results(messages)
-            filled = state.turns[through - 1].response.finish_reason == _WINDOW
+            filled = state.turns[action.through - 1].response.finish_reason == _WINDOW
             if shorter is None or filled:
                 return None
             messages = shorter
-        limit = self._limits(state).max_context_tokens
-        assert limit is not None  # compaction= needs one, and a resume can only tighten it
         choice = "auto" if self._forces_a_call() else request.tool_choice
+        if called_a_tool(state.failed_summaries):
+            choice = "none"
         return request.model_copy(
             update={
                 "messages": (*messages, UserMessage(content=settings.instruction)),
-                "max_output_tokens": settings.summary_tokens(limit - self._reply_room),
+                "max_output_tokens": action.most,
                 "response_format": None,
                 "tool_choice": choice,
             }
@@ -2026,8 +2026,8 @@ class Agent:
         state, settings = run.state, self.compaction
         assert settings is not None  # nothing decides to compact without it
         turn = len(state.turns) + 1
-        request = self._summary_request(state, settings, action.through, cut=action.cut)
-        assert request is not None and request.max_output_tokens is not None  # it was decided on
+        request = self._summary_request(state, settings, action)
+        assert request is not None  # it was decided on
         request_hash = call_hash(request)
         await run.append(
             CompactionRequested(
@@ -2064,7 +2064,7 @@ class Agent:
             await run.append(
                 CompactionFailed(
                     turn=turn,
-                    error=f"the reply was not a usable summary: {why}",
+                    error=why,
                     status=None,
                     retryable=False,
                     lost_attempts=min(response.lost_attempts, _MAX_COUNT),
@@ -2085,7 +2085,7 @@ class Agent:
                     state,
                     action.through,
                     self.toolbox,
-                    summary_tokens=request.max_output_tokens,
+                    summary_tokens=action.most,
                 ),
                 usage=usage,
                 cost_usd=cost,
@@ -2096,14 +2096,20 @@ class Agent:
         )
 
     def _paid_for_nothing(self, state: RunState, action: Compact) -> bool:
-        """Whether the call for this summary is, to the letter, the one whose reply was paid for
-        and not usable. One that got no reply is tried again, since its server may be put right:
-        if it was sent, it counts at its worst case, so the budget bounds such raises."""
-        failure, settings = state.failed_summary, self.compaction
-        if failure is None or not failure.replied or settings is None:
+        """Whether the call for this summary is, to the letter, one of those since the last reply or
+        summary whose reply was paid for and not usable. One that got no reply is tried again,
+        since its server may be put right: if it was sent, it counts at its worst case, so the
+        budget bounds such raises."""
+        paid: set[str | None] = set()
+        for event in reversed(state.events):
+            if isinstance(event, ModelResponded | ContextCompacted):
+                break
+            if isinstance(event, CompactionFailed) and event.replied:
+                paid.add(event.request_hash)
+        if not paid or self.compaction is None:
             return False
-        request = self._summary_request(state, settings, action.through, cut=action.cut)
-        return request is not None and failure.request_hash == call_hash(request)
+        request = self._summary_request(state, self.compaction, action)
+        return request is not None and call_hash(request) in paid
 
     def _forces_a_call(self) -> bool:
         return self.tool_choice == "required" or isinstance(self.tool_choice, NamedToolChoice)

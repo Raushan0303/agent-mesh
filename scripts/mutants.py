@@ -456,8 +456,14 @@ HELD = (
     "argument, and wherever the run crashed"
 )
 GOES_ON = (
-    "a run that ended context_full goes on with compaction or a larger limit, also when it never "
-    "had a limit and its server refused the request, and it repeats nothing"
+    "a run that ended context_full goes on with a larger limit, or with compaction when a summary "
+    "can make room, also when it never had a limit and its server refused the request, and it "
+    "repeats nothing"
+)
+ASKS_ON = (
+    "a run that would end for want of room asks for a summary of fewer turns when the call for more "
+    "does not fit, and asks again after a reply that was empty, a tool call or cut off, at most 3 "
+    "times for a turn"
 )
 STORED = (
     "a tool result stored whole in the log is read back exactly, and a crash after it is "
@@ -1128,9 +1134,51 @@ MUTANTS: tuple[Mutant, ...] = (
         "room-one-long-result-is-the-end",
         GOES_ON,
         COMPACTION,
-        "            or (ask(through, True) if too_long and everything else None)",
+        "            or (ask(through, True, most) if too_long and everything else None)",
         "            or None",
         "a run with signed reasoning cannot be summarized once its server refused a request",
+    ),
+    # Layer 4: a run that would end for want of room uses the tries it has.
+    Mutant(
+        "room-no-shorter-summary",
+        ASKS_ON,
+        COMPACTION,
+        "ask(through, False, most)) if too_long else None",
+        "ask(through, False, most)) if False else None",
+        "a full run whose turns are smaller than a summary has no way to go on",
+    ),
+    Mutant(
+        "room-only-one-shorter-try",
+        ASKS_ON,
+        COMPACTION,
+        "        else:\n            over = middle\n",
+        "        else:\n            break\n",
+        "one shorter call is tried and no other, which is still too long",
+    ),
+    Mutant(
+        "room-one-useless-reply-is-the-end",
+        ASKS_ON,
+        COMPACTION,
+        "    if any(not failure.retryable and not _may_come_yet(failure) for failure in failed):",
+        "    if any(not failure.retryable for failure in failed):",
+        "one empty reply at the limit ends the run, though the turn has two tries left",
+    ),
+    Mutant(
+        "room-useless-reply-uses-up-no-try",
+        ASKS_ON,
+        STATE,
+        "                self._end_failed_try(for_good=not event.retryable)\n",
+        "                self._end_failed_try(for_good=not event.retryable)\n"
+        "                self.compaction_tries -= event.replied\n",
+        "a model that never writes a summary is paid for the same call again without end",
+    ),
+    Mutant(
+        "room-cut-off-summary-gets-no-more",
+        ASKS_ON,
+        COMPACTION,
+        "    return (_LARGER * most, most) if cut_off else (most,)",
+        "    return (most,)",
+        "a summary that was too long for its room is asked for again in the same room",
     ),
     Mutant(
         "stored-output-counts-as-cut-off",

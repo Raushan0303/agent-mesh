@@ -239,10 +239,10 @@ class RunState:
     compactions: list[ContextCompacted] = field(default_factory=list)
     pending_compaction: CompactionRequested | None = None  # as pending_request, for a summary
     compaction_failure: CompactionFailed | None = None  # as model_failure, for a summary
-    failed_summary: CompactionFailed | None = None  # the last one since the last reply
-    # Summary calls asked for since the last reply. One that failed for good uses up the turn.
-    compaction_tries: int = 0
-    # Turns in a row that used up their tries without a summary, however each try ended.
+    # Those since the last reply, summary or raise that made room.
+    failed_summaries: list[CompactionFailed] = field(default_factory=list)
+    compaction_tries: int = 0  # summary calls asked for since the last reply, or such a raise
+    # Turns in a row that got no summary: one failed for good, or each try failed in some way.
     failed_compactions: int = 0
     cancel_requested: bool = False  # a cancel that waits for cut-off calls to get a result
     # The pause the log ends with; None once anything follows it, and in a log written before
@@ -381,7 +381,7 @@ class RunState:
                 self.pending_request = None
                 self.unanswered_requests = 0
                 self.model_failure = None
-                self.failed_summary = None
+                self.failed_summaries = []
                 self.compaction_tries = 0
                 if not event.cache_safe:
                     if self.is_planned_break(event.turn):
@@ -408,7 +408,7 @@ class RunState:
                 self.pending_compaction = None
                 self.compactions.append(event)
                 self.failed_compactions = 0
-                self.failed_summary = None
+                self.failed_summaries = []
                 self.model_failure = None  # the next request is not the one that failed
             case CompactionFailed():
                 if event.replied:  # not usable, but paid for like any reply
@@ -416,10 +416,9 @@ class RunState:
                 else:
                     self._charge_lost(event.lost_attempts, self.pending_compaction)
                 self.pending_compaction = None
-                self.compaction_failure = self.failed_summary = event
-                if not event.retryable:
-                    self.compaction_tries = COMPACTION_ATTEMPTS
-                self._end_failed_try()
+                self.compaction_failure = event
+                self._end_failed_try(for_good=not event.retryable)
+                self.failed_summaries = [*self.failed_summaries, event]
             case ToolStarted():
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
@@ -476,6 +475,7 @@ class RunState:
                 if self._is_full:  # a caller made room, so the turn has all its tries again
                     self.unanswered_requests = self.compaction_tries = 0
                     self.compaction_failure = None
+                    self.failed_summaries = []
                 self.raised = self.raised.replaced_by(event.limits)
                 self.finished = None
                 if event.by_parent or event.limits.budget_usd is not None:
@@ -554,11 +554,20 @@ class RunState:
             self._end_failed_try()
         self.pending_request = self.pending_compaction = None
 
-    def _end_failed_try(self) -> None:
+    @property
+    def gave_up_summary(self) -> bool:
+        """Whether a summary call of this turn failed in a way that does not pass by itself: an
+        unusable reply, or a call that the server refused. The run asks again in this turn only
+        when it would end otherwise."""
+        return any(not failure.retryable for failure in self.failed_summaries)
+
+    def _end_failed_try(self, *, for_good: bool = False) -> None:
         """A summary call ended without a summary: with an error, an unusable reply, or a crash.
-        The last try a turn has makes it a turn that failed, so an outage of the summary call
-        alone is not paid for again on every turn of a long run."""
-        if self.compaction_tries >= COMPACTION_ATTEMPTS:
+        The last try a turn has, or the first that failed for good, makes it a turn that failed,
+        so an outage of the summary call alone is not paid for again on every turn of a long run.
+        A turn counts once."""
+        last = for_good or self.compaction_tries >= COMPACTION_ATTEMPTS
+        if last and not self.gave_up_summary:
             self.failed_compactions += 1
 
     def _charge_lost(
