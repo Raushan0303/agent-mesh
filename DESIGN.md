@@ -2670,8 +2670,9 @@ where another `arun` went on (`run_resumed`), so the replay does what each one d
 one ended, and then goes on in a new one. In three cases a replay can still call a run changed though
 nothing changed. A development version wrote logs before that event existed, and the log of such a run
 does not say where a crash was, among its agents or paid calls. And a read that names no `max_cost_usd`
-can report a cost while calls run beside it, and that cost can end the budget: the log does not say
-whether the read had begun by then or a hook spent it. That happens with the default settings too.
+can report a cost while calls run beside it, that cost can end the budget, and the process can die
+before the read ends: the log does not say whether the read had begun by then or a hook spent it. That
+happens with the default settings too.
 And with `sequential_side_effects=False` the log does not always say how far each of the calls side by
 side had come when the budget, a cancel or a crash ended the others (4 of about 5,000 runs made at
 random). What a replay prints goes into a CI log, so registered secrets and texts shaped like one are
