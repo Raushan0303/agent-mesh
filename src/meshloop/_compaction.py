@@ -96,10 +96,10 @@ def next_compaction(
     no use: without a summary it has nothing to lose but the price of the call."""
     failed = state.failed_summaries
     if state.compaction_tries >= COMPACTION_ATTEMPTS:  # this turn has had its tries
-        return failed[-1].error if failed else "each try was cut off, or did not free enough"
+        return _errors(failed) if failed else "each try was cut off, or did not free enough"
     if not too_long:
         if state.gave_up_summary:
-            return failed[-1].error
+            return _errors(failed)
         if state.failed_compactions >= COMPACTION_ATTEMPTS:
             # Stop paying for summaries that do not come. A run that would end without one
             # still asks: that turn is its last, or has the summary that starts the count again.
@@ -107,12 +107,16 @@ def next_compaction(
         if not fires():
             return "it is not time for one"
     why = "no turn is left to summarize"
-    for most in _sizes(failed, summary_tokens):
+    turned_down = _larger_was_refused(failed)
+    for most in _sizes(failed[:-1] if turned_down else failed, summary_tokens):
         found = _of_size(settings, state, most, ask=ask, too_long=too_long, refused=refused)
-        if isinstance(found, Compact):
+        if not isinstance(found, Compact):
+            why = found
+        elif turned_down:
+            turned_down = False  # this is the call that was refused: only another size is new
+        else:
             return found
-        why = found
-    return failed[-1].error if failed else why
+    return _errors(failed) if failed else why
 
 
 def _of_size(
@@ -160,6 +164,20 @@ def _sizes(failed: Sequence[CompactionFailed], most: int) -> tuple[int, ...]:
     return (_LARGER * most, most) if cut_off else (most,)
 
 
+def _larger_was_refused(failed: Sequence[CompactionFailed]) -> bool:
+    """Whether the server refused the call after a summary that was cut off: that call may have
+    asked for more than the model can write. (It is the turn's second try, so one is left.)"""
+    if len(failed) < 2:
+        return False
+    before, last = failed[-2:]
+    return before.error == _UNUSABLE + _CUT_OFF and not (last.replied or last.retryable)
+
+
+def _errors(failed: Sequence[CompactionFailed]) -> str:
+    """Why each try failed, each reason once: the last one alone may not say what to change."""
+    return "; ".join(dict.fromkeys(failure.error for failure in failed))
+
+
 def _may_come_yet(failure: CompactionFailed) -> bool:
     """Whether the same question can bring a summary after ``failure``. Not when the server refused
     the call, and a model that declined is not pressed."""
@@ -169,12 +187,14 @@ def _may_come_yet(failure: CompactionFailed) -> bool:
 def _shorter(state: RunState, ask: Callable[[int], Compact | None]) -> Compact | None:
     """The call for a summary of as many turns as fit in it, all but the newest at most, or None.
     When the turns are small, leaving out one or two of them does not make room for the summary.
-    A longer prefix is a longer call, so the last one that fits is found by halving. Turns that
-    carry reasoning may not follow a summary (``through_turn``), so it reaches past the last."""
+    A longer prefix is a longer call, so the last one that fits is found by halving. A turn that
+    carries reasoning may not follow a summary (``through_turn``), so the last such turn is the
+    first that a summary may end with. It is asked about last, when nothing longer fits."""
     fits, over = state.compacted_through, len(state.turns) - 1
+    signed = 0
     for turn in state.turns[fits:]:
         if turn.response.message.provider_state is not None:
-            fits = turn.number
+            fits = signed = turn.number
     found = None
     while over - fits > 1:
         middle = (fits + over) // 2
@@ -182,6 +202,8 @@ def _shorter(state: RunState, ask: Callable[[int], Compact | None]) -> Compact |
             found, fits = compact, middle
         else:
             over = middle
+    if found is None and 0 < signed < over:  # the two newest are not asked about here
+        found = ask(signed)
     return found
 
 

@@ -853,19 +853,21 @@ summary loses detail and costs a call.
 - **One long result is not the end.** When the call for a summary would not fit either, it shows the last results
   cut to their two ends. The log keeps them whole.
 - **Nor are many small ones.** When the call for a summary of all but the last turns does not fit, because those
-  are smaller than the summary itself, the run asks for one of fewer turns: the most that fit (CTX-R7).
+  are smaller than the summary itself, the run asks for one of fewer turns: the most that fit (CTX-R7). Proof:
+  "a run that would end for want of room asks for a summary of fewer turns when the call for more does not
+  fit, and leaves no turn with signed reasoning behind it".
 - **Bounded.** At most 3 calls for a turn, and 3 turns in a row without a summary, and only when the turns it
   replaces are at least twice its largest size. Then the run goes on without one.
   - *While the next request fits*, one reply that is no summary, or one refused call, is enough for this turn.
     Only an outage or a crash is tried again.
   - *When the run would end otherwise*, it asks again after such a reply, within the same 3 calls (CTX-R8). After a
     tool call, the next call allows none. After a summary that was cut off, the next one may be twice as
-    long, or the same again when that does not fit, and there is no third. A model that declined, or a
-    provider's filter, is not asked again. Each call is reserved, in the log and in the cost. If none
-    helps, the run ends `context_full` and says why.
-  - Proof: "a run that would end for want of room asks for a summary of fewer turns when the call for more
-    does not fit, and asks again after a reply that was empty, a tool call or cut off, at most 3 times for a
-    turn".
+    long, or as long as the first when that does not fit or the server refuses it. A second one that is cut
+    off is the last. A model that declined, or a provider's filter, is not asked again. Each call is
+    reserved, in the log and in the cost. If none helps, the run ends `context_full` and says why each
+    failed.
+  - Proof: "a run that would end for want of room asks for its summary again after a reply that was empty, a
+    tool call or cut off, at most 3 times for a turn".
 - **Any window.** The largest summary is an eighth of the room the conversation has (the limit less the
   reply's room and the margin) unless it is set, from 256 to 4,000 tokens. Settings that never leave room for a
   summary are a `ConfigError`.
@@ -2716,7 +2718,8 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The decision order ([The decision order](#the-decision-order)) | the decision order is pinned: every step is reached, and where two steps could both decide, the earlier one does |
 | Side effects of one reply never overlap ([The decision order](#the-decision-order), step 10) | the side effects of one reply run one at a time, in the order asked, and none starts after one whose outcome is unknown |
 | The context limit stops a run before the provider does ([The context limit](#the-context-limit)) | a request is sent only when it and the room for its reply fit max_context_tokens: by one token per byte, by the provider's count, or by a careful estimate that a warning names |
-| A run that is full gets its summary ([Compaction](#compaction)) | a run that would end for want of room asks for a summary of fewer turns when the call for more does not fit, and asks again after a reply that was empty, a tool call or cut off, at most 3 times for a turn |
+| A full run with small turns gets its summary ([Compaction](#compaction)) | a run that would end for want of room asks for a summary of fewer turns when the call for more does not fit, and leaves no turn with signed reasoning behind it |
+| One reply that is no summary does not end a full run ([Compaction](#compaction)) | a run that would end for want of room asks for its summary again after a reply that was empty, a tool call or cut off, at most 3 times for a turn |
 | Compaction shortens the prompt only ([Compaction](#compaction)) | compaction shortens the prompt and never the log: every turn it summarized is still there, word for word |
 | A resume after a compaction sends the same bytes ([Compaction](#compaction)) | after a compaction, a resumed run sends the request the first one would have sent, byte for byte |
 | A crash around a summary repeats no side effect ([Compaction](#compaction)) | a crash at any record of a run that compacts does no side effect twice, and pays for at most one summary more |

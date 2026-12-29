@@ -96,7 +96,10 @@ however many turns the run has. The breaker, the budget and `max_turns` hold as 
 first version ended the run there after one empty reply, though the same question asked again brought a summary.
 After a summary that was cut off, the next may have twice the largest size, or the same size when no call with
 the larger one fits; a second cut ends the tries. A model that declined, or a provider's filter, is not asked
-again, and neither is a server that refused the call. Each try is reserved, logged and paid for as any call, so
+again, and neither is a server that refused the call, with one exception: when it refused the larger size, the
+first size is tried once more, since a small model may not be able to write twice as much. The log does not say
+why a call was refused, so a refusal for another reason gets that one call too, and no more: it is the third.
+The error of a run that ends names each reason once. Each try is reserved, logged and paid for as any call, so
 the budget bounds them. What to try next is read from the log (the words of `compaction_failed.error`, which are
 fixed), so no new field was needed and a resumed run tries the same.
 
@@ -118,9 +121,10 @@ reply that filled the window by itself leaves nothing to cut, so that run ends.
 When all of these are too long, the turns are small: leaving out one or two of them does not make room for the
 summary and the instruction (CTX-R7: with the default settings, turns of about 100 to 1,000 tokens after a
 server's refusal). Then the longest prefix whose call fits is summarized, and the turns after it are kept. It is
-found by halving, so a run of 1,000 turns builds about 10 requests to find it. It never leaves a turn with signed
-reasoning behind the summary, and it too has to be worth its call (point 8). Each summary covers more turns than
-the last one, so this cannot go round in circles.
+found by halving, so a run of 1,000 turns builds about 10 requests to find it. Where sizes are only estimates (no
+usage reported, or changing models behind a router), it can settle for one that is a little shorter. It never
+leaves a turn with signed reasoning behind the summary, but the summary may end with that turn, and it too has to
+be worth its call (point 8). Each summary covers more turns than the last one, so this cannot go round in circles.
 
 *A recorded run that ended `context_full` where such a summary would have fitted now replays as changed*, at its
 end.

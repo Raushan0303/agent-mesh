@@ -482,10 +482,13 @@ GOES_ON = (
     "can make room, also when it never had a limit and its server refused the request, and it "
     "repeats nothing"
 )
-ASKS_ON = (
+FEWER_TURNS = (
     "a run that would end for want of room asks for a summary of fewer turns when the call for more "
-    "does not fit, and asks again after a reply that was empty, a tool call or cut off, at most 3 "
-    "times for a turn"
+    "does not fit, and leaves no turn with signed reasoning behind it"
+)
+ASKS_AGAIN = (
+    "a run that would end for want of room asks for its summary again after a reply that was empty, "
+    "a tool call or cut off, at most 3 times for a turn"
 )
 STORED = (
     "a tool result stored whole in the log is read back exactly, and a crash after it is "
@@ -1163,7 +1166,7 @@ MUTANTS: tuple[Mutant, ...] = (
     # Layer 4: a run that would end for want of room uses the tries it has.
     Mutant(
         "room-no-shorter-summary",
-        ASKS_ON,
+        FEWER_TURNS,
         COMPACTION,
         "ask(through, False, most)) if too_long else None",
         "ask(through, False, most)) if False else None",
@@ -1171,15 +1174,31 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "room-only-one-shorter-try",
-        ASKS_ON,
+        FEWER_TURNS,
         COMPACTION,
         "        else:\n            over = middle\n",
         "        else:\n            break\n",
         "one shorter call is tried and no other, which is still too long",
     ),
     Mutant(
+        "room-signed-turn-is-never-asked",
+        FEWER_TURNS,
+        COMPACTION,
+        "    if found is None and 0 < signed < over:",
+        "    if False:",
+        "a summary could end with the last signed turn, and the run ends as if none had room",
+    ),
+    Mutant(
+        "room-signed-turn-is-left-behind",
+        FEWER_TURNS,
+        COMPACTION,
+        "            fits = signed = turn.number\n",
+        "            pass\n",
+        "a turn follows a summary with reasoning that is signed for the turns it replaced",
+    ),
+    Mutant(
         "room-one-useless-reply-is-the-end",
-        ASKS_ON,
+        ASKS_AGAIN,
         COMPACTION,
         "    if any(not failure.retryable and not _may_come_yet(failure) for failure in failed):",
         "    if any(not failure.retryable for failure in failed):",
@@ -1187,7 +1206,7 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "room-useless-reply-uses-up-no-try",
-        ASKS_ON,
+        ASKS_AGAIN,
         STATE,
         "                self._end_failed_try(for_good=not event.retryable)\n",
         "                self._end_failed_try(for_good=not event.retryable)\n"
@@ -1196,11 +1215,19 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "room-cut-off-summary-gets-no-more",
-        ASKS_ON,
+        ASKS_AGAIN,
         COMPACTION,
         "    return (_LARGER * most, most) if cut_off else (most,)",
         "    return (most,)",
         "a summary that was too long for its room is asked for again in the same room",
+    ),
+    Mutant(
+        "room-refused-larger-size-is-the-end",
+        ASKS_AGAIN,
+        COMPACTION,
+        "    turned_down = _larger_was_refused(failed)\n",
+        "    turned_down = False\n",
+        "twice the size is more than the model may write, and the server's 400 ends the run",
     ),
     Mutant(
         "stored-output-counts-as-cut-off",
