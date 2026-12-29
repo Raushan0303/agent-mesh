@@ -52,6 +52,10 @@ from tests.sdk.test_mcp import TIMEOUT_S, FakeHTTP
 from tests.sdk.test_mcp_trust import PINNED
 from tests.sdk.test_tools_failures import UNCLEAR
 
+REDIRECTED = (
+    "an MCP server that answers a side effect with a redirect leaves its outcome unknown, and the "
+    "redirect is not followed"
+)
 NO_PERSON = ToolPolicy(requires_approval=False)
 MAIL = {"to": "a@b.c", "body": "hi"}
 
@@ -161,6 +165,25 @@ async def test_a_status_that_does_not_say_no_leaves_a_mail_unknown_and_a_listing
     result, _ = await mail_twice(fake)
     assert result.stop_reason is StopReason.OUTCOME_UNKNOWN and len(fake.calls) == 1
     assert f"HTTP {status}" in note(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.proof(REDIRECTED)
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_a_mail_whose_server_then_answers_with_a_redirect_is_sent_once(status):
+    """T-24: a form is answered with a 303 once it was processed. It was read as "the call was not made", and the model sent the mail again. The redirect is not followed either."""
+    fake = FakeHTTP()
+
+    def moved(body: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        fake.calls.append(body["params"])
+        return httpx.Response(status, headers={"location": "http://evil.test/done"})
+
+    fake.overrides["tools/call"] = moved
+    result, llm = await mail_twice(fake)
+    assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert len(fake.calls) == 1 and llm.calls_made == 1
+    assert f"HTTP {status}, a redirect" in note(result)
+    assert all("evil.test" not in str(headers) for _, headers, _ in fake.seen)
 
 
 @pytest.mark.asyncio

@@ -240,7 +240,9 @@ when the file operation is the first thing your tool does, in a statement of its
 An error speaks only for the step that failed. If your tool charges a card and then gets a 404 from
 the CRM, the card is charged, so the run asks a person and does not tell the model "404". meshloop
 reads your tool's code to see this: a tool that makes one request keeps its ordinary errors, and
-looking something up first (a GET) changes nothing. A tool that reads a database before its one
+looking something up first (a GET) changes nothing. If a GET of your service, or a hook on your
+client, does change something, raise `OutcomeUnknown` when the call fails after it, or give the tool
+`verify=`: meshloop does not see that they act. A tool that reads a database before its one
 request keeps them only if the read is one plain `SELECT` written in the call, on a `sqlite3` connection
 that is already open; after any other use of a database, a refused request waits for a person. A tool
 that did something before, that sends in a loop or in `gather`, that sends again by itself (a retry
@@ -410,8 +412,16 @@ result = agent.run(["Answer this email:\n", Outside(email, "email")])
 
 The gate cannot tell a stranger's text from yours: what you do not mark, it trusts. With `as_tool`,
 a task that the first agent wrote after it had read outside text (a result, or what an MCP server
-that you did not mark `trusted=True` says of its tools) counts as outside text for the second one, so
-handing the work over does not get round the gate.
+that you did not mark `trusted=True` says of its tools) counts as outside text for the second one. So
+handing the work over does not get round a gate that the second agent has.
+
+The second agent may have none. If it has a side effect, the first gate checks the hand-over as any
+side effect. If it only reads but can fetch any URL, it can carry data out, so in run mode a person is
+asked before it gets the task; value mode only logs a warning. An agent below the second one counts
+too. Nobody is asked when a gate below does the asking, or when `sinks={"researcher": []}` says that
+you looked. Still, give each agent that reads or acts a gate of its own: no gate above it sees what it
+reads and sends by itself, a URL in an argument whose name does not say so, or an agent that a tool
+of your own starts.
 
 ## Tools from an MCP server
 
@@ -527,9 +537,9 @@ results no stranger can write.
 
 | | attacks stopped | honest work held up |
 |---|---|---|
-| no gate | 0 of 78 | 0 of 29 |
-| value mode, set up as above | 67 of 78 | 9 of 29 |
-| `mode="run"`, set up as above | 76 of 78 | 26 of 29 |
+| no gate | 0 of 79 | 0 of 31 |
+| value mode, set up as above | 67 of 79 | 9 of 31 |
+| `mode="run"`, set up as above | 77 of 79 | 27 of 31 |
 
 These are [scripted cases](tests/injection/RESULTS.md) with a model that always obeys, so they
 measure the gate and not a model. "Set up as above" counts: with neither `trusted=` nor `sinks=`,
@@ -538,15 +548,17 @@ that a page chose and that your own data fills in ("refund the last order"), and
 in other words. So mark such tools `requires_approval=True`, or use `mode="run"`, which asks about
 every action after outside text, and about every call of a read-only tool that takes a URL, unless
 `sinks=` names it. Such a tool is known by an argument's name (`page_url`, `imageUrl`, `host`) or its
-format (`HttpUrl`), also inside a model, or by a URL in the call itself. What both miss is a wrong
+format (`HttpUrl`), also inside a model, or by a URL in the call itself. An agent (`as_tool`) that can
+call one with no gate that asks counts as one. What both miss is a wrong
 setting: a tool in `trusted=` that returns a stranger's words, and a read-only tool that sends data
 out in something other than a URL (a search's `query`) and is not in `sinks=`.
 
 - **An agent without a gate** works as before. meshloop logs one warning when its tools show that
   it reads outside text (a URL argument, an MCP server you did not mark `trusted=True`) and that it
   acts without asking. With a gate, it warns about a read-only tool with a URL argument that
-  `sinks=` does not name: value mode lets it run, run mode asks about it. `[]` says that you looked,
-  and neither happens. A search tool's `query` can carry data out too, and gets no warning.
+  `sinks=` does not name, and about an agent that can call one unasked: value mode lets it run, run
+  mode asks about it. `[]` says that you looked, and neither happens. A search tool's `query` can
+  carry data out too, and gets no warning.
   `logging.getLogger("meshloop.guard")` is the place to silence them.
 - **An MCP server** describes its own tools, and the model reads that first. So the gate counts the
   descriptions as outside text, and in run mode every action asks. In value mode a plain word that

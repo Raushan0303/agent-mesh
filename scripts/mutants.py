@@ -292,6 +292,11 @@ RUN_MODE = (
     "in run mode, the taint gate asks for a person about every side effect asked for after the run "
     "read outside text"
 )
+HANDED_ON = (
+    "in run mode, after outside text, a person is asked before a task goes to an agent that can, "
+    "itself or through an agent below it, call a read-only tool with a URL argument that no gate "
+    "checks"
+)
 GATED = "an argument copied from outside text runs no side effect without a person's decision"
 WORKED_OUT = (
     "after outside text, the taint gate's value mode asks for a person about an address, a URL, an "
@@ -457,6 +462,10 @@ UNCLEAR = (
     "a side effect that fails without proof that nothing was done is never handed to the model as "
     "an ordinary error"
 )
+REDIRECTED = (
+    "an MCP server that answers a side effect with a redirect leaves its outcome unknown, and the "
+    "redirect is not followed"
+)
 ACTED_BEFORE = (
     "a request that failed after a redirect, a group of failed tasks, and a file error or a "
     "ValueError from a line after a tool's first action are not read as proof that nothing was done"
@@ -509,6 +518,7 @@ REPEATS = "src/meshloop/_repeats.py"
 CONTEXT_PY = "src/meshloop/context.py"
 SANDBOX = "src/meshloop/sandbox.py"
 MCP_CLIENT = "src/meshloop/mcp/_client.py"
+MCP_HTTP = "src/meshloop/mcp/_http.py"
 REPORT = "src/meshloop/evals/report.py"
 STATS = "src/meshloop/evals/stats.py"
 EVALS_GATE = "evals/gate.py"
@@ -663,6 +673,22 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if self._errors_are_final or not self.side_effect:",
         "        if True:",
         "an MCP server that charged and then answered isError is asked to charge again",
+    ),
+    Mutant(
+        "redirected-reads-as-not-sent",
+        REDIRECTED,
+        MCP_HTTP,
+        "                sent=True,\n                retryable=False,\n                status=status,",
+        "                sent=False,\n                retryable=False,\n                status=status,",
+        "a server that acted and answered 303 is asked to act again",
+    ),
+    Mutant(
+        "redirected-is-followed",
+        REDIRECTED,
+        MCP_HTTP,
+        "            follow_redirects=False,",
+        "            follow_redirects=True,",
+        "the call goes on to a host that nobody named",
     ),
     # Layer 1: a proof is about one step, and the call may have done another (T-22).
     Mutant(
@@ -2093,6 +2119,46 @@ MUTANTS: tuple[Mutant, ...] = (
         "        sourced.insert(0, (MEMORY_SOURCE, recalled))",
         "        pass",
         "facts from memory do not count as outside text",
+    ),
+    Mutant(
+        "handed-on-agents-are-not-looked-into",
+        HANDED_ON,
+        GUARD,
+        "bool(_url_arguments(tool) or _way_out_below(tool))",
+        "bool(_url_arguments(tool))",
+        "an agent without a gate fetches the page's URL with our data in it, and nobody is asked",
+    ),
+    Mutant(
+        "handed-on-only-the-next-agent",
+        HANDED_ON,
+        GUARD,
+        "                waiting.append(below.agent)",
+        "                pass",
+        "an agent between two others hides the one that can send data out",
+    ),
+    Mutant(
+        "handed-on-any-gate-will-do",
+        HANDED_ON,
+        GUARD,
+        "agent.guard is not None and agent.guard._asks_about(below)",
+        "agent.guard is not None",
+        "a value-mode gate that does not check the tool counts as one that asks",
+    ),
+    Mutant(
+        "handed-on-a-gate-that-trusts-the-task",
+        HANDED_ON,
+        GUARD,
+        "        if PARENT_SOURCE in self.trusted_sources:",
+        "        if False:",
+        "both gates leave the question to the other one",
+    ),
+    Mutant(
+        "handed-on-gates-below-do-not-count",
+        HANDED_ON,
+        GUARD,
+        '        return self.mode == "run" or tool.side_effect or named',
+        "        return False",
+        "a hand-over asks although the other agent's own gate asks at the right moment",
     ),
     Mutant(
         "echo-every-trusted-result-vouches",

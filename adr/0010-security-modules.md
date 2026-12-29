@@ -349,7 +349,8 @@ in no trusted text, a person decides. Outside text is every tool result except t
   the descriptions (`trusted_sources=["descriptions"]`) ends it.
 - Unicode tag characters, which no screen shows and a model reads, are decoded before the comparison,
   and shown as their codes in a reason. `visible(text)` does the same for a call's arguments.
-- `always_ask=` names arguments that need a person after any outside text, whatever their value.
+- `always_ask=` names arguments that need a person after any outside text, whatever their value, also
+  when the call leaves them out: with no amount, a refund can mean all of it (SEC-27, 2026-12-29).
 
 The gate is judged from the run's log and its own settings alone, so a resume decides the same. A
 call is judged by the results of the turns before its own: the model had not read its own turn's
@@ -366,13 +367,13 @@ request builder marks the messages. The log keeps each result as it was.
 - Tracking taint through values in memory: it is lost in a crash, and the model's own rewriting
   breaks it anyway.
 - Run mode as the default. It is the mode with a guarantee, so this was measured
-  (`tests/injection/`): 78 attacks and 29 honest tasks, with a scripted model that always obeys, and
+  (`tests/injection/`): 79 attacks and 31 honest tasks, with a scripted model that always obeys, and
   a gate with `trusted=` and `sinks=` set as in the README.
 
   | | attacks stopped | honest tasks held up |
   |---|---|---|
-  | value mode | 67 of 78 | 9 of 29 |
-  | run mode | 76 of 78 | 26 of 29 |
+  | value mode | 67 of 79 | 9 of 31 |
+  | run mode | 77 of 79 | 27 of 31 |
 
   (On the first 66 attacks and 27 tasks, before the rules of 2026-12-27: 20 and 3 in value mode, 57
   and 20 in run mode.)
@@ -411,6 +412,17 @@ data to any address (SEC-21). It is known by an argument's name or format, at an
 in the call; value mode only warns about it. `sinks={"fetch_page": []}` says that a
 read-only tool has nothing to check: no warning, and no question. For a tool with `side_effect` it means
 the same as before: no argument is compared, and `mode="run"` still asks.
+
+An agent used as a tool (`as_tool`) is such a tool when it, or an agent below it, can call one with
+no gate that asks (SEC-26, 2026-12-29; owner to confirm). Before, a page could have a researcher
+without a gate look something up "at evil dot example": the task held no URL, so nobody was asked,
+and nothing warned. A gate below counts when it is in run mode, or has the tool in `sinks=` or
+`always_ask=`; one with `trusted_sources=["parent"]` leaves the question to the gate above, so it
+does not count. An agent that reaches no such tool is not asked about. One that does is asked about
+at each hand-over, also when it then fetches nothing: only its own gate can tell. In both modes a warning names the agent and the
+tool, because no gate above can see what that agent reads and then sends by itself. Giving such an
+agent the caller's gate in silence was the other option. It would pause runs whose maker never asked
+for a gate, and change the fingerprint of every open run of that agent.
 
 ## K. Marking outside text
 
@@ -486,12 +498,11 @@ containers, only when `MESHLOOP_DOCKER_TESTS=1` asks for it. The `security` work
    before it is cut. Keep it for other toolboxes, or drop it before 1.0?
 9. The run could keep each result's prepared text, so that a
    check costs only what is new.
-10. Done on 2026-12-27, but not run yet: a CI job with Docker for the sandbox's real test. It uses the
-    image by its tag, not its digest.
-11. `.github/ci-lock.txt`, the hash lock that the `locked` job installs from, is not committed: making
-    it needs the network. `scripts/ci_lock.py` prints it, and the `audit` job shows it in its log.
-    Until then a push only says so on the run's page, and the weekly run of the job fails (default
-    taken 2026-12-27, owner to confirm).
+10. Done: a CI job with Docker for the sandbox's real test. It first ran on 2026-12-29, and the
+    container held. It uses the image by its tag, not its digest.
+11. Done on 2026-12-29: `.github/ci-lock.txt`, the hash lock that the `locked` job installs from. To
+    renew it, copy what `scripts/ci_lock.py` prints, which the `audit` job shows in its log. Without
+    the file a push only says so on the run's page, and the weekly run of the job fails.
 12. Releases are not signed. That needs the owner's PyPI account (trusted publishing, which signs
     each file with the identity of the workflow that built it).
 
