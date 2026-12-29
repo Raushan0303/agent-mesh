@@ -15,7 +15,9 @@ change is listed under "Unreleased".
   says that you looked: no question, no warning. An open run goes on; if it waits for such an agent, a person is
   asked first. **A recorded run in run mode that handed such a task on now replays as changed**, at that call.
 - `always_ask=` also asks when the call leaves the named argument out: a refund with no amount can mean all of it
-  (SEC-27). Its `Taint` has an empty `value`.
+  (SEC-27). Its `Taint` has an empty `value`. **This holds up calls that ran before**: with
+  `always_ask={"send": ["bcc"]}`, every mail without a bcc now waits for a person. The README's Security section says
+  what to write for an argument that is harmless when it is missing.
 - MCP: a redirect in answer to a side effect leaves its outcome unknown, as for every other client. Before, the model
   read "the call was not made" and could make it twice (T-24; ADR 0002). `MCPConnectionError.sent` is then true.
 - The `security` workflow ran for the first time on 29 December 2026: no known vulnerability in the dependencies, and

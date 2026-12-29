@@ -351,6 +351,10 @@ in no trusted text, a person decides. Outside text is every tool result except t
   and shown as their codes in a reason. `visible(text)` does the same for a call's arguments.
 - `always_ask=` names arguments that need a person after any outside text, whatever their value, also
   when the call leaves them out: with no amount, a refund can mean all of it (SEC-27, 2026-12-29).
+  A missing bcc means none, and the gate cannot tell the two apart, so it asks about both, and
+  `always_ask={"send": ["bcc"]}` pauses every mail without one. That is the safe side, and no setting
+  was added for it: the README says what to write instead (default taken 2026-12-29, owner to
+  confirm).
 
 The gate is judged from the run's log and its own settings alone, so a resume decides the same. A
 call is judged by the results of the turns before its own: the model had not read its own turn's
@@ -416,13 +420,15 @@ the same as before: no argument is compared, and `mode="run"` still asks.
 An agent used as a tool (`as_tool`) is such a tool when it, or an agent below it, can call one with
 no gate that asks (SEC-26, 2026-12-29; owner to confirm). Before, a page could have a researcher
 without a gate look something up "at evil dot example": the task held no URL, so nobody was asked,
-and nothing warned. A gate below counts when it is in run mode, or has the tool in `sinks=` or
-`always_ask=`; one with `trusted_sources=["parent"]` leaves the question to the gate above, so it
-does not count. An agent that reaches no such tool is not asked about. One that does is asked about
-at each hand-over, also when it then fetches nothing: only its own gate can tell. In both modes a warning names the agent and the
-tool, because no gate above can see what that agent reads and then sends by itself. Giving such an
-agent the caller's gate in silence was the other option. It would pause runs whose maker never asked
-for a gate, and change the fingerprint of every open run of that agent.
+and nothing warned. A gate below counts when it is in run mode, has the tool in `always_ask=`, or
+has each of the tool's URL arguments in `sinks=`: one that looks only at `method` lets every URL
+pass. An empty list in `sinks=` counts too, since it says that somebody looked. One with
+`trusted_sources=["parent"]` leaves the question to the gate above, so it does not count. An agent
+that reaches no such tool is not asked about. One that does is asked about at each hand-over, also
+when it then fetches nothing: only its own gate can tell. In both modes a warning names the agent
+and the tool, because no gate above can see what that agent reads and then sends by itself. Giving
+such an agent the caller's gate in silence was the other option. It would pause runs whose maker
+never asked for a gate, and change the fingerprint of every open run of that agent.
 
 ## K. Marking outside text
 
