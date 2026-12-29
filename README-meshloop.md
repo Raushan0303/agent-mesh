@@ -380,8 +380,9 @@ or its provider is down, or its budget runs out, `answer` is `None`. The model r
 again, so a second run pays a second time. A plain `@tool` also gives up after 30 seconds, while
 the payment may be done, and nothing that billing spends is in your budget. If you need a tool of your
 own around an agent, pass `parent=ctx` to its `arun` and report `result.cost_usd` (see
-[Budgets](#budgets)). When `result.ok` is false, raise `OutcomeUnknown`: after any other error the
-model asks for the work again.
+[Budgets](#budgets)). Each call of such a tool gets all that is left of the budget, also when several
+run at once, so use `as_tool` where you can, or give your tool a `max_cost_usd`. When `result.ok` is
+false, raise `OutcomeUnknown`: after any other error the model asks for the work again.
 
 ## Text from outside
 
@@ -579,14 +580,15 @@ running at that moment, and no more:
 | tool calls that report what they spend | what those calls cost. Up to `max_parallel_tools` (16) run at once, or a whole reply's with `None` |
 | tool calls that say their most (`max_cost_usd=`) | one of them, however many run at once, also when the same reply asks for agents |
 | agents side by side (`as_tool`) | one model call with its attempts, as for one agent alone, also while some of them wait for a person, and after a crash. What tools without `max_cost_usd` cost, theirs or beside them, comes on top |
+| agents side by side whose next call has no known worst case (no `max_output_tokens`, or no price, as when only the provider reports the cost) | one model call each: eight agents, eight calls. The Agent warns of it when it is made |
 
-Agents side by side need to know how often their provider may try again: `OpenAICompatProvider` and
+Agents side by side need to know how often their provider may try again: `OpenAICompatible` and
 `AnthropicProvider` say so (`max_retries`). With a provider of your own that retries and does not say
 so, each agent can go over by its extra attempts.
 
 A sync tool that timed out can go on spending in its thread, and that comes on top. A model call
-with no known worst case has no bound. [DESIGN.md](DESIGN.md#budget-reservations-and-crashes) gives
-the exact rules and their limits.
+with no known worst case has no bound, though what it cost is counted.
+[DESIGN.md](DESIGN.md#budget-reservations-and-crashes) gives the exact rules and their limits.
 
 Some models charge more for a long prompt. Give such a price its steps, and the budget holds past
 them too:

@@ -158,10 +158,18 @@ Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
   spent more.
 - A run that ends after a crash also counts what the agents of its agents had spent, when the process died
   before the log of the agent in between said so. Before, its cost was too low until somebody raised its limit.
+- A run counts an agent that only reads, and whose run had begun before a crash, also when a hook then blocks
+  that call, and ends its run. The same holds for an agent that had answered when the budget then ends its caller.
+  Before, that cost was in no log above it.
 - Fixed: a model that asked an agent with side effects for the same task twice in one reply ended the
   run with a `ReplayError`, for good. The second call shares the run of the first, and now gets its
   answer. When the share of that run was too small, the two go on together; that ended the run with a
   `LogError`.
+- Fixed: after a raise whose write had failed and was in the log all the same, or that another process wrote,
+  nothing that a tool or an agent reported counted any more in that process: $0.60 was spent of a $0.10 budget,
+  and the log said $0.02.
+- The warning about a budget that cannot bound a model call (no price, or no `max_output_tokens`) also says that
+  agents side by side can then each pass the budget by one call.
 - The note of an `outcome_unknown` says that the run *was* stopping at its budget: a raise can have
   changed that since.
 - A run whose agent was cut off a second time at a spent budget says `outcome_unknown` again, and names
@@ -175,6 +183,9 @@ Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
   development version resumed after a crash, the log does not say it, so `replay` can still call it changed.
   So it can when a read without `max_cost_usd`, beside other calls, reports a cost that ends the budget,
   and now and then with `sequential_side_effects=False`, when calls were cut off side by side.
+- `replay` no longer says that an agent changed which had only a share of its caller's budget, and went on in one
+  `arun` with an agent of its own that had run short, nor a run that ended at its budget because of
+  a cost that the `arun` before could not store.
 - `replay` says that a run changed when a person had reported what a call did and today's agent has a result
   for it by then. Before, it raised the `ValueError` of a report that came too late.
 - `replay` gives a paid read whose own server said "blocked" that answer back, and no longer takes it for a

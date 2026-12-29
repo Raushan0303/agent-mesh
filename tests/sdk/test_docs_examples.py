@@ -247,6 +247,17 @@ def test_the_package_example_sets_a_budget_it_can_measure(groq: GroqServer):
     assert [r["messages"][-1]["role"] for r in groq.requests] == ["user", "tool"]
 
 
+def test_every_class_that_the_readme_names_exists():
+    """It named an OpenAICompatProvider, which is no class of meshloop."""
+    text = re.sub(r"^```.*?^```", "", READMES[0].read_text("utf-8"), flags=re.DOTALL | re.MULTILINE)
+    spans = " ".join(re.findall(r"`([^`\n]+)`", text))
+    named = set(re.findall(r"(?<![\w./-])[A-Z][a-z]+[A-Z]\w*", spans))
+    sources = (ROOT / "src" / "meshloop").rglob("*.py")
+    ours = set(re.findall(r"^class (\w+)", "\n".join(p.read_text("utf-8") for p in sources), re.M))
+    assert len(named & ours) > 10
+    assert named - ours <= {"HttpUrl"}  # pydantic's
+
+
 def test_every_example_that_is_not_run_says_why():
     """Each NOT_RUN entry names exactly one example, so none goes stale, and the READMEs
     still hold examples to run."""

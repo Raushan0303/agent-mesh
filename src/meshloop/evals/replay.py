@@ -1073,6 +1073,7 @@ class _Player(Hooks):
             "_look": self._look,
             "_note_open_agents": self._note_open_agents,
             "_stays_open": self._stays_open,
+            "_leave_agent": _no_wait,  # what it counted is in the log
             "_key_too_old": self._key_too_old,
             "_send_back": self._send_back,
             "_store_late_costs": self._store_late_costs,
@@ -1451,7 +1452,8 @@ class _Player(Hooks):
 
         Where an agent begins in its turn, both ways look the same. One that waited could have gone
         on just then too, so it is taken for over only when the next agent comes before its turn:
-        the loop goes from one to the other past a call between them only when both were over."""
+        the loop goes from one to the other past a call between them only when both were over. Or
+        when the run goes on where it would else have ended, for want of money."""
         order = [call.id for call in calls]
         agents = {call.id for call in calls if isinstance(self._tools.get(call.name), AgentTool)}
         waited: set[str] = set()  # had been waiting, and ended before any other began
@@ -1459,7 +1461,10 @@ class _Player(Hooks):
         ended: set[str] = set()
         over: set[str] = set()
         last = -1
-        for event in self._recorded.events[len(self.tape.events) : self.tape.drive.end.compared]:
+        events, done = self._recorded.events, len(self.tape.events)
+        for at, event in enumerate(events[done : self.tape.drive.end.compared], start=done):
+            if waited and not begun and self._would_have_ended(events[:at], event):
+                return waited
             if not isinstance(event, _OF_A_CALL) or event.call_id not in agents:
                 return over
             ends = isinstance(event, ToolFinished)
@@ -1484,6 +1489,16 @@ class _Player(Hooks):
                 over = ended | waited
         # The process died before one that had begun could end.
         return begun | waited if begun and self.tape.drive.died else over
+
+    def _would_have_ended(self, events: list[Event], following: Event) -> bool:
+        """Whether the run had to end after ``events``, had the loop decided there: it has only a
+        share, and what is left of the reply needs more. ``following`` says that it did not end, so
+        nothing was decided there."""
+        if isinstance(following, RunFinished):
+            return False
+        state = RunState.from_events(events)
+        pending = state.last_turn.pending if state.last_turn is not None else ()
+        return bool(pending) and self._agent._reply_needs_more(state, pending) is not None
 
     async def _stays_open(
         self,
@@ -1566,6 +1581,10 @@ class _Player(Hooks):
         if deciding and ends:
             place -= 1
         self._asked_hooks = False
+        # An earlier arun had left an amount that this one stored first, and that ended the run
+        # before it went on with the agent. It only wrote down how that stood.
+        kinds = [type(e) for e in self._recorded.events[len(self.tape.events) :][:2]]
+        at_its_end = kinds == [ChildrenWaiting, RunFinished] and run.cut_off_turn is not None
 
         def is_due(at: _Place, spent: ToolSpent) -> bool:
             began = self._recorded.reserved_in(self.tape.drive, spent.call_id)
@@ -1574,7 +1593,7 @@ class _Player(Hooks):
             following = self.tape.next_of(spent.call_id)
             if isinstance(following, ToolFinished | ToolOutputStored):
                 return deciding
-            return not isinstance(following, ChildrenWaiting)
+            return at_its_end or not isinstance(following, ChildrenWaiting)
 
         for event in self._now_spent(place, is_due):
             cost = (event.cost_usd, event.child_run_id)

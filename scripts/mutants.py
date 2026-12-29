@@ -234,6 +234,11 @@ AT_ONCE = (
     "what a tool reports while it runs is in the run's log at once, and counted once, so a process "
     "killed later in that call loses none of it"
 )
+COUNTED = (
+    "an open run counts each cost that its tools and agents report in this process, and once, also "
+    "when a write of its log failed, in the log or not, and when another process wrote the raise "
+    "that opened it again"
+)
 RESERVED = (
     "a call whose tool says the most it can cost counts for that until it has ended, so a crash in "
     "it, or calls beside it, pass the budget by at most one such call"
@@ -255,8 +260,8 @@ SHARES_ONCE = (
     "goes on with what each of them holds by its own log, before any other call of that reply"
 )
 BELOW = (
-    "a run that ends after a crash counts what the agents of its agents had spent, also when the "
-    "process died before the log of the agent in between said so"
+    "a run that goes on after a crash counts what its agents and theirs had spent, also when the "
+    "process died before the log above them said so, and when their call then ends without running"
 )
 RAISED = (
     "a run that a limit ended goes on only when the caller raises that limit, and repeats nothing"
@@ -2562,11 +2567,11 @@ MUTANTS: tuple[Mutant, ...] = (
         "on-event-the-last-record-shown-again",
         ON_EVENT,
         AGENT,
-        "        return cls(agent, run_id, await agent.journal.load(run_id))",
+        "        run = cls(agent, run_id, await agent.journal.load(run_id))\n",
         "        records = await agent.journal.load(run_id)\n"
         "        for record in records[-1:]:  # in case a crash hid it\n"
         "            await agent._emit(run_id, record)\n"
-        "        return cls(agent, run_id, records)",
+        "        run = cls(agent, run_id, records)\n",
         "a resume shows the last stored record again, so an observer can see it twice",
     ),
     Mutant(
@@ -3762,6 +3767,47 @@ MUTANTS: tuple[Mutant, ...] = (
         "        async with contextlib.AsyncExitStack():\n",
         "an amount whose write is under way is written by the end of the step as well",
     ),
+    # Layer 7: a cost that was reported is counted, whatever became of a write.
+    Mutant(
+        "counted-only-after-its-own-raise",
+        COUNTED,
+        AGENT,
+        "        else:\n            self.costs.go_on(self._seq)\n",
+        "",
+        "a raise is in the log, but its write had failed: $0.60 is spent of $0.10, and the log says $0.02",
+    ),
+    Mutant(
+        "counted-not-until-the-raise-is-known",
+        COUNTED,
+        AGENT,
+        "            # until the next arun knows is kept.\n            self.costs.go_on(self._seq + 1)\n",
+        "            # until the next arun knows is kept.\n            pass\n",
+        "what a late thread reports between a raise that failed and the next arun is refused",
+    ),
+    Mutant(
+        "counted-until-somebody-reads-an-old-end",
+        COUNTED,
+        COSTS,
+        "            if records < self._open_at and not sure:\n",
+        "            if False:\n",
+        "a poll that read the run before its raise ends its costs, while it runs",
+    ),
+    Mutant(
+        "counted-a-failed-write-is-taken-for-done",
+        COUNTED,
+        COSTS,
+        "                    if any(log.get(record.seq) == record for record in amount.tried):\n",
+        "                    if amount.tried:\n",
+        "a cost whose write failed is forgotten, and is in no log",
+    ),
+    Mutant(
+        "counted-twice-when-the-write-had-landed",
+        COUNTED,
+        COSTS,
+        "                    if any(log.get(record.seq) == record for record in amount.tried):\n",
+        "                    if amount.tried[1:]:\n",
+        "a cost whose write failed and is in the log all the same is written once more",
+    ),
     # Layer 7: a call whose tool says the most it can cost.
     Mutant(
         "reserved-nobody-looks-at-the-others",
@@ -3884,7 +3930,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "crashed-shares-nobody-asks-the-agents",
         SHARES_ONCE,
         AGENT,
-        "        if run.cut_off_turn == turn:\n",
+        "        if run.cut_off_turn == turn and shared:\n",
         "        if False:\n",
         "what the agents hold is shared out again: one crash takes a $1.00 run to $1.25",
     ),
@@ -3918,7 +3964,11 @@ MUTANTS: tuple[Mutant, ...] = (
         "crashed-shares-the-run-ends-before-it-asks",
         SHARES_ONCE,
         AGENT,
-        "                    elif run.cut_off_turn is not None or self._waits_for_others(run.state):\n",
+        "                    elif (\n"
+        "                        run.cut_off_turn is not None\n"
+        "                        or not run.ended.isdisjoint(_ids(last.pending))\n"
+        "                        or self._waits_for_others(run.state)\n"
+        "                    ):\n",
         "                    elif False:\n",
         "an agent in the middle ends while one of its own holds money, and others are given it",
     ),
@@ -3930,6 +3980,30 @@ MUTANTS: tuple[Mutant, ...] = (
         "stands = await tool.stands(run.context(call, turn), below=ends)",
         "stands = await tool.stands(run.context(call, turn))",
         "the result says $0.20, and $0.23 was spent",
+    ),
+    Mutant(
+        "spent-below-a-blocked-call-is-left-out",
+        BELOW,
+        AGENT,
+        "            await self._leave_agent(run, turn, finished.call_id)\n",
+        "",
+        "a hook blocks the call to an agent that was at work: its cost is in no result",
+    ),
+    Mutant(
+        "spent-below-a-blocked-agent-goes-on",
+        BELOW,
+        AGENT,
+        "        await child.stop(ctx)\n        stands = await child.stands(ctx, below=True)\n",
+        "        stands = await child.stands(ctx, below=True)\n",
+        "a scan goes on with the agent of a blocked call, and spends more that nobody counts",
+    ),
+    Mutant(
+        "spent-below-an-answer-is-left-out",
+        BELOW,
+        AGENT,
+        "                if ends:  # its result will not be stored either\n",
+        "                if False:  # its result will not be stored either\n",
+        "an agent had answered, the budget ends its caller, and nobody counts what it spent",
     ),
     Mutant(
         "spent-below-one-level-only",
