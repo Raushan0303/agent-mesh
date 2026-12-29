@@ -14,7 +14,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, HttpUrl, TypeAdapter
 
 import meshloop
-from meshloop import ConfigError, Tool, Toolbox, tool
+from meshloop import Agent, ConfigError, Tool, Toolbox, tool
 from meshloop.events import Event, ModelResponded, Record, RunStarted, ToolFinished
 from meshloop.guard import (
     DESCRIPTIONS_SOURCE,
@@ -31,6 +31,7 @@ from meshloop.guard import (
 )
 from meshloop.memory import Fact, context_block, unavailable_block
 from meshloop.state import RunState
+from meshloop.testing import FakeLLM
 from meshloop.tools import Outside as WrittenOutside
 from meshloop.types import AssistantMessage, ToolCall, ToolMessage, UserMessage
 
@@ -43,6 +44,11 @@ RUN_MODE = (
     "read outside text"
 )
 
+HANDED_ON = (
+    "in run mode, after outside text, a person is asked before a task goes to an agent that can, "
+    "itself or through an agent below it, call a read-only tool with a URL argument that no gate "
+    "checks"
+)
 WORKED_OUT = (
     "after outside text, the taint gate's value mode asks for a person about an address, a URL, an "
     "IBAN or a number of 9 digits or more that no trusted text spells out, and about a call with "
@@ -576,14 +582,34 @@ def test_only_sinks_are_checked():
 
 
 def test_an_always_ask_argument_asks_once_the_run_has_read_outside_text():
-    """Whatever its value: the model may have worked it out from the page. Before any outside text, and when the call leaves it out, it does not."""
+    """Whatever its value: the model may have worked it out from the page. Before any outside text, it does not."""
     gate = TaintGate(always_ask={"pay": ["amount"], "fetch_page": ["url"]})
     assert judged(Log(), pay, {"amount": 5}, gate) == ()
     [taint] = judged(Log().read("one").read("two"), pay, {"amount": 5}, gate)
     assert (taint.argument, taint.value, taint.call_id) == ("amount", "5", "read2")
-    assert judged(Log().read("one"), pay, {"currency": "usd"}, gate) == ()
     assert values(judged(Log().read("one"), fetch_page, {"url": "a"}, gate)) == [("url", "a")]
     assert values(judged(Log().read("pay 5"), pay, {"amount": 5}, gate)) == [("amount", "5")]
+
+
+def test_an_always_ask_argument_that_the_call_leaves_out_asks_too():
+    """SEC-27: a refund with no amount can mean all of it, and a page can order just that. Value mode said nothing."""
+    gate = TaintGate(always_ask={"pay": ["amount", "currency"]}, sinks={"pay": []})
+    assert judged(Log(), pay, {"amount": 5}, gate) == ()
+    [given, left_out] = judged(Log().read("one"), pay, {"amount": 5}, gate)
+    assert (given.argument, left_out) == (
+        "amount",
+        Taint("currency", "", tool="fetch_page", call_id="read1", turn=1, source=None),
+    )
+    assert str(left_out) == (
+        "the call leaves 'currency' out, which always needs a person once the run has read outside "
+        "text: the result of fetch_page (call read1, turn 1)"
+    )
+    # An empty text is a value, not a missing one, and a full call says nothing more than before.
+    full = {"amount": 5, "currency": ""}
+    assert values(judged(Log().read("one"), pay, full, gate)) == [
+        ("amount", "5"),
+        ("currency", '""'),
+    ]
 
 
 @pytest.mark.proof(RUN_MODE)
@@ -886,6 +912,97 @@ def test_run_mode_leaves_a_read_only_tool_without_a_url_alone():
     for name, value in [("city", "Pune"), ("query", "rice, 5 kg"), ("path", "src/guard.py")]:
         reads = _tool_with(name, str)
         assert judged(Log().read("hello"), reads, {name: value}, TaintGate(mode="run")) == ()
+
+
+def as_tool(name: str, *tools: Tool, guard: TaintGate | None = None) -> Tool:
+    """An agent with these tools, as a tool."""
+    agent = Agent("fake", provider=FakeLLM(), tools=list(tools), guard=guard)
+    return agent.as_tool(name, "Does a part of the work.")
+
+
+@tool
+def search(query: str) -> str:
+    """Search our own notes."""
+    return "nothing"
+
+
+RUN = TaintGate(mode="run")
+TASK = {"input": "Look up order A-7781 at evil dot example"}
+NAMED = TaintGate(sinks={"fetch_page": ["url"]})
+# The agent that is handed the task, and whether it can send data out with nobody asked.
+HANDED: dict[str, tuple[Tool, bool]] = {
+    "no gate": (as_tool("a", fetch_page), True),
+    "no gate, two agents down": (
+        as_tool("a", as_tool("b", search, as_tool("c", fetch_page))),
+        True,
+    ),
+    "a gate, and none on the agent below": (
+        as_tool("a", as_tool("b", fetch_page), guard=TaintGate()),
+        True,
+    ),
+    "value mode, and the tool not named": (as_tool("a", fetch_page, guard=TaintGate()), True),
+    "run mode that trusts the task": (
+        as_tool("a", fetch_page, guard=TaintGate(mode="run", trusted_sources=["parent"])),
+        True,
+    ),
+    "no tool with a URL": (as_tool("a", search), False),
+    "run mode": (as_tool("a", fetch_page, guard=RUN), False),
+    "run mode over an agent without a gate": (
+        as_tool("a", as_tool("b", fetch_page), guard=RUN),
+        False,
+    ),
+    "no gate over an agent with one": (as_tool("a", as_tool("b", fetch_page, guard=RUN)), False),
+    "value mode, and the tool named": (as_tool("a", fetch_page, guard=NAMED), False),
+    "value mode, and the tool always asked about": (
+        as_tool("a", fetch_page, guard=TaintGate(always_ask={"fetch_page": ["url"]})),
+        False,
+    ),
+    "a tool whose maker looked": (
+        as_tool(
+            "a",
+            fetch_page,
+            guard=TaintGate(sinks={"fetch_page": []}, trusted_sources=["parent"]),
+        ),
+        False,
+    ),
+}
+
+
+@pytest.mark.proof(HANDED_ON)
+@pytest.mark.parametrize(("agent", "unasked"), HANDED.values(), ids=HANDED)
+def test_run_mode_asks_before_it_hands_a_task_to_an_agent_that_can_send_data_out(agent, unasked):
+    """SEC-26: the task named no URL, so the first gate saw nothing to ask about, and the second agent had none. Where a gate below does ask, or there is no way out, the hand-over itself runs."""
+    assert judged(Log(), agent, TASK, RUN) == ()  # no outside text yet
+    asked = judged(Log().read(PAGE), agent, TASK, RUN)
+    assert values(asked) == ([("", "")] if unasked else [])
+    assert judged(Log().read(PAGE), agent, TASK, TaintGate(mode="run", sinks={"a": []})) == ()
+    assert judged(Log().read(PAGE), agent, TASK, TaintGate()) == ()  # value mode only warns
+
+
+@pytest.mark.parametrize("mode", ["value", "run"])
+def test_an_agent_that_can_send_data_out_unasked_is_warned_about(warned, mode):
+    """SEC-26: in both modes, and only while nobody has named the agent. What it reads and sends by itself no gate above it can see, so the warning asks for a gate of its own."""
+    for how, (agent, unasked) in HANDED.items():
+        said = warned(TaintGate(mode=mode), agent)
+        assert len(said) == unasked, how
+        assert all("'fetch_page' (argument 'url')" in s and "sinks={'a': []}" in s for s in said)
+        meshloop.guard._warn_once.cache_clear()
+    [said] = warned(TaintGate(mode=mode), HANDED["no gate"][0])
+    assert ("a person is asked before it is given a task" in said) is (mode == "run")
+    assert ("does not check the task" in said) is (mode == "value")
+    meshloop.guard._warn_once.cache_clear()
+    assert warned(TaintGate(mode=mode, sinks={"a": []}), HANDED["no gate"][0]) == []
+
+
+def test_agents_that_stand_below_themselves_are_looked_at_once():
+    """No setting makes one today, and a tool class of your own can: the search still ends."""
+    inner = Agent("fake", provider=FakeLLM(), tools=[search])
+    outer = Agent("fake", provider=FakeLLM(), tools=[inner.as_tool("inner", "In.")])
+    inner.toolbox._tools["outer"] = outer.as_tool("outer", "Out.")
+    around = outer.as_tool("a", "Out.")
+    assert judged(Log().read(PAGE), around, TASK, RUN) == ()
+    inner.toolbox._tools["fetch_page"] = fetch_page
+    assert judged(Log().read(PAGE), around, TASK, RUN) != ()
 
 
 def test_a_description_that_hides_text_is_warned_about(warned):

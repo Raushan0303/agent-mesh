@@ -11,12 +11,12 @@ request is cancelled with an explicit ``notifications/cancelled``.
 What it guarantees:
 
 * A failure says whether the request may have reached the server (``sent``). Only a
-  connection that was never made, or an answer that means "not processed" (408, 429, a
-  redirect, a 4xx), counts as not sent. A dropped connection, a 5xx, or a stream that ended
-  early counts as sent: the server may have acted. A JSON-RPC error in an HTTP error body is
-  the server's answer only when it carries the request's own id. One with a null id (the
-  official SDKs send those, even after the request ran: a 500 when a session ends mid-call)
-  only explains the status, and the status decides.
+  connection that was never made, or an answer that means "not processed" (a 429, or a 4xx that
+  ``meshloop._outcomes`` counts as a refusal), counts as not sent. A dropped connection, a 5xx, a
+  redirect, or a stream that ended early counts as sent: the server may have acted. A JSON-RPC
+  error in an HTTP error body is the server's answer only when it carries the request's own id.
+  One with a null id (the official SDKs send those, even after the request ran: a 500 when a
+  session ends mid-call) only explains the status, and the status decides.
 * Redirects are not followed, so headers never go to a host you did not name.
 * No body, line or event may pass ``max_message_bytes``. The body of an answer to a
   notification is never read, so an endless one cannot hold the client.
@@ -697,12 +697,14 @@ class HTTPConnection:
                 status=status,
             )
         if 300 <= status < 400:
+            # A server can act and then name the page that says so (a 303 after a form), so a
+            # redirect proves nothing, as for every other client (meshloop._outcomes).
             location = response.headers.get("location", "")
             raise MCPConnectionError(
                 f"{what}, a redirect, which is not followed so that headers stay with the host "
                 "you named. Use the final URL"
                 + (" (the Location header names another place)" if location else ""),
-                sent=False,
+                sent=True,
                 retryable=False,
                 status=status,
             )

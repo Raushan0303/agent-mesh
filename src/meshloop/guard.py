@@ -31,7 +31,8 @@ mark it: the gate cannot tell a stranger's text from the user's, and unmarked te
 When one agent runs another (``Agent.as_tool``, or ``arun(parent=ctx)``), the task it writes is
 outside text for the second (source ``"parent"``) once the first has read any, so the hand-over
 clears nothing. The gate of the second then asks about every value of the task, one that the user
-typed to the first agent included.
+typed to the first agent included. In run mode the first gate asks before the hand-over itself when
+the second agent can send data out unasked (``_way_out_below``).
 
 A page that ``read_result`` shows of a long result has the trust of the tool whose result it is.
 
@@ -105,6 +106,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from ._outside import as_described
+from ._subagent import AgentTool
 from .context import READ_RESULT
 from .errors import ConfigError
 from .events import ContextCompacted, Record, RunStarted, ToolOutputStored
@@ -184,7 +186,8 @@ class Taint:
     text, or ``always_ask`` names the argument and the run had read some. ``str(taint)`` says it
     in a sentence.
 
-    ``argument`` is a path for a nested value (``items[0].to``). In run mode, a call with nothing
+    ``argument`` is a path for a nested value (``items[0].to``). An empty ``value`` stands for an
+    argument in ``always_ask`` that the call leaves out. In run mode, a call with nothing
     copied has one Taint whose ``argument`` and ``value`` are empty: the run had read the outside
     text it names. Exactly one of ``tool`` and ``source`` is set."""
 
@@ -210,6 +213,11 @@ class Taint:
             origin = f"the text from {self.source!r} in the run's input"
         if not self.argument:
             return f"the run had read outside text: {origin}"
+        if not self.value:
+            return (
+                f"the call leaves {visible(self.argument)!r} out, which always needs a person once "
+                f"the run has read outside text: {origin}"
+            )
         return f"{visible(self.argument)}={visible(repr(self.value))} may come from {origin}"
 
 
@@ -712,12 +720,13 @@ class TaintGate:
                 read it.
             sinks: the arguments to check, by tool. A side-effecting tool that is not named has
                 all of its arguments checked. In run mode, so has a read-only tool with a URL
-                argument, or with a URL in the call, which can carry data out. Any other
+                argument, or with a URL in the call, which can carry data out, and an agent
+                (``as_tool``) that can call such a tool with no gate that asks. Any other
                 read-only tool is checked only when it is named: name one that takes a URL
                 (value mode warns about it) or a query. An empty list (``{"fetch_page": []}``)
                 says that it needs no check.
             always_ask: arguments, by tool, that need a person whenever the run has read
-                outside text, whatever their value.
+                outside text, whatever their value, also when the call leaves them out.
             min_chars: the shortest text argument that counts as copied. Numbers, and values
                 of an enum or a pattern, count at any length.
             mark_untrusted: show the model which text came from outside (``mark``).
@@ -808,11 +817,23 @@ class TaintGate:
     def _is_a_way_out(self, tool: Tool, call: ToolCall) -> bool:
         """Whether run mode treats ``tool`` as a sink though nobody named it: it only reads, and
         takes a URL, which can carry data to any address (SEC-21). It is known by the names and
-        formats of its arguments, or by a URL or a host in this call. An empty list in ``sinks``
+        formats of its arguments, or by a URL or a host in this call. A tool that runs another
+        agent is one too when that agent can reach such a tool unasked. An empty list in ``sinks``
         says that a person looked, and that its code reaches only hosts of their choice."""
         if self.mode != "run" or tool.name in self.sinks:
             return False
-        return bool(_url_arguments(tool)) or _holds_a_url(call)
+        return bool(_url_arguments(tool) or _way_out_below(tool)) or _holds_a_url(call)
+
+    def _asks_about(self, tool: Tool) -> bool:
+        """Whether this gate looks at a call of ``tool`` that follows a task written by another
+        agent that had read outside text, or its maker said that there is nothing to look at.
+        For the gate of that other agent, which asks before the hand-over when this one does not."""
+        if self.sinks.get(tool.name) == ():
+            return True
+        if PARENT_SOURCE in self.trusted_sources:
+            return False
+        named = tool.name in self.sinks or tool.name in self.always_ask
+        return self.mode == "run" or tool.side_effect or named
 
     def explain(
         self, records: Sequence[Record], call_id: str, tools: Toolbox | None = None
@@ -859,6 +880,8 @@ class TaintGate:
             for value in values
             if value.argument in always and value.path not in copied
         ]
+        given = {value.argument for value in values}  # left out, the tool's default decides
+        found += [last.taint(argument, "") for argument in always if argument not in given]
         # Nothing the gate could compare, or no argument at all. Named sinks narrow the check, so
         # a call without any of them has nothing to ask about.
         nothing_to_check = all(_says_nothing(v, self.min_chars) for v in looked_at) and bool(
@@ -1263,7 +1286,7 @@ def warn_about_tools(gate: TaintGate | None, tools: Toolbox) -> None:
     """Say, once in a process for the same tools, what leaves an agent open to outside text:
     side effects that run unasked and no gate; under a gate, a read-only tool that can carry
     data out in a URL and that ``sinks`` does not name (value mode lets it run, run mode asks
-    about each call); an MCP server's description that hides
+    about each call), and an agent that can call one unasked; an MCP server's description that hides
     text from a person. Only what the tools themselves show is judged, so silence proves
     nothing: a tool that reads an inbox looks like any other."""
     offered = [tool for schema in tools.schemas() if (tool := tools.get(schema.name)) is not None]
@@ -1283,6 +1306,10 @@ def warn_about_tools(gate: TaintGate | None, tools: Toolbox) -> None:
         for tool in fetchers:
             if not tool.side_effect and tool.name not in gate.sinks:
                 _warn_once(_about_a_way_out(tool, gate))
+        for tool in offered:
+            below = _way_out_below(tool)
+            if below is not None and not tool.side_effect and tool.name not in gate.sinks:
+                _warn_once(_about_an_agent(tool, below, gate))
         return
     readers = sorted({tool.name for tool in (*strangers, *fetchers)})
     unasked = sorted(t.name for t in offered if t.side_effect and not t.requires_approval)
@@ -1311,6 +1338,44 @@ def _about_a_way_out(tool: Tool, gate: TaintGate) -> str:
         f"TaintGate(sinks={{{tool.name!r}: [{name!r}]}}), or with an empty list when its code "
         "reaches only hosts you chose."
     )
+
+
+def _about_an_agent(tool: Tool, below: Tool, gate: TaintGate) -> str:
+    """The warning for a tool that runs an agent which can call ``below`` unasked."""
+    asked = (
+        "in run mode a person is asked before it is given a task once this run has read outside text"
+        if gate.mode == "run"
+        else "the taint gate does not check the task it is given"
+    )
+    return (
+        f"the tool {tool.name!r} runs an agent that can carry data out to any address with its "
+        f"tool {below.name!r} (argument {_url_arguments(below)[0]!r}), and no gate asks about that. "
+        f"So {asked}, and nobody is asked about what that agent reads and sends by itself. Give the "
+        f"agent that has {below.name!r} a guard=TaintGate(...) that checks it. "
+        f"TaintGate(sinks={{{tool.name!r}: []}}) here says that its code reaches only hosts you chose."
+    )
+
+
+def _way_out_below(tool: Tool) -> Tool | None:
+    """For a tool that runs another agent (``Agent.as_tool``): a read-only tool with a URL argument
+    that this agent, or one below it, can call without any gate that asks. None when there is
+    none. Side effects need no search: with one below it, the agent's tool has a side effect too.
+    An agent that a tool of the application's own starts cannot be seen."""
+    waiting = [tool.agent] if isinstance(tool, AgentTool) else []
+    seen: set[int] = set()  # an agent can stand below two others, or below itself
+    while waiting:
+        agent = waiting.pop()
+        if id(agent) in seen:
+            continue
+        seen.add(id(agent))
+        for below in agent.toolbox.tools():
+            if agent.guard is not None and agent.guard._asks_about(below):
+                continue
+            if isinstance(below, AgentTool):
+                waiting.append(below.agent)
+            elif _url_arguments(below):
+                return below
+    return None
 
 
 def _url_arguments(tool: Tool) -> list[str]:

@@ -5,6 +5,24 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: agents that hand work on, and small gaps in what is asked
+
+(Defaults taken 2026-12-29, owner to confirm.)
+
+- Run mode asks a person before a task goes to an agent (`as_tool`) that can, itself or through an agent below it,
+  fetch a URL with no gate that asks. Before, a page could have such an agent carry data out, unasked and with no
+  warning (SEC-26; ADR 0010, J). In both modes a warning names the agent and the tool. `sinks={"researcher": []}`
+  says that you looked: no question, no warning. An open run goes on; if it waits for such an agent, a person is
+  asked first. **A recorded run in run mode that handed such a task on now replays as changed**, at that call.
+- `always_ask=` also asks when the call leaves the named argument out: a refund with no amount can mean all of it
+  (SEC-27). Its `Taint` has an empty `value`.
+- MCP: a redirect in answer to a side effect leaves its outcome unknown, as for every other client. Before, the model
+  read "the call was not made" and could make it twice (T-24; ADR 0002). `MCPConnectionError.sent` is then true.
+- The `security` workflow ran for the first time on 29 December 2026: no known vulnerability in the dependencies, and
+  the sandbox held in a real container. Its `locked` job installs from `.github/ci-lock.txt`.
+- `tests/injection/`: one more attack and two more honest tasks, 79 and 31. Value mode stops 67 and holds up 9, run
+  mode 77 and 27. THREAT_MODEL.md had older counts in one row; a test compares them now (SEC-28).
+
 ### Changed: long runs that compact, and runs that ended `context_full`
 
 (Defaults taken 2026-12-27, owner to confirm; ADR 0011, points 4, 7, 9, 13 and 14.)

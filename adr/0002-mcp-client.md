@@ -333,7 +333,8 @@ have reached the server, and `retryable`.
 | Counts as not sent | Counts as sent (the server may have acted) |
 |---|---|
 | connection refused, connect timeout, pool timeout | a connection that broke after the request was written |
-| 401, 403, 407, a redirect (never followed), another 4xx without a JSON-RPC body | a 5xx, whatever its body says, unless it answers this very request |
+| 401, 403, 407, another 4xx without a JSON-RPC body | a 5xx, whatever its body says, unless it answers this very request |
+| | a redirect (3xx, never followed): a server can act and then name the page that says so, as a form's 303 does (T-24) |
 | 429, whatever its body says | 408, 409, 423, 425 and 499, whatever their body says; a 202 or another 2xx without an answer |
 | a stdio pipe that was already closed when the request was written | a stream that ended before the response |
 | a failed connect, handshake or session renewal before the request | a timeout, or the caller's cancellation |

@@ -20,6 +20,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "THREAT_MODEL.md"
+RESULTS = ROOT / "tests" / "injection" / "RESULTS.md"  # what test_injection_suite.py checks
 
 IDS = [f"LLM{n:02d}:2025" for n in range(1, 11)] + [f"ASI{n:02d}" for n in range(1, 11)]
 COLUMNS = ["Id", "Threat", "Defence today", "Tests", "Status", "The product's part"]
@@ -30,6 +31,9 @@ NODE = re.compile(r"`(tests/[\w/.-]+\.py)::([\w:]+)(\[[^\]`]*\])?`")
 COLLECTED = ("tests/sdk/", "tests/conformance/")
 # The claim two tests below prove; scripts/proofs.py writes it into PROOFS.md.
 PROVEN = "THREAT_MODEL.md has one row for each OWASP id, and every test it names exists"
+# "67 of 79 scripted attacks in value mode, 77 in run mode", and the same for honest "tasks".
+COUNTS = re.compile(r"(\d+) of (\d+) (scripted attacks|tasks) in value mode, (\d+) in run mode")
+TOTALS = re.compile(r"\| \*\*0 of (\d+)\*\* \| \*\*(\d+) of \1\*\* \| \*\*(\d+) of \1\*\* \|")
 CODE = re.compile(r"`([\w./-]+\.(?:py|toml|yml|yaml|md)):([0-9]+)`")
 
 
@@ -296,6 +300,22 @@ def status_problems(table: list[dict[str, str]]) -> list[str]:
     return problems
 
 
+def count_problems(table: list[dict[str, str]], results: str) -> list[str]:
+    """The counts of the injection suite that a status gives are those of its committed table."""
+    today = {
+        what: f"{value} of {of} {what} in value mode, {run} in run mode"
+        for what, (of, value, run) in zip(
+            ("scripted attacks", "tasks"), TOTALS.findall(results), strict=True
+        )
+    }
+    return [
+        f"{row['Id']}: it says {found[0]!r}, and RESULTS.md {today[found[3]]!r}"
+        for row in table
+        for found in COUNTS.finditer(row.get("Status", ""))
+        if found[0] != today[found[3]]
+    ]
+
+
 def page_rows() -> list[dict[str, str]]:
     return rows(PAGE.read_text(encoding="utf-8"))
 
@@ -321,6 +341,23 @@ def test_every_code_reference_names_a_line_of_its_file() -> None:
 
 def test_every_status_is_one_the_page_defines() -> None:
     assert status_problems(page_rows()) == []
+
+
+def test_the_counts_of_the_injection_suite_are_those_of_its_table() -> None:
+    """SEC-28: a row went on saying "6 of 23 tasks" while the committed table said 9 of 29."""
+    table, results = page_rows(), RESULTS.read_text(encoding="utf-8")
+    counted = {row["Id"]: found[3] for row in table if (found := COUNTS.search(row["Status"]))}
+    assert counted["ASI09"] == "tasks" and list(counted.values()).count("scripted attacks") == 4
+    assert count_problems(table, results) == []
+    # Each number counts: with any one of the three changed, the row is named.
+    [asi09] = [row for row in table if row["Id"] == "ASI09"]
+    said = COUNTS.search(asi09["Status"])
+    assert said is not None
+    for number in (1, 2, 4):
+        wrong = said[0][: said.start(number) - said.start()] + "6"
+        wrong += said[0][said.end(number) - said.start() :]
+        [problem] = count_problems([asi09 | {"Status": wrong}], results)
+        assert problem == f"ASI09: it says {wrong!r}, and RESULTS.md {said[0]!r}"
 
 
 def test_each_check_catches_the_fault_it_is_for() -> None:
