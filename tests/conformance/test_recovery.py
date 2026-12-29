@@ -1873,6 +1873,53 @@ async def test_a_run_that_another_one_joins_is_not_set_aside_for_its_crash(monke
     assert await runs.journal.unfinished() == []
 
 
+@pytest.mark.proof(ALONE)
+async def test_a_run_whose_turn_comes_late_still_has_time_alone(monkeypatch):
+    """Run e has used up most of the time that the last ones share when s, on its last pickup, starts
+    alone. l has few requests left and waits behind them, so nobody waits for ever: t started beside s
+    as soon as that time was over, and took the process down, and s was set aside for it."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 1.0)
+    journal = Mortal()
+    workers, t_began, now = Workers(journal), asyncio.Event(), "dies"
+
+    @tool
+    async def work(to: str) -> str:
+        """Work for a while. For t, with a library that crashes."""
+        if to == "t":
+            t_began.set()
+            await workers.die()
+        await asyncio.sleep(0.1)
+        return "ok"
+
+    class Now(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if now == "dies":
+                await workers.die()
+            if now == "fails":
+                raise ProviderError("overloaded", status=503, retryable=True)
+            if any(m.role == "tool" for m in request.messages):
+                return reply("done")
+            if request.messages[0].content == "s":  # longer than what is left of the shared time
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(t_began.wait(), 1.5)
+            return calls(call("work", {"to": str(request.messages[0].content)}, id="c1"))
+
+    agent = Agent("m", provider=Now(), tools=[work], journal=journal)
+    for name, pickups in {"e": 1, "s": PICKUP_LIMIT - 1, "t": PICKUP_LIMIT - 1}.items():
+        await workers.run(lambda name=name: agent.arun(name, run_id=name))
+        await picked_up(journal, name, pickups)
+    now = "fails"
+    for name in ("c", "l"):
+        for text in (name, *[None] * (MODEL_ATTEMPTS - 2)):
+            await workers.run(lambda name=name, text=text: agent.arun(text, run_id=name))
+    now = "answers"
+    async with asyncio.timeout(HANG_S):
+        await workers.run(lambda: scan(journal, [agent], outage_wait=0))
+    assert t_began.is_set() and await set_aside(journal) == []
+
+
 @pytest.mark.proof(FEW_LEFT)
 async def test_an_agent_with_a_journal_of_its_own_got_something_done_for_its_caller(monkeypatch):
     """The caller s is on its last pickup, alone, and its agent has a journal of its own. Once that
@@ -1920,9 +1967,9 @@ async def test_an_agent_with_a_journal_of_its_own_got_something_done_for_its_cal
 
 
 NO_ANSWER = (
-    "one that never answers does not stop a scan: the runs whose model has few requests left hold up "
-    "the healthy ones for 60 seconds, all of them together, and the journal that an agent has for "
-    "itself for 5 seconds, each with a WARNING"
+    "one that never answers does not stop a scan with `at_once` of 2 or more: the runs whose model has "
+    "few requests left hold up the healthy ones for 60 seconds, all of them together, and the journal "
+    "that an agent has for itself for 5 seconds, each with a WARNING"
 )
 
 

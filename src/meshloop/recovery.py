@@ -259,7 +259,8 @@ async def scan(
     since another run may cause the crash. Before all of these, one at a time, come the runs whose
     model has one of its ``MODEL_ATTEMPTS`` requests left, or two when the last pickup came to nothing:
     a crash of another run must not use those up. They hold up the others for 60 seconds, all of them
-    together, and a WARNING names the one that is busy then. One with a single request left never
+    together, and a WARNING names the one that is busy then. (With ``at_once=1`` a model call that never
+    returns has the only place, so the others wait until it times out.) One with a single request left never
     starts beside others, and may have to wait for the next scan. After
     ``pickup_limit`` pickups in a row that count, a run is set aside: no scan picks it up, a WARNING
     names it each time, and ``set_aside`` lists it. ``try_again`` puts it back, and
@@ -430,9 +431,12 @@ async def scan(
             if decides and (at_work := beside(run_id)):
                 left = alone_by - asyncio.get_running_loop().time()
                 await asyncio.wait(at_work, timeout=max(0.0, left))
+            alone = decides and run_id not in late and not beside(run_id)
             tasks[run_id] = group.create_task(one(run_id, pickup))
-            # Those that are late do not wait for ever for a model that never answers.
-            soon = asyncio.get_running_loop().time() + _LOOK_S
+            # Those that are late do not wait for ever for a model that never answers. But a run that
+            # is alone because the next crash sets it aside has a minute, however late its turn came:
+            # one that starts beside it could be the cause of that crash.
+            soon = asyncio.get_running_loop().time() + (_FEW_LEFT_S if alone else _LOOK_S)
             limited = late and run_id != order[-1]
             await behind(run_id, pickup, max(alone_by, soon) if limited else None)
     return [result for run_id in mine if (result := tasks[run_id].result()) is not None]

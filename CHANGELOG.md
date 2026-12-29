@@ -43,7 +43,7 @@ change is listed under "Unreleased".
   other run of the scan can have caused (but for one that got nothing done in its time alone). A run whose model has
   one or two of its 5 requests left goes before all others, alone, so that no crash of another run takes the last one:
   that would end it with `error` for good. All such runs together hold up the healthy ones for 60 seconds at most, and
-  then a WARNING names the one that is busy. When it kills the process itself, it is set aside with one left, with any
+  then a WARNING names the one that is busy (with `at_once=1` they wait until its call returns). When it kills the process itself, it is set aside with one left, with any
   `pickup_limit` but None. After an outage of more than about 43 minutes a worker therefore finishes the open runs one
   after another. Before, a run that took hours held up all of them. A run that another worker picked up since the scan
   read its log is now one of them too, so workers that scan together no longer set a healthy run aside with the one

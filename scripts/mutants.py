@@ -168,9 +168,9 @@ AGENT_CHANGED = (
     "not grow. A cancel ends it once that agent's run is over"
 )
 NO_ANSWER = (
-    "one that never answers does not stop a scan: the runs whose model has few requests left hold up "
-    "the healthy ones for 60 seconds, all of them together, and the journal that an agent has for "
-    "itself for 5 seconds, each with a WARNING"
+    "one that never answers does not stop a scan with `at_once` of 2 or more: the runs whose model has "
+    "few requests left hold up the healthy ones for 60 seconds, all of them together, and the journal "
+    "that an agent has for itself for 5 seconds, each with a WARNING"
 )
 NOT_A_FAULT = (
     "a worker that dies again and again soon after each start ends no open run: a scan waits longer "
@@ -3963,6 +3963,14 @@ MUTANTS: tuple[Mutant, ...] = (
         "                left = alone_by - asyncio.get_running_loop().time()\n",
         "                left = 0.0\n",
         "a run on its last pickup starts beside the others at once, and may take them down with it",
+    ),
+    Mutant(
+        "alone-has-only-what-is-left-of-the-time",
+        ALONE,
+        RECOVERY,
+        "(_FEW_LEFT_S if alone else _LOOK_S)",
+        "_LOOK_S",
+        "a run whose turn comes late is joined a second later, and set aside for a crash of the other",
     ),
     Mutant(
         "alone-not-with-a-limit-of-one",

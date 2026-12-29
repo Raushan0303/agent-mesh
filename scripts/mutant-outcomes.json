@@ -39,6 +39,26 @@
     "result": "killed",
     "fingerprint": "c903ca7ec585907d"
   },
+  "alone-has-only-what-is-left-of-the-time": {
+    "result": "killed",
+    "fingerprint": "a73bcd1e54437eba"
+  },
+  "alone-is-not-asked": {
+    "result": "killed",
+    "fingerprint": "d9d1f326ce3f0c95"
+  },
+  "alone-is-not-waited-for": {
+    "result": "killed",
+    "fingerprint": "9d031fe798c4fff4"
+  },
+  "alone-not-with-a-limit-of-one": {
+    "result": "killed",
+    "fingerprint": "4a836b94fa9a9ea9"
+  },
+  "alone-takes-a-count-of-zero-for-progress": {
+    "result": "killed",
+    "fingerprint": "1b924e6fa304dda0"
+  },
   "at-once-a-hook-comes-first": {
     "result": "killed",
     "fingerprint": "164d1ee09510e2e0"
@@ -58,6 +78,26 @@
   "at-once-two-writers-take-the-same-amount": {
     "result": "killed",
     "fingerprint": "c2517e8929bc72cb"
+  },
+  "blame-list-names-a-run-that-is-being-driven": {
+    "result": "killed",
+    "fingerprint": "aa01d1a478506cbd"
+  },
+  "blame-misses-what-another-worker-picked-up": {
+    "result": "killed",
+    "fingerprint": "c62493e5512425ea"
+  },
+  "blame-on-a-run-that-is-being-driven": {
+    "result": "killed",
+    "fingerprint": "010548b3960fe431"
+  },
+  "blame-on-all-that-go-on-together": {
+    "result": "killed",
+    "fingerprint": "b5eae6740cff5545"
+  },
+  "blame-until-the-run-has-ended": {
+    "result": "killed",
+    "fingerprint": "6a2f032c522c8666"
   },
   "boxed-a-cancel-stops-the-removal": {
     "result": "killed",
@@ -147,6 +187,22 @@
     "result": "killed",
     "fingerprint": "5ac41bb18a5b680c"
   },
+  "cancel-of-the-caller-is-lost-in-a-copy": {
+    "result": "killed",
+    "fingerprint": "72c38af22ebe88ea"
+  },
+  "cancel-of-the-caller-is-not-handed-down": {
+    "result": "killed",
+    "fingerprint": "5c6413eb46667cb3"
+  },
+  "cancel-of-the-caller-is-not-read": {
+    "result": "killed",
+    "fingerprint": "6bddc640868b39c6"
+  },
+  "cancel-of-the-caller-is-read-one-level-up-only": {
+    "result": "killed",
+    "fingerprint": "26204382611f7fc5"
+  },
   "cancelled-one-that-another-drives-is-free": {
     "result": "killed",
     "fingerprint": "3d4f2ffeab5722cc"
@@ -154,6 +210,26 @@
   "cancelled-the-readers-go-on": {
     "result": "killed",
     "fingerprint": "b30048476f2f4448"
+  },
+  "changed-agent-holds-up-the-one-beside-it": {
+    "result": "killed",
+    "fingerprint": "1da3ef3a30af4ee6"
+  },
+  "changed-agent-is-no-news-for-a-deploy": {
+    "result": "killed",
+    "fingerprint": "0a03219f3a48f65a"
+  },
+  "changed-agent-is-tried-for-ever": {
+    "result": "killed",
+    "fingerprint": "9fd1ee7ff2f120fc"
+  },
+  "changed-agent-is-tried-for-the-one-behind-it": {
+    "result": "killed",
+    "fingerprint": "1fcd764500d24510"
+  },
+  "changed-agent-outlives-a-cancel": {
+    "result": "killed",
+    "fingerprint": "b30f9ff25ccbebc9"
   },
   "changed-case-quiet": {
     "result": "killed",
@@ -231,6 +307,10 @@
     "result": "killed",
     "fingerprint": "644bdcd979820167"
   },
+  "child-of-another-object-of-the-journal-is-asked-about": {
+    "result": "killed",
+    "fingerprint": "4bef383e891db14d"
+  },
   "child-open-and-reported": {
     "result": "killed",
     "fingerprint": "7dba5066dd9ac756"
@@ -247,21 +327,17 @@
     "result": "killed",
     "fingerprint": "16938cf5ad1c75af"
   },
-  "child-that-never-began-is-asked-about-at-a-cancel": {
-    "result": "killed",
-    "fingerprint": "94ff689e334bc64d"
-  },
-  "child-that-never-began-is-asked-about-at-the-budget": {
-    "result": "killed",
-    "fingerprint": "470cefa061e8745f"
-  },
   "child-whose-journal-is-silent-counts-as-never-begun": {
     "result": "killed",
-    "fingerprint": "dbb7cc0b726b1cc7"
+    "fingerprint": "4abeb14c9dc8b602"
   },
   "child-whose-log-is-gone-counts-as-never-begun": {
     "result": "killed",
-    "fingerprint": "9d5042f86cee37b6"
+    "fingerprint": "811cec13a2dbb991"
+  },
+  "child-with-a-lost-journal-counts-as-never-begun": {
+    "result": "killed",
+    "fingerprint": "34b77a830963c589"
   },
   "children-left-out-of-the-export": {
     "result": "killed",
@@ -435,9 +511,17 @@
     "result": "killed",
     "fingerprint": "6e2a03120da62091"
   },
+  "crash-loop-forgets-the-agent-of-an-agent": {
+    "result": "killed",
+    "fingerprint": "1f40b4a1e4b7a4c6"
+  },
   "crash-loop-forgets-the-child": {
     "result": "killed",
     "fingerprint": "21d30b6c6761a0eb"
+  },
+  "crash-loop-with-a-high-limit": {
+    "result": "killed",
+    "fingerprint": "b424e707d21fa73a"
   },
   "crashed-shares-an-agent-that-went-on-is-still-short": {
     "result": "killed",
@@ -631,6 +715,26 @@
     "result": "killed",
     "fingerprint": "a6a5ce9a2b000781"
   },
+  "few-left-counts-a-crash-of-a-run-that-joined": {
+    "result": "killed",
+    "fingerprint": "083f52b22bcc5a7d"
+  },
+  "few-left-does-not-see-another-journal": {
+    "result": "killed",
+    "fingerprint": "c96539d80e258080"
+  },
+  "few-left-goes-with-the-others": {
+    "result": "killed",
+    "fingerprint": "494a17fe0a38792c"
+  },
+  "few-left-sends-the-last-one-beside-others": {
+    "result": "killed",
+    "fingerprint": "8b63f4091a90ddda"
+  },
+  "few-left-takes-every-pickup-for-a-counted-one": {
+    "result": "killed",
+    "fingerprint": "8d27f75f3ec7ed24"
+  },
   "file-bits-checksum-not-compared": {
     "result": "killed",
     "fingerprint": "f43b076fafee88e1"
@@ -747,6 +851,26 @@
     "result": "killed",
     "fingerprint": "2b875c47f1b62d2b"
   },
+  "half-begun-goes-on": {
+    "result": "killed",
+    "fingerprint": "2a6718a0c4386c6b"
+  },
+  "half-begun-is-a-question": {
+    "result": "killed",
+    "fingerprint": "3d0808e888138a4b"
+  },
+  "half-begun-is-left-open": {
+    "result": "killed",
+    "fingerprint": "263f450e3287c95d"
+  },
+  "half-begun-is-let-go-by-a-raise": {
+    "result": "killed",
+    "fingerprint": "4c00673e0e89daf1"
+  },
+  "half-begun-may-act": {
+    "result": "killed",
+    "fingerprint": "011bb221d9194f79"
+  },
   "handed-on-a-gate-that-trusts-the-task": {
     "result": "killed",
     "fingerprint": "9330dd391f4acd50"
@@ -797,7 +921,7 @@
   },
   "held-an-agent-that-can-go-on-is-over": {
     "result": "killed",
-    "fingerprint": "aee821f4fc858802"
+    "fingerprint": "5b61ec32a8a0afd0"
   },
   "held-money-is-given-twice": {
     "result": "killed",
@@ -907,6 +1031,26 @@
     "result": "killed",
     "fingerprint": "ef0868daa5debc23"
   },
+  "late-start-after-a-raise": {
+    "result": "killed",
+    "fingerprint": "2952e2cdc7a11c81"
+  },
+  "late-start-after-a-spent-budget": {
+    "result": "killed",
+    "fingerprint": "14b2ba10707a769c"
+  },
+  "late-start-is-not-kept-from-paying": {
+    "result": "killed",
+    "fingerprint": "42ce4ea0d3921bcf"
+  },
+  "late-start-needs-a-budget": {
+    "result": "killed",
+    "fingerprint": "b6431909509f2d1e"
+  },
+  "late-start-with-the-money-of-a-frozen-process": {
+    "result": "killed",
+    "fingerprint": "e7459be9b31dc8b8"
+  },
   "limits-the-logged-limits-ignored": {
     "result": "killed",
     "fingerprint": "063781e0825625f9"
@@ -946,6 +1090,22 @@
   "live-export-history-not-read": {
     "result": "killed",
     "fingerprint": "54bbc33854eeb96d"
+  },
+  "long-step-has-a-wait-for-each": {
+    "result": "killed",
+    "fingerprint": "f53c20c189fa93c6"
+  },
+  "long-step-holds-up-a-caller-whose-agent-got-further": {
+    "result": "killed",
+    "fingerprint": "19abb8dde2f4645b"
+  },
+  "long-step-holds-up-a-last-pickup": {
+    "result": "killed",
+    "fingerprint": "ee23125dbc90aa52"
+  },
+  "long-step-holds-up-the-others": {
+    "result": "killed",
+    "fingerprint": "64503c84c42042ea"
   },
   "loop-check-off-once-compacted": {
     "result": "killed",
@@ -1082,6 +1242,18 @@
   "new-case-quiet": {
     "result": "killed",
     "fingerprint": "0a3818a58b9b211f"
+  },
+  "no-answer-of-an-agents-own-journal-stops-the-scan": {
+    "result": "killed",
+    "fingerprint": "66b4551ad035f41d"
+  },
+  "no-answer-stops-the-healthy-runs": {
+    "result": "killed",
+    "fingerprint": "ebaed73f1c41376b"
+  },
+  "no-answer-stops-those-that-come-late": {
+    "result": "killed",
+    "fingerprint": "43d26a70a1661470"
   },
   "no-the-model-never-reads-why": {
     "result": "killed",
@@ -1225,7 +1397,7 @@
   },
   "poison-count-never-rises": {
     "result": "killed",
-    "fingerprint": "f77f5a37b747e9c2"
+    "fingerprint": "8e2b526c4462d76d"
   },
   "poison-counts-a-run-that-only-stopped": {
     "result": "killed",
@@ -1233,11 +1405,11 @@
   },
   "poison-counts-a-scan-stopped-in-a-paid-tool": {
     "result": "killed",
-    "fingerprint": "7d1f8efe77351320"
+    "fingerprint": "e85204c1cceb3d0f"
   },
   "poison-goes-on-beside-the-others": {
     "result": "killed",
-    "fingerprint": "fa2c12364fe2d1ae"
+    "fingerprint": "dac86950aea02d85"
   },
   "poison-hides-behind-a-call-that-starts": {
     "result": "killed",
@@ -1249,15 +1421,15 @@
   },
   "poison-hides-in-a-child": {
     "result": "killed",
-    "fingerprint": "2b6bf58fcaf2a00c"
+    "fingerprint": "d139e55e316f6810"
   },
   "poison-ignores-the-progress-of-a-child": {
     "result": "killed",
-    "fingerprint": "9643adabf82fadf1"
+    "fingerprint": "d729267d3480c8c6"
   },
   "poison-is-never-set-aside": {
     "result": "killed",
-    "fingerprint": "a050980010653591"
+    "fingerprint": "d39f5b42479e610f"
   },
   "queue-a-free-place-is-enough": {
     "result": "killed",
@@ -1770,6 +1942,26 @@
   "unclear-smtp-hang-up-is-a-refusal": {
     "result": "killed",
     "fingerprint": "6293229033a20233"
+  },
+  "unstored-stop-ends-over-a-busy-agent": {
+    "result": "killed",
+    "fingerprint": "b4de579cddb50fa1"
+  },
+  "unstored-stop-holds-for-a-worker-without-a-budget": {
+    "result": "killed",
+    "fingerprint": "dbe79cf728f30694"
+  },
+  "unstored-stop-that-is-stored-just-now": {
+    "result": "killed",
+    "fingerprint": "d0e3534126b808f9"
+  },
+  "unstored-stop-that-was-stored-since": {
+    "result": "killed",
+    "fingerprint": "82c004858fbcca76"
+  },
+  "unstored-stop-waits-for-an-agent-that-went-on": {
+    "result": "killed",
+    "fingerprint": "3148a8ebfd4608c3"
   },
   "url-secret-a-failure-is-cut-first": {
     "result": "killed",

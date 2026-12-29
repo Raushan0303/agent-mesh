@@ -522,7 +522,8 @@ that somebody, once per call:
   - **A run is set aside only after a crash that no other run of that scan can have caused.** When
     the process dies while two runs are at work, nobody can say which one did it, whatever each had
     got done before. So the pickup that would set a run aside counts only when the scan drives
-    nothing else at that moment, and nothing else starts until the run has got something done. The
+    nothing else at that moment, and nothing else starts until the run has got something done (or, when
+    a run with few requests left waits behind it, see below, for at least 60 seconds). The
     run waits to be alone: until all others of the scan have ended, those that got something done
     too. After 10 minutes it goes on beside them, and `run_picked_up` is written with the count as
     it was. All such runs of a scan share these 10 minutes: they start once the first wait is over, and
@@ -544,7 +545,8 @@ that somebody, once per call:
     does next is ask its model, so the healthy ones wait for one model call each time, and for 60
     seconds at most, all these runs together. A healthy run gets its reply. One that kills the
     process does so alone, and is set aside with one request left. A model that never answers holds
-    up nobody after the 60 seconds: the healthy runs go on beside it, and a WARNING names the run.
+    up nobody after the 60 seconds: the healthy runs go on beside it, and a WARNING names the run. With
+    `at_once=1` there is no place beside it, so there they wait until that call returns or times out.
     Once one of these runs has its reply and works on, or the 60 seconds are over, those behind it
     wait until the end of the scan, for the same 10 minutes at most as the runs on their last
     pickup, and no longer for each other either. A run with two requests left then goes on beside
@@ -552,7 +554,8 @@ that somebody, once per call:
     the next scan, with an INFO line. **The price**: no crash of another run in the scan ends a
     healthy run or sets it aside, but for one whose model takes longer than those 60 seconds: its
     request, which can be its last, is then open to a crash of the healthy ones. That crash counts
-    as its own, so it can be set aside for it, until `try_again`. And such runs can wait long. While
+    as its own, so it can be set aside for it, until `try_again`. The same holds for a run on its last
+    pickup that got nothing done in its 60 seconds alone. And such runs can wait long. While
     a model of one of them never answers, those with one request left wait for another worker, or
     for that request to time out. After an outage of more than about 43 minutes every run that was
     open has used up four requests, and a worker finishes those one after another, not `at_once`.
@@ -575,9 +578,9 @@ that somebody, once per call:
     was over", "a run whose model has nearly used up its 5 requests goes on alone, before the other
     runs of a scan: until its time for that is over, no crash of another run takes its last request,
     or sets it aside for those that died, also when they were sent by an agent with a journal of its
-    own", and "one that never answers does not stop a scan: the runs whose model has few requests
-    left hold up the healthy ones for 60 seconds, all of them together, and the journal that an
-    agent has for itself for 5 seconds, each with a WARNING".
+    own", and "one that never answers does not stop a scan with `at_once` of 2 or more: the runs
+    whose model has few requests left hold up the healthy ones for 60 seconds, all of them together,
+    and the journal that an agent has for itself for 5 seconds, each with a WARNING".
   - After `PICKUP_LIMIT` (3) pickups in a row that count, a run is **set aside**: no scan picks it
     up, and each scan names it in a WARNING. `set_aside(journal)` lists these runs with their count
     and the time of the last pickup, `try_again(journal, run_id)` puts one back, and
@@ -2962,7 +2965,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | One long step of a healthy run does not either ([Recovery after a crash](#recovery-after-a-crash)) | a healthy run that takes hours over one step holds up the runs that may have caused a crash for 10 seconds, and for 10 minutes, counted once for all of them, those that the next crash would set aside |
 | No run is set aside for what another one did ([Recovery after a crash](#recovery-after-a-crash)) | a run is set aside only after a crash that no other run of that scan can have caused: beside another run, the pickup that would do it does not count. The exception is a run that was alone, and had got nothing done when its time for that was over |
 | The crashes of one run use up the requests of no other ([Recovery after a crash](#recovery-after-a-crash)) | a run whose model has nearly used up its 5 requests goes on alone, before the other runs of a scan: until its time for that is over, no crash of another run takes its last request, or sets it aside for those that died, also when they were sent by an agent with a journal of its own |
-| One model or journal that never answers does not stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | one that never answers does not stop a scan: the runs whose model has few requests left hold up the healthy ones for 60 seconds, all of them together, and the journal that an agent has for itself for 5 seconds, each with a WARNING |
+| One model or journal that never answers does not stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | one that never answers does not stop a scan with `at_once` of 2 or more: the runs whose model has few requests left hold up the healthy ones for 60 seconds, all of them together, and the journal that an agent has for itself for 5 seconds, each with a WARNING |
 | A deploy that changes an agent is named by the runs that wait for it ([Recovery after a crash](#recovery-after-a-crash)) | a run that waits for an agent that a deploy has changed is in the list of `deploy_check`, also when that agent's run had ended at its budget. Scans go on with the other agents that it waits for, and when none can go on, they leave it alone after one try, with a WARNING, so its log does not grow. A cancel ends it once that agent's run is over |
 | A crash loop of the worker ends no open run ([Recovery after a crash](#recovery-after-a-crash)) | a worker that dies again and again soon after each start ends no open run: a scan waits longer each time before it repeats a model call that ended with its process, and sets the run aside before the last one |
 | Nobody is asked about a child agent that never started ([Agents that call agents](#agents-that-call-agents)) | nobody is asked what an agent run as a tool did when the journal it shares with the calling run says that its run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends it. With a journal of its own a person is asked |
