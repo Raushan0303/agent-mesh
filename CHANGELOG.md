@@ -36,10 +36,10 @@ change is listed under "Unreleased".
   last turns did not fit, and no shorter one was tried, so `raise_limits=` with the model's window was a
   `ValueError` (CTX-R7). Now the most turns that fit are summarized.
 - One reply that is no summary (empty, a tool call, cut off) no longer ends a run that is full: it asks again, at
-  most 3 times for a turn, once with twice the room after a summary that was cut off (CTX-R8). Each of these calls
-  is paid for and counts in the budget. **A recorded run that ended `context_full` in one of these two ways now
-  replays as changed**: record such a case again. The logs themselves load and go on as before, and no record has
-  a new field.
+  most 3 times for a turn, once with twice the room after a summary that was cut off, and in the first size again
+  when the server refuses that much (CTX-R8). Each of these calls is paid for and counts in the budget. **A recorded
+  run that ended `context_full` in one of these two ways now replays as changed**: record such a case again. The
+  logs themselves load and go on as before, and no record has a new field.
 - The first call after a summary is not warned of as a broken prompt cache, and is not in
   `RunResult.prefix_break_causes` (COST-N6).
 - `Compaction(policy="rent_or_buy")` counts what a summary really costs an agent with an `output_type` or a forced

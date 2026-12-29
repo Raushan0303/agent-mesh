@@ -64,10 +64,13 @@ GOES_ON = (
     "can make room, also when it never had a limit and its server refused the request, and it "
     "repeats nothing"
 )
-ASKS_ON = (
+FEWER_TURNS = (
     "a run that would end for want of room asks for a summary of fewer turns when the call for more "
-    "does not fit, and asks again after a reply that was empty, a tool call or cut off, at most 3 "
-    "times for a turn"
+    "does not fit, and leaves no turn with signed reasoning behind it"
+)
+ASKS_AGAIN = (
+    "a run that would end for want of room asks for its summary again after a reply that was empty, "
+    "a tool call or cut off, at most 3 times for a turn"
 )
 WINDOW = 12_000
 SETTINGS = Compaction(max_summary_tokens=300)
@@ -587,7 +590,7 @@ async def test_only_the_last_results_are_cut_and_the_marks_around_them_stay():
 # ---- 3. The turns are small, or the summary is no use ---------------------------------------------
 
 
-@pytest.mark.proof(ASKS_ON)
+@pytest.mark.proof(FEWER_TURNS)
 @pytest.mark.parametrize("refused", [True, False], ids=["its server refused", "it had this limit"])
 @pytest.mark.parametrize(
     ("window", "tokens"),
@@ -613,7 +616,7 @@ async def test_a_full_run_with_small_turns_goes_on(window: int, tokens: int, ref
     assert len(result.compactions) == 1 + len(later) <= 1 + 30 * tokens // 10_000
 
 
-@pytest.mark.proof(ASKS_ON)
+@pytest.mark.proof(FEWER_TURNS)
 async def test_the_longest_summary_call_that_fits_is_found_in_a_few_steps():
     """Each step builds a request, so a run of thousands of turns cannot try them one by one. Turns up to the last one that carries signed reasoning are never left behind a summary."""
     desk, server = Desk(page=100), Server(pages=80)
@@ -653,7 +656,38 @@ async def test_the_longest_summary_call_that_fits_is_found_in_a_few_steps():
         assert longest(room)[0] == room
         assert longest(room)[1] < 12
     assert longest(50, signs=40)[0] == 50
+    assert longest(40, signs=40)[0] == 40  # the summary may end with that turn itself
     assert longest(39, signs=40)[0] is None
+    turns = result.turns
+    assert longest(turns - 1, signs=turns - 1)[0] == turns - 1
+    assert longest(turns - 1, signs=turns)[0] is None
+
+
+@pytest.mark.proof(FEWER_TURNS)
+@pytest.mark.parametrize("page", [31, 32])
+async def test_a_summary_may_end_with_the_last_turn_that_carries_signed_reasoning(page: int):
+    """A long page came right after that turn, so the longest summary call that fits ended with it. It was never asked about, and the run ended full."""
+
+    class SignsOnce(Server):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            self.signs = self.turn + 1 == page
+            return await super().complete(request)
+
+    @tool(max_output_chars=200_000)
+    def read(page: int) -> str:
+        """Read a page."""
+        return f"page {page} starts here. " + "plain words " * (1_000 if page == long else 233)
+
+    long = page + 1
+    desk, server = Desk(), SignsOnce(pages=70, window=32_000)
+    desk.tools = [desk.tools[0], read]
+    options = {"compaction": Compaction(trigger=1.0), "max_output_tokens": None, "max_turns": 99}
+    result = await desk.run(server, "Mail ann, then read.", max_context_tokens=32_000, **options)
+    assert result.answer == "All read." and len(desk.mails) == 1
+    assert result.compactions[0].through_turn == page
+    behind = next(i for i, r in enumerate(server.requests) if r.messages[-1] == ASKS) + 1
+    replies = [m for m in server.requests[behind].messages if isinstance(m, AssistantMessage)]
+    assert replies and all(m.provider_state is None for m in replies)
 
 
 CALLED = calls(call("mail", {"to": "bob"}, id="x"), text="Page 2 is read.")
@@ -687,7 +721,7 @@ def summary_calls(server: Server) -> list[ModelRequest]:
     return [r for r in server.requests if r.messages[-1] == ASKS]
 
 
-@pytest.mark.proof(ASKS_ON)
+@pytest.mark.proof(ASKS_AGAIN)
 @pytest.mark.parametrize("useless", ["a tool call", "no text", "cut off"])
 async def test_a_reply_that_is_no_summary_does_not_end_the_run(useless: str):
     """CTX-R8: at the point where the next request no longer fits, one empty reply ended the run, though a turn has three tries. Each try is a call like any other: in the log, and in the cost."""
@@ -716,7 +750,7 @@ async def test_a_reply_that_is_no_summary_does_not_end_the_run(useless: str):
     assert replayed.ok, replayed.text()
 
 
-@pytest.mark.proof(ASKS_ON)
+@pytest.mark.proof(ASKS_AGAIN)
 @pytest.mark.parametrize(
     ("useless", "tries"),
     [("a tool call", 3), ("no text", 3), ("cut off", 2), ("declined", 1), ("filtered", 1)],
@@ -748,7 +782,50 @@ async def test_a_summary_that_was_cut_off_is_asked_for_again_when_more_room_does
     assert [r.max_output_tokens for r in summary_calls(server)][:2] == [300, 300]
 
 
-@pytest.mark.proof(ASKS_ON)
+class Refuses(Useless):
+    """Its first summary is cut off, and after that it answers no summary call for more than
+    ``most`` tokens. ``sizes``: what each summary call asked for."""
+
+    def __init__(self, most: int, **settings: Any) -> None:
+        super().__init__(CUT, **settings)
+        self.most, self.sizes = most, list[int | None]()
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        if request.messages[-1] == ASKS:
+            self.sizes.append(request.max_output_tokens)
+            if len(self.sizes) > 1 and (request.max_output_tokens or 0) > self.most:
+                raise ProviderError(f"HTTP 400: at most {self.most} output tokens", status=400)
+        return await super().complete(request)
+
+
+@pytest.mark.proof(ASKS_AGAIN)
+async def test_a_size_the_model_may_not_write_does_not_end_the_run():
+    """After a summary that was cut off, twice its size was more than the model can write. The server's 400 ended the run, and its error no longer said that a summary had been cut off."""
+    desk, server = Desk(page=3_000), Refuses(400, pages=20)
+    options = {**TIGHT, "max_output_tokens": 300}
+    result = await desk.run(server, "Mail ann, then read.", **options)
+    assert result.answer == "All read.", result.error
+    assert server.sizes[:3] == [300, 600, 300]
+    replayed = await areplay(desk.agent(server, **options), "r")
+    assert replayed.ok, replayed.text()
+
+
+async def test_a_server_that_refuses_for_another_reason_is_asked_once_more_at_most():
+    """The log does not say why a call was refused, so the first size is tried again once. The error names both faults, since either may be the one to put right. When the refused call had the first size already, nothing is new to try."""
+    desk, server = Desk(page=3_000), Refuses(0, pages=20)
+    options = {**TIGHT, "max_output_tokens": 300}
+    full = await desk.run(server, "Mail ann, then read.", **options)
+    assert full.stop_reason is StopReason.CONTEXT_FULL and server.sizes == [300, 600, 300]
+    assert "it was cut off" in (full.error or "") and "HTTP 400" in (full.error or "")
+    assert (full.error or "").count("HTTP 400") == 1
+
+    tight = Refuses(0, pages=60, signs=True)  # no room for twice the size
+    options = {**TIGHT, "max_output_tokens": 1_200, "max_turns": 99}
+    full = await Desk(page=1_200).run(tight, "Mail ann, then read.", **options)
+    assert full.stop_reason is StopReason.CONTEXT_FULL and tight.sizes == [300, 300]
+
+
+@pytest.mark.proof(ASKS_AGAIN)
 @pytest.mark.parametrize("useless", ["a tool call", "no text", "cut off"])
 async def test_a_crash_between_two_tries_changes_nothing(useless: str):
     """What is asked next is read from the log, so another process asks the same. A log of an earlier version that stops after its one failed try goes on in the same way."""
