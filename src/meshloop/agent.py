@@ -928,7 +928,7 @@ class Agent:
                 ("no price", self.model),
                 "budget_usd is set, but prices= has no price for model %r. %sA call whose "
                 "reply is lost (a crash, a timeout) cannot be bounded either: its cost is "
-                "unknown, and the run then stops with error.",
+                "unknown, and the run then stops with error." + _EACH_PASSES,
                 self.model,
                 ""
                 if reports_cost is True
@@ -941,7 +941,7 @@ class Agent:
                 "budget_usd is set for model %r, but max_output_tokens is not, so a model "
                 "call's worst case cannot be reserved before it is sent: a call whose reply is "
                 "lost (a crash, a timeout) makes the run's cost unknown, and the run then stops "
-                "with error. Set max_output_tokens= to bound each call.",
+                "with error." + _EACH_PASSES + " Set max_output_tokens= to bound each call.",
                 self.model,
             )
         elif self._serving_prices() is None:
@@ -949,8 +949,9 @@ class Agent:
                 ("no fallback price", self.model),
                 "budget_usd is set for model %r, and its provider may run a fallback model "
                 "(fallbacks=%r) that prices= has no price for. A reply it serves, or a call "
-                "whose reply is lost, then has an unknown cost, and the run stops with error. "
-                "Add a price for every model the provider may fall back to.",
+                "whose reply is lost, then has an unknown cost, and the run stops with error."
+                + _EACH_PASSES
+                + " Add a price for every model the provider may fall back to.",
                 self.model,
                 self._fallbacks,
             )
@@ -1237,7 +1238,11 @@ class Agent:
                 if isinstance(action, Finish) and last is not None and last.pending:
                     if action.reason is StopReason.CANCELLED:
                         await self._end_agents(run, last.number, last.pending)
-                    elif run.cut_off_turn is not None or self._waits_for_others(run.state):
+                    elif (
+                        run.cut_off_turn is not None
+                        or not run.ended.isdisjoint(_ids(last.pending))
+                        or self._waits_for_others(run.state)
+                    ):
                         # What its agents spent before the crash counts, and one of them may hold
                         # money still or have an answer: then this is not the end.
                         errors: list[Exception] = []
@@ -2771,6 +2776,7 @@ class Agent:
             _raise_first(raised, run.run_id)
             return
         for finished in skipped:
+            await self._leave_agent(run, turn, finished.call_id)
             await run.append(finished)
 
         # 2. Run the rest, one batch after another: side effects one at a time, read-only
@@ -2896,11 +2902,10 @@ class Agent:
                 if call.id not in results:
                     return  # cut off: no later copy starts under its key until it has a result
 
-        if run.cut_off_turn == turn:
-            # One call alone gets all that is left, and nothing beside it can be given the same.
-            if self._limits(run.state).budget_usd is not None and len(ready) > 1:
-                await self._note_open_agents(run, turn, ready, errors)
-            run.cut_off_turn = None
+        # One call alone gets all that is left, and nothing beside it can be given the same.
+        shared = self._limits(run.state).budget_usd is not None and len(ready) > 1
+        if run.cut_off_turn == turn and shared:
+            await self._note_open_agents(run, turn, ready, errors)
         ran: list[ToolCall] = []
         for batch in self._in_turns(run, turn, ready):
             # Asked before the first batch too: the hooks may have taken long to answer.
@@ -2909,6 +2914,7 @@ class Agent:
             left_out = any(c.id not in results and c.id not in begun for c in ran)
             if left_out and self.sequential_side_effects and any(map(self._side_effect, batch)):
                 break  # a paid read did not fit beside the others: it comes before this one
+            run.cut_off_turn = None
             agents = sum(isinstance(self.toolbox.get(c.name), AgentTool) for c in batch)
             run.unasked = run.unasked and run.state.child_waits.keys().isdisjoint(_ids(batch))
             try:
@@ -3186,6 +3192,8 @@ class Agent:
             cost, wait = stands
             if wait is None:
                 run.ended.add(call.id)
+                if ends:  # its result will not be stored either
+                    await run.spend(turn, call.id, [(cost, key)], errors)
                 continue
             await run.spend(turn, call.id, [(cost, key)], errors)
             waits[call.id] = wait
@@ -3209,6 +3217,23 @@ class Agent:
             elif seen is not None:  # another caller drives it
                 await self._write_costs(run, call, turn, seen, errors)
         _raise_first(errors, run.run_id)
+
+    async def _leave_agent(self, run: _Run, turn: int, call_id: str) -> None:
+        """Before a call gets a result without running (a hook blocks it now): an earlier process
+        may have begun the run of its agent, and died before this log named it. End that run, so that
+        nobody goes on with it and spends more, and count what it has cost. Only for an agent that
+        only reads: a call to one that acts is in the log from its start, and a person is asked."""
+        call = run.state.turns[turn - 1].call(call_id)
+        child = self.toolbox.get(call.name) if call is not None else None
+        if call is None or not isinstance(child, AgentTool) or child.side_effect:
+            return
+        if turn != run.taken_up:
+            return
+        ctx = run.context(call, turn)
+        await child.stop(ctx)
+        stands = await child.stands(ctx, below=True)
+        if stands is not None:
+            await run.spend(turn, call_id, [(stands[0], ctx.idempotency_key)])
 
     def _in_turns(self, run: _Run, turn: int, ready: list[ToolCall]) -> list[list[ToolCall]]:
         """The batches of ``ready`` for this step, so that a budget is never given out twice
@@ -3532,10 +3557,12 @@ class _Run:
         self.storing = asyncio.Lock()  # held while amounts are taken and stored
         self.reserving = asyncio.Lock()  # held while a call sets its most aside (Agent._announce)
         # The turn an earlier drive left with calls that have no result, until their agents' logs
-        # are read. unasked: some of those agents are open, and have not been gone on with yet.
+        # are read. taken_up: the same turn, for good.
+        # unasked: some of those agents are open, and have not been gone on with yet.
         # ended: the calls of that turn whose agent is over, though the log has no result yet.
         last = self.state.last_turn
         self.cut_off_turn = last.number if last is not None and last.pending else None
+        self.taken_up = self.cut_off_turn
         self.unasked = False
         self.ended: set[str] = set()
         # Whether the log has to say that another arun went on with that turn (RunResumed). It
@@ -3566,7 +3593,11 @@ class _Run:
 
     @classmethod
     async def open(cls, agent: Agent, run_id: str) -> _Run:
-        return cls(agent, run_id, await agent.journal.load(run_id))
+        """The run as its log is now. The caller holds its lease, so nobody writes meanwhile."""
+        run = cls(agent, run_id, await agent.journal.load(run_id))
+        if run.state.finished is not None:
+            run.costs.end(run._seq, sure=True)
+        return run
 
     async def begin(
         self,
@@ -3873,6 +3904,10 @@ class _Run:
         record = Record(seq=self._seq, at=time.time(), event=event)
         if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
             self.costs.writing(record, event)
+        elif isinstance(event, LimitsRaised):
+            # The run may have ended. Should this write fail, it may have landed: what is reported
+            # until the next arun knows is kept.
+            self.costs.go_on(self._seq + 1)
         write = asyncio.ensure_future(self.agent.journal.append(self.run_id, record))
         try:
             await asyncio.shield(write)
@@ -3923,8 +3958,6 @@ class _Run:
         self.state.apply_record(record)
         if isinstance(record.event, ToolFinished | ToolOutputStored | ToolSpent):
             self.costs.stored([record])
-        elif isinstance(record.event, LimitsRaised):  # it may have ended: its log takes more now
-            self.costs.go_on()
 
     async def pause(
         self, kind: Literal["approval", "outcome"], turn: int, calls: Iterable[ToolCall]
@@ -3948,7 +3981,7 @@ class _Run:
             )
         finally:
             if self.state.finished is not None:
-                self.costs.end()
+                self.costs.end(self._seq)
 
     @property
     def costs(self) -> RunCosts:
@@ -3961,14 +3994,18 @@ class _Run:
     def _settle_costs(self, records: list[Record]) -> None:
         """Compare the log, as just read, with what an earlier ``arun`` here could not be sure to
         have written: a write that failed may have landed. If the run has ended meanwhile
-        (another process went on with it), what is left is named in a WARNING."""
+        (another process went on with it), what is left is named in a WARNING. If it is open, its
+        costs count, whatever this process knew: the raise of a limit may have been written
+        elsewhere, or by a write that failed."""
         if self.state.started is None:
             return
         self.costs.stored(records)
         for child, total in self.state.child_costs.items():
             self.costs.known(child, total)  # another process may have gone on with that run
         if self.state.finished is not None:
-            self.costs.end()
+            self.costs.end(self._seq)
+        else:
+            self.costs.go_on(self._seq)
 
     @contextlib.asynccontextmanager
     async def storing_at_once(self) -> AsyncIterator[None]:
@@ -4687,6 +4724,8 @@ def _unique_call_ids(message: AssistantMessage, state: RunState, turn: int) -> A
     return message.model_copy(update={"tool_calls": tuple(calls)}) if changed else message
 
 
+# What a budget is too when nobody knows a model call's worst case (``Agent._past_share``).
+_EACH_PASSES = " And agents that run side by side can each pass the budget by one such call."
 _warned: set[tuple[str, ...]] = set()
 _warned_lock = threading.Lock()
 

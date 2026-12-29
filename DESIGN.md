@@ -1571,8 +1571,8 @@ once, before it shares a budget out between several calls, and before it ends th
 open: what the agents spent may be what ends it, and an agent that still holds money, or has its
 answer, means that it is not the end. It reads them after a pause as well as after a crash, since the
 log does not say which it was, and writes nothing when they stand as the log says. Within one `arun`
-they are read for this again only when it ends with an agent that still waits. When one of those
-logs cannot be read, the run fails with that error before it has started anything. A replay reads no
+they are read for this again only when it ends with an agent that still waits, or whose answer is not
+in the log yet. When one of those logs cannot be read, the run fails with that error before it has started anything. A replay reads no
 agent's log: it takes what was noted from the log it replays.
 
 The log of an agent can be behind too, when it had handed work on to agents of its own as the process
@@ -1581,8 +1581,13 @@ reads down to the last one, and its cost counts what each has spent. Before, a r
 taken over its budget said $0.168 when $0.198 was spent. While such a run is only paused or cut off,
 its cost can still be too low, until the next `arun`.
 
-Proof: "a run that ends after a crash counts what the agents of its agents had spent, also when the
-process died before the log of the agent in between said so".
+A call to an agent that only reads is not in the caller's log until it ends. When a hook blocks such a
+call after a crash, the caller looks in the agent's journal first: it ends a run that is there, so that
+no scan goes on with it, and counts what it cost, next to the result `blocked`. A run that ends at its
+budget counts an agent whose answer the crash had kept out of its log in the same way.
+
+Proof: "a run that goes on after a crash counts what its agents and theirs had spent, also when the
+process died before the log above them said so, and when their call then ends without running".
 
 A second call for the same task to an agent that acts shares the run of the first, so it holds no
 share of its own. When the share of that run was too small, both calls go on together, last.
@@ -1596,9 +1601,10 @@ other call of that reply starts or goes on until it is done, so agents that wait
 one call". And: "a process that dies while agents run side by side has their shares given out once:
 the next one goes on with what each of them holds by its own log, before any other call of that
 reply". A model call whose worst case nobody knows (no price, or no `max_output_tokens`) follows
-the rule of a run alone, and the Agent warns when it is made. What a person gives an agent's open
-run by hand (`raise_limits=`) replaces its share, and is that person's decision: the parent counts
-it, and does not bound it.
+the rule of a run alone: agents side by side can then each pass the budget by one such call, and the
+Agent warns of that when it is made. What a person gives an agent's open run by hand
+(`raise_limits=`) replaces its share, and is that person's decision: the parent counts it, and does
+not bound it.
 
 When the parent has nothing left either, it ends with `budget`, and its log keeps those calls open:
 `waiting_children` names them, with the reason `budget`. A raise of the parent's budget goes on with
@@ -1821,6 +1827,12 @@ writes it. A write that failed may have landed all the same, so that `arun` firs
 record in the log: no amount is lost, and none is counted twice. (A journal that does not give a
 record back as it was stored, its time included, can have one counted twice, never lost.) A child
 run's total that is lower than what the log says by now is older, and is not written.
+
+A raise that opens an ended run again is read in the same way: when its write failed and had landed, or
+another process wrote it, the next `arun` reads in the log that the run is open, and what its calls
+report counts. Proof: "an open run counts each cost that its tools and agents report in this
+process, and once, also when a write of its log failed, in the log or not, and when another process
+wrote the raise that opened it again".
 
 These are not counted:
 
@@ -2714,6 +2726,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The budget bound ([Budget reservations](#budget-reservations-and-crashes)) | spend stays within the budget plus the last call's worst case, crashes included |
 | Paid calls that wait their turn see a spent budget ([Budget reservations](#budget-reservations-and-crashes)) | once the budget is spent, no call of the reply that is still waiting for its turn starts: only those already running go on |
 | What a tool reports survives its process ([Usage and cost](#usage-and-cost)) | what a tool reports while it runs is in the run's log at once, and counted once, so a process killed later in that call loses none of it |
+| A write that fails loses no cost ([Usage and cost](#usage-and-cost)) | an open run counts each cost that its tools and agents report in this process, and once, also when a write of its log failed, in the log or not, and when another process wrote the raise that opened it again |
 | A tool's own bound is counted before it runs ([Budget reservations](#budget-reservations-and-crashes)) | a call whose tool says the most it can cost counts for that until it has ended, so a crash in it, or calls beside it, pass the budget by at most one such call |
 | Agents side by side share a budget ([Agents that call agents](#agents-that-call-agents)) | agents that run side by side together pass the budget of the run that called them by at most one model call, as one agent alone would |
 | Agents that wait keep their money, and the rest waits ([Agents that call agents](#agents-that-call-agents)) | an agent that waits for a person keeps what is left of its share, and no other call of that reply starts or goes on until it is done, so agents that wait add nothing to that one call |

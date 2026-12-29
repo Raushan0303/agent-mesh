@@ -57,6 +57,12 @@ from meshloop.types import AssistantMessage, RunLimits
 
 pytestmark = pytest.mark.asyncio
 
+COUNTED = (
+    "an open run counts each cost that its tools and agents report in this process, and once, also "
+    "when a write of its log failed, in the log or not, and when another process wrote the raise "
+    "that opened it again"
+)
+
 T = TypeVar("T")
 FREE = {"fake": Price(input=0, output=0)}  # the model costs nothing: only the tools do
 
@@ -656,6 +662,7 @@ class FailsOnce(JsonlJournal):
         raise StorageError("no answer from the disk")
 
 
+@pytest.mark.proof(COUNTED)
 @pytest.mark.parametrize("landed", [True, False])
 @pytest.mark.parametrize("kind", ["tool_spent", "tool_output_stored", "tool_finished"])
 async def test_a_write_that_fails_loses_no_cost_and_counts_none_twice(
@@ -691,6 +698,7 @@ async def test_a_write_that_fails_loses_no_cost_and_counts_none_twice(
     assert done.ok and done.cost_usd == pytest.approx(5.0 * len(ran) + 1.0)
 
 
+@pytest.mark.proof(COUNTED)
 @pytest.mark.parametrize("landed", [True, False])
 async def test_a_result_that_could_not_be_stored_leaves_its_cost(landed: bool, tmp_path: Path):
     """The write of the result itself failed. If it is not in the log, the read-only call runs again: both runs were paid."""
@@ -995,10 +1003,13 @@ async def test_costs_that_no_run_will_ever_read_are_not_kept_for_ever(
     """Runs that stop here and go on in another process leave their unread amounts behind. Past a bound the oldest is dropped, and logged."""
     monkeypatch.setattr(_costs, "_MOST_WAITING", 2)
     monkeypatch.setattr(_costs, "_waiting", {})
-    for n in range(3):
-        assert _costs.costs_of(f"left-{n}", "").call(1, f"c{n}").add(0.5, None)
+    left = [_costs.costs_of(f"left-{n}", "") for n in range(3)]
+    first, *others = (run.call(1, f"c{n}") for n, run in enumerate(left))
+    assert all(costs.add(0.5, None) for costs in (first, *others))
     assert [run.take_all()[0].call_id for run in _costs._waiting] == ["c1", "c2"]
     assert "call 'c0' reported a cost of $0.5 that no run counts" in caplog.text
+    # Nothing says that its run has ended: if it goes on here, what it spends from now on counts.
+    assert first.add(0.25, None) and [a.usd for a in left[0].take_all()] == [0.25]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX only: os.fork")
@@ -1023,7 +1034,7 @@ async def test_a_forked_child_can_report_and_takes_no_amount_of_its_parent():
     _, status = await asyncio.to_thread(os.waitpid, pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0
     assert [amount.usd for amount in run.take_all()] == [0.5]
-    run.end()
+    run.end(0)
 
 
 async def test_what_a_tool_spends_after_a_limit_was_raised_counts():

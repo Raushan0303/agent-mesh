@@ -771,6 +771,9 @@ back.
   attempts at its reservation), or with a world by the rest of each trial running at once,
   as above. A custom grader that calls a model by itself, not through
   `GradeContext.journal`, is not counted at all.
+- **What a paid tool had spent and not yet said is in no number** when a crash, a timeout or the end of
+  the budget cuts its call off: not in the report, and not in the budget. In a suite with a budget,
+  give paid tools a `max_cost_usd`: a call that was cut off then counts for its most.
 - **An agent started without `parent=` is not found**, unless the tool reports its cost with
   `child_run_id`: nothing in any log says whose run it is (EV-X1). A run of `Agent.as_tool` or of
   `arun(parent=ctx)` is always found, with a `run_id=` of its own too, if it began in an eval of

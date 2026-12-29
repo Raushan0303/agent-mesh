@@ -716,6 +716,7 @@ async def test_a_budget_that_cannot_bound_a_lost_call_warns_once_per_model(caplo
     assert len(warnings) == 2, warnings
     assert "no price for model 'fake'" in warnings[0]
     assert "max_output_tokens is not" in warnings[1]
+    assert all("side by side can each pass the budget by one such call" in w for w in warnings)
 
 
 # ---------------------------------------------------------------------------------------------

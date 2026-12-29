@@ -16,7 +16,9 @@ call's result: a process that is killed in between would take the amount with it
 
 Once the run has ended its log takes nothing more: a later amount is refused, and the caller logs
 it, so that money never goes missing without a word. A run that ended at a limit and goes on
-because somebody raised that limit takes amounts again (``go_on``).
+because somebody raised that limit takes amounts again (``go_on``). Only the log says which of the
+two it is: another process may have raised the limit, or a write that failed here may have landed.
+So each ``arun`` that reads the log says what it found.
 """
 
 from __future__ import annotations
@@ -229,6 +231,7 @@ class RunCosts:
 
     def __init__(self) -> None:
         self.ended = False
+        self._open_at = 0  # how many records the log had when it was last open, or may have been
         self._unread: dict[CallCosts, None] = {}  # in the order they first reported
         self._unstored: list[Amount] = []  # taken, and in no record yet: oldest first
 
@@ -282,23 +285,29 @@ class RunCosts:
                 if amount.child_run_id == child_run_id and (usd == total or older):
                     self._drop(amount)
 
-    def end(self) -> None:
-        """The log takes no more: name what is not in it, and refuse what still comes."""
+    def end(self, records: int, *, sure: bool = False) -> None:
+        """The log, of so many records, takes no more: name what is not in it, and refuse what
+        still comes. Not when it was open with more records than that: who only asks about a run
+        that has ended holds no lease, so somebody may have raised its limits and gone on
+        meanwhile. ``sure``: nobody can have."""
         with _lock:
-            dropped = self._end()
+            if records < self._open_at and not sure:
+                return
+            self.ended = True
+            dropped = self._forget()
         _log_dropped(dropped, "its run has ended")
 
-    def go_on(self) -> None:
-        """The run had ended, and goes on (``limits_raised``): its log takes amounts again."""
+    def go_on(self, records: int) -> None:
+        """The log, of so many records, is open: it takes amounts, also if the run had ended."""
         with _lock:
-            self.ended = False
+            self.ended, self._open_at = False, records
 
     # These hold ``_lock`` already.
 
     def _hear(self, costs: CallCosts) -> list[_Dropped]:
         self._unread[costs] = None
         _waiting[self] = None
-        return next(iter(_waiting))._end() if len(_waiting) > _MOST_WAITING else []
+        return next(iter(_waiting))._forget() if len(_waiting) > _MOST_WAITING else []
 
     def _taken(self, costs: CallCosts, amounts: tuple[ToolCost, ...]) -> None:
         self._unread.pop(costs, None)
@@ -314,8 +323,7 @@ class RunCosts:
         if not self._unread and not self._unstored:
             _waiting.pop(self, None)
 
-    def _end(self) -> list[_Dropped]:
-        self.ended = True
+    def _forget(self) -> list[_Dropped]:
         dropped = [(amount.call_id, amount.usd) for amount in self._unstored]
         dropped += [(c.call_id, usd) for c in self._unread for usd, _run_id in c._take()]
         self._unstored, self._unread = [], {}

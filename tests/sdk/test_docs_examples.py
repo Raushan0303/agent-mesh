@@ -19,6 +19,7 @@ reason; it is never skipped in silence, and each entry must match exactly one ex
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import logging
 import re
@@ -245,6 +246,17 @@ def test_the_package_example_sets_a_budget_it_can_measure(groq: GroqServer):
     assert result.ok and result.cost_usd is not None
     assert 0 < result.cost_usd <= 0.05
     assert [r["messages"][-1]["role"] for r in groq.requests] == ["user", "tool"]
+
+
+def test_every_class_that_the_readme_names_exists():
+    """It named an OpenAICompatProvider, which is no class of meshloop."""
+    text = re.sub(r"^```.*?^```", "", READMES[0].read_text("utf-8"), flags=re.DOTALL | re.MULTILINE)
+    spans = " ".join(re.findall(r"`([^`\n]+)`", text))
+    named = set(re.findall(r"(?<![\w./-])[A-Z][a-z]+[A-Z]\w*", spans))
+    sources = (ROOT / "src" / "meshloop").rglob("*.py")
+    ours = set(re.findall(r"^class (\w+)", "\n".join(p.read_text("utf-8") for p in sources), re.M))
+    assert len(named & ours) > 10
+    assert named - ours - set(dir(builtins)) <= {"HttpUrl"}  # pydantic's
 
 
 def test_every_example_that_is_not_run_says_why():
