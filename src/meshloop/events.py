@@ -568,9 +568,13 @@ class RunPickedUp(Frozen):
 
     ``pickups`` counts the pickups in a row, this one included, with nothing done in between: no
     reply, no result, no decision (``state.is_progress``). A record that only says that something
-    starts, or what it costs, does not start the count again. A scan whose process survived the
-    pickup (the run raised, or the scan was cancelled) writes a second one that sets the count
-    back. 0: that, or somebody put a run that had been set aside back (``recovery.try_again``).
+    starts, or what it costs, does not start the count again. The pickup that would set the run
+    aside is not counted while its scan drives other runs too, since one of those may end the
+    process: the number then stays as it was. The same goes for one whose request leaves the model a
+    last one, since a crash after that sets the run aside too. A scan whose process
+    survived the pickup (the run raised, or the scan was cancelled) writes a second one that sets the
+    count back. 0: that, or somebody put a run that had been set aside back
+    (``recovery.try_again``).
     """
 
     type: Literal["run_picked_up"] = "run_picked_up"

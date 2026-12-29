@@ -1083,6 +1083,7 @@ class _Player(Hooks):
             "_note_open_agents": self._note_open_agents,
             "_stays_open": self._stays_open,
             "_leave_agent": _no_wait,  # what it counted is in the log
+            "_put_off_again": _no_wait,  # it writes to the agent's own log
             "_key_too_old": self._key_too_old,
             "_send_back": self._send_back,
             "_store_late_costs": self._store_late_costs,

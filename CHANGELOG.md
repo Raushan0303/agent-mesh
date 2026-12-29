@@ -37,19 +37,40 @@ change is listed under "Unreleased".
   run alone after a second crash, or a second stop, in the same model call; `outage_wait=0` goes on with it at once.
   A run whose tool call started another run waits as long as that run (defaults taken 2026-12-29, owner to confirm).
 - `scan` drives the runs that may have killed the last one after the others, as before, but starts the next one as
-  soon as the one before has got something done, and not only once it has ended. They also wait at most 10 seconds
-  for the healthy runs to get something done; only one on its last pickup waits longer. A run that took hours held
-  up all of them. A run that another worker picked up since the scan read its log is now one of them too, so
-  workers that scan together no longer set a healthy run aside with the one that kills. The wait for a cut-off
-  model call holds for an agent of an agent too. A run that a worker drives right now is no longer named as set
-  aside; `set_aside` takes the lease of each run it lists for a moment. A scan over many waiting runs takes half
-  the processor time.
+  soon as the one before has got something done, and not only once it has ended. They also wait at most 10 seconds for
+  the healthy runs to get something done. One on its last pickup waits until no other run of the scan is at work, for
+  10 minutes at most, and then goes on with a pickup that does not count: a run is set aside only for a crash that no
+  other run of the scan can have caused (but for one that got nothing done in its time alone). A run whose model has
+  one or two of its 5 requests left goes before all others, alone, so that no crash of another run takes the last one:
+  that would end it with `error` for good. All such runs together hold up the healthy ones for 60 seconds at most, and
+  then a WARNING names the one that is busy. When it kills the process itself, it is set aside with one left, with any
+  `pickup_limit` but None. After an outage of more than about 43 minutes a worker therefore finishes the open runs one
+  after another. Before, a run that took hours held up all of them. A run that another worker picked up since the scan
+  read its log is now one of them too, so workers that scan together no longer set a healthy run aside with the one
+  that kills. The wait for a cut-off model call holds for an agent of an agent too. A run that a worker drives right
+  now is no longer named as set aside; `set_aside` takes the lease of each run it lists for a moment. A scan over many
+  waiting runs takes half the processor time.
 - Nobody is asked any more what an agent run as a tool did when its run never began and the caller stops. The
   caller begins and ends that run at once, so a process that was only frozen cannot start it later: as `cancelled`
   at a cancel or a stop by a hook, and at its budget when that is spent, where the call waits for a raise. The
   run's first record has `share_usd` 0, and a run with that never acts, so a crash in the middle leaves nothing
   that a scan could drive. This holds when both agents share one journal. With two, a person is asked, as before,
   since a lost journal has no such run either.
+- An agent spends nothing more once a run above it was cancelled, also when that cancel died before it reached the
+  agent: a scan, or an `arun` of the agent alone, reads the logs of the runs above it before each step, and so does
+  every agent below it, also one that a tool of your own starts with a pickled `ToolContext`. And an agent that was
+  kept from beginning stays so when a person raises its own limits (`raise_limits=`): raise its caller's.
+- A run that waits for an agent that a deploy changed: `deploy_check` lists it, also when the agent's run had ended at
+  its budget. Other agents that it waits for go on. When none can, a scan tries it once and then only names it in a
+  WARNING. Each scan left two more records in its log. While the changed agent's run is open, only a version with the old
+  configuration can end it.
+- A scan reads the journal that an `Agent.as_tool` agent has for itself: what that agent got done, and its unanswered
+  requests, count for its caller. Three deploys no longer set such a caller aside while its agent gets further. A
+  journal that does not answer such a read in 5 seconds is left out of that scan, with a WARNING.
+- Workers with different budgets: when one whose budget is spent dies before the end of the run is stored, one without
+  a budget goes on with the run and its agent. Its model no longer reads that the agent "ended with budget". And a
+  run does not end at its budget while another process holds an agent that must be kept from acting: `arun` raises
+  `RunBusyError`, and the next one tries again.
 - Logs of the version before load and go on. An older meshloop can refuse a log that a scan of this one wrote
   (`LogError`, "run_picked_up counts 2 after 0"), so stop the old workers before you start new ones.
 

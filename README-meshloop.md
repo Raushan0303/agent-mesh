@@ -135,9 +135,10 @@ A run whose tool kills the process would kill every `scan` that continues it. So
 runs it may be one after another, after the others: the next one starts once the one before has got
 something done, and none waits more than 10 seconds for the healthy runs, unless the next crash
 would set it aside. After 3 pickups with nothing done (no reply, no result, no decision) it sets a
-run aside. That a paid tool was started again, or has reported a cost, is nothing done.
-`await meshloop.recovery.set_aside(journal)` lists such runs, and `try_again(journal, run_id)` puts
-one back once its cause is fixed. Look at that list: nobody else will. A run that only raises an
+run aside, and also when its own crashes have left its model one last request of the 5. That a paid
+tool was started again, or has reported a cost, is nothing done. `await
+meshloop.recovery.set_aside(journal)` lists such runs, and `try_again(journal, run_id)` puts one
+back once its cause is fixed. Look at that list: nobody else will. A run that only raises an
 exception, during an outage say, is never set aside: each scan tries it again.
 
 ```python

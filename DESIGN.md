@@ -127,7 +127,9 @@ it.
    - A waiting cancel is written first, as `cancel_requested`. Once every cut-off call has a
      result, the run ends `cancelled`, whoever continues it, without being cancelled again.
 5. A budget is set but a call's cost is unknown: stop with `error`.
-6. The cancel event is set, or the log holds `cancel_requested`: stop with `cancelled`.
+6. The cancel event is set, or the log holds `cancel_requested`: stop with `cancelled`. For the run of
+   an agent that goes on by itself, and of those below it, the same when a run above was cancelled, by
+   that run's log (see [Agents that call agents](#agents-that-call-agents)).
 7. The budget is spent, or the run is that of an agent that may not act (a share of $0, see
    [Agents that call agents](#agents-that-call-agents)): stop with `budget`.
    - Then `stop_run` (7b): a hook or a tool stopped the run (`StopRun`): stop with its reason.
@@ -442,16 +444,26 @@ that somebody, once per call:
   would use them all up within seconds, and end every open run for good, for no fault of theirs. So
   a scan holds such a run back as well. The first call that was cut off is repeated at once, because
   most crashes happen once and one crash should delay nothing. After that a scan waits `outage_wait`
-  from the last request, then six times longer each time: 0, 1, 6 and 36 minutes. A run whose cut-off
-  tool call started another run waits as long as that one has to, since the tool asks that run's
-  model again at once. Three pickups with nothing done set the run aside (below), so deaths alone
-  never bring a scan to the end after the fifth request. That end still guards against paying for
-  ever: when calls failed as well, with `pickup_limit=None`, after `try_again`, and for a program that
-  calls `arun` itself. `arun`
-  never waits (the wait after a cut-off call: default taken 2026-12-29, owner to confirm). Proof: "a
-  worker that dies again and again soon after each start ends no open run: a scan waits longer each
-  time before it repeats a model call that ended with its process, and sets the run aside before the
-  last one".
+  from the last request, then six times longer each time: 0, 1, 6 and 36 minutes. A run whose
+  cut-off tool call started another run waits as long as that one has to, since the tool asks that
+  run's model again at once. Deaths under a scan do not bring a run to the end after the fifth
+  request: three pickups with nothing done set it aside (below), and so do four unanswered requests,
+  whatever `pickup_limit` is, when the process died under the last pickup and that one counts. The
+  one request that is left is for the person who puts the run back. A scan sends it by itself only
+  to a run whose four went unanswered with no counted pickup since: in an outage, under a plain
+  `arun`, or beside a run that killed the process. If the last one is cut off as well, the run stays
+  open and set aside, the WARNING says that no request is left, and the run ends with `error` once
+  somebody goes on with it. The requests of an agent below the run count too, those of an
+  `Agent.as_tool` agent also when it has a journal of its own, which the scan then reads.
+  `set_aside` cannot, since it gets no agents: with a high `pickup_limit` only the WARNING of the
+  scan names such a run, and `set_aside` can still list one whose agent has got further since, which
+  a scan goes on with. A tool of your own that runs an agent on another journal is out of sight for
+  both, and that agent can end with `error`. That end still guards against paying for ever: in an
+  outage, with `pickup_limit=None`, and for a program that calls `arun` itself. It also comes when
+  five scans that were cancelled, not killed, each cut off the same call. `arun` never waits (the
+  wait after a cut-off call: default taken 2026-12-29, owner to confirm). Proof: "a worker that dies
+  again and again soon after each start ends no open run: a scan waits longer each time before it
+  repeats a model call that ended with its process, and sets the run aside before the last one".
 - When a tool of one agent runs another on the same journal, a crash leaves both runs open, and the
   parent's tool is what continues the child and takes its answer. A scan that drove the child as
   well would hold its lease when the tool asks for it, and the parent would get `RunBusyError` as
@@ -485,13 +497,14 @@ that somebody, once per call:
   died in the same run and the runs after it were never finished. So a scan writes `run_picked_up`
   to a run's log before it goes on with it, with the number of pickups in a row. Only something done
   starts the count again: a reply of the model, a failed call that the process outlived, a result, a
-  question to a person or what they decided (`state.is_progress`). Something done in a child run that
-  the run waits for counts too, when it is on the same journal. A child with a journal of its own is
-  out of the scan's sight: three deploys while it works set its parent aside, however far it got.
-  `try_again` puts that parent back, and the child goes on from its own log. A record that only says
-  that work starts or what it costs does not (`model_requested`, `tool_started`, `tool_reserved`,
-  `tool_spent`, `run_resumed`, `children_waiting`): a run that kills its process writes those each
-  time. Two things follow:
+  question to a person or what they decided (`state.is_progress`). Something done in a child run
+  that the run waits for counts too, when it is on the same journal. When the child has a journal of
+  its own, that is read as well, if it runs behind an `Agent.as_tool`. A tool of your own that runs
+  an agent on another journal is out of the scan's sight: three deploys while that agent works set
+  the caller aside, however far it got. `try_again` puts that parent back, and the child goes on
+  from its own log. A record that only says that work starts or what it costs does not
+  (`model_requested`, `tool_started`, `tool_reserved`, `tool_spent`, `run_resumed`,
+  `children_waiting`): a run that kills its process writes those each time. Four things follow:
   - Runs whose last pickup came to nothing go on one after another, the fewest pickups first. The
     next one starts once the one before has got something done, by the logs, or has ended. So at
     most one of them can be to blame for the next crash. Those that got something done go on beside
@@ -501,26 +514,77 @@ that somebody, once per call:
     2026-12-29, owner to confirm).
   - The healthy runs go first, all together, and the others start once each healthy one has got
     something done, or 10 seconds later. A healthy run can be in the middle of a model call or a
-    tool that takes an hour, and it held up all the others as long as that. When the process dies
-    while such a run and one of the others are at work, nobody can say which one did it, and both
-    are counted. So one that the next crash would set aside waits for the healthy runs without a
-    limit: a run is set aside only after a crash that no other run in that step can have caused
-    (default taken 2026-12-29, owner to confirm). A run that may be to blame does hold up those
-    behind it while it is in one long step, for as long as its timeout allows, and with `at_once`
-    long runs at work no other run has a place. Several workers that scan at the same moment keep to
-    this as well: when a log shows a pickup that was not there when the scan first read it, the run
-    goes on with these last ones. Proofs: "after a crash, the runs that may have caused it go on one
-    after another, each as soon as the one before has got something done, also when several workers
-    scan at once; and no run is set aside while a worker drives it", and "a healthy run that takes
-    hours over one step does not hold up the runs that may have caused a crash, but for one that the
-    next crash would set aside".
-  - After `PICKUP_LIMIT` (3) pickups in a row a run is **set aside**: no scan picks it up, and each
-    scan names it in a WARNING. `set_aside(journal)` lists these runs with their count and the time
-    of the last pickup, `try_again(journal, run_id)` puts one back, and `arun(run_id=...)` drives
-    one at any time. A worker that drives a run for the third time has written that pickup already,
-    so both take the run's lease for a moment first: a run that somebody drives is not set aside.
-    `scan(..., pickup_limit=)` changes the limit, and None switches it off (default taken
-    2026-12-27, owner to confirm).
+    tool that takes an hour, and it held up all the others as long as that. A run that may be to
+    blame does hold up those behind it while it is in one long step, for as long as its timeout
+    allows, and with `at_once` long runs at work no other run has a place. Several workers that scan
+    at the same moment keep to this as well: when a log shows a pickup that was not there when the
+    scan first read it, the run goes on with these last ones.
+  - **A run is set aside only after a crash that no other run of that scan can have caused.** When
+    the process dies while two runs are at work, nobody can say which one did it, whatever each had
+    got done before. So the pickup that would set a run aside counts only when the scan drives
+    nothing else at that moment, and nothing else starts until the run has got something done. The
+    run waits to be alone: until all others of the scan have ended, those that got something done
+    too. After 10 minutes it goes on beside them, and `run_picked_up` is written with the count as
+    it was. All such runs of a scan share these 10 minutes: they start once the first wait is over, and
+    a run whose turn comes later than that goes on at once. (The pickups before that one do count
+    beside others: they only put the run last.) With
+    `pickup_limit=1` the first pickup is that one, so then every run waits to be alone. The price is
+    that a run which does kill its process, beside others that take longer than 10 minutes, does so
+    again at each scan, 10 minutes or more apart, until it is alone once; they get further in
+    between. The other choice was to leave it until it is alone. That can be never on a busy worker,
+    and most runs on their last pickup are healthy ones that two deploys had stopped (default taken
+    2026-12-29, owner to confirm). A scan knows only the runs it drives itself. A program that also
+    calls `arun`, or a second scan, in the same process can take a run of this one down with it, and
+    that counts.
+  - **A run whose model has few of its 5 requests left goes first, and alone.** A pickup that does
+    not count still sends a request, and after five without a reply the run would end with `error`,
+    for good. Setting it aside before that would hold it to account for crashes that another run may
+    have caused. So a scan begins with these runs, one at a time, before it starts any other: those
+    with one request left, and those with two whose last pickup came to nothing. What such a run
+    does next is ask its model, so the healthy ones wait for one model call each time, and for 60
+    seconds at most, all these runs together. A healthy run gets its reply. One that kills the
+    process does so alone, and is set aside with one request left. A model that never answers holds
+    up nobody after the 60 seconds: the healthy runs go on beside it, and a WARNING names the run.
+    Once one of these runs has its reply and works on, or the 60 seconds are over, those behind it
+    wait until the end of the scan, for the same 10 minutes at most as the runs on their last
+    pickup, and no longer for each other either. A run with two requests left then goes on beside
+    others, and that pickup does not count. One with a single request left does not: it is left for
+    the next scan, with an INFO line. **The price**: no crash of another run in the scan ends a
+    healthy run or sets it aside, but for one whose model takes longer than those 60 seconds: its
+    request, which can be its last, is then open to a crash of the healthy ones. That crash counts
+    as its own, so it can be set aside for it, until `try_again`. And such runs can wait long. While
+    a model of one of them never answers, those with one request left wait for another worker, or
+    for that request to time out. After an outage of more than about 43 minutes every run that was
+    open has used up four requests, and a worker finishes those one after another, not `at_once`.
+    More worker processes make it faster, since each drives another run. (After three failures, or
+    fewer, they go on side by side.) A run that kills its process as soon as its model answers
+    cannot be told from one that three deploys stopped: both are set aside (default taken
+    2026-12-29, owner to confirm).
+  - To see which runs these are, a scan reads the logs of the agents below each run before it starts
+    any. A journal that an agent has for itself gets 5 seconds for each such read. One that does not
+    answer counts as one that cannot be read, a WARNING says so, and this scan does not ask it again.
+    The price: a run whose agent has one request left there can then go on beside others (default
+    taken 2026-12-29, owner to confirm).
+  - Proofs: "after a crash, the runs that may have caused it go on one after another, each as soon
+    as the one before has got something done, also when several workers scan at once; and no run is
+    set aside while a worker drives it", "a healthy run that takes hours over one step holds up the
+    runs that may have caused a crash for 10 seconds, and for 10 minutes, counted once for all of
+    them, those that the next crash would set aside", "a run is set aside only after a crash that no
+    other run of that scan can have caused: beside another run, the pickup that would do it does not
+    count. The exception is a run that was alone, and had got nothing done when its time for that
+    was over", "a run whose model has nearly used up its 5 requests goes on alone, before the other
+    runs of a scan: until its time for that is over, no crash of another run takes its last request,
+    or sets it aside for those that died, also when they were sent by an agent with a journal of its
+    own", and "one that never answers does not stop a scan: the runs whose model has few requests
+    left hold up the healthy ones for 60 seconds, all of them together, and the journal that an
+    agent has for itself for 5 seconds, each with a WARNING".
+  - After `PICKUP_LIMIT` (3) pickups in a row that count, a run is **set aside**: no scan picks it
+    up, and each scan names it in a WARNING. `set_aside(journal)` lists these runs with their count
+    and the time of the last pickup, `try_again(journal, run_id)` puts one back, and
+    `arun(run_id=...)` drives one at any time. A worker that drives a run for the third time has
+    written that pickup already, so both take the run's lease for a moment first: a run that
+    somebody drives is not set aside. `scan(..., pickup_limit=)` changes the limit, and None
+    switches it off (default taken 2026-12-27, owner to confirm).
 
   Only a pickup that nobody came back from counts. When the run raises (a bug in a hook, a service
   that a hook needs is down) or the scan is cancelled, the process is alive, so the run did not kill
@@ -550,7 +614,20 @@ that somebody, once per call:
   continue, since a run continues only with the configuration it started with
   ([Settings](#settings-and-the-fingerprint)). Let them finish first, or give the new release an
   agent with the old configuration as well. Pass it every agent; those behind `Agent.as_tool` are
-  found through the agents that have them.
+  found through the agents that have them. It also lists a run that waits for an agent whose own run
+  had ended at its budget, when the release changed that agent. It looks in the journal it is given
+  only, so it does not see the run of an agent with a journal of its own.
+- A run that waits for an agent that a deploy changed cannot get that agent's result, though its own
+  agent is the same. The other agents that the same reply asked for go on, those whose turn does not
+  come after the changed one. When nothing of the run can go on, a scan tries it once. After that
+  each scan names it in a WARNING and leaves its log as it is, until a version that has the old
+  configuration goes on with it. While the run of the changed agent is open, only such a version can
+  end it: a cancel by another one ends neither run, and the caller then asks a person, whose answer
+  is refused as long as that run is open. Once it is over, as at its budget, a cancel ends the caller.
+  Proof: "a run that waits for an agent that a deploy has changed is in the list of `deploy_check`,
+  also when that agent's run had ended at its budget. Scans go on with the other agents that it waits
+  for, and when none can go on, they leave it alone after one try, with a WARNING, so its log does
+  not grow. A cancel ends it once that agent's run is over".
 
 Both start from the journal's `unfinished(limit, paused=...)`: the ids of the runs whose log has no
 `run_finished`, in order. Every journal of meshloop has it. The databases read one record per run,
@@ -1558,8 +1635,18 @@ share one journal:
   version was cut off there, it left a run like any other. A person was asked, and the next scan
   went on with the child, which paid after the stop. A write that fails is raised, and the parent
   stays open.
+- Only the parent can take that mark away, by giving the child something. A person who raises the
+  limits of the child itself (`raise_limits=`) does not: the child ends all the same.
 - A stop that is no spent budget also ends a child that has begun and had no reply yet, and one that
   only ran short of money: a process that had raised the budget could still open its run again.
+- **The log decides whether the parent was stopped.** Two workers can have different budgets, and the
+  run none in its log. When the one whose budget is spent dies before the parent's `run_finished`, no
+  log says that the parent has ended, so a worker without a budget goes on with it: it stores that
+  the parent waits for the child, and lets the child go on, whichever record was the last. Before, it
+  told the model that the child had "ended with budget", which no log of the parent said, and the
+  work was not done. Once the end is stored, every worker returns it, and only a raise opens it. (Not
+  so for a budget whose spend is unknown: that worker ends the child for good first, so after a death
+  there the model of the next one reads that the child was cancelled and did nothing.)
 
 "No such run" proves nothing when the child has a journal of its own. That one may be lost while the
 parent's is kept, as when it was on the disk of a pod, and the child may have paid before. So a person
@@ -1573,16 +1660,45 @@ A person is also asked when the journal cannot be read, when another process hol
 child's run at that moment (the next `arun` settles it, without an answer), when a hook blocks the
 call, and after three starts that all died there, since something is wrong then. An agent that only
 reads leaves no `tool_started`: a frozen process can still start one after a stop, and that costs
-money but does nothing. And a process that had raised the budget, and was frozen before it went on
-with the child, can still start it when the raised budget has been spent by then. Proofs: "nobody is
-asked what an agent run as a tool did when the journal it shares with the calling run says that its
-run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends
-it. With a journal of its own a person is asked", "a cancel, a hook that stops the calling run, or
-its spent budget keeps an agent run as a tool, one that acts and shares the journal, from beginning
-later: a process that was only frozen, and wakes up to start it, finds a run that is over and does
-nothing", and "when a run stops before an agent it runs has begun, a crash or a refused write at any
-point of the stop leaves no agent that may act: neither a scan nor an arun of that agent makes it
-act, and nobody is asked".
+money but does nothing. A process can also be frozen just before it lets a child go on that was kept
+from acting: it had raised the budget, or has none. Another one ends the parent at its budget
+meanwhile, and writes two more records to the child's log before that. So the first process either
+reads that the parent has ended, which it looks up before it gives anything, or the journal refuses
+what it writes to the child. When those records cannot be written, because the first process still
+has the lease of the child's run, or for any other reason, the parent does not end: its `arun`
+raises (`RunBusyError` for the lease) and it stays open, for the next `arun` or scan to try again. A
+child that this version of the program cannot go on with, after a deploy that changed it, keeps its
+parent open in this way until the old version goes on with it or a cancel ends it. A raise of the
+budget does not help: the child still refuses the changed agent (`ReplayError`). Only two processes
+that go on with one parent at the same moment, both without a lease, could still pass each other
+between these steps. Proofs: "nobody is asked what an agent run as a tool did when the journal it
+shares with the calling run says that its run never began and the calling run stops: after a raise
+of the budget it starts, and a cancel ends it. With a journal of its own a person is asked", "a
+cancel, a hook that stops the calling run, or its spent budget keeps an agent run as a tool, one
+that acts and shares the journal, from beginning later: a process that was only frozen, and wakes up
+to start it, finds a run that is over and does nothing", and "when a run stops before an agent it
+runs has begun, a crash or a refused write at any point of the stop leaves no agent that may act:
+neither a scan nor an arun of that agent makes it act, and nobody is asked", and "a stop counts only
+once a log says so: when a worker with a spent budget dies while it stops a run, a worker without a
+budget goes on with that run and its agent, and once the end is stored none does".
+
+A cancel can die before it reaches the child, or find that somebody else drives it. The parent's log
+says `cancel_requested` then, and the child's says nothing. When a person had been asked about the
+call, a scan goes on with the child as with a run of its own, and it paid. So a run that another one
+started, and that goes on by itself (a scan, or an `arun` without `parent=`), reads the log of the
+run that called it before each step, and of the run above that. If one of them was cancelled, it
+ends as `cancelled`. The agents that it runs, however deep, ask the same question before each of
+their steps: the run hands it down with the call (`ToolContext._stopped`), and no log gets a new
+record for it. That is one read of each log above for a step, and none at all when the run at the
+top drives the others, since its `cancel` reaches them then. A step that is at work when the cancel
+is stored goes on to its end: a model call is paid for. So is every tool call of one reply, also
+those that had not started when the cancel was stored: the log is not read again between them. A
+tool of your own can start an agent with a copy of its context (`pickle`, so another process). A
+copy holds no check, so that agent reads the logs above it by itself, as one does that goes on
+alone. When such a log cannot be read, the run does not go on, and stays open. A parent with a
+journal of its own is not seen. Proof: "once a cancel is in a run's log, an agent below it that goes
+on by itself, by a scan or by an arun of its own, and every agent that this one runs, end before
+their next step, also when the cancel died before it reached them".
 
 A cancel of the parent reaches the child and ends it, also when the parent goes on after a crash. A
 call to a child that only reads leaves nothing in the parent's log until it ends, so the parent looks
@@ -2688,23 +2804,25 @@ whose end only its process knew (a thread that outlived its timeout, a restart t
 is refused by name. One that waited for an agent used as a tool replays from its own log, which says
 that it waited, what for, and what came back; the agent behind the tool is not run, the result says
 so, and names its runs, which can be replayed by themselves. A golden case also says when that agent
-changed. A run that crashed is not refused: the tests replay every row of the
-conformance table, and runs of agents made at random (`tests/sdk/test_evals_replay_random.py`), cut
-off after each of their records, as they are and after another process went on with them. So are
-runs whose agents, paid calls and slow reads were each at another point when their process died, and
-runs whose side effects ran side by side (`sequential_side_effects=False`) as it did. The log says
-where another `arun` went on (`run_resumed`), so the replay does what each one did, up to where that
-one ended, and then goes on in a new one. In three cases a replay can still call a run changed though
-nothing changed. A development version wrote logs before that event existed, and the log of such a run
-does not say where a crash was, among its agents or paid calls. And a read that names no `max_cost_usd`
-can report a cost while calls run beside it, that cost can end the budget, and the process can die
-before the read ends: the log does not say whether the read had begun by then or a hook spent it. That
-happens with the default settings too.
-And with `sequential_side_effects=False` the log does not always say how far each of the calls side by
-side had come when the budget, a cancel or a crash ended the others (4 of about 5,000 runs made at
-random). What a replay prints goes into a CI log, so registered secrets and texts shaped like one are
-hidden in it. `scrub=` scrubs an input one marked part at a time, so the marks on text from outside
-stay on the text they were on.
+changed. A run that crashed is not refused: the tests replay every row of the conformance table, and
+runs of agents made at random (`tests/sdk/test_evals_replay_random.py`), cut off after each of their
+records, as they are and after another process went on with them. So are runs whose agents, paid
+calls and slow reads were each at another point when their process died, and runs whose side effects
+ran side by side (`sequential_side_effects=False`) as it did. The log says where another `arun` went
+on (`run_resumed`), so the replay does what each one did, up to where that one ended, and then goes
+on in a new one. In four cases a replay can still call a run changed though nothing changed. A
+development version wrote logs before that event existed, and the log of such a run does not say
+where a crash was, among its agents or paid calls. And a read that names no `max_cost_usd` can
+report a cost while calls run beside it, that cost can end the budget, and the process can die
+before the read ends: the log does not say whether the read had begun by then or a hook spent it.
+That happens with the default settings too. And with `sequential_side_effects=False` the log does
+not always say how far each of the calls side by side had come when the budget, a cancel or a crash
+ended the others (4 of about 5,000 runs made at random). Last, workers whose agents have different
+budgets can drive one run in turn. A log holds the limits that its run started with and each raise,
+not the stricter ones that a later worker had, so where such a worker stopped at its own budget, a
+replay finds another step there. What a replay prints goes into a CI log, so registered secrets and
+texts shaped like one are hidden in it. `scrub=` scrubs an input one marked part at a time, so the
+marks on text from outside stay on the text they were on.
 
 ## Where each layer plugs in
 
@@ -2841,11 +2959,17 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A run that kills its process cannot stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | a run that kills its process stops the recovery of no other run, and is set aside after 3 pickups in a row with nothing done |
 | A record of a call that starts, or of its cost, hides no run that kills its process ([Recovery after a crash](#recovery-after-a-crash)) | only something done starts the count of a run's pickups again, in the run or in an agent it runs: not that a call starts, and not what it costs |
 | One long run does not hold up the others after a crash ([Recovery after a crash](#recovery-after-a-crash)) | after a crash, the runs that may have caused it go on one after another, each as soon as the one before has got something done, also when several workers scan at once; and no run is set aside while a worker drives it |
-| One long step of a healthy run does not either ([Recovery after a crash](#recovery-after-a-crash)) | a healthy run that takes hours over one step does not hold up the runs that may have caused a crash, but for one that the next crash would set aside |
+| One long step of a healthy run does not either ([Recovery after a crash](#recovery-after-a-crash)) | a healthy run that takes hours over one step holds up the runs that may have caused a crash for 10 seconds, and for 10 minutes, counted once for all of them, those that the next crash would set aside |
+| No run is set aside for what another one did ([Recovery after a crash](#recovery-after-a-crash)) | a run is set aside only after a crash that no other run of that scan can have caused: beside another run, the pickup that would do it does not count. The exception is a run that was alone, and had got nothing done when its time for that was over |
+| The crashes of one run use up the requests of no other ([Recovery after a crash](#recovery-after-a-crash)) | a run whose model has nearly used up its 5 requests goes on alone, before the other runs of a scan: until its time for that is over, no crash of another run takes its last request, or sets it aside for those that died, also when they were sent by an agent with a journal of its own |
+| One model or journal that never answers does not stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | one that never answers does not stop a scan: the runs whose model has few requests left hold up the healthy ones for 60 seconds, all of them together, and the journal that an agent has for itself for 5 seconds, each with a WARNING |
+| A deploy that changes an agent is named by the runs that wait for it ([Recovery after a crash](#recovery-after-a-crash)) | a run that waits for an agent that a deploy has changed is in the list of `deploy_check`, also when that agent's run had ended at its budget. Scans go on with the other agents that it waits for, and when none can go on, they leave it alone after one try, with a WARNING, so its log does not grow. A cancel ends it once that agent's run is over |
 | A crash loop of the worker ends no open run ([Recovery after a crash](#recovery-after-a-crash)) | a worker that dies again and again soon after each start ends no open run: a scan waits longer each time before it repeats a model call that ended with its process, and sets the run aside before the last one |
 | Nobody is asked about a child agent that never started ([Agents that call agents](#agents-that-call-agents)) | nobody is asked what an agent run as a tool did when the journal it shares with the calling run says that its run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends it. With a journal of its own a person is asked |
 | A frozen process that wakes up after a stop starts no agent ([Agents that call agents](#agents-that-call-agents)) | a cancel, a hook that stops the calling run, or its spent budget keeps an agent run as a tool, one that acts and shares the journal, from beginning later: a process that was only frozen, and wakes up to start it, finds a run that is over and does nothing |
 | A stop that is cut off half way leaves no agent that acts ([Agents that call agents](#agents-that-call-agents)) | when a run stops before an agent it runs has begun, a crash or a refused write at any point of the stop leaves no agent that may act: neither a scan nor an arun of that agent makes it act, and nobody is asked |
+| No new step begins below a cancelled run ([Agents that call agents](#agents-that-call-agents)) | once a cancel is in a run's log, an agent below it that goes on by itself, by a scan or by an arun of its own, and every agent that this one runs, end before their next step, also when the cancel died before it reached them |
+| A stop that only one worker knew of stops nothing ([Agents that call agents](#agents-that-call-agents)) | a stop counts only once a log says so: when a worker with a spent budget dies while it stops a run, a worker without a budget goes on with that run and its agent, and once the end is stored none does |
 | A side effect can be checked against the outside system ([A check for a side effect](#a-check-for-a-side-effect)) | a side effect whose tool has a check is checked after it ran and before a person is asked, and a call whose verdict is in the log is never checked or run again |
 | A check cannot cause a second side effect by being asked too early here, nor be overruled in silence ([A check for a side effect](#a-check-for-a-side-effect)) | a check is never asked while an attempt of its call still runs in this process, and where a tool and its check disagree a person decides |
 | A storage failure is a `StorageError`, and the run resumes | a storage failure raises StorageError, and the run resumes once it is fixed |

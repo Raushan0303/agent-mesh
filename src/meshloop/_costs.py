@@ -89,6 +89,11 @@ class CallCosts:
         self._runs: dict[str, float | None] = {}
         self.at_once: AtOnce | None = None
 
+    @property
+    def is_copy(self) -> bool:
+        """Whether this belongs to a copy of a call's context, which is tied to no run."""
+        return self._copy
+
     def add(self, usd: float | None, child_run_id: str | None) -> bool:
         """Note an amount. False: too late, or on a copy, so nobody will count it."""
         with _lock:

@@ -147,8 +147,30 @@ ONE_BY_ONE = (
     "aside while a worker drives it"
 )
 LONG_STEP = (
-    "a healthy run that takes hours over one step does not hold up the runs that may have caused a "
-    "crash, but for one that the next crash would set aside"
+    "a healthy run that takes hours over one step holds up the runs that may have caused a crash for "
+    "10 seconds, and for 10 minutes, counted once for all of them, those that the next crash would "
+    "set aside"
+)
+ALONE = (
+    "a run is set aside only after a crash that no other run of that scan can have caused: beside "
+    "another run, the pickup that would do it does not count. The exception is a run that was alone, "
+    "and had got nothing done when its time for that was over"
+)
+FEW_LEFT = (
+    "a run whose model has nearly used up its 5 requests goes on alone, before the other runs of a "
+    "scan: until its time for that is over, no crash of another run takes its last request, or sets it "
+    "aside for those that died, also when they were sent by an agent with a journal of its own"
+)
+AGENT_CHANGED = (
+    "a run that waits for an agent that a deploy has changed is in the list of `deploy_check`, also "
+    "when that agent's run had ended at its budget. Scans go on with the other agents that it waits "
+    "for, and when none can go on, they leave it alone after one try, with a WARNING, so its log does "
+    "not grow. A cancel ends it once that agent's run is over"
+)
+NO_ANSWER = (
+    "one that never answers does not stop a scan: the runs whose model has few requests left hold up "
+    "the healthy ones for 60 seconds, all of them together, and the journal that an agent has for "
+    "itself for 5 seconds, each with a WARNING"
 )
 NOT_A_FAULT = (
     "a worker that dies again and again soon after each start ends no open run: a scan waits longer "
@@ -169,6 +191,16 @@ ONE_RECORD = (
     "when a run stops before an agent it runs has begun, a crash or a refused write at any point of "
     "the stop leaves no agent that may act: neither a scan nor an arun of that agent makes it act, "
     "and nobody is asked"
+)
+NOT_STOPPED = (
+    "a stop counts only once a log says so: when a worker with a spent budget dies while it stops a "
+    "run, a worker without a budget goes on with that run and its agent, and once the end is stored "
+    "none does"
+)
+CANCEL_HOLDS = (
+    "once a cancel is in a run's log, an agent below it that goes on by itself, by a scan or by an "
+    "arun of its own, and every agent that this one runs, end before their next step, also when the "
+    "cancel died before it reached them"
 )
 CHECKED = (
     "a side effect whose tool has a check is checked after it ran and before a person is asked, "
@@ -2483,8 +2515,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "late-start-with-the-money-of-a-frozen-process",
         LATE_START,
         SHARES_PY,
-        "    if share is None or not left or not share.known:\n",
-        "    if share is None or not left:\n",
+        "    if share is None or not share.known:\n",
+        "    if share is None:\n",
         "a process that was frozen opens the run again with a budget that is long spent, and it pays",
     ),
     Mutant(
@@ -2526,6 +2558,86 @@ MUTANTS: tuple[Mutant, ...] = (
         "            or await child.idle(ctx, kept=spent)\n",
         "",
         "after a crash between the two records nobody ends the agent, and a person is asked",
+    ),
+    Mutant(
+        "half-begun-is-let-go-by-a-raise",
+        ONE_RECORD,
+        AGENT,
+        "        if state.share_usd == NOTHING and finished is None:\n",
+        "        if False:\n",
+        "a person raises the agent's own budget, and it pays after its caller was stopped",
+    ),
+    Mutant(
+        "unstored-stop-holds-for-a-worker-without-a-budget",
+        NOT_STOPPED,
+        SHARES_PY,
+        "    if left is None and state.share_usd == NOTHING and stopped_by_its_caller(state, own):\n",
+        "    if False:\n",
+        "the model reads that a budget is spent which the run does not have, and the work is not done",
+    ),
+    Mutant(
+        "unstored-stop-that-was-stored-since",
+        NOT_STOPPED,
+        AGENT,
+        "        if lets_go and await agent._caller_stopped(self.state, ended=True):\n",
+        "        if False:\n",
+        "a process that was frozen lets the agent of a run go on that has ended meanwhile",
+    ),
+    Mutant(
+        "unstored-stop-that-is-stored-just-now",
+        NOT_STOPPED,
+        AGENT,
+        "                        await self._put_off_again(run, last)\n",
+        "                        pass\n",
+        "a process that is frozen after its last look still lets the agent of an ended run go on",
+    ),
+    Mutant(
+        "unstored-stop-ends-over-a-busy-agent",
+        NOT_STOPPED,
+        AGENT,
+        "                await child.put_off(call, ctx)\n",
+        "                await child.never_start(call, ctx, for_good=False)\n",
+        "a run ends though another process holds its agent, which then goes on and pays",
+    ),
+    Mutant(
+        "unstored-stop-waits-for-an-agent-that-went-on",
+        NOT_STOPPED,
+        AGENT,
+        "            if call.id not in run.put_off or ctx.idempotency_key in over:\n",
+        "            if call.id not in run.put_off:\n",
+        "a run whose agent has ended by itself can never end at its budget",
+    ),
+    Mutant(
+        "cancel-of-the-caller-is-not-read",
+        CANCEL_HOLDS,
+        AGENT,
+        "                run.stopped = functools.partial(self._caller_stopped, run.state)\n",
+        "                pass\n",
+        "a cancel dies before it reaches the agent, and the next scan lets that agent pay",
+    ),
+    Mutant(
+        "cancel-of-the-caller-is-read-one-level-up-only",
+        CANCEL_HOLDS,
+        AGENT,
+        "            started = first if isinstance(first, RunStarted) else None\n",
+        "            started = None\n",
+        "an agent two levels below a cancelled run goes on, and pays",
+    ),
+    Mutant(
+        "cancel-of-the-caller-is-not-handed-down",
+        CANCEL_HOLDS,
+        AGENT,
+        "                run.stopped = parent._stopped\n",
+        "                pass\n",
+        "an agent below one that goes on by itself never hears of the cancel, and pays",
+    ),
+    Mutant(
+        "cancel-of-the-caller-is-lost-in-a-copy",
+        CANCEL_HOLDS,
+        AGENT,
+        "            if parent is not None and not parent._costs.is_copy:\n",
+        "            if parent is not None:\n",
+        "an agent that got a pickled context pays after the run that called it was cancelled",
     ),
     Mutant(
         "child-of-another-object-of-the-journal-is-asked-about",
@@ -3694,15 +3806,15 @@ MUTANTS: tuple[Mutant, ...] = (
         "poison-is-never-set-aside",
         POISON,
         RECOVERY,
-        "        if self.limit is not None and before >= self.limit:\n",
-        "        if False:\n",
+        "            if before >= self.limit:\n",
+        "            if False:\n",
         "a run that kills its process is picked up for ever, and every scan dies in it",
     ),
     Mutant(
         "poison-count-never-rises",
         POISON,
         RECOVERY,
-        "        self.written = self._event(before + 1)\n",
+        "        self.written = self._event(before + 1 if counts else before)\n",
         "        self.written = self._event(1)\n",
         "each pickup counts as the first one, so no run ever reaches the limit",
     ),
@@ -3718,7 +3830,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "poison-goes-on-beside-the-others",
         POISON,
         RECOVERY,
-        "        if last is not None and last.pickups and not self.suspect:\n",
+        "        if (last is not None and last.pickups) or self.is_last(before):\n",
         "        if False:\n",
         "a run that may have killed the last scan is driven at the same time as the healthy ones",
     ),
@@ -3726,7 +3838,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "poison-ignores-the-progress-of-a-child",
         DONE_COUNTS,
         RECOVERY,
-        "    if last is None or last.child_records != child_records:\n",
+        "    if last is None or _got_further(last, child_records):\n",
         "    if last is None:\n",
         "a parent whose child run gets further with each scan is set aside all the same",
     ),
@@ -3750,8 +3862,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "poison-hides-in-a-child",
         DONE_COUNTS,
         RECOVERY,
-        "            total += sum(is_progress(record.event) for record in child.records)\n",
-        "            total += len(child.records)\n",
+        "            done += sum(is_progress(record.event) for record in child.records) + below[0]\n",
+        "            done += len(child.records) + below[0]\n",
         "a child that writes that its work starts counts as one that got further",
     ),
     Mutant(
@@ -3766,23 +3878,23 @@ MUTANTS: tuple[Mutant, ...] = (
         "blame-on-all-that-go-on-together",
         ONE_BY_ONE,
         RECOVERY,
-        "            await pickup.came_to_something(journal, run_id, tasks[run_id])\n",
-        "",
+        "            await behind(run_id, pickup, max(alone_by, soon) if limited else None)\n    return",
+        "    return",
         "the runs that may have killed the last scan go on together, and nobody can say which did",
     ),
     Mutant(
         "blame-until-the-run-has-ended",
         ONE_BY_ONE,
         RECOVERY,
-        "                if self.written and not await _came_to_nothing(",
-        "                if False and not await _came_to_nothing(",
+        "                if self.written and (\n",
+        "                if False and (\n",
         "one deploy, and a run that takes hours holds up all the others the scan had picked up",
     ),
     Mutant(
         "blame-misses-what-another-worker-picked-up",
         ONE_BY_ONE,
         RECOVERY,
-        "        self.check(last, before)\n",
+        "        self.check(last, before, tries, _counted(run.state.events))\n",
         "",
         "workers that scan together drive a healthy run beside the one that kills, three times",
     ),
@@ -3792,7 +3904,7 @@ MUTANTS: tuple[Mutant, ...] = (
         RECOVERY,
         "        async with journal.lease(run_id):\n"
         "            log = await _read(journal, run_id)\n"
-        "            pickup.check(log.last_pickup, await _came_to_nothing(journal, log))\n",
+        "            pickup.check(log.last_pickup, *await _came_to_nothing(journal, log, agents, pickup.own))\n",
         "        raise\n",
         "a scan says that a run is set aside while another worker is about to finish it",
     ),
@@ -3813,12 +3925,164 @@ MUTANTS: tuple[Mutant, ...] = (
         "one model call that takes an hour holds up every run of the last scan",
     ),
     Mutant(
-        "long-step-beside-a-last-pickup",
+        "long-step-holds-up-a-last-pickup",
         LONG_STEP,
         RECOVERY,
-        "                await others\n",
-        "                pass\n",
+        "                await asyncio.wait(at_work, timeout=max(0.0, left))\n",
+        "                await asyncio.wait(at_work)\n",
+        "a run on its last pickup waits for as long as any other run takes",
+    ),
+    Mutant(
+        "long-step-has-a-wait-for-each",
+        LONG_STEP,
+        RECOVERY,
+        "                left = alone_by - asyncio.get_running_loop().time()\n",
+        "                left = _ALONE_S\n",
+        "thirty runs on their last pickup wait 10 minutes each, one after another",
+    ),
+    Mutant(
+        "long-step-holds-up-a-caller-whose-agent-got-further",
+        LONG_STEP,
+        RECOVERY,
+        "            raise _IsSuspect(before)\n",
+        "            raise _IsSuspect(last.pickups if last else before)\n",
+        "a run whose agent got further waits as if the next crash would set it aside",
+    ),
+    Mutant(
+        "alone-is-not-asked",
+        ALONE,
+        RECOVERY,
+        "        counts = not (beside and (self.is_last(before) or tries >= MODEL_ATTEMPTS - 2))\n",
+        "        counts = True\n",
         "a run on its last pickup is set aside for a crash that a run beside it may have caused",
+    ),
+    Mutant(
+        "alone-is-not-waited-for",
+        ALONE,
+        RECOVERY,
+        "                left = alone_by - asyncio.get_running_loop().time()\n",
+        "                left = 0.0\n",
+        "a run on its last pickup starts beside the others at once, and may take them down with it",
+    ),
+    Mutant(
+        "alone-not-with-a-limit-of-one",
+        ALONE,
+        RECOVERY,
+        "(last is not None and last.pickups) or self.is_last(before):\n",
+        "(last is not None and last.pickups):\n",
+        "with a limit of one pickup, one crash sets aside every run that was at work",
+    ),
+    Mutant(
+        "few-left-goes-with-the-others",
+        FEW_LEFT,
+        RECOVERY,
+        "                    short.add(run_id)\n",
+        "                    pass\n",
+        "a healthy run never gets a turn of its own, and a run that kills uses up its requests",
+    ),
+    Mutant(
+        "few-left-sends-the-last-one-beside-others",
+        FEW_LEFT,
+        RECOVERY,
+        "        if beside and tries >= MODEL_ATTEMPTS - 1:\n",
+        "        if False:\n",
+        "the last request of a run is sent beside a run that may take the process down",
+    ),
+    Mutant(
+        "few-left-counts-a-crash-of-a-run-that-joined",
+        FEW_LEFT,
+        RECOVERY,
+        "        beside = bool(self.beside()) or not self.suspect\n",
+        "        beside = bool(self.beside())\n",
+        "after an outage, one crash sets aside every run that was at work",
+    ),
+    Mutant(
+        "few-left-takes-every-pickup-for-a-counted-one",
+        FEW_LEFT,
+        RECOVERY,
+        "            return last.pickups > event.pickups\n",
+        "            return True\n",
+        "a run is set aside for its fourth request, which a run beside it took down",
+    ),
+    Mutant(
+        "few-left-does-not-see-another-journal",
+        FEW_LEFT,
+        RECOVERY,
+        "        its_journal = behind[0].journal if behind else journal\n",
+        "        its_journal = journal\n",
+        "an agent with a journal of its own ends with an error after the crashes of another run",
+    ),
+    Mutant(
+        "changed-agent-is-tried-for-ever",
+        AGENT_CHANGED,
+        RECOVERY,
+        "        if isinstance(log.records[-1].event, RunPickedUp) and (\n",
+        "        if False and (\n",
+        "each scan leaves two records more in a run that no agent here can continue",
+    ),
+    Mutant(
+        "changed-agent-is-no-news-for-a-deploy",
+        AGENT_CHANGED,
+        RECOVERY,
+        "            if child.state.finished is not None:\n                return True\n",
+        "            if False:\n                return True\n",
+        "a deploy strands a run, and the check before it said that it strands nothing",
+    ),
+    Mutant(
+        "changed-agent-outlives-a-cancel",
+        AGENT_CHANGED,
+        RECOVERY,
+        "    if log.state.cancel_requested or await agent._caller_stopped(log.state):\n",
+        "    if await agent._caller_stopped(log.state):\n",
+        "a cancelled run whose agent changed is never ended by a scan",
+    ),
+    Mutant(
+        "changed-agent-holds-up-the-one-beside-it",
+        AGENT_CHANGED,
+        RECOVERY,
+        "outage_wait):\n                        return None\n",
+        "outage_wait):\n                        pass\n",
+        "an agent that no deploy has changed is never gone on with, since its caller has a changed one",
+    ),
+    Mutant(
+        "changed-agent-is-tried-for-the-one-behind-it",
+        AGENT_CHANGED,
+        RECOVERY,
+        "        if call not in next_up:\n            continue\n",
+        "",
+        "each scan leaves two records more in a run whose next agent has to wait for the changed one",
+    ),
+    Mutant(
+        "no-answer-stops-the-healthy-runs",
+        NO_ANSWER,
+        RECOVERY,
+        "                await behind(run_id, pickup, first_by)\n",
+        "                await behind(run_id, pickup, None)\n",
+        "one model that never answers keeps every healthy run from being continued",
+    ),
+    Mutant(
+        "no-answer-stops-those-that-come-late",
+        NO_ANSWER,
+        RECOVERY,
+        "            await behind(run_id, pickup, max(alone_by, soon) if limited else None)\n",
+        "            await behind(run_id, pickup, None)\n",
+        "one model that never answers keeps the runs behind it at the end from being continued",
+    ),
+    Mutant(
+        "no-answer-of-an-agents-own-journal-stops-the-scan",
+        NO_ANSWER,
+        RECOVERY,
+        "        return None if journal is self.scanned else _OWN_JOURNAL_S\n",
+        "        return None\n",
+        "the journal that one agent has for itself hangs, and no run of the scan is ever begun",
+    ),
+    Mutant(
+        "alone-takes-a-count-of-zero-for-progress",
+        ALONE,
+        RECOVERY,
+        "                    last is None\n",
+        "                    not log.pickups\n",
+        "with a limit of one pickup, all runs behind one whose pickup does not count start together",
     ),
     Mutant(
         "crash-loop-asks-at-once",
@@ -3827,6 +4091,14 @@ MUTANTS: tuple[Mutant, ...] = (
         "    cut_off = isinstance(last.event, ModelRequested | CompactionRequested)\n",
         "    cut_off = False\n",
         "five deaths within seconds use up every request of each open run",
+    ),
+    Mutant(
+        "crash-loop-with-a-high-limit",
+        NOT_A_FAULT,
+        RECOVERY,
+        "    return pickups > 0 and tries >= MODEL_ATTEMPTS - 1\n",
+        "    return False\n",
+        "a run whose limit is high, or that was put back, sends its last request and ends for good",
     ),
     Mutant(
         "crash-loop-asking-is-progress",

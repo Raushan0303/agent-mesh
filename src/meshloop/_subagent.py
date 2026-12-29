@@ -156,12 +156,13 @@ class AgentTool(Tool):
         """Whether the calling run can go on with a run that used up what it was given. Not when
         that run was alone, had all there is for it, and still did nothing: then it has ended for
         good. One that waited for a person meanwhile ran under what it was given before, so it is
-        asked whether what there is now would let it go on."""
+        asked whether what there is now would let it go on. So is every one when this run has no
+        budget: only one that was kept from beginning can go on then."""
         share, left = ctx._share, ctx.budget_left_usd
-        if share is None or left is None:
+        if share is None:
             return False
         did_something = result.cost_usd is None or result.cost_usd > share.counted_usd
-        if share.together or left == 0.0 or did_something:
+        if left is not None and (share.together or left == 0.0 or did_something):
             return True
         # This log need not say yet that it waits for the run. Once it does, there is more to give.
         told = dataclasses.replace(ctx, _share=dataclasses.replace(share, known=True))
@@ -254,6 +255,20 @@ class AgentTool(Tool):
         Returns why it could not be done, if so (that process has the run's lease by now, say):
         nobody knows then what the call will do. Raises when a later try can tell: a write failed, or
         the run may not act and only its end is missing."""
+        try:
+            await self._begin_and_end(call, ctx, for_good=for_good)
+        except Exception as exc:
+            if isinstance(exc, StorageError) or await self.idle(ctx, kept=True):
+                raise
+            return _redact_urls(_exception_text(exc))  # it is stored, as a result would be
+        return None
+
+    async def put_off(self, call: ToolCall, ctx: ToolContext) -> None:
+        """``never_start``, until there is more to give, for a run that it had ended before. Raises
+        whatever keeps it from that: then the run could still go on."""
+        await self._begin_and_end(call, ctx, for_good=False)
+
+    async def _begin_and_end(self, call: ToolCall, ctx: ToolContext, *, for_good: bool) -> None:
         share = ctx._share or Share(0.0, together=False, others=False, raised=False)
         nothing = dataclasses.replace(
             ctx,
@@ -261,16 +276,10 @@ class AgentTool(Tool):
             _cancel=_cancelled() if for_good else None,
             _share=dataclasses.replace(share, never=True),
         )
-        try:
-            task = self.parse(call.arguments)["input"]
-            await self.agent.arun(
-                task, run_id=ctx.idempotency_key, parent=nothing, cancel=nothing._cancel
-            )
-        except Exception as exc:
-            if isinstance(exc, StorageError) or await self.idle(ctx, kept=True):
-                raise
-            return _redact_urls(_exception_text(exc))  # it is stored, as a result would be
-        return None
+        task = self.parse(call.arguments)["input"]
+        await self.agent.arun(
+            task, run_id=ctx.idempotency_key, parent=nothing, cancel=nothing._cancel
+        )
 
     async def started(self, ctx: ToolContext) -> bool:
         """Whether the call's run is in the agent's journal."""

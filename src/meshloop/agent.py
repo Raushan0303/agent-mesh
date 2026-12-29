@@ -1218,14 +1218,21 @@ class Agent:
             await run.begin(input, approvals, outcomes, raise_limits, parent)
             if opened is not None:
                 await opened(run)
+            if parent is not None and not parent._costs.is_copy:
+                run.stopped = parent._stopped
+            elif run.state.started is not None and run.state.started.parent_run_id is not None:
+                # Its caller does not drive it now, so only that one's log can say that it stopped.
+                run.stopped = functools.partial(self._caller_stopped, run.state)
             while run.state.finished is None:
                 await self._store_late_costs(run)  # first: the decision counts them
                 before = len(run.state.events)
                 cancelled = _is_set(cancel)
+                if run.stopped is not None and not cancelled:
+                    cancelled = await run.stopped()
                 action = self._decide(run.state, cancelled=cancelled, now=time.time())
                 if isinstance(action, CallModel) and action.count:
                     counted = await self._count(run.state)
-                    cancelled = _is_set(cancel)  # counting takes time: it may have come since
+                    cancelled = cancelled or _is_set(cancel)  # it may have come since
                     action = self._decide(
                         run.state, cancelled=cancelled, counted=counted, now=time.time()
                     )
@@ -1245,6 +1252,8 @@ class Agent:
                         await self._note_open_agents(run, last.number, calls, errors, ends=True)
                         _raise_first(errors, run.run_id)
                         action = self._decide(run.state, cancelled=cancelled, now=time.time())
+                    if isinstance(action, Finish) and action.reason is StopReason.BUDGET:
+                        await self._put_off_again(run, last)
                 match action:
                     case Finish():
                         await run.finish(action)
@@ -1295,6 +1304,28 @@ class Agent:
                         )
                     )
             return run.result()
+
+    async def _caller_stopped(self, state: RunState, *, ended: bool = False) -> bool:
+        """Whether the run that called this one, or one above that, was cancelled, by its log. The
+        cancel can have died, or found this run busy, before it reached it. Whoever goes on with this
+        run by itself, a scan or a person, must not let it spend more then, nor an agent that it runs
+        (``_Run.stopped``). ``ended``: also whether the run that called this one is over for another
+        reason. A caller with a journal of its own is not seen."""
+        started = state.started
+        while started is not None and started.parent_run_id is not None:
+            events = [r.event for r in await self.journal.load(started.parent_run_id)]
+            if not events:
+                return False
+            if any(isinstance(event, CancelRequested) for event in events):
+                return True
+            last = events[-1]
+            if isinstance(last, RunFinished) and (
+                ended or last.stop_reason is StopReason.CANCELLED
+            ):
+                return True
+            first, ended = events[0], False
+            started = first if isinstance(first, RunStarted) else None
+        return False
 
     def get(self, run_id: str) -> RunResult | None:
         """Blocking version of ``aget``."""
@@ -2569,6 +2600,24 @@ class Agent:
             return await child.never_start(call, ctx, for_good=not spent)
         return None
 
+    async def _put_off_again(self, run: _Run, turn: Turn) -> None:
+        """Before the run ends at its budget: an earlier process kept some of its agents from acting,
+        until there was more to give. One that had more, and was frozen right before it wrote that to
+        the agent's log, would let the agent go on after this end. So write to that log first: the
+        journal then refuses the late record. When that cannot be done (that process still has the
+        lease of the agent's run, say), this raises, and the run stays open for another try. An agent
+        that has gone on since is left out: its own log said how it stands (``_note_open_agents``)."""
+        over = {run.key_of(call, turn.number) for call in turn.pending if call.id in run.ended}
+        for wait in run.state.child_waits.values():
+            if wait.note != NOT_STARTED:
+                over.add(wait.run_id)
+        for call in turn.pending:
+            child, ctx = self.toolbox.get(call.name), run.context(call, turn.number)
+            if call.id not in run.put_off or ctx.idempotency_key in over:
+                continue
+            if isinstance(child, AgentTool):
+                await child.put_off(call, ctx)
+
     async def _stays_open(
         self,
         run: _Run,
@@ -3581,6 +3630,11 @@ class _Run:
         self.taken_up = self.cut_off_turn
         self.unasked = False
         self.ended: set[str] = set()
+        # The calls whose agent an earlier drive kept from acting (Agent._put_off_again).
+        waits = self.state.child_waits.values()
+        self.put_off = {wait.call_id for wait in waits if wait.note == NOT_STARTED}
+        # Asks the logs of the runs above whether one was cancelled. None: nobody has to.
+        self.stopped: Callable[[], Awaitable[bool]] | None = None
         # Whether the log has to say that another arun went on with that turn (RunResumed). It
         # says so already after a pause.
         paused = bool(records) and isinstance(records[-1].event, RunPaused)
@@ -3627,6 +3681,10 @@ class _Run:
         decisions, reports = await self.check(input, approvals, outcomes, parent)
         raised = self._check_raise(raise_limits, parent) or self.given_by(parent)
         agent = self.agent
+        kept = self.state.share_usd == NOTHING  # the caller was about to stop
+        lets_go = kept and raised is not None and raised.share_usd != NOTHING
+        if lets_go and await agent._caller_stopped(self.state, ended=True):
+            raised = None  # it did stop, and the process that calls now was frozen since
         if input is not None and not self.state.events:
             text, outside = _split_input(input, parent)
             left = parent.budget_left_usd if parent is not None else None
@@ -3749,6 +3807,8 @@ class _Run:
         state, agent, finished = self.state, self.agent, self.state.finished
         if not state.events:
             raise ValueError("a new run has no limits to raise: set them on the Agent")
+        if state.share_usd == NOTHING and finished is None:
+            return None  # it may not act, and only its caller can change that: it ends now
         full = finished is not None and finished.stop_reason is StopReason.CONTEXT_FULL
         now, compacts = agent._limits(state), agent.compaction is not None
         new = raised_limits(asked, now, full=full, compacts=compacts)
@@ -4103,6 +4163,7 @@ class _Run:
             _costs=self.costs.call(turn, call.id),
             _cancel=cancel,
             _share=Share(counted, together, others, state.raised.budget_usd is not None, known),
+            _stopped=self.stopped,
         )
 
     def key_of(self, call: ToolCall, turn: int) -> str:

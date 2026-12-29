@@ -86,12 +86,18 @@ def given_by_parent(
 
     Only a caller whose log says that it waits for the run may give it more. A process that was
     frozen just before it began the run does not know that another one has stopped the caller since:
-    what it has ``left`` is long spent."""
+    what it has ``left`` is long spent. A caller without a budget (``left`` is None) has nothing to
+    give, but a run that may not act yet (``NOTHING``) goes on under it: another process, which had a
+    budget, was about to stop the caller, and died before the caller's log said so."""
     if share is not None and share.never and stopped_by_its_caller(state, own):
         return LimitsRaised(
             limits=RunLimits(), by_parent=True, share_usd=NOTHING
         )  # to end for good
-    if share is None or not left or not share.known:
+    if share is None or not share.known:
+        return None
+    if left is None and state.share_usd == NOTHING and stopped_by_its_caller(state, own):
+        return LimitsRaised(limits=RunLimits(), by_parent=True)
+    if not left:
         return None
     if now.budget_usd is None and state.share_usd != NOTHING:
         return None

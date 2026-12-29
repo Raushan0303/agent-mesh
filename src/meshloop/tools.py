@@ -47,6 +47,7 @@ import typing
 import weakref
 from collections.abc import (
     AsyncGenerator,
+    Awaitable,
     Callable,
     Collection,
     Generator,
@@ -133,15 +134,18 @@ class ToolResult:
 
 
 class _Tied:
-    """What ties a ``ToolContext`` to its run: where its costs go, the run's cancel, and what an
-    agent that the call runs may spend. Not fields of it, so ``asdict``, ``==``, ``repr`` and a
-    copy see the call's facts alone. They are ``InitVar``s of it, which ``dataclasses.replace``
-    hands on to the context it makes."""
+    """What ties a ``ToolContext`` to its run: where its costs go, the run's cancel, what an agent
+    that the call runs may spend, and whether a run above it was cancelled. Not fields of it, so
+    ``asdict``, ``==``, ``repr`` and a copy see the call's facts alone. They are ``InitVar``s of it,
+    which ``dataclasses.replace`` hands on to the context it makes."""
 
-    __slots__ = ("_cancel", "_costs", "_share")
+    __slots__ = ("_cancel", "_costs", "_share", "_stopped")
     _costs: CallCosts
     _cancel: asyncio.Event | None  # ``arun(cancel=)``: stopping a run stops its agents too
     _share: Share | None
+    # Reads whether a run above was cancelled, by its log. None when that one drives this run: its
+    # ``_cancel`` says it then.
+    _stopped: Callable[[], Awaitable[bool]] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,13 +196,19 @@ class ToolContext(_Tied):
     _costs: InitVar[CallCosts | None] = None
     _cancel: InitVar[asyncio.Event | None] = None
     _share: InitVar[Share | None] = None
+    _stopped: InitVar[Callable[[], Awaitable[bool]] | None] = None
 
     def __post_init__(
-        self, _costs: CallCosts | None, _cancel: asyncio.Event | None, _share: Share | None
+        self,
+        _costs: CallCosts | None,
+        _cancel: asyncio.Event | None,
+        _share: Share | None,
+        _stopped: Callable[[], Awaitable[bool]] | None,
     ) -> None:
         object.__setattr__(self, "_costs", CallCosts() if _costs is None else _costs)
         object.__setattr__(self, "_cancel", _cancel)
         object.__setattr__(self, "_share", _share)
+        object.__setattr__(self, "_stopped", _stopped)
 
     def __reduce__(self) -> tuple[Any, ...]:
         # A lock and an event cannot be pickled, and in another process they would mean nothing.

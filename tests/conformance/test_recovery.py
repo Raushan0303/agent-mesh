@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import sys
@@ -40,6 +41,7 @@ from meshloop import (
     StorageError,
     ToolCall,
     ToolContext,
+    _costs,
     tool,
 )
 from meshloop.agent import MODEL_ATTEMPTS, _Run
@@ -550,22 +552,35 @@ async def test_a_long_run_does_not_hold_up_the_others_that_may_be_to_blame(monke
 
 
 LONG_STEP = (
-    "a healthy run that takes hours over one step does not hold up the runs that may have caused a "
-    "crash, but for one that the next crash would set aside"
+    "a healthy run that takes hours over one step holds up the runs that may have caused a crash for "
+    "10 seconds, and for 10 minutes, counted once for all of them, those that the next crash would "
+    "set aside"
+)
+ALONE = (
+    "a run is set aside only after a crash that no other run of that scan can have caused: beside "
+    "another run, the pickup that would do it does not count. The exception is a run that was alone, "
+    "and had got nothing done when its time for that was over"
+)
+FEW_LEFT = (
+    "a run whose model has nearly used up its 5 requests goes on alone, before the other runs of a "
+    "scan: until its time for that is over, no crash of another run takes its last request, or sets it "
+    "aside for those that died, also when they were sent by an agent with a journal of its own"
 )
 
 
 @pytest.mark.proof(LONG_STEP)
-@pytest.mark.parametrize("limit", [PICKUP_LIMIT, None])
-async def test_a_healthy_run_in_a_long_step_holds_up_only_a_run_on_its_last_pickup(
-    monkeypatch, limit
+@pytest.mark.parametrize("limit, minutes", [(PICKUP_LIMIT, 10), (PICKUP_LIMIT, 0), (None, 10)])
+async def test_a_healthy_run_in_a_long_step_does_not_hold_up_the_others_for_long(
+    monkeypatch, limit, minutes
 ):
     """Run z got something done since its last pickup, so it goes on with the first, and its model then
     takes hours over one reply. All runs of the last scan that had not were held up as long as that.
-    Run c is on its last pickup: were it at work beside z when the process dies, it would be set
-    aside for what z may have done."""
+    Run c is on its last pickup, so it waits longer, for z to end. When that takes too long, it goes
+    on beside z, with a pickup that does not count."""
     monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
     monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.1)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", minutes * 60, raising=False)
+    waits = limit is not None and minutes > 0
     journal = MemoryJournal()
     for name, times in {"a": 1, "b": 1, "c": PICKUP_LIMIT - 1, "z": 0}.items():
         await crashed(journal, name, f"email {name}", ASKED)
@@ -578,7 +593,7 @@ async def test_a_healthy_run_in_a_long_step_holds_up_only_a_run_on_its_last_pick
             name = str(request.messages[1].content)[-1]
             if name not in order:
                 order.append(name)
-            elif name == ("b" if limit else "c"):  # its second request: it is about to end
+            elif name == ("b" if waits else "c"):  # its second request: it is about to end
                 suspects_done.set()
             if name == "z":
                 await answers.wait()
@@ -590,11 +605,238 @@ async def test_a_healthy_run_in_a_long_step_holds_up_only_a_run_on_its_last_pick
     async with asyncio.timeout(HANG_S):
         await suspects_done.wait()
     await asyncio.sleep(0.3)  # many looks later
-    assert await journal.unfinished() == (["c", "z"] if limit else ["z"])
-    assert order == (["z", "a", "b"] if limit else ["z", "a", "b", "c"])
+    assert await journal.unfinished() == (["c", "z"] if waits else ["z"])
+    assert order == (["z", "a", "b"] if waits else ["z", "a", "b", "c"])
     answers.set()
     async with asyncio.timeout(HANG_S):
         assert [result.run_id for result in await scanning] == ["a", "b", "c", "z"]
+    log = [r.event for r in await journal.load("c")]
+    last = [event.pickups for event in log if isinstance(event, RunPickedUp)][-1]
+    assert last == (PICKUP_LIMIT if waits or limit is None else PICKUP_LIMIT - 1)
+
+
+def suspected(
+    workers: Workers, kills: dict[str, Callable[[], Awaitable[object]]], slow: dict[str, float]
+) -> Agent:
+    """The agent of a worker. The runs named in ``kills`` kill it from a tool that only reads, once
+    what they wait for there is over. The model of the others takes as long as ``slow`` says."""
+
+    @tool
+    async def deadly(to: str) -> str:
+        """Read a file, with a library that crashes on it."""
+        await kills[to]()
+        await workers.die()
+        return "never"
+
+    class Asks(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            name = str(request.messages[0].content)
+            if name in kills:
+                return calls(call("deadly", {"to": name}, id="c1"))
+            await asyncio.sleep(slow.get(name, 0.0))
+            return reply("fine")
+
+    return Agent("m", provider=Asks(), tools=[deadly], journal=workers.journal)
+
+
+async def at_once() -> None:
+    """What a run waits for that kills its worker right away."""
+
+
+async def left_open(journal: Mortal, run_id: str, keep: int, pickups: int) -> None:
+    """A run of ``suspected`` whose process died after ``keep`` records, and then so many scans of it
+    with nothing done."""
+    dying = Workers(Mortal())
+    agent = suspected(dying, {run_id: at_once}, {})
+    await dying.run(lambda: agent.arun(run_id, run_id=run_id))
+    for record in (await dying.journal.load(run_id))[:keep]:
+        await journal.append(run_id, record)
+    await picked_up(journal, run_id, pickups)
+
+
+@pytest.mark.proof(ALONE)
+@pytest.mark.parametrize("beside", [False, True])
+async def test_a_run_is_not_set_aside_for_what_a_run_beside_it_did(monkeypatch, beside):
+    """Two deploys killed scans that had just picked s up. Then h, which nobody suspects, gets a reply
+    and kills the process from its tool. s had started once h had that reply, so the crash was its
+    third, and it was set aside. Now it waits for h to end, and when that takes too long (``beside``)
+    its pickup does not count. In the end h is set aside, and s is done."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 0.05 if beside else 600.0, raising=False)
+    journal = Mortal()
+    workers = Workers(journal)
+    await left_open(journal, "s", ASKED, PICKUP_LIMIT - 1)
+    await left_open(journal, "h", ASKED, 0)
+
+    async def asked() -> int:
+        return [r.event.type for r in await journal.load("s")].count("model_requested")
+
+    async def at_work() -> None:
+        while beside and await asked() < 2:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+        if not beside:
+            await asyncio.sleep(0.4)  # long enough for s to start, if nothing holds it up
+
+    async def restart(most: int = 1) -> None:
+        agent = suspected(workers, {"h": at_work}, {"s": 0.6})
+        await workers.run(lambda: scan(journal, [agent], outage_wait=0), most=most)
+
+    async with asyncio.timeout(HANG_S):
+        await restart()
+    assert workers.deaths == 1 and await set_aside(journal) == []
+    assert await asked() == (2 if beside else 1) and await counted(journal, "s") == PICKUP_LIMIT - 1
+    async with asyncio.timeout(HANG_S):
+        await restart(most=10)
+    assert [found.run_id for found in await set_aside(journal)] == ["h"]
+    assert await journal.unfinished() == ["h"] and workers.deaths == 1 + PICKUP_LIMIT
+
+
+@pytest.mark.proof(ALONE)
+async def test_a_run_that_kills_beside_a_long_one_is_set_aside_a_crash_later(monkeypatch):
+    """A pickup that does not count only puts the end off: the long run gets on between two crashes,
+    and once nothing else is at work, the crash is the other one's."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 0.05, raising=False)
+    journal = Mortal()
+    workers = Workers(journal)
+    await left_open(journal, "s", ANSWERED, PICKUP_LIMIT - 1)
+    await left_open(journal, "z", ASKED, 0)
+    slow = {"z": 3600.0}
+    agent = suspected(workers, {"s": at_once}, slow)
+    counts = []
+    for _ in range(3):
+        async with asyncio.timeout(HANG_S):
+            await workers.run(lambda: scan(journal, [agent], outage_wait=0))
+        counts.append(await counted(journal, "s"))
+        slow["z"] = 0.0  # it answers after the first crash
+    assert counts == [PICKUP_LIMIT - 1, PICKUP_LIMIT, PICKUP_LIMIT] and workers.deaths == 2
+    assert [found.run_id for found in await set_aside(journal)] == ["s"]
+    assert await journal.unfinished() == ["s"]
+
+
+@pytest.mark.proof(ALONE)
+async def test_with_a_limit_of_one_pickup_no_two_runs_are_at_work_when_a_crash_counts():
+    """Then the first crash sets a run aside, so nobody is above suspicion from the start. All runs
+    went on together, and one that kills took the healthy ones with it."""
+    journal = Mortal()
+    workers = Workers(journal)
+    for name, keep in {"a": ASKED, "b": ANSWERED, "c": ASKED}.items():
+        await left_open(journal, name, keep, 0)
+    agent = suspected(workers, {"b": at_once}, {"a": 0.1, "c": 0.1})
+    await workers.run(lambda: scan(journal, [agent], outage_wait=0, pickup_limit=1), most=2)
+    assert await journal.unfinished() == ["b"] and workers.deaths == 1
+
+
+@pytest.mark.proof(ALONE)
+async def test_runs_whose_pickups_do_not_count_still_go_on_one_after_another(monkeypatch):
+    """With a limit of one pickup such a record says 0, and that was read as something done: every
+    run behind it started at once. Run a has got something done, and takes hours over the next step."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 0.05)
+    journal = MemoryJournal()
+    for name in "abc":
+        await crashed(journal, name, f"email {name}", ASKED)
+    asked: list[str] = []
+    beside, answers = asyncio.Event(), asyncio.Event()
+
+    class Slow(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            name = str(request.messages[1].content)[-1]
+            asked.append(name)
+            if name == "b":
+                beside.set()
+            if name != "a" or asked.count("a") > 1:
+                await answers.wait()
+            return await super().complete(request)
+
+    agent = make_agent(journal, provider=Slow())
+    scanning = asyncio.create_task(scan(journal, [agent], outage_wait=0, pickup_limit=1))
+    async with asyncio.timeout(HANG_S):
+        await beside.wait()
+    await asyncio.sleep(0.3)  # many looks later
+    assert sorted(asked) == ["a", "a", "b"] and await counted(journal, "b") == 0
+    answers.set()
+    async with asyncio.timeout(HANG_S):
+        assert [result.run_id for result in await scanning] == ["a", "b", "c"]
+
+
+@pytest.mark.proof(LONG_STEP)
+async def test_the_runs_on_their_last_pickup_share_the_time_they_wait_to_be_alone(monkeypatch):
+    """Each with 10 minutes of its own, the last of thirty would wait for five hours."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 0.05)
+    journal = MemoryJournal()
+    for name, times in {"a": PICKUP_LIMIT - 1, "b": PICKUP_LIMIT - 1, "z": 0}.items():
+        await crashed(journal, name, f"email {name}", ASKED)
+        await picked_up(journal, name, times)
+    hours, both = asyncio.Event(), asyncio.Event()
+
+    class Slow(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            name = str(request.messages[1].content)[-1]
+            if name == "a":  # what is left of the time is worked out for b after this
+                monkeypatch.setattr("meshloop.recovery._ALONE_S", 600.0)
+            if name == "b":
+                both.set()
+            if name == "z":
+                await hours.wait()
+            return await super().complete(request)
+
+    agent = make_agent(journal, provider=Slow())
+    scanning = asyncio.create_task(scan(journal, [agent], outage_wait=0))
+    async with asyncio.timeout(HANG_S):
+        await both.wait()
+        hours.set()
+        assert len(await scanning) == 3
+
+
+@pytest.mark.proof(LONG_STEP)
+async def test_a_caller_whose_agent_got_further_is_not_on_its_last_pickup(monkeypatch):
+    """Two scans died in its agent with nothing done, and then that agent got a step done before the
+    process died. So its count in a row is 0, though its own last record says 2. It was held up as
+    one that the next crash would set aside, for as long as a healthy run took over one step."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    journal = MemoryJournal()
+    hours = asyncio.Event()
+    ask = make_agent(journal).as_tool("ask", "Works.")
+
+    class Boss(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.messages[0].content == "wait":
+                await hours.wait()
+            elif request.messages[-1].role != "tool":
+                return calls(call("ask", {"input": "email ada"}, id="c1"))
+            return reply("done")
+
+    boss = Agent("boss", provider=Boss(), tools=[ask], journal=journal)
+    whole = MemoryJournal()
+    asked = make_agent(whole).as_tool("ask", "Works.")
+    past = Agent("boss", provider=Boss(), tools=[asked], journal=whole)
+    await past.arun("go", run_id="caller")
+    sent.clear()
+    log = await whole.load("caller")
+    for record in log[:STARTED]:  # its agent was started, and has no result
+        await journal.append("caller", record)
+    await picked_up(journal, "caller", PICKUP_LIMIT - 1)
+    child = log[STARTED - 1].event.idempotency_key  # type: ignore[union-attr]
+    for record in (await whole.load(child))[:ANSWERED]:
+        await journal.append(child, record)
+    waiting = asyncio.create_task(boss.arun("wait", run_id="long"))
+    await asyncio.sleep(0.01)
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+
+    scanning = asyncio.create_task(scan(journal, [boss, make_agent(journal)], outage_wait=0))
+    async with asyncio.timeout(HANG_S):
+        while "caller" in await journal.unfinished():  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+        hours.set()
+        assert [r.run_id for r in await scanning] == ["caller", "long"]
+    assert sent == ["ada"]
 
 
 @pytest.mark.proof(ONE_BY_ONE)
@@ -807,6 +1049,8 @@ class Workers:
                 self.now.result()  # what went wrong, if anything
                 return
             self.journal.dead = False
+            _costs._runs.clear()  # what the process had in memory only
+            _costs._waiting.clear()
             self.deaths += 1
 
 
@@ -1389,10 +1633,10 @@ async def test_workers_that_die_one_after_another_end_no_run_whose_model_was_at_
 
 
 @pytest.mark.proof(NOT_A_FAULT)
-@pytest.mark.parametrize("limit", [PICKUP_LIMIT, None])
+@pytest.mark.parametrize("limit", [PICKUP_LIMIT, 10, None])
 async def test_workers_that_die_for_hours_set_a_run_aside_and_do_not_end_it(monkeypatch, limit):
     """After a few deaths with nothing done a run is set aside: it can be put back, and the scan
-    named it. Only a scan that sets no run aside goes on to the fifth request, the guard against
+    named it. With a high limit too, before the last request that its model has. Only a scan that sets no run aside goes on to the fifth request, the guard against
     paying for a call without end."""
     loop = Loop(monkeypatch)
     await loop.workers.run(lambda: loop.agent.arun("a", run_id="a"))
@@ -1407,11 +1651,366 @@ async def test_workers_that_die_for_hours_set_a_run_aside_and_do_not_end_it(monk
         assert result.stop_reason is StopReason.ERROR and "sent 5 times" in str(result.error)
         return
     assert asked_at == [0, 0, 1, 7] and not result.finished
-    assert [found.run_id for found in await set_aside(loop.journal)] == ["a"]
+    assert [found.run_id for found in await set_aside(loop.journal, pickup_limit=limit)] == ["a"]
     loop.mended = True
     await try_again(loop.journal, "a")
-    (done,) = await scan(loop.journal, [loop.agent])
+    (done,) = await scan(loop.journal, [loop.agent], pickup_limit=limit)
     assert done.stop_reason is StopReason.ANSWER
+
+
+@pytest.mark.proof(NOT_A_FAULT)
+async def test_a_run_that_kills_again_after_it_was_put_back_stays_open(monkeypatch):
+    """That was the last request its model had. The next scan ended the run with ``error``."""
+    loop = Loop(monkeypatch)
+    await loop.workers.run(lambda: loop.agent.arun("a", run_id="a"))
+    for _ in range(PICKUP_LIMIT):
+        await loop.restart(outage_wait=0)
+    await try_again(loop.journal, "a")
+    for _ in range(3):
+        await loop.restart(outage_wait=0)
+    assert len(loop.asked) == MODEL_ATTEMPTS and await loop.journal.unfinished() == ["a"]
+    assert [found.run_id for found in await set_aside(loop.journal)] == ["a"]
+
+
+@pytest.mark.proof(FEW_LEFT)
+@pytest.mark.parametrize("works", ["itself", "its agent", "its agent, in another journal"])
+@pytest.mark.parametrize("limit", [PICKUP_LIMIT, 1, 10])
+async def test_crashes_of_a_run_beside_it_neither_end_a_run_nor_set_it_aside(
+    monkeypatch, limit, works
+):
+    """Run h gets steps done and then takes the process down, each time. Run s is healthy, and its
+    model was at work whenever h did that. Each time cost it a request: it ended with ``error`` after
+    the fifth, or was set aside after the fourth, for crashes that were not its own. Now it has its
+    turn before h, alone, and is done."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 0.05)
+    journal = Mortal()
+    below = MemoryJournal() if "another" in works else journal
+    workers, asked, here, answered = Workers(journal), asyncio.Event(), 0, False
+
+    @tool
+    async def step(n: int) -> str:
+        """One step of long work, which leaks memory."""
+        nonlocal here
+        here += 1
+        if here > 1:  # the second one in this process
+            if not answered:
+                await asked.wait()
+            await workers.die()
+        return "ok"
+
+    class Slow(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            done = sum(m.role == "tool" for m in request.messages)
+            if request.messages[0].content == "h":
+                return calls(call("step", {"n": done}, id=f"x{done}"))
+            if request.model == "boss":
+                return reply("fine") if done else calls(call("ask", {"input": "s"}, id="c1"))
+            nonlocal answered
+            asked.set()
+            await asyncio.sleep(0.2)
+            answered = True
+            return reply("fine")
+
+    options: dict[str, Any] = {"provider": Slow(), "tools": [step], "loop_limit": None}
+    worker = Agent("m", journal=journal, **options)
+    helper = Agent("m", journal=below, **options)
+    boss = Agent("boss", tools=[helper.as_tool("ask", "Works.")], provider=Slow(), journal=journal)
+    slow = worker if works == "itself" else boss
+
+    async def begin() -> None:
+        await asyncio.gather(worker.arun("h", run_id="h"), slow.arun("s", run_id="s"))
+
+    work: Callable[[], Awaitable[object]] = begin
+    for _ in range(MODEL_ATTEMPTS):
+        here = 0
+        asked.clear()
+        async with asyncio.timeout(HANG_S):
+            await workers.run(work)
+        assert await set_aside(journal, pickup_limit=limit) == []
+        work = functools.partial(scan, journal, [worker, boss], outage_wait=0, pickup_limit=limit)
+    result = await slow.aget("s")
+    assert result is not None and result.stop_reason is StopReason.ANSWER
+    assert workers.deaths == MODEL_ATTEMPTS and await journal.unfinished() == ["h"]
+
+
+class Unanswered:
+    """Runs whose model has not answered a number of requests in a row, and scans of them. ``now``
+    says what the model does: "dies" (its process does), "fails" (as in an outage), or "answers". An
+    answer asks for a tool, and run "f" stays in it until ``leave``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, alone_s: float) -> None:
+        monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+        monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+        monkeypatch.setattr("meshloop.recovery._ALONE_S", alone_s)
+        self.journal, self.now = Mortal(), "dies"
+        self.workers = Workers(self.journal)
+        self.asked: list[str] = []
+        self.leave, self.g_asked = asyncio.Event(), asyncio.Event()
+
+        @tool
+        async def work(to: str) -> str:
+            """Work for a while."""
+            if to == "f":
+                await self.leave.wait()
+                if self.now == "answers, and g waits":
+                    await self.workers.die()
+            return "ok"
+
+        class Now(Model):
+            async def complete(_, request: ModelRequest) -> ModelResponse:
+                name = str(request.messages[0].content)
+                if self.now == "dies":
+                    await self.workers.die()
+                if self.now == "fails":
+                    raise ProviderError("overloaded", status=503, retryable=True)
+                self.asked.append(name)
+                if name == "g":
+                    self.g_asked.set()
+                    if self.now == "answers, and g waits":
+                        await asyncio.sleep(3600)
+                if any(m.role == "tool" for m in request.messages):
+                    return reply("done")
+                return calls(call("work", {"to": name}, id="c1"))
+
+        self.agent = Agent("m", provider=Now(), tools=[work], journal=self.journal)
+
+    async def ask(self, run_id: str, how: str, times: int) -> None:
+        """The first request of the run, and so many more, one process after another."""
+        self.now = how
+        for n in range(times):
+            text = run_id if n == 0 else None
+            await self.workers.run(lambda text=text: self.agent.arun(text, run_id=run_id))
+
+    async def scan(self, **options: Any) -> None:
+        async with asyncio.timeout(HANG_S):
+            await self.workers.run(
+                lambda: scan(self.journal, [self.agent], outage_wait=0, **options)
+            )
+
+
+@pytest.mark.proof(FEW_LEFT)
+@pytest.mark.parametrize("alone_s", [600.0, 0.05])
+@pytest.mark.parametrize("how", ["dies", "fails"])
+async def test_the_last_request_is_never_sent_beside_another_run(monkeypatch, how, alone_s):
+    """Runs f and g have one request left each. f goes first, gets its answer, and works on for hours.
+    A crash of it would take the last request of g, so g waits for it to end, and when that takes too
+    long, for the next scan."""
+    runs = Unanswered(monkeypatch, alone_s)
+    for name in ("f", "g"):
+        await runs.ask(name, how, MODEL_ATTEMPTS - 1)
+    runs.now = "answers"
+    scanning = asyncio.create_task(runs.scan())
+    await asyncio.sleep(0.5)  # many looks later
+    assert runs.asked == ["f"]
+    runs.leave.set()
+    await scanning
+    if alone_s < 1:
+        assert await runs.journal.unfinished() == ["g"]
+        await runs.scan()
+    assert await runs.journal.unfinished() == [] and runs.asked == ["f", "f", "g", "g"]
+
+
+@pytest.mark.proof(FEW_LEFT)
+async def test_the_request_before_the_last_is_sent_beside_another_run_and_counts_for_nothing(
+    monkeypatch,
+):
+    """Three deaths left f and g two requests each. f goes first and works on for hours, so in the end
+    g goes on beside it. Then f takes the process down. That was not the fault of g, which has had its
+    fourth request by now: it is not set aside, and the next scan begins with it."""
+    runs = Unanswered(monkeypatch, 0.05)
+    for name in ("f", "g"):
+        await runs.ask(name, "dies", 3)
+        await picked_up(runs.journal, name, PICKUP_LIMIT - 1)
+    runs.now = "answers, and g waits"
+    scanning = asyncio.create_task(runs.scan())
+    async with asyncio.timeout(HANG_S):
+        await runs.g_asked.wait()
+    runs.leave.set()
+    await scanning
+    assert runs.workers.deaths == 2 * 3 + 1 and await set_aside(runs.journal) == []
+    log = [r.event.type for r in await runs.journal.load("g")]
+    assert log.count("model_requested") == MODEL_ATTEMPTS - 1
+    runs.now = "answers"
+    runs.asked.clear()
+    await runs.scan()
+    assert await runs.journal.unfinished() == [] and runs.asked[0] == "g"
+
+
+@pytest.mark.proof(FEW_LEFT)
+async def test_after_an_outage_the_runs_go_on_side_by_side_and_a_crash_sets_none_aside(monkeypatch):
+    """Their model failed three times each. With hundreds of such runs, one after another would take
+    hours. A crash is then nobody's fault that the logs could name, so it does not count."""
+    runs = Unanswered(monkeypatch, 0.05)
+    for name in ("f", "g"):
+        await runs.ask(name, "fails", 3)
+    runs.now = "answers, and g waits"
+    runs.leave.set()
+    await runs.scan()
+    assert sorted(runs.asked) == ["f", "g"] and runs.workers.deaths == 1
+    assert await counted(runs.journal, "g") == 0 and await set_aside(runs.journal) == []
+    runs.now = "answers"
+    await runs.scan()
+    assert await runs.journal.unfinished() == []
+
+
+@pytest.mark.proof(FEW_LEFT)
+async def test_a_run_that_another_one_joins_is_not_set_aside_for_its_crash(monkeypatch):
+    """Run g had three failures in an outage. It starts first, with nothing else at work, so its pickup
+    counted. But f, which may have caused the last crash, waits only 10 seconds for it, and then kills
+    the process while the model of g is still at work."""
+    runs = Unanswered(monkeypatch, 0.05)
+    await runs.ask("g", "fails", 3)
+    await runs.ask("f", "dies", 1)
+    await picked_up(runs.journal, "f", 1)
+    runs.now = "answers, and g waits"
+    runs.leave.set()
+    await runs.scan()
+    assert runs.asked == ["g", "f"] and await set_aside(runs.journal) == []
+    runs.now = "answers"
+    await runs.scan()
+    assert await runs.journal.unfinished() == []
+
+
+@pytest.mark.proof(FEW_LEFT)
+async def test_an_agent_with_a_journal_of_its_own_got_something_done_for_its_caller(monkeypatch):
+    """The caller s is on its last pickup, alone, and its agent has a journal of its own. Once that
+    agent has got something done there, the next run starts, and takes the process down. The log of s
+    alone would say that it had come to nothing three times."""
+    monkeypatch.setattr("meshloop.recovery._LOOK_S", 0.01)
+    monkeypatch.setattr("meshloop.recovery._HEAD_START_S", 0.05)
+    monkeypatch.setattr("meshloop.recovery._ALONE_S", 0.05)
+    journal, below = Mortal(), MemoryJournal()
+    workers, mended = Workers(journal), False
+
+    @tool
+    async def work(to: str) -> str:
+        """Work for a while. For t, with a library that crashes."""
+        if not mended:
+            await (workers.die() if to == "t" else asyncio.sleep(3600))
+        return "ok"
+
+    class Both(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            name = str(request.messages[0].content)
+            if any(m.role == "tool" for m in request.messages):
+                return reply("fine")
+            if name == "s" and request.model == "boss":
+                return calls(call("ask", {"input": "s"}, id="c1"))
+            if deploy:
+                await workers.die()
+            return calls(call("work", {"to": name}, id="c1"))
+
+    deploy = True
+    helper = Agent("m", provider=Both(), tools=[work], journal=below)
+    tools = [helper.as_tool("ask", "Works."), work]
+    boss = Agent("boss", provider=Both(), tools=tools, journal=journal)
+    for name in "st":
+        await workers.run(lambda name=name: boss.arun(name, run_id=name))
+        await picked_up(journal, name, PICKUP_LIMIT - 1)
+    deploy = False
+    async with asyncio.timeout(HANG_S):
+        await workers.run(lambda: scan(journal, [boss], outage_wait=0))
+    assert await counted(journal, "s") == PICKUP_LIMIT and workers.deaths == 3
+    mended = True
+    async with asyncio.timeout(HANG_S):
+        done = await scan(journal, [boss], outage_wait=0)
+    assert [(r.run_id, r.ok) for r in done] == [("s", True), ("t", True)]
+
+
+NO_ANSWER = (
+    "one that never answers does not stop a scan: the runs whose model has few requests left hold up "
+    "the healthy ones for 60 seconds, all of them together, and the journal that an agent has for "
+    "itself for 5 seconds, each with a WARNING"
+)
+
+
+@pytest.mark.proof(NO_ANSWER)
+@pytest.mark.parametrize("at_first", [True, False])
+async def test_a_model_that_never_answers_does_not_hold_up_the_scan(monkeypatch, caplog, at_first):
+    """Run g has few requests left, so it goes before the healthy run h, and k has too. The model of g
+    never answers, and no other run was ever begun, without a line in the log. ``at_first`` False: f
+    goes first and works on for hours, so g and k have their turns after h, and k waited for g."""
+    runs = Unanswered(monkeypatch, 0.05)
+    monkeypatch.setattr("meshloop.recovery._FEW_LEFT_S", 0.3, raising=False)
+    if not at_first:
+        await runs.ask("f", "fails", MODEL_ATTEMPTS - 1)
+    for name in ("g", "k"):
+        await runs.ask(name, "fails", MODEL_ATTEMPTS - 2)
+        await picked_up(runs.journal, name, 1)
+    await runs.ask("h", "fails", 1)
+    runs.now = "answers, and g waits"
+    scanning = asyncio.create_task(scan(runs.journal, [runs.agent], outage_wait=0))
+    async with asyncio.timeout(HANG_S):
+        while set(await runs.journal.unfinished()) & {"h", "k"}:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    assert not scanning.done() and runs.asked.count("g") == 1
+    waits = [r.getMessage() for r in caplog.records if "have waited long enough" in r.getMessage()]
+    assert len(waits) == 1 and "'g'" in waits[0]
+    scanning.cancel()
+    await asyncio.gather(scanning, return_exceptions=True)
+
+
+@pytest.mark.proof(NO_ANSWER)
+async def test_an_agents_own_journal_that_hangs_does_not_hold_up_the_scan(monkeypatch, caplog):
+    """Before any run goes on, a scan reads the logs of the agents that the runs wait for. One such
+    journal did not answer, and no run was begun, without a line in the log. Now it is left out, as
+    one that cannot be read, and the healthy run h is done."""
+    monkeypatch.setattr("meshloop.recovery._OWN_JOURNAL_S", 0.1, raising=False)
+    journal, below = MemoryJournal(), MemoryJournal()
+    asked, answers, healthy = asyncio.Event(), False, asyncio.Event()
+
+    class Slow(Model):
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.model == "boss" and request.messages[0].content != "h":
+                return calls(call("ask", {"input": "s"}, id="c1"))
+            asked.set()
+            if not answers:
+                await asyncio.sleep(3600)
+            healthy.set()
+            return reply("fine")
+
+    helper = Agent("m", provider=Slow(), journal=below)
+    boss = Agent("boss", provider=Slow(), tools=[helper.as_tool("ask", "Works.")], journal=journal)
+    for name in ("a", "h"):
+        asked.clear()
+        first = asyncio.create_task(boss.arun(name, run_id=name))
+        async with asyncio.timeout(HANG_S):
+            await asked.wait()
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+    answers = True
+
+    async def hangs(run_id: str) -> list[Record]:
+        await asyncio.sleep(3600)
+        return []
+
+    monkeypatch.setattr(below, "load", hangs)
+    scanning = asyncio.create_task(scan(journal, [boss], outage_wait=0))
+    async with asyncio.timeout(HANG_S):
+        await healthy.wait()
+    (warning,) = [r.getMessage() for r in caplog.records]
+    assert "did not answer" in warning and await below.unfinished() != []
+    scanning.cancel()
+    await asyncio.gather(scanning, return_exceptions=True)
+
+
+@pytest.mark.proof(FEW_LEFT)
+@pytest.mark.parametrize("left, failed, died", [(1, 1, 3), (0, 4, 1)])
+async def test_the_warning_says_how_many_requests_are_left(monkeypatch, caplog, left, failed, died):
+    """It said that one was left when there was none, and that each crash was the process's end when
+    the first requests had failed in an outage."""
+    runs = Unanswered(monkeypatch, 0.05)
+    await runs.ask("s", "fails", failed)
+    runs.now = "dies"
+    for _ in range(died):
+        await runs.scan(pickup_limit=10)
+    caplog.clear()
+    await runs.scan(pickup_limit=10)
+    (warning,) = [r.getMessage() for r in caplog.records if "is set aside" in r.getMessage()]
+    assert f"did not answer {MODEL_ATTEMPTS - left} requests in a row" in warning
+    assert ("has one left" if left else "has none left") in warning and "each time" not in warning
 
 
 @pytest.mark.proof(NOT_A_FAULT)

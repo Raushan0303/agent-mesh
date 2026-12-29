@@ -93,20 +93,20 @@ _ONE_WRITER = (
 )
 _NO_LIMIT = Edit(
     RECOVERY,
-    "        if self.limit is not None and before >= self.limit:\n",
-    "        if False:\n",
+    "            if before >= self.limit:\n",
+    "            if False:\n",
 )
 _IN_ORDER = (
     Edit(
         RECOVERY,
-        "one(run_id, firsts[run_id])) for run_id in mine}\n",
+        "one(run_id, firsts[run_id])) for run_id in firsts}\n",
         "one(run_id, firsts[run_id])) for run_id in ()}\n",
     ),
     Edit(RECOVERY, "        for pickup in firsts.values():\n", "        for pickup in ():\n"),
     Edit(
         RECOVERY,
-        "        order = sorted(suspects, key=lambda r: (suspects[r], r))\n        if order:\n",
-        "        order, suspects = mine, dict.fromkeys(mine, 0)\n        if order:\n",
+        "        order = [*sorted(suspects, key=lambda r: (suspects[r], r)), *late]\n        if order:\n",
+        "        order, suspects = [*firsts, *late], dict.fromkeys(mine, 0)\n        if order:\n",
     ),
 )
 
