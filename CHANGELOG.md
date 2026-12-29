@@ -171,9 +171,11 @@ Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
   what each process did. An older meshloop refuses a log that holds one.
 - `replay` no longer says that a run changed when its limits were raised after a crash, nor when its agents,
   paid calls, slow reads, approvals or side effects were anywhere in their work as its process died or a
-  cancel came. It reads from the log (`run_resumed`) where each process ended. For a run that an earlier
+  cancel came, nor when a call that waited for a free place never ran because another had spent the budget.
+  It reads from the log (`run_resumed`) where each process ended. For a run that an earlier
   development version resumed after a crash, the log does not say it, so `replay` can still call it changed.
-  So it can when a read without `max_cost_usd`, beside other calls, reports a cost that ends the budget,
+  So it can when a read without `max_cost_usd`, beside other calls, reports a cost that ends the budget
+  and the process dies before that read ends,
   and now and then with `sequential_side_effects=False`, when calls were cut off side by side.
 - `replay` says that a run changed when a person had reported what a call did and today's agent has a result
   for it by then. Before, it raised the `ValueError` of a report that came too late.

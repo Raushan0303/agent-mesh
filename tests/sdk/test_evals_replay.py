@@ -929,6 +929,15 @@ def test_a_tool_that_is_gone_or_stricter_changes_what_the_loop_does():
         assert found.decision is not None and error in found.decision.now, found.text()
 
 
+def test_a_read_that_asks_nobody_any_more_is_named_when_calls_wait_for_a_place():
+    """Both reads asked a person first, so the log says no more of them. Today they would run, one at a time. The replay names the first, and does not take it for one that waited for a place in vain."""
+    asks = calls(*(call("lookup", {"order": n}, id=f"c{n}") for n in "12"))
+    log = recorded(asks, tools=[look_up(requires_approval=True)], approve=None)
+    found = replay(today(tools=[look_up()], max_parallel_tools=1), log)
+    assert found.decision is not None
+    assert found.decision.now == "runs lookup (c1), which did not run", found.text()
+
+
 @pytest.mark.parametrize("error", ["denied", "blocked"])
 def test_a_call_that_did_not_run_then_and_would_now_is_a_difference(error):
     """A person declined it, or a hook blocked it, so the log has no result for running it. The replay says that it would run, and stops there: it never makes a result up."""
@@ -1557,6 +1566,78 @@ def test_a_read_that_the_most_of_another_kept_from_starting_replays():
     log = asyncio.run(story())
     done = [r.event.call_id for r in log if r.event.type == "tool_finished"]
     assert done == ["l1", "d", "l2"]
+    found = replay(agent, log)
+    assert found.ok, found.text()
+
+
+@pytest.mark.proof(SAME)
+@pytest.mark.parametrize(
+    "asked, places, done",
+    [
+        pytest.param("DAEB", 3, "AEDB", id="a read ends"),
+        pytest.param("DXB", 2, "XDB", id="a call that never runs ends"),
+        pytest.param("CDAEB", 3, "CAEDB", id="another read got a place before"),
+    ],
+)
+def test_a_read_that_the_cost_of_another_kept_from_starting_replays(asked, places, done):
+    """D says no most. It reports what spends the budget, and a hook still reads its result when another call ends, so B does not start in that one's place. The replay counted the cost with the result of D, and B ran. It happened on a slow machine: here what the log holds sets the order, and no clock. X is a call whose arguments do not fit, so nobody is asked about it."""
+    journal, placed = MemoryJournal(), asyncio.Event()
+
+    async def until(kind: str, names: str) -> None:
+        while True:
+            log = [record.event for record in await journal.load("r")]
+            if {e.call_id for e in log if e.type == kind}.issuperset(names):
+                return
+            await asyncio.sleep(0)
+
+    async def look(name: str) -> str:
+        if name == "E":
+            placed.set()
+        if name in "AE":
+            await until("tool_spent", "D")
+            await until("tool_finished", "A" if name == "E" else "")
+        return "seen"
+
+    async def dear(ctx: ToolContext) -> str:
+        if "C" in asked:
+            await placed.wait()  # E, in the place of C
+        ctx.report_cost(0.05)
+        return "seen"
+
+    class Reads(Hooks):
+        async def on_tool_result(self, call: ToolCall, outcome: Any, ctx: ToolContext) -> None:
+            if call.id == "D":
+                await until("tool_finished", done[: done.index("D")])
+
+    tools = [
+        tool(look, description="Looks."),
+        tool(dear, description="Looks well."),
+        tool(look, name="ask", description="Asks first.", requires_approval=True),
+    ]
+    named = {"D": call("dear", id="D"), "X": call("ask", {"no": "x"}, id="X")}
+    asks = [named.get(name) or call("look", {"name": name}, id=name) for name in asked]
+    model = FakeLLM(calls(*asks, cost_usd=0.0), reply("done", cost_usd=0.0))
+    settings = {
+        "tools": tools,
+        "hooks": [Reads()],
+        "budget_usd": 0.02,
+        "prices": {"fake": Price(input=0, output=0)},
+        "max_parallel_tools": places,
+        "sequential_side_effects": False,  # else X runs alone
+    }
+    agent = Agent(**{**BASE, **settings, "provider": model, "journal": journal})
+
+    async def story() -> list[Record]:
+        first = await agent.arun("Go.", run_id="r")
+        assert first.stop_reason is StopReason.BUDGET
+        assert (await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=1.0))).ok
+        return await journal.load("r")
+
+    log = asyncio.run(story())
+    first = [r.event for r in log[: [r.event.type for r in log].index("run_finished")]]
+    ended = "".join(e.call_id for e in first if e.type == "tool_finished")
+    spent = [e.type for e in first if getattr(e, "call_id", "") in (done[done.index("D") - 1], "D")]
+    assert ended == done[:-1] and spent == ["tool_spent", "tool_finished", "tool_finished"]
     found = replay(agent, log)
     assert found.ok, found.text()
 

@@ -1014,6 +1014,15 @@ class _Tape(MemoryJournal):
         beside = any(isinstance(event, ToolStarted) and event.turn == turn for event in did)
         return self.drive.died or beside
 
+    def found_no_place(self, call_id: str, turn: int) -> bool:
+        """Whether the log has nothing more of a call, and calls beside it still end there. It waited
+        for a free place, and when it got one the run was over: its budget was spent, say. The
+        log does not tell when each of the others spent what, and need not."""
+        if self.drive.died or self.next_place(call_id) is not None:
+            return False
+        to_come = self._recorded.events[len(self.events) : self.drive.end.compared]
+        return any(isinstance(event, _ENDS_A_CALL) and event.turn == turn for event in to_come)
+
 
 class _Player(Hooks):
     """Drives a copy of today's agent, and answers from the recording where the agent would
@@ -1601,6 +1610,10 @@ class _Player(Hooks):
         if as_then and agent._most_of_tool(run.state, call) and self._came_later(call):
             async with run.reserving:  # as it did then, after the calls that were asked before it
                 return False
+        places = agent.max_parallel_tools
+        crowded = places is not None and len(run.state.turns[turn - 1].calls) > places
+        if as_then and crowded and self.tape.found_no_place(call.id, turn):
+            return False
         if not await Agent._announce(agent, run, call, turn, halted, errors, started):
             return False
         if started is None and agent._most_of_tool(run.state, call):

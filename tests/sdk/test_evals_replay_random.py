@@ -25,6 +25,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any, ClassVar, get_args
 
 import pytest
+import pytest_asyncio
 from pydantic import BaseModel
 
 import meshloop.agent
@@ -64,6 +65,21 @@ RAISED = {
     StopReason.MAX_TOOL_CALLS: RunLimits(max_tool_calls=20),
     StopReason.CONTEXT_FULL: RunLimits(max_context_tokens=60_000),
 }
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _a_clock_that_only_waits_move(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop's clock stands still while anything can run, and then goes to the next timer at once. So a seed makes the same runs on a slow machine as on a fast one. The tools and their checks are async for the same reason: a thread is done whenever it is."""
+    loop: Any = asyncio.get_running_loop()
+    now, select = loop.time(), loop._selector.select
+
+    def skip(timeout: float | None) -> Any:
+        nonlocal now
+        now += timeout or 0.0
+        return select(timeout and 0)
+
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(loop._selector, "select", skip)
 
 
 class Reached(BaseException):
@@ -111,7 +127,8 @@ class Rules(Hooks):
 
 
 def _of(call: ToolCall) -> int:
-    return zlib.crc32((call.name + call.arguments).encode()) % 9
+    asked = re.sub(r"r-[0-9a-f]+", "", call.arguments)  # a handle comes from the id of the run
+    return zlib.crc32((call.name + asked).encode()) % 9
 
 
 def _tool(name: str, world: World, dice: random.Random) -> Tool:
@@ -132,7 +149,8 @@ def _tool(name: str, world: World, dice: random.Random) -> Tool:
             return "z" * 3_000 + str(x)
         return "y" * 30_000 if rolled < 0.50 else f"v{x}"
 
-    def check(args: Any, ctx: ToolContext) -> Any:
+    async def check(args: Any, ctx: ToolContext) -> Any:
+        await asyncio.sleep(0)
         rolled = world.roll()
         if rolled < 0.40:
             return happened("it is there")
@@ -305,6 +323,12 @@ class Tally:
             self.changed.append(f"{what}: {found.text()}")
 
 
+def _forget() -> None:
+    """What a process had in memory only is gone when another one goes on with its run."""
+    _costs._runs.clear()
+    _costs._waiting.clear()
+
+
 async def _one(seed: int, tally: Tally, **more: Any) -> None:
     dice, world = random.Random(seed), World(seed + 1)
     make, journal = _maker(world, dice, **more), MemoryJournal()
@@ -322,6 +346,7 @@ async def _one(seed: int, tally: Tally, **more: Any) -> None:
                 for run_id in journal.run_ids()[1:]:
                     for record in await journal.load(run_id):
                         await later.append(run_id, record)
+            _forget()
             heir = make(later, dice)
             await _drive(heir, dice, begins=False, cancelled=dice.random() < 0.3)
             went_on = await later.load("r")
@@ -419,13 +444,16 @@ class Three:
         self.cancels = False
         self.flags: dict[str, Any] = {"idempotent": idempotent, "max_cost_usd": most}
         if checked:
-            self.flags["verify"] = lambda call, ctx: did_not_happen("not there")
+            self.flags["verify"] = self.check
 
     THIRD: ClassVar[dict[str, list[tuple[str, dict[str, str]]]]] = {
         "bad arguments": [("act", {"no": "c"})],
         "approval": [("ask", {"id": "c"})],
         "approval, bad arguments": [("ask", {"no": "c"})],
     }
+
+    async def check(self, args: Any, ctx: ToolContext) -> Any:
+        return did_not_happen("not there")
 
     def agent(self, journal: MemoryJournal) -> Agent:
         async def act(id: str) -> str:
@@ -437,7 +465,7 @@ class Three:
                 self.over.set()
             return f"did {id}"
 
-        def ask(id: str) -> str:
+        async def ask(id: str) -> str:
             return "ok"
 
         def answers(request: Any) -> Any:
@@ -652,8 +680,7 @@ class Crew:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         self.still, self.journal.left, self.journal.died = None, None, False
-        _costs._runs.clear()  # what the process had in memory only
-        _costs._waiting.clear()
+        _forget()
 
     async def run(self, *, cancelled: bool) -> Any:
         """The whole run: one process or more that die, and one that goes on to the end."""
