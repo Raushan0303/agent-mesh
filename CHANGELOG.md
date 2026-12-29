@@ -68,6 +68,18 @@ change is listed under "Unreleased".
   say (`meshloop.tool.cost_unknown`). The backends' keys stay on the model calls, so what a backend
   shows is what those cost. The module, ADR 0004 and the proof claimed that it was the run's cost;
   with a paid tool it was not, and they now say so (OB-X2).
+- The spans of a run that has ended account for its whole cost: the model spans' cost keys and the tool
+  spans' `meshloop.usage.cost_usd` add up to `result.cost_usd` in an export (defaults taken 2026-12-29,
+  owner to confirm). Before, a call to an agent that only reads had no span when the budget ended the
+  run while it waited for more: its cost was on no tool span, and the agent's trace linked to nothing
+  (OB-Y1). What stays reserved for a paid read that a crash cut off was on no span either, nor what it had
+  reported when the run then ended (OB-Y2). New on tool spans: `meshloop.usage.reserved_usd`, a part of
+  the cost, and `meshloop.tool.late_cost`, on a span of its own for what a call spends after its last one;
+  the events `meshloop.outcome.*` no longer carry a cost. Each attempt of a paid read has its own span
+  now, so the span of its result has the number of its attempt in its id, not always 1.
+- A model call that was in the air when a run ended at a limit had two spans with one id after a raise,
+  and a backend that keeps every copy counted its reservation twice. A tool's report that came in while a
+  model call was in the air was also in that call's cost keys. Both are counted once.
 - New on spans: `meshloop.prompt.break`, `meshloop.usage.by_model`, `meshloop.tool.verdict` (its note
   with `capture_content` only) and `meshloop.tool.partly_done`. A test fails for any field of an event
   that is neither in the trace nor listed with a reason (OB-X4).

@@ -1318,8 +1318,8 @@ EVENT_SPANS = {
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
     "tool_finished": "an execute_tool span, or a reported or verified outcome on the segment",
     "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
-    "tool_reserved": "nothing of its own: what it holds is in the cost of the segment",
-    "tool_spent": "nothing of its own: its amount is in the cost of the segment",
+    "tool_reserved": "as tool_started, for a paid read",
+    "tool_spent": "on the call's next span, or on one of its own once the call has its result",
     "children_waiting": "ends the segment: the run waits for agents its tools run",
     "approval_requested": "an event; the last of a pause ends the segment",
     "approval_decided": "an event",
@@ -1347,7 +1347,8 @@ TRACED = {
     "compaction_requested": "reserved_usd through_turn turn",
     "context_compacted": "cost_usd latency_ms lost_attempts model summary through_turn turn usage",
     "compaction_failed": "cost_usd error lost_attempts model replied retryable status turn usage",
-    "tool_started": "call_id turn",
+    "tool_started": "call_id reserved_usd turn",
+    "tool_reserved": "call_id reserved_usd",
     "tool_finished": "call_id child_run_id cost_usd duration_ms error name output partly_done "
     "repeats reported turn verdict verdict_note verified",
     "tool_output_stored": "call_id child_run_id cost_usd",
@@ -1405,10 +1406,7 @@ UNTRACED = {
     "limits_raised.by_parent": "who raised a limit: a new segment shows that the run went on",
     "limits_raised.share_usd": "as run_started.share_usd",
     "run_started.share_usd": "its part of its caller's budget: the stop reason says it ran out",
-    "tool_started.reserved_usd": "what the call may cost: what it did cost is on its span",
     "tool_reserved.attempt_id": "random, to keep two writers apart",
-    "tool_reserved.call_id": "the span of the call has it",
-    "tool_reserved.reserved_usd": "what the call may cost: what it did cost is on its span",
     "tool_reserved.turn": "the span of the call has it",
     "run_picked_up.attempt_id": "random, to keep two writers apart",
     "run_picked_up.pickups": "how often a recovery scan tried: recovery.set_aside reads it",
@@ -2518,8 +2516,9 @@ ROOT_CLAIM = (
     "from it; the backend cost keys add up to what the run's model calls cost"
 )
 TOOL_COST_CLAIM = (
-    "what a tool reports that it spent before its call ended is on the span of that call, and with "
-    "the backend cost keys it adds up to the run's cost; what it spends later is on the segment alone"
+    "what a tool call spent is on its spans: each attempt has its own part, what stays reserved for it "
+    "is marked, and what it reports after its last span has a span of its own; the backend cost keys "
+    "hold none of it"
 )
 # The W3C Trace Context level 2 flag that says the trace id's right 7 bytes are random
 # (TraceFlags.RANDOM_TRACE_ID from SDK 1.37; older SDKs never set it).
@@ -2575,10 +2574,9 @@ async def test_every_trace_has_one_root_that_every_span_hangs_from(sinks, tmp_pa
 
 
 def spent_by_tools(spans: list[Any]) -> float:
-    """What the tool spans, and the outcomes on the segments, say that tools spent."""
+    """What the tool spans say that tools spent."""
     tools = [s for s in spans if s.name.startswith("execute_tool")]
-    outcomes = [e for s in roots(spans) for e in s.events]
-    return sum(item.attributes.get("meshloop.usage.cost_usd", 0.0) for item in [*tools, *outcomes])
+    return sum(tool.attributes.get("meshloop.usage.cost_usd", 0.0) for tool in tools)
 
 
 @pytest.mark.asyncio
@@ -2639,7 +2637,7 @@ async def test_the_span_of_a_tool_says_what_it_spent_and_no_backend_key_does(sin
 
 @pytest.mark.proof(TOOL_COST_CLAIM)
 def test_what_a_cut_off_attempt_spent_is_on_the_span_of_that_attempt():
-    """A paid call is cut off after it had spent $1, and made again for $2; the run it started reports a total that grows. Each span has what was spent since the call's last one, so the spans add up to what the run counts, and a total that is replaced is not counted twice. What comes after the call's last span is on the segment alone."""
+    """A paid call is cut off after it had spent $1, and made again for $2; the run it started reports a total that grows. Each span has what was spent since the call's last one, so the spans add up to what the run counts, and a total that is replaced is not counted twice. What comes after the call's result has a span of its own, which says so."""
 
     def spent(call: ToolCall, cost: float | None, child: str | None = None) -> ToolSpent:
         return ToolSpent(turn=1, call_id=call.id, cost_usd=cost, child_run_id=child)
@@ -2656,9 +2654,12 @@ def test_what_a_cut_off_attempt_spent_is_on_the_span_of_that_attempt():
         ops = [op for r in log for op in trace.apply(r, emit=r.seq >= emit_from)]
         found = [o for o in ops if isinstance(o, _Leaf) and o.name.startswith("execute_tool")]
         assert [o.attributes["meshloop.usage.cost_usd"] for o in found] == {
-            0: [1.0, 2.0, 0.75], 5: [2.0, 0.75], 8: [0.75],
+            0: [1.0, 2.0, 0.75, 4.0], 5: [2.0, 0.75, 4.0], 8: [0.75, 4.0],
         }[emit_from]  # fmt: skip
         assert all("meshloop.tool.cost_unknown" not in o.attributes for o in found)
+        late = [o for o in found if "meshloop.tool.late_cost" in o.attributes]
+        assert late == found[-1:] and "error.type" not in late[0].attributes
+        assert len({o.span_id for o in found}) == len(found)
         (segment,) = closes(ops)
         state = RunState.from_events([record.event for record in log])
         assert state.tool_cost_usd == 7.75
@@ -2667,8 +2668,8 @@ def test_what_a_cut_off_attempt_spent_is_on_the_span_of_that_attempt():
 
 @pytest.mark.proof(TOOL_COST_CLAIM)
 @pytest.mark.parametrize("error", [None, "exception"])
-def test_a_call_asked_about_and_then_found_in_its_runs_log_has_one_span(sinks, error):
-    """A call to another agent is cut off, a person is asked, and then that agent's run ends by itself. The call had its span, as cut off. Its result came as a second one with the same id, and a backend that keeps one span for each id showed $0.25 of the $0.77 that the tool had spent."""
+def test_a_call_asked_about_and_then_found_in_its_runs_log_is_one_attempt(sinks, error):
+    """A call to another agent is cut off, a person is asked, and then that agent's run ends by itself. The call had its span, as cut off. Its result came as a second one with the same id, and a backend that keeps one span for each id showed $0.25 of the $0.75 that the tool had spent. Now the result is an event, and what was spent meanwhile has a span with an id of its own."""
     outcome = {"cost_usd": 0.75, "child_run_id": "kid", "error": error}
     log = records(
         started(), replied(1, C1), tool_started(C1),
@@ -2680,10 +2681,11 @@ def test_a_call_asked_about_and_then_found_in_its_runs_log_has_one_span(sinks, e
     export_run(log, tracer_provider=after.provider)
     spans = after.spans()
     assert len({span.context.span_id for span in spans}) == len(spans)
-    (span,) = [s for s in spans if s.name.startswith("execute_tool")]
-    assert span.attributes["meshloop.usage.cost_usd"] == 0.5
+    tools = [s.attributes for s in spans if s.name.startswith("execute_tool")]
+    assert [tool["meshloop.usage.cost_usd"] for tool in tools] == [0.5, 0.25]
+    assert ["meshloop.tool.attempt" in tool for tool in tools] == [True, False]
     (found,) = [e for s in spans for e in s.events if e.name == "meshloop.outcome.found"]
-    assert found.attributes["meshloop.usage.cost_usd"] == 0.25
+    assert "meshloop.usage.cost_usd" not in found.attributes
     assert found.attributes.get("error.type") == error
 
 
@@ -2997,6 +2999,7 @@ OWN_NAMES = {
     "meshloop.tool.attempt",
     "meshloop.tool.child_run_id",
     "meshloop.tool.cost_unknown",
+    "meshloop.tool.late_cost",
     "meshloop.tool.partly_done",
     "meshloop.tool.repeats",
     "meshloop.tool.verdict",

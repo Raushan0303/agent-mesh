@@ -10,7 +10,8 @@
   every span got an id from the log, so a takeover sends the structure again and an export
   repairs a trace, a child run links to its parent, and a hang in tracing no longer holds a run;
   later that day a takeover sends the structure of the child runs too, `export_with_children` and
-  `resend_calls=True` repair a trace whole, and a tool's own cost is on its span
+  `resend_calls=True` repair a trace whole, and a tool's own cost is on its span; on 2026-12-29
+  the spans of a run that has ended account for its whole cost
 
 ## Context
 
@@ -152,6 +153,16 @@ proves the cut. That is a second `tool_started` for the call, an `outcome_reques
 reported outcome, a `run_finished` while the call is still open, or a result for a call
 that never ran (`denied` or `blocked`), such as the blocked retry of a call a crash cut off.
 A result that never ran claims no attempt number.
+
+Read-only calls have no `tool_started`. (Added 2026-12-29, owner to confirm.) A paid one
+(`max_cost_usd=`) has a `tool_reserved` for each attempt, which counts here in the same way. For any
+other, the log can still say that it ran: money it reported, or the run it started. When the run
+ends while such a call is open, most often because the budget is spent while an agent waits for
+more, the call has a span like the ones above, at the time the log last told of it. When a raise
+opens the run again, what the call does next is its next attempt, with a span and an id of its own:
+one when it ends, or one at the next end of the run if it has spent more by then. A read that a
+crash cut off before the log told anything of it has no span: nobody can tell it from one that never
+began.
 
 ### Model calls: requests, failures, outages
 
@@ -391,13 +402,16 @@ from then on.
 Such a run has a trace of its own: it may outlive its parent, pause by itself and be resumed
 elsewhere. Its run span has a **span link** to the span of the tool call that started it, and names
 the run and the call (`meshloop.run.parent_id`, `meshloop.run.parent_call_id`). The other way
-round, the call's span names the run it started (`meshloop.tool.child_run_id`), when the result
-record says which, and what that run has cost (`meshloop.usage.cost_usd`).
+round, the call's span names the run it started (`meshloop.tool.child_run_id`), when the log
+says which, and what that run has cost (`meshloop.usage.cost_usd`).
 
 The link needs the parent's trace id, which needs the nonce in the parent's log. The hook knows it
 when it traces the parent too, else it reads it from `journal=`. An export takes the parent's log:
 `export_run(log, parent=parent_log)`. With neither there is no link, and the names stay. The link
-goes to the call's first attempt, which is the one that starts the child.
+goes to the call's first attempt, which is the one that starts the child. Once the parent has ended,
+that attempt has a span whenever the parent's log names the child. `Agent.as_tool` sees to that; a
+tool of your own that starts a run with `parent=ctx` does it with
+`ctx.report_cost(cost, child_run_id=...)`.
 
 Default taken 2026-12-27, owner to confirm: two traces and a link, not one shared trace.
 
@@ -436,7 +450,7 @@ records do.
 | `run` or `run <agent_name>` (the trace's root, zero-length) | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), `meshloop.run.id`, `langsmith.is_root`; for a run that another run's call started, `meshloop.run.parent_id` and `meshloop.run.parent_call_id` |
 | `invoke_agent` or `invoke_agent <agent_name>` | INTERNAL | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.agent.name`, `gen_ai.conversation.id` (the run id), usage totals (when every reply of the segment has counts), `meshloop.run.id`, `meshloop.run.segment`, `meshloop.run.stop_reason` (or `meshloop.run.in_progress`, when it was sent before it ended), `meshloop.usage.cost_usd` and `meshloop.usage.reserved_usd` (when the fold can tell them), `meshloop.model.lost_attempts` (when attempts were lost), `error.type` for a failed run, a refusal or a provider outage |
 | `chat <model>` | CLIENT | `gen_ai.usage.input_tokens` (counted as in ADR 0001: cached tokens are included), `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` (only when the provider reported counts), `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `meshloop.turn`, `meshloop.usage.cost_usd` (the reply's own cost), `gen_ai.usage.cost` and `operation.cost` (what the call cost the run, its reservations included, on every kind of `chat` span whose cost the log can tell), `meshloop.prompt.cache_safe` and `meshloop.prompt.break` (the first part of the request that changed: `system`, `tools`, `settings` or `history`), `meshloop.usage.by_model` (when more than one model served the call), `meshloop.model.lost_attempts` (when attempts were lost); for a call that failed, `error.type` (the HTTP status or `provider_error`), `meshloop.model.retryable` and `meshloop.model.lost_attempts` (always, 0 included: the failure's own count of attempts that may be billed); for a request cut off, `error.type = cut_off` and `meshloop.model.lost_attempts = 1` |
-| `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `meshloop.tool.child_run_id` (when the call started a run), `meshloop.usage.cost_usd` (what the call spent, when it reported any) or `meshloop.tool.cost_unknown`, `meshloop.tool.verdict` (what the tool's check said) and, with content, `meshloop.tool.verdict_note`, `meshloop.tool.partly_done` (it failed after it had changed something), `meshloop.tool.repeats` (it was not run: the id of the earlier call it repeats), `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
+| `execute_tool <tool>` or `execute_tool` | INTERNAL | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `meshloop.tool.attempt`, `meshloop.tool.child_run_id` (when the call started a run), `meshloop.usage.cost_usd` (what the call spent, its reservation included), `meshloop.usage.reserved_usd` (the part of that which is reserved), `meshloop.tool.cost_unknown` (it spent an amount it could not name), `meshloop.tool.late_cost` (the span holds only what the call spent after its last one), `meshloop.tool.verdict` (what the tool's check said) and, with content, `meshloop.tool.verdict_note`, `meshloop.tool.partly_done` (it failed after it had changed something), `meshloop.tool.repeats` (it was not run: the id of the earlier call it repeats), `error.type` (`timeout`, `exception`, `denied`, `blocked`, `cut_off`...) |
 
 The event `meshloop.approval.decided` carries `meshloop.approval.approved`, and, when the log has
 them, `meshloop.approval.retry` (the person said no and asked for a changed call),
@@ -553,23 +567,32 @@ checks that neither key is in OpenTelemetry's semantic-conventions package.
 - What **tools** report that they spent (added 2026-12-27, owner to confirm) is on the span of the
   tool call as `meshloop.usage.cost_usd`, in the segment's, and in `RunResult.cost_usd`, and on no
   span under the backends' keys. **So for such a run a backend shows what its model calls cost, not
-  the run's cost**: a tool that spent $2.00 in a run of $2.204 leaves the keys at $0.204. The keys
-  and the tool spans' own amounts together are the run's cost, but for what a call spends after its
-  last span (next point). An agent run as a tool has a trace of
-  its own, whose keys hold its calls: on the parent's tool span they would count twice.
+  the run's cost**: a tool that spent $2.00 in a run of $2.204 leaves the keys at $0.204. Once a run
+  has ended, the keys and the tool spans' own amounts together are its cost, in an export of its log
+  (corrected 2026-12-29: a call that was open at the end, a reservation and a late report were
+  missing). An agent run as a tool has a trace of its own, whose keys hold its calls: on the parent's
+  tool span they would count twice.
 - Each tool span holds what its call spent since the call's last span, as the fold counts it: an
-  attempt that was cut off has its own part, a run that two copies of a call share is on one of them,
-  and an outcome a person or a check reported carries it as an event. What a thread spends after its
-  call has ended is on the segment alone. A tool that could not say how much it spent has
-  `meshloop.tool.cost_unknown = true`; one that reported nothing has neither.
+  attempt that was cut off has its own part, and a run that two copies of a call share is on one of
+  them. What a call spends after that has a zero-length span at the time of the record, marked
+  `meshloop.tool.late_cost`: a thread that goes on after its timeout, or a call that was asked about
+  as cut off. It is no attempt of the call.
+- What stays reserved for a paid call whose end nobody saw (`max_cost_usd=`) is in
+  `meshloop.usage.cost_usd` of its span, and `meshloop.usage.reserved_usd` says how much of it that
+  is, as on a segment. When a report comes in later, it takes the place of that much of the
+  reservation, so the late span has the same amount below zero as reserved, and only what the report
+  adds to the cost as cost.
+- A tool that could not say how much it spent has `meshloop.tool.cost_unknown = true`; one that
+  reported nothing, and holds nothing, has none of the three.
 - A call whose cost the log cannot tell (a reply with no price, or a lost attempt with no
   reservation) has neither key: absent means unknown, and 0 would mean free. A backend may then
   show its own estimate for that call.
-- A request still in the air at the end of a log has no span yet, so an export of such a log
-  sums to less than `RunResult.cost_usd`, by that request's reservation. After a kill, the live
+- While a run is open, a request in the air and a tool call without a result have no span yet, so an
+  export of such a log sums to less than `RunResult.cost_usd`. After a kill, the live
   spans the process had not sent are missing, with their cost; an export has them all.
 
-Tests check the sum over every golden log, and over every conformance run whose cost is known,
+Tests check the sum over every golden log, over logs of random records and runs of agents whose
+processes die at random, at each end of each run (`tests/sdk/test_otel_costs.py`), and over every conformance run whose cost is known,
 live and exported. The conformance check gives a price to every case that does not set a budget
 itself, so that is every case but the one whose story is a cost nobody knows; there, the calls
 whose cost the log cannot tell must carry no key. Its totals line says how many runs were summed

@@ -181,8 +181,14 @@ OWN_SETTINGS = (
     "has changed"
 )
 TOOL_COST = (
-    "what a tool reports that it spent before its call ended is on the span of that call, and with "
-    "the backend cost keys it adds up to the run's cost; what it spends later is on the segment alone"
+    "what a tool call spent is on its spans: each attempt has its own part, what stays reserved for it "
+    "is marked, and what it reports after its last span has a span of its own; the backend cost keys "
+    "hold none of it"
+)
+ADDS_UP = (
+    "once a run has ended, the spans of its model calls and of its tool calls add up to its cost, each "
+    "amount once, whatever raises, crashes and processes it went through, and every run that its log "
+    "says a call of it started links to a span that is there"
 )
 LINKED = "a run that another run's tool call started links to that call's span in the other's trace"
 TRACE_HANGS = (
@@ -1315,26 +1321,84 @@ MUTANTS: tuple[Mutant, ...] = (
         "tool-cost-not-on-its-span",
         TOOL_COST,
         OTEL,
-        "        attributes: Attributes = {_COST: spent} if spent and math.isfinite(spent) else {}",
-        "        attributes: Attributes = {}",
+        "            attributes[_COST] = cost\n        if held and",
+        "            pass\n        if held and",
         "a trace does not say which tool spent the money",
     ),
     Mutant(
         "tool-cost-of-an-attempt-counted-again",
         TOOL_COST,
         OTEL,
-        "        spent = self.tool_spent.pop(call_id, 0.0)",
-        "        spent = self.tool_spent.get(call_id, 0.0)",
+        "        self.spent, self.unpriced = 0.0, False",
+        "        self.unpriced = False",
         "the span of the second attempt holds what the first one spent as well",
     ),
     Mutant(
         "tool-cost-under-a-backend-key",
         TOOL_COST,
         OTEL,
-        "        attributes.update(self._spent_by(event.call_id))",
-        "        attributes.update(self._spent_by(event.call_id))\n"
+        "        attributes.update(call.takes())",
+        "        attributes.update(call.takes())\n"
         "        attributes.update(_backend_costs(event.cost_usd))",
         "what an agent run as a tool cost is counted in its own trace and in its parent's",
+    ),
+    Mutant(
+        "tool-reservation-of-a-cut-off-read-on-no-span",
+        TOOL_COST,
+        OTEL,
+        "            case ToolStarted() | ToolReserved():  # again: the attempt before it was cut off",
+        "            case ToolStarted():  # again: the attempt before it was cut off",
+        "a paid read that a crash cut off has no span, nor has what is still reserved for it",
+    ),
+    Mutant(
+        "tool-late-cost-on-no-span",
+        TOOL_COST,
+        OTEL,
+        "                if event.call_id in self.state.turns[event.turn - 1].results:",
+        "                if False:",
+        "what a thread spends after its call timed out is on the segment alone",
+    ),
+    Mutant(
+        "trace-adds-up-only-calls-that-started",
+        ADDS_UP,
+        OTEL,
+        "            ends = isinstance(event, RunFinished) and call.owes",
+        "            ends = False",
+        "the budget ends a run while an agent that only reads waits for more: its call has no span, "
+        "its cost is on none, and its trace links to nothing",
+    ),
+    Mutant(
+        "trace-adds-up-a-lost-model-call-shown-at-each-end",
+        ADDS_UP,
+        OTEL,
+        "        if lost is not None and not self.request_shown:  # else a raise opened the run again",
+        "        if lost is not None:",
+        "a model call that was in the air when the run ended is sent, and counted, again after a raise",
+    ),
+    Mutant(
+        "trace-adds-up-late-money-in-a-model-call",
+        ADDS_UP,
+        OTEL,
+        "        spent = now.cost - base.cost - (now.tools - base.tools)",
+        "        spent = now.cost - base.cost",
+        "what a tool reports while a model call is in the air is on that call's span too",
+    ),
+    Mutant(
+        "trace-adds-up-a-raised-call-under-its-old-id",
+        ADDS_UP,
+        OTEL,
+        "            if not call.attempt or call.shown:  # no record says that this attempt started",
+        "            if not call.attempt:",
+        "a call that goes on after a raise ends under the id of its cut-off span, and a backend "
+        "that keeps one for each id loses what the other says was spent",
+    ),
+    Mutant(
+        "trace-adds-up-a-blocked-call-hides-its-run",
+        ADDS_UP,
+        OTEL,
+        "            blocked = isinstance(event, ToolFinished) and call.unlinked",
+        "            blocked = False",
+        "a hook blocks a call whose agent a crash had cut off, and that agent's trace links to nothing",
     ),
     Mutant(
         "linked-to-the-last-attempt",
@@ -1412,8 +1476,9 @@ MUTANTS: tuple[Mutant, ...] = (
         "trace-complete-cost-without-reservations",
         TRACE_COMPLETE,
         OTEL,
-        "                spent, lost = self.state.cost_usd - base, event.lost_attempts",
-        '                spent, lost = getattr(event, "cost_usd", None) or 0.0, event.lost_attempts',
+        "                now, lost = _Money.of(self.state), event.lost_attempts",
+        '                paid = getattr(event, "cost_usd", None) or 0.0\n'
+        "                now, lost = _Money(base.cost + paid, tools=base.tools), event.lost_attempts",
         "a model call's backend cost leaves out the attempts that were lost",
     ),
     Mutant(
