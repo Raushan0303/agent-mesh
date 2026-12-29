@@ -1112,6 +1112,28 @@ async def test_what_a_waiting_agent_has_spent_is_not_held_for_it_any_more():
     assert result.cost_usd == pytest.approx(tree.spent) and tree.spent < 0.1 + STEP
 
 
+@pytest.mark.proof(HELD)
+async def test_what_the_last_waiting_agent_has_spent_is_not_held_for_it_either():
+    """The same, once the other agent has its result. One open call needs no look at its agent's log, so only the caller's own log says that what it held is spent: it spent $0.12 of $0.10."""
+    steps = {"t": 0, "t.0": 20, "t.0.0": 1, "t.1": 3}
+    tree = Tree(steps, gated=("t.0.0",), sequential_side_effects=False)
+    journal = tree.journal = RefusesOnce()
+    paused = await tree.run(0.1)
+    assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+    (waits,) = paused.waiting_children
+    assert waits.holds_usd == pytest.approx(0.03)
+    assert await say_yes(tree) == 1
+    journal.refuses = [
+        lambda run_id, record: run_id == "top" and isinstance(record.event, ChildrenWaiting)
+    ]
+    with pytest.raises(StorageError):
+        await tree.run(0.1)
+    assert not journal.refuses and tree.spent == pytest.approx(0.09)
+    result = await tree.run(0.1)
+    assert result.stop_reason is StopReason.BUDGET
+    assert result.cost_usd == pytest.approx(tree.spent) and tree.spent < 0.1 + STEP
+
+
 def beside_a_dear_tool(tree: Tree, budget: float, at_once: int | None = None) -> Agent:
     """An agent whose one reply asks for "t.0", for a tool that costs $1 and says so only when it is done, and for "t.1"."""
 
@@ -1340,6 +1362,22 @@ async def test_a_raise_and_one_more_death_give_no_share_out_twice(agents: int):
     spent = sum(run.cost_usd for run in await team.children())
     assert result.stop_reason is StopReason.BUDGET and result.cost_usd == pytest.approx(spent)
     assert 1.0 - STEP < spent < 1.0 + STEP
+
+
+@pytest.mark.proof(SHARES_ONCE)
+async def test_a_small_raise_after_a_death_shares_out_only_what_is_left():
+    """One agent had spent $0.23 of its $0.25 when the process died, and the other one $0.02. The next process had a raise of $0.02 to share out. It must count those $0.25 first: with them taken for money that is left, the second agent was given $0.36, and $0.61 of $0.52 was spent."""
+    team, journal = team_that_stalls(2)
+    journal.after = {"t0": 22, "t1": 1}
+    await bounded(journal.let_die(team.boss(0.5).arun("go", run_id="boss")))
+    assert sorted(run.cost_usd for run in await team.children()) == pytest.approx([0.02, 0.23])
+    journal.after = {}
+    raised = RunLimits(budget_usd=0.52)
+    result = await bounded(team.boss(0.5).arun(run_id="boss", raise_limits=raised))
+    spent = sum(run.cost_usd for run in await team.children())
+    assert result.stop_reason is StopReason.BUDGET and result.cost_usd == pytest.approx(spent)
+    assert 0.52 - STEP < spent < 0.52 + STEP
+    assert await replays(team.boss(0.5))
 
 
 class Tall(Team):
