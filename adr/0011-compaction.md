@@ -298,7 +298,11 @@ a real model loses in its own summaries, on a real task, was not measured.
   lost to the model: use `offload_over_chars`, which pages it. A model that asks a tool that only reads for the
   same giant result after every summary is stopped by `max_turns` and the budget only.
 - With signed reasoning the whole conversation has to fit once more, in the summary call. The trigger (0.8 of
-  the limit) leaves that room. A run that a server has already refused as too long has it only when its last
+  the limit) leaves that room in most runs, and not in every one: in a window of 32,000 to 64,000 tokens, one
+  reply that brings many results of fewer than 3,000 characters each can use it up, and the run ends
+  `context_full` while a summary could still have helped. Nothing is lost or done twice; a larger
+  `max_context_tokens` goes on with it. With such a window and such tools set `Compaction(trigger=0.5)`, or
+  `keep_turns=0`. A run that a server has already refused as too long has it only when its last
   results are long enough to cut. And an early summary that was no use is not asked for again in that turn: when
   the next turn brings more than the room that is left, no call holds the whole conversation, and the run ends.
 - A server that cuts a long prompt silently (Ollama does, at `num_ctx`) never says "too long". Set

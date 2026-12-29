@@ -388,12 +388,15 @@ def ask_the_bank(arguments: dict[str, Any], ctx: ToolContext) -> Verdict:
     return verdicts.get(arguments["cents"], still_unknown("the bank is slow"))
 
 
+HANGS_S = 60.0  # wire_money, long enough for the crash that every row with it has
+
+
 @tool(side_effect=True, verify=ask_the_bank)
 async def wire_money(cents: int) -> str:
     """Changes the outside world (moves money), and hangs until the crash."""
     PROBE.ran.append("wire_money")
     PROBE.in_tool.set()
-    await asyncio.sleep(60)
+    await asyncio.sleep(HANGS_S)
     return f"wired {cents} cents"
 
 

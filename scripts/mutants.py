@@ -476,6 +476,10 @@ REPLAYS = (
     "a recorded run, whole or cut off after any record, replays with no model call and no tool run "
     "and comes out as it was recorded, or is refused by name, but for the limits in DESIGN.md"
 )
+REPLAYS_WHAT_MONEY_DECIDED = (
+    "a recorded run in which spent money or an agent that had ended decided what came next replays "
+    "as it was recorded: a call that found no money left does not start, and the run ends where it did"
+)
 GOLDEN_FAILS = (
     "a golden case fails when the agent would now send another byte or its loop would decide "
     "differently, and names the part, the byte and the model calls"
@@ -563,6 +567,11 @@ ONLY_STEP = (
     "a refusal or a failed connection counts as proof that nothing was done only when no other "
     "step of the same tool call can have acted, and a tool that makes one request keeps its "
     "ordinary error"
+)
+WRITES_ACT = (
+    "a tool call that wrote to a file, whoever wrote it, or added to a list that it did not make has "
+    "acted, so no later error proves that nothing was done; what it writes to the screen, to memory "
+    "or to a list of its own does nothing"
 )
 CHANGED = (
     "the description that a waiting run started with stays outside text for the taint gate when "
@@ -811,6 +820,38 @@ MUTANTS: tuple[Mutant, ...] = (
         "return ONE if owner is LIBRARY or self._is_installed(owner) else MANY",
         "return NOTHING",
         "sms.text(...) of a client that nobody knows sends a second SMS",
+    ),
+    Mutant(
+        "only-step-print-writes-to-no-other-program",
+        WRITES_ACT,
+        CALL_EFFECTS,
+        "        if not _is_csv(called) and self._leads_out(called, node):\n            return ONE\n",
+        "",
+        "print(label, file=printer) and then a 404: the label is printed again",
+    ),
+    Mutant(
+        "only-step-a-row-in-a-file-is-in-memory",
+        WRITES_ACT,
+        CALL_EFFECTS,
+        "return NOTHING if self._is_kept_writer(node) else ONE",
+        "return NOTHING",
+        "a row in the books, written with csv, and then a 404: the row is written twice",
+    ),
+    Mutant(
+        "only-step-a-list-of-jobs-is-a-note",
+        WRITES_ACT,
+        CALL_EFFECTS,
+        "return ONE if a_list and not self._is_made(method.value) else NOTHING",
+        "return NOTHING",
+        "JOBS.append(order), which a thread sends, and then a 404: the order is sent twice",
+    ),
+    Mutant(
+        "only-step-every-list-is-somebody-elses",
+        WRITES_ACT,
+        CALL_EFFECTS,
+        "return ONE if a_list and not self._is_made(method.value) else NOTHING",
+        "return ONE if a_list else NOTHING",
+        "a tool that fills a list of its own before its one request stops the run at a refusal",
     ),
     Mutant(
         "only-step-every-refusal-asks-a-person",
@@ -3593,6 +3634,30 @@ MUTANTS: tuple[Mutant, ...] = (
         "            if not resumes or isinstance(event, RunPickedUp | RunPaused):\n",
         "            if True:\n",
         "the log does not say where another process went on, and a run it cut off replays as changed",
+    ),
+    Mutant(
+        "replay-starts-a-call-that-found-no-money",
+        REPLAYS_WHAT_MONEY_DECIDED,
+        REPLAY,
+        "        if as_then and crowded and self.tape.found_no_place(call.id, turn):\n",
+        "        if False:\n",
+        "a call that waited until the budget was spent starts in the replay, which calls it changed",
+    ),
+    Mutant(
+        "replay-misses-an-agent-that-kept-a-run-going",
+        REPLAYS_WHAT_MONEY_DECIDED,
+        REPLAY,
+        "            if waited and not begun and self._would_have_ended(events[:at], event):\n",
+        "            if False:\n",
+        "a run that went on because its agents had ended replays as one that had to stop",
+    ),
+    Mutant(
+        "replay-counts-an-amount-too-late",
+        REPLAYS_WHAT_MONEY_DECIDED,
+        REPLAY,
+        "            return at_its_end or not isinstance(following, ChildrenWaiting)\n",
+        "            return not isinstance(following, ChildrenWaiting)\n",
+        "a run that an amount left behind had ended replays as one that went on",
     ),
     Mutant(
         "golden-ignores-the-request",

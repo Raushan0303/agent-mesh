@@ -34,7 +34,7 @@ run can be called changed when nothing did: where a crash was, in a log from bef
 existed; when a read without ``max_cost_usd`` reports a cost beside other calls and it ends the
 budget, whether the read had begun by then or a hook had spent it; and, with
 ``sequential_side_effects=False``, how far each of the calls side by side had come when the budget,
-a cancel or a crash ended the others.
+a cancel, a hook's stop or a crash ended the others.
 
 A bare log does not hold the requests, only the system prompt and one hash for the prompt, the
 tools and the reply settings of each call. So a replay of a bare log can say that the tools

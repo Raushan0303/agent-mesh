@@ -10,12 +10,15 @@ outcome is unknown, and a person is asked. ``ORDINARY`` have not: the model read
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import contextlib
+import csv
 import dataclasses
 import enum
 import functools
 import hashlib
+import io
 import itertools
 import json
 import linecache
@@ -48,6 +51,11 @@ ONLY_STEP = (
     "a refusal or a failed connection counts as proof that nothing was done only when no other "
     "step of the same tool call can have acted, and a tool that makes one request keeps its "
     "ordinary error"
+)
+WRITES_ACT = (
+    "a tool call that wrote to a file, whoever wrote it, or added to a list that it did not make has "
+    "acted, so no later error proves that nothing was done; what it writes to the screen, to memory "
+    "or to a list of its own does nothing"
 )
 TIMEOUT_S = 10
 SHOP = "https://bank.example"
@@ -1722,6 +1730,153 @@ def a_statement_that_is_no_text_here(cents: int) -> str:
     return "ok"
 
 
+# ---- What writes to a file that may lead to another program, or into somebody's list
+
+
+printer = open(os.devnull, "w")  # noqa: SIM115  # a pipe to another program is one of these too
+books_of_rows = csv.writer(printer)
+books_of_names = csv.DictWriter(printer, ["cents"])
+to_send: list[str] = []
+to_send_next: collections.deque[str] = collections.deque()
+
+
+class Till:
+    def __init__(this) -> None:
+        this.rows = csv.writer(printer)
+        this.waiting = ["the first"]
+
+    def book(this, cents: str) -> None:
+        this.rows.writerow([cents])
+
+    def queue(this, cents: str) -> None:
+        this.waiting.append(cents)
+
+
+till = Till()
+
+
+def prints_a_label(cents: int) -> str:
+    print("LABEL", cents, file=printer)
+    tell_crm()
+    return "ok"
+
+
+def prints_with_options(cents: int) -> str:
+    options: dict[str, Any] = {"file": printer}
+    print("LABEL", **options)
+    tell_crm()
+    return "ok"
+
+
+def prints_with_a_partial(cents: int) -> str:
+    functools.partial(print, file=printer)("LABEL")
+    tell_crm()
+    return "ok"
+
+
+def prints_what_goes_elsewhere(cents: int) -> str:
+    with contextlib.redirect_stdout(printer):
+        print("LABEL")
+    tell_crm()
+    return "ok"
+
+
+def dumps_to_a_file(cents: int) -> str:
+    json.dump({"pay": cents}, printer)
+    tell_crm()
+    return "ok"
+
+
+def dumps_to_a_named_file(cents: int) -> str:
+    json.dump({"pay": cents}, fp=printer)
+    tell_crm()
+    return "ok"
+
+
+def writes_a_row(cents: int) -> str:
+    csv.writer(printer).writerow([cents])
+    tell_crm()
+    return "ok"
+
+
+def writes_a_row_later(cents: int) -> str:
+    rows = csv.writer(printer)
+    rows.writerow([cents])
+    tell_crm()
+    return "ok"
+
+
+def writes_a_row_with_names(cents: int) -> str:
+    csv.DictWriter(printer, ["cents"]).writerow({"cents": cents})
+    tell_crm()
+    return "ok"
+
+
+def writes_to_the_books(cents: int) -> str:
+    books_of_rows.writerow([cents])
+    tell_crm()
+    return "ok"
+
+
+def writes_names_to_the_books(cents: int) -> str:
+    books_of_names.writerows([{"cents": cents}])
+    tell_crm()
+    return "ok"
+
+
+def writes_with_an_object(cents: int) -> str:
+    till.book(str(cents))
+    tell_crm()
+    return "ok"
+
+
+def leaves_a_job(cents: int) -> str:
+    to_send.append(str(cents))
+    tell_crm()
+    return "ok"
+
+
+def leaves_a_job_under_another_name(cents: int) -> str:
+    jobs = to_send
+    jobs.extend([str(cents)])
+    tell_crm()
+    return "ok"
+
+
+def leaves_a_job_with_a_plus(cents: int) -> str:
+    till.waiting += [str(cents)]
+    tell_crm()
+    return "ok"
+
+
+def leaves_a_job_next(cents: int) -> str:
+    to_send_next.appendleft(str(cents))
+    tell_crm()
+    return "ok"
+
+
+def leaves_a_job_for_each(cents: int) -> str:
+    list(map(to_send.append, [str(cents)]))
+    tell_crm()
+    return "ok"
+
+
+def leaves_a_job_with_an_object(cents: int) -> str:
+    till.queue(str(cents))
+    tell_crm()
+    return "ok"
+
+
+def the_jobs() -> list[str]:
+    return to_send
+
+
+def leaves_a_job_in_a_list_it_was_given(cents: int) -> str:
+    the_jobs().append(str(cents))
+    tell_crm()
+    return "ok"
+
+
 COMPOUND = [
     (two_closures_of_one_function, 1),
     (through_a_client_that_sends_again, 1),
@@ -1901,6 +2056,41 @@ async def test_a_refusal_after_another_step_of_the_call_is_no_proof(
 ) -> None:
     result = await outcome(function)
     assert len(bank.done) == done  # what a repeated call would do again
+    assert result.error is not None and result.unknown
+    assert "do not repeat it until someone has checked" in result.output
+
+
+WROTE = [
+    prints_a_label,
+    prints_with_options,
+    prints_with_a_partial,
+    prints_what_goes_elsewhere,
+    dumps_to_a_file,
+    dumps_to_a_named_file,
+    writes_a_row,
+    writes_a_row_later,
+    writes_a_row_with_names,
+    writes_to_the_books,
+    writes_names_to_the_books,
+    writes_with_an_object,
+    leaves_a_job,
+    leaves_a_job_under_another_name,
+    leaves_a_job_with_a_plus,
+    leaves_a_job_next,
+    leaves_a_job_for_each,
+    leaves_a_job_with_an_object,
+    leaves_a_job_in_a_list_it_was_given,
+]
+
+
+@pytest.mark.proof(WRITES_ACT)
+@pytest.mark.usefixtures("no_crash")
+@pytest.mark.parametrize("function", WROTE)
+@pytest.mark.asyncio
+async def test_a_refusal_after_the_call_wrote_to_a_file_or_a_list_is_no_proof(
+    function: Callable[..., Any],
+) -> None:
+    result = await outcome(function)
     assert result.error is not None and result.unknown
     assert "do not repeat it until someone has checked" in result.output
 
@@ -2292,6 +2482,83 @@ def reads_a_database_first(cents: int) -> str:
     return "ok"
 
 
+def says_so_on_the_screen(cents: int) -> str:
+    print("paying", cents)
+    print("paying", cents, file=sys.stderr, flush=True)
+    shared.post("/declined").raise_for_status()
+    return "ok"
+
+
+def writes_a_table_in_memory(cents: int) -> str:
+    text = io.StringIO()
+    rows = csv.writer(text)
+    rows.writerow(["cents", cents])
+    names = csv.DictWriter(text, ["cents"])
+    names.writeheader()
+    json.dump({"cents": cents}, text)
+    print("end", file=text)
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        print("paying")
+    shared.post("/declined", content=text.getvalue() + said.getvalue()).raise_for_status()
+    return "ok"
+
+
+def the_lines(cents: int) -> list[str]:
+    lines = ["one cent"]
+    for number in range(2):
+        lines.append(f"{number} of {cents}")
+    return lines
+
+
+def add_the_total(lines: list[str]) -> None:
+    lines.append("total")
+
+
+@dataclasses.dataclass
+class Trolley:
+    lines: list[str] = dataclasses.field(default_factory=list)
+
+    def put(self, line: str) -> None:
+        self.lines.append(line)
+
+
+def fills_lists_of_its_own(cents: int) -> str:
+    lines = the_lines(cents)
+    lines.append("total")
+    add_the_total(lines)
+    thanks = ["thank you"]
+    thanks += ["and good night"]
+    trolley = Trolley()
+    trolley.put("tea")
+    trolley.lines.append("milk")
+    waiting = collections.deque(lines)
+    waiting.appendleft("first")
+
+    def note(line: str) -> None:
+        lines.append(line)
+
+    note("last")
+    shared.post("/declined", json=[*waiting, *thanks, *trolley.lines]).raise_for_status()
+    return "ok"
+
+
+def reads_page_after_page(cents: int) -> str:
+    found = []
+    for page in range(2):
+        found += shared.get("/customers", params={"page": page}).json()["id"]
+    shared.post("/declined", json=found).raise_for_status()
+    return "ok"
+
+
+prices_seen: dict[str, int] = {}
+
+
+def keeps_what_it_saw(cents: int) -> str:
+    prices_seen["tea"] = cents
+    shared.post("/declined").raise_for_status()
+    return "ok"
+
+
 ORDINARY = [
     refused_by_the_class_of_its_argument,
     a_method_refused_by_the_class_of_its_argument,
@@ -2342,6 +2609,27 @@ async def test_a_tool_with_one_step_that_acts_keeps_its_ordinary_error(
     made = FunctionTool(function, name="pay", side_effect=True, description="Pay.")
     result = await outcome(made)
     assert not bank.done
+    assert result.error == "exception" and not result.unknown
+    assert "do not repeat" not in result.output
+
+
+WROTE_TO_NOBODY = [
+    says_so_on_the_screen,
+    writes_a_table_in_memory,
+    fills_lists_of_its_own,
+    reads_page_after_page,
+    keeps_what_it_saw,
+]
+
+
+@pytest.mark.proof(WRITES_ACT)
+@pytest.mark.usefixtures("no_crash")
+@pytest.mark.parametrize("function", WROTE_TO_NOBODY)
+@pytest.mark.asyncio
+async def test_writing_to_the_screen_to_memory_or_to_a_list_of_its_own_is_no_act(
+    function: Callable[..., Any],
+) -> None:
+    result = await outcome(function)
     assert result.error == "exception" and not result.unknown
     assert "do not repeat" not in result.output
 

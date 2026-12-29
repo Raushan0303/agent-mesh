@@ -7,7 +7,9 @@ module, which is read too. The rule is short: **what is not known to be harmless
 not known at all may act more than once. So the lists below are lists of what is harmless:
 
 * functions that compute, format, log, wait or read a clock (``_PURE``, ``_HARMLESS``), and the
-  methods of plain data and of answers that have come;
+  methods of plain data and of answers that have come. ``print``, ``json.dump``, ``csv`` and
+  ``redirect_stdout`` are harmless only on the screen or on a file in memory: any other file may
+  lead to another program;
 * making an object of an installed package's class, such as ``httpx.Client()``, which has sent
   nothing yet, or of a class of your own whose ``__init__`` does nothing that counts;
 * looking: GET, HEAD and OPTIONS of a known HTTP client, which by the HTTP standard change nothing
@@ -26,8 +28,12 @@ It would rather ask a person than guess:
 * an object of your own whose ``__iter__``, ``__exit__``, ``__await__`` or other special method acts
   counts wherever it is named, since a line that runs one does not say so.
 
+* something added to a list or a deque that was there before the call may be sent by whoever empties
+  it. One that the call made itself is its own.
+
 Taken at their word: one call of an installed package is one act; ``raise_for_status()`` and the
-methods that only text has (``strip``) are harmless on any object. Not seen: what an operator or an
+methods that only text has (``strip``) are harmless on any object; and what goes into a dictionary, a
+set or an attribute is a note or a cache, which nobody sends. Not seen: what an operator or an
 attribute does on an object that is not known, what a pydantic validator of your own does, and what
 is attached to a client (a hook, a method of your own subclass) or to a connection of ``sqlite3``.
 """
@@ -38,13 +44,17 @@ import ast
 import asyncio
 import builtins
 import collections
+import contextlib
+import csv
 import dataclasses
 import datetime
 import decimal
 import enum
 import functools
 import inspect
+import io
 import itertools
+import json
 import operator
 import pathlib
 import re
@@ -52,6 +62,7 @@ import sys
 import types
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from email.generator import BytesGenerator, DecodedGenerator, Generator
 from typing import Any
 
 from ._own_code import NAMED, Bindings, Definition, Given, bindings, is_own, read_function, returns
@@ -143,6 +154,22 @@ _RUN_THEIR_FIRST = (
 _SAY_IT = frozenset(["logging", "loguru", "structlog"])  # ask an object for its text only
 _NEVER_CALL_IT = (callable, id, isinstance, issubclass, repr, setattr, str, type)
 _READING = frozenset(["r", "rb", "rt"])
+# Of _PURE and the builtins, those that write to a file they are given, and where that stands: its
+# place, if it has one, and its name.
+_WRITE_TO: tuple[tuple[Any, int | None, str], ...] = (
+    (print, None, "file"),
+    (json.dump, 1, "fp"),
+    (csv.writer, 0, "csvfile"),
+    (csv.DictWriter, 0, "f"),
+    (contextlib.redirect_stdout, 0, "new_target"),
+    (contextlib.redirect_stderr, 0, "new_target"),
+    *((each, 0, "outfp") for each in (Generator, BytesGenerator, DecodedGenerator)),
+)
+_ROWS = frozenset(["writeheader", "writerow", "writerows"])  # what a writer of csv does with it
+_IN_MEMORY = (io.StringIO, io.BytesIO)
+_ADDS = frozenset(["append", "appendleft", "extend", "extendleft", "insert"])
+_LISTS = (list, collections.deque)
+_FROM_IT = frozenset(["get", "pop", "popleft", "setdefault"])  # give what a table or a list holds
 _ENTERED = CLIENTS | _PURE | _HARMLESS.keys() | {"builtins"}  # objects of these do nothing by it
 # The last two: what pydantic and attrs have for __post_init__.
 _MAKE = ("__new__", "__init__", "__post_init__", "model_post_init", "__attrs_post_init__")
@@ -219,6 +246,9 @@ class Scope:
     kinds: Mapping[str, Any] = dataclasses.field(default_factory=dict)  # of its arguments
     unsure: frozenset[str] = frozenset()  # names of the functions around it, given two values
     filled: frozenset[str] = frozenset()  # names of tables that it puts something in
+    made: frozenset[int] = frozenset()  # the ids of what the functions around it made
+    given: Mapping[str, tuple[Scope, ast.expr]] = dataclasses.field(default_factory=dict)
+    # ... of a function that is not running: what its arguments are, and where that is written
     leads: Leads | None = None
     known: dict[Any, tuple[Done, Any]] = dataclasses.field(default_factory=dict)
     reading: set[Any] = dataclasses.field(default_factory=set)  # functions that are being read
@@ -306,7 +336,12 @@ class Scope:
         if not isinstance(kind, type) or kind.__module__ == "builtins":
             return False
         file = str(getattr(sys.modules.get(kind.__module__), "__file__", None) or "")
-        return is_own(file, kind.__module__.partition(".")[0], self.home)
+        package = kind.__module__.partition(".")[0]
+        if (
+            not file and package in sys.stdlib_module_names
+        ):  # built into Python: an open file, a lock
+            return False
+        return is_own(file, package, self.home)
 
     def _is_installed(self, kind: Any) -> bool:
         """Whether this is a class of an installed package, or of Python's library."""
@@ -424,6 +459,8 @@ class Scope:
             return self.kind(call.args[0])  # the function that it runs
         if call.args and called is operator.methodcaller:
             return types.FunctionType if self.value(call.args[0]) in _OF_TEXT else UNKNOWN
+        if called is csv.writer and self._leads_out(called, call):
+            return type(csv.writer(io.StringIO()))
         if isinstance(called, type):
             return self._kind_made(called, call)
         if self._own_function(called) is not None:
@@ -449,6 +486,8 @@ class Scope:
 
     def _kind_made(self, kind: type, call: ast.Call) -> Any:
         if kind in _SCALARS or _holds_data(kind):
+            return PLAIN
+        if kind is csv.DictWriter and not self._leads_out(kind, call):
             return PLAIN
         if kind in _CONTAINERS or kind.__module__ in ("builtins", "collections"):
             return self._holds(call.args) if kind in _CONTAINERS else HOLDER
@@ -536,6 +575,10 @@ class Scope:
                 return self.parts(node) + self._going_over(node)
             case ast.Subscript() if not isinstance(node.ctx, ast.Load):
                 return self.parts(node) + self._storing(node)
+            case ast.AugAssign(op=ast.Add()):
+                a_list = type(self._behind(node.target)) in _LISTS
+                adds = a_list and not self._is_made(node.target)
+                return self.parts(node) + (ONE if adds else NOTHING)
             case ast.Global() | ast.Nonlocal():
                 return _sum(self._changing(name) for name in node.names)
         if isinstance(node, _LOOPS):
@@ -568,6 +611,7 @@ class Scope:
         ran = self._computing(node) if isinstance(node, ast.Attribute) else NOTHING
         if not isinstance(node.ctx, ast.Load):
             return ran
+        ran += self._adding(node).again()
         value = self.value(node)
         # A connection to SQLite can be called too: that only prepares a statement.
         if callable(value) and not _is_of_sqlite(type(value)):
@@ -594,6 +638,7 @@ class Scope:
             outside=frame.f_globals,
             home=self.home,
             filled=filled(definition),
+            made=self.made,
             known=self.known,
             reading=self.reading,
         )
@@ -640,6 +685,70 @@ class Scope:
         known = isinstance(kind, type) and kind.__module__.partition(".")[0] in _ENTERED | {"os"}
         return NOTHING if mine or known else ONE
 
+    def _adding(self, method: ast.expr) -> Done:
+        """Of ``jobs.append``, when that list was there before the call: another thread may send
+        what is in it."""
+        if not isinstance(method, ast.Attribute) or method.attr not in _ADDS:
+            return NOTHING
+        a_list = self.kind(method.value) in (PLAIN, HOLDER)
+        return ONE if a_list and not self._is_made(method.value) else NOTHING
+
+    def _is_made(self, node: ast.expr, asked: frozenset[Any] = frozenset()) -> bool:
+        """Whether the call itself made the list or the object that ``node`` stands for, or the one
+        that holds it."""
+        match node:
+            case ast.Name(id=name):
+                value, key = self._value_of_name(name), (id(self), name)
+                if key in asked or (value is not UNKNOWN and id(value) in self.made):
+                    return True
+                places = self.own.get(name, ())
+                return bool(places) and all(
+                    self._is_given_new(name, place, asked | {key}) for place in places
+                )
+            case ast.Attribute() | ast.Subscript() | ast.Await() | ast.NamedExpr() | ast.Starred():
+                return self._is_made(node.value, asked)
+            case ast.IfExp():
+                return all(self._is_made(each, asked) for each in (node.body, node.orelse))
+            case ast.BoolOp():
+                return all(self._is_made(each, asked) for each in node.values)
+            case ast.Call():
+                return self._makes(node, asked)
+        return True  # a list that is written out, a sum, a constant
+
+    def _is_given_new(self, name: str, place: Given, asked: frozenset[Any]) -> bool:
+        if place.argument is not None and name in self.given:
+            caller, expression = self.given[name]
+            return caller._is_made(expression, asked)
+        return place.value is not None and self._is_made(place.value, asked)
+
+    def _makes(self, call: ast.Call, asked: frozenset[Any]) -> bool:
+        """Whether what a call gives is new, and nothing that was there before."""
+        called = self.value(call.func)
+        function = self._own_function(called)
+        if function is not None:
+            definition = read_function(function.__code__)
+            given = returns(definition) if definition is not None else None
+            if definition is None or not given or function in asked:
+                return False
+            inside = self._inside(function, definition, call, self._owner_of(called))
+            parts = [each for each in given if each is not None]
+            return all(inside._is_made(each, asked | {function}) for each in parts)
+        if self.is_own_class(called):  # it may keep a list that it is given
+            handed = [*call.args, *(each.value for each in call.keywords)]
+            lists = [each for each in handed if type(self._behind(each)) in _LISTS]
+            return all(self._is_made(each, asked) for each in lists)
+        if isinstance(call.func, ast.Attribute) and call.func.attr in _FROM_IT:
+            return self._is_made(call.func.value, asked)
+        return True
+
+    def made_here(self) -> frozenset[int]:
+        """The ids of the lists and objects that a running function has made, for the functions that
+        it calls, or that are written in it."""
+        found = {name: self.values.get(name, UNKNOWN) for name in self.own}
+        kept = {name: value for name, value in found.items() if type(value) not in _SCALARS}
+        kept = {name: value for name, value in kept.items() if value is not UNKNOWN}
+        return frozenset(id(v) for name, v in kept.items() if self._is_made(ast.Name(name)))
+
     def _changing(self, name: str) -> Done:
         """Of ``global name``: a client that is made late is one; a step that takes the place of
         another one is not known."""
@@ -673,6 +782,11 @@ class Scope:
             ran += self._in_a_thread(given.pop(0), call)
         ran += _sum(map(self.done, given)) + self._called_back(called, call)
         ran += _sum(self._handed(each, called) for each in given)
+        if called is functools.partial and call.args:  # ``map(partial(print, file=to), lines)``
+            later = ast.Call(call.args[0], call.args[1:], call.keywords)
+            what = self.value(call.args[0])
+            ran += MANY if not _is_csv(what) and self._leads_out(what, later) else NOTHING
+        ran += self._adding(function)
         if self.leads is None or not self.leads.is_from(call, called):
             ran += self._unknown(call) if called is UNKNOWN else self.calling(called, call)
         return ran + self._special(self.kind(call))
@@ -770,6 +884,7 @@ class Scope:
         if isinstance(called, functools.partial):
             handed = [each for each in (*called.args, *called.keywords.values()) if callable(each)]
             ran = _sum(self.calling(each, node).again() for each in handed)
+            ran += ONE if _is_held_open(called) else NOTHING
             return ran + self.calling(called.func, node)
         if isinstance(called, type):
             return self._making(called, node)
@@ -787,6 +902,10 @@ class Scope:
         behind = getattr(called, "__wrapped__", None)
         if package in _PURE and behind is not None:  # what @contextmanager made of your function
             return self.calling(behind, node)
+        if package in ("_csv", "csv") and name in _ROWS:
+            return NOTHING if self._is_kept_writer(node) else ONE
+        if not _is_csv(called) and self._leads_out(called, node):
+            return ONE
         if package in _PURE or module in _PURE_MODULES or _is_of_the_context(called):
             return NOTHING
         if called is open:
@@ -798,6 +917,38 @@ class Scope:
         if self._reads_a_database(name, node):
             return A_LOOK
         return self._of_a_client(called, node) if package in CLIENTS else ONE
+
+    def _leads_out(self, called: Any, node: ast.AST | None) -> bool:
+        """Whether this is one of ``_WRITE_TO``, with a file that may lead to another program."""
+        place, name = _where_the_file_is(called)
+        if not name:
+            return False
+        if not isinstance(node, ast.Call):  # it is handed on: whoever gets it says where to write
+            return called is not print
+        first = node.args[: place + 1] if place is not None else []
+        given = [each.value for each in node.keywords if each.arg in (name, None)]
+        given += [
+            each for i, each in enumerate(first) if i == place or isinstance(each, ast.Starred)
+        ]
+        return not all(map(self._stays_here, given)) if given else called is not print
+
+    def _stays_here(self, file: ast.expr) -> bool:
+        """Whether a file is the screen, or in memory. One that the call opened itself, or that is an
+        object of your own, counts by itself."""
+        kind = self.kind(file)
+        if kind is PLAIN or self.is_own_class(kind) or _is_no_other_program(self._behind(file)):
+            return True
+        return isinstance(kind, type) and issubclass(kind, _IN_MEMORY)
+
+    def _is_kept_writer(self, node: ast.AST | None) -> bool:
+        """Whether ``rows.writerow`` writes to a file in memory: ``rows = csv.writer(StringIO())``."""
+        method = node.func if isinstance(node, ast.Call) else node
+        writer = method.value if isinstance(method, ast.Attribute) else None
+        places = self.own.get(writer.id, ()) if isinstance(writer, ast.Name) else ()
+        if len(places) == 1 and not (places[0].part or places[0].entered):
+            writer = places[0].value
+        called = self.value(writer.func) if isinstance(writer, ast.Call) else UNKNOWN
+        return _is_csv(called) and not self._leads_out(called, writer)
 
     def _reads_a_database(self, name: str, node: ast.AST | None) -> bool:
         """Whether a call is plainly a read of SQLite: ``execute`` with a SELECT that is written
@@ -839,6 +990,8 @@ class Scope:
             return self._of_yours(written, node, UNKNOWN) + filled_in
         if package in CLIENTS and kind.__name__ in _CONNECT_WHEN_MADE:
             return A_LOOK
+        if not _is_csv(kind) and self._leads_out(kind, node):
+            return ONE
         if issubclass(kind, BaseException) or package in _ENTERED:
             return NOTHING
         return ONE if package in sys.stdlib_module_names else NOTHING
@@ -852,7 +1005,8 @@ class Scope:
         inside = self._inside(function, definition, node, owner)
         # By the function, not its code: one code can close over another client.
         held = frozenset((name, id(value)) for name, value in inside.values.items())
-        key = (function, held, frozenset((n, id(k)) for n, k in inside.kinds.items()))
+        made = frozenset(name for name in inside.given if inside._is_made(ast.Name(name)))
+        key = (function, held, frozenset((n, id(k)) for n, k in inside.kinds.items()), made)
         if key not in self.known:
             self.reading.add(function)
             # With the values, so that none is thrown away and leaves its id to another one.
@@ -868,7 +1022,7 @@ class Scope:
     ) -> Scope:
         """The scope of a function that is not running now, called as ``node`` says."""
         several = {name for name, places in self.own.items() if len(places) > 1}
-        values, kinds = self._arguments(definition, node, owner)
+        values, kinds, given = self._arguments(definition, node, owner)
         cells = zip(function.__code__.co_freevars, function.__closure__ or (), strict=True)
         return Scope(
             own=bindings(definition),
@@ -878,29 +1032,36 @@ class Scope:
             kinds=kinds,
             unsure=frozenset(several | self.unsure),
             filled=filled(definition),
+            made=self.made,
+            given={name: (self, expression) for name, expression in given.items()},
             known=self.known,
             reading=self.reading,
         )
 
     def _arguments(
         self, definition: Definition, node: ast.AST | None, owner: Any
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """What its arguments hold, and their kinds, as far as they are known."""
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, ast.expr]]:
+        """What its arguments hold, and their kinds, as far as they are known, and how each is
+        written in the call."""
         names = [each.arg for each in (*definition.args.posonlyargs, *definition.args.args)]
         values: dict[str, Any] = {}
         kinds: dict[str, Any] = {}
+        written: dict[str, ast.expr] = {}
         through = node.func if isinstance(node, ast.Call) else node
         by_class = isinstance(through, ast.Attribute) and isinstance(
             self.value(through.value), type
         )
-        if names and names[0] in ("self", "cls") and (owner is not UNKNOWN or not by_class):
+        is_method = not by_class and (names[:1] in (["self"], ["cls"]) or self._is_method(through))
+        if names and (owner is not UNKNOWN or is_method):  # whatever it calls itself
             first = names.pop(0)
+            if isinstance(through, ast.Attribute):
+                written[first] = through.value
             if owner is not UNKNOWN:
                 values[first] = owner
             elif isinstance(through, ast.Attribute):
                 kinds[first] = self.kind(through.value)
         if not isinstance(node, ast.Call) or self.value(node.func) is asyncio.to_thread:
-            return values, kinds
+            return values, kinds, written
         plain = itertools.takewhile(lambda each: not isinstance(each, ast.Starred), node.args)
         given = [
             *zip(names, plain, strict=False),
@@ -911,7 +1072,15 @@ class Scope:
             if value is not UNKNOWN:
                 values[name] = value
             kinds[name] = self.kind(expression)
-        return values, kinds
+            written[name] = expression
+        return values, kinds, written
+
+    def _is_method(self, through: ast.AST | None) -> bool:
+        """Whether ``till.pay`` is a method written in the class of ``till``."""
+        kind = self.kind(through.value) if isinstance(through, ast.Attribute) else None
+        if not isinstance(kind, type) or not isinstance(through, ast.Attribute):
+            return False
+        return isinstance(inspect.getattr_static(kind, through.attr, None), types.FunctionType)
 
 
 def filled(definition: ast.AST) -> frozenset[str]:
@@ -948,6 +1117,30 @@ def _is_super(node: ast.AST) -> bool:
 def _only_reads(call: ast.Call) -> bool:
     modes = [*call.args[1:2], *(k.value for k in call.keywords if k.arg == "mode")]
     return all(isinstance(m, ast.Constant) and str(m.value) in _READING for m in modes)
+
+
+def _where_the_file_is(called: Any) -> tuple[int | None, str]:
+    """Where a function of ``_WRITE_TO`` is given its file. No name for any other."""
+    return next(((place, name) for each, place, name in _WRITE_TO if called is each), (None, ""))
+
+
+def _is_csv(called: Any) -> bool:
+    """Whether this makes a writer of rows, which has written nothing yet."""
+    return called is csv.writer or called is csv.DictWriter
+
+
+def _is_held_open(called: functools.partial[Any]) -> bool:
+    """Whether a ``partial`` holds the file that its function writes to: ``partial(print, file=to)``."""
+    place, name = _where_the_file_is(called.func)
+    held = [value for key, value in called.keywords.items() if key == name]
+    held += called.args[place : place + 1] if place is not None else []
+    return not all(map(_is_no_other_program, held))
+
+
+def _is_no_other_program(file: Any) -> bool:
+    """Whether what is written there stays with this process and its screen."""
+    screen = (None, sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+    return any(file is each for each in screen) or isinstance(file, _IN_MEMORY)
 
 
 def _content(cell: types.CellType) -> Any:

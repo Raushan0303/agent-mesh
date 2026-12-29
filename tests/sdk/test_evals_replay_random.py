@@ -48,11 +48,11 @@ from meshloop import (
     tool,
 )
 from meshloop._subagent import AgentTool
-from meshloop.context import Compaction
+from meshloop.context import DEFAULT_INSTRUCTION, Compaction
 from meshloop.evals import Golden, areplay
 from meshloop.events import Event
 from meshloop.guard import Outside
-from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.testing import FakeLLM, call, calls, refusal, reply
 from meshloop.tools import ToolFailure
 from meshloop.types import Approve, Deny, RunLimits, StopRun
 from meshloop.verify import did_not_happen, happened, still_unknown
@@ -92,6 +92,7 @@ class World:
     def __init__(self, seed: int) -> None:
         self.dice = random.Random(seed)
         self.closed = False
+        self.summaries = False  # the model knows when it is asked for a summary
 
     def roll(self) -> float:
         if self.closed:
@@ -181,8 +182,8 @@ def _model(world: World, dice: random.Random) -> FakeLLM:
         world.roll()
         usage = Usage(input_tokens=dice.choice([100, 3_000]), output_tokens=50)
         names = {tool.name for tool in request.tools}
-        if not names and "ummar" in str(request.messages[-1])[:3_000]:
-            return reply(dice.choice(["a summary", "a summary", ""]), usage=usage)
+        if world.summaries and _asks_for_a_summary(request):
+            return _summary(dice, usage)
         rolled = dice.random()
         if rolled < 0.10:
             raise ProviderError("down", retryable=dice.random() < 0.6, status=503)
@@ -194,6 +195,19 @@ def _model(world: World, dice: random.Random) -> FakeLLM:
         return calls(*(_call(dice, names, handles) for _ in range(dice.randint(1, 4))), usage=usage)
 
     return FakeLLM(*[answer] * 400)
+
+
+def _asks_for_a_summary(request: Any) -> bool:
+    return str(getattr(request.messages[-1], "content", "")) == DEFAULT_INSTRUCTION
+
+
+def _summary(dice: random.Random, usage: Usage) -> Any:
+    """A summary, or one of the replies that are none."""
+    ended = dice.choice(["stop"] * 4 + ["length", "length", "content_filter", "refusal", "empty"])
+    if ended == "refusal":
+        return refusal(usage=usage)
+    text = "" if ended == "empty" else "a summary of what was done"
+    return reply(text, usage=usage, finish_reason="stop" if ended == "empty" else ended)
 
 
 def _call(dice: random.Random, names: set[str], handles: list[str]) -> ToolCall:
@@ -329,12 +343,17 @@ def _forget() -> None:
     _costs._waiting.clear()
 
 
-async def _one(seed: int, tally: Tally, **more: Any) -> None:
+async def _one(seed: int, tally: Tally, *, summaries: bool = False, **more: Any) -> bool:
+    """Drives the run of a seed and replays it, whole, cut off anywhere and taken over by another
+    process. With ``summaries`` only a run that got a summary it could not use counts."""
     dice, world = random.Random(seed), World(seed + 1)
+    world.summaries = summaries
     make, journal = _maker(world, dice, **more), MemoryJournal()
     agent = make(journal, dice)
     await _drive(agent, dice, begins=True, cancelled=False)
     log = await journal.load("r")
+    if summaries and all(record.event.type != "compaction_failed" for record in log):
+        return False
     await tally.replay(world, agent, log, f"seed {seed}, whole")
     for cut in range(1, len(log)):
         await tally.replay(world, agent, log[:cut], f"seed {seed}, cut off after {cut}")
@@ -358,6 +377,7 @@ async def _one(seed: int, tally: Tally, **more: Any) -> None:
             for cut in range(1, len(log) + 1):
                 what = f"seed {seed}, the helper's, cut off after {cut}"
                 await tally.replay(world, helper.agent, log[:cut], what)
+    return True
 
 
 @pytest.fixture(scope="module")
@@ -397,6 +417,31 @@ async def test_a_run_whose_agents_a_crash_cut_off_replays_as_recorded(seed, monk
     tally = Tally()
     await _one(seed, tally)
     assert not tally.changed, "\n\n".join(tally.changed[:3])
+
+
+@pytest.mark.proof(SAME)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", range(4))
+async def test_runs_whose_summaries_come_to_nothing_replay_as_recorded(batch, monkeypatch):
+    """The model writes summaries, and some are cut off, filtered, declined or empty. In the runs above it never did: it was asked for one with the tools in front of it, and answered with a call."""
+
+    async def no_wait(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(meshloop.agent, "_sleep", no_wait)
+    tally = Tally()
+    small = {  # a window in which old turns have to be summed up
+        "max_turns": 12,
+        "max_context_tokens": 9_000,
+        "compaction": Compaction(trigger=0.15, keep_turns=1),
+        "budget_usd": None,
+    }
+    runs, seeds = 0, iter(range(5_000 + 1_000 * batch, 6_000 + 1_000 * batch))
+    while runs < 3:  # most runs end before that, so more are drawn
+        runs += await _one(next(seeds), tally, summaries=True, **small)
+    assert not tally.changed, "\n\n".join(tally.changed[:3])
+    assert tally.replayed > 5 * tally.refused.total(), tally.refused
+    assert {"context_compacted", "compaction_failed"} <= tally.types
 
 
 @pytest.mark.proof(SAME)

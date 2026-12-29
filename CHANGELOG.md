@@ -5,6 +5,25 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: more ways to write count as acting
+
+(Defaults taken 2026-12-30, owner to confirm.)
+
+- A tool that sends something with `print(..., file=)`, `json.dump`, a writer of `csv`, `redirect_stdout` or a
+  generator of `email`, or that adds to a list or a `deque` from outside the call, has acted. When a request in the
+  same call is then refused or cannot connect, the outcome is unknown and a person is asked. Before, meshloop saw no
+  act there, took the refusal for proof that nothing was done, and the model could try again: a label printer got
+  its label twice (T-26). The screen, a `StringIO` and a list that the call made itself stay harmless.
+  **This can hold up tools that ran on before**; `verify=` or `NothingDone` says that nothing was done.
+- The same reading no longer takes an object of a class built into Python, such as an open file, for a class of
+  yours, and knows a method whose first argument has another name than `self`.
+- The README and DESIGN.md name what it still does not see: a dictionary, a set or an attribute that another part of
+  the program empties and sends. THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's
+  fingerprint leaves out the agents that it calls. ADR 0011 says when a run can end `context_full` although a
+  summary could have helped.
+- Tests: runs made at random whose summaries are cut off, filtered, declined or empty replay as recorded, and three
+  more bugs are planted in the replay.
+
 ### Changed: agents that hand work on, and small gaps in what is asked
 
 (Defaults taken 2026-12-29, owner to confirm.)

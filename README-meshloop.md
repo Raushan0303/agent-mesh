@@ -248,7 +248,10 @@ the CRM, the card is charged, so the run asks a person and does not tell the mod
 reads your tool's code to see this: a tool that makes one request keeps its ordinary errors, and
 looking something up first (a GET) changes nothing. If a GET of your service, or a hook on your
 client, does change something, raise `OutcomeUnknown` when the call fails after it, or give the tool
-`verify=`: meshloop does not see that they act. A tool that reads a database before its one
+`verify=`: meshloop does not see that they act. The same goes for a dictionary, a set or an attribute
+that another part of your program empties and sends: what goes in there is taken for a note. Adding to
+a list or a `deque` from outside the call, putting something in a queue, and writing to a file (with
+`print(..., file=)`, `json.dump` and `csv` too) count as doing something. A tool that reads a database before its one
 request keeps them only if the read is one plain `SELECT` written in the call, on a `sqlite3` connection
 that is already open; after any other use of a database, a refused request waits for a person. A tool
 that did something before, that sends in a loop or in `gather`, that sends again by itself (a retry
@@ -1013,7 +1016,8 @@ provider.shutdown()
   (`ToolResult(cost_usd=)`, `ctx.report_cost`) is on that call's spans, as
   `meshloop.usage.cost_usd`, and backends do not add it up. So is what the run still holds back for a
   call that was cut off (`max_cost_usd=`), with that part also as `meshloop.usage.reserved_usd`. Once a
-  run has ended, the two together are `result.cost_usd`, in an export of its log.
+  run has ended, the two together are `result.cost_usd`, in an export of its log. A read that was cut
+  off and tried again is one span with all that it cost; give it `max_cost_usd` to see each try.
 - **Prompts, replies, tool arguments and results, and who approved a call are left out**, since
   they may hold personal data. `capture_content=True` records them.
 - **A backend that is down does not stop a run.** An exporter that hangs holds the run for

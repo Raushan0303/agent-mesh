@@ -1411,6 +1411,11 @@ a proof only when no other step of the call can have acted (below):
   - What acts is in `_call_effects.py`, which lists what is **harmless** (computing, logging, a clock,
     reading a file, making a client, a GET, HEAD or OPTIONS of a known client, reading an answer).
     Your own functions are read. Whatever is not known to be harmless acts.
+  - Writing to a file acts, whoever writes: the file can be a pipe to another program, such as a label
+    printer. So `print(..., file=)`, `json.dump`, a writer of `csv`, `redirect_stdout` and a generator
+    of `email` are harmless only on the screen (`sys.stdout`, `sys.stderr`) or in a `StringIO`.
+  - Adding to a list or a `deque` that was there before the call acts, since another thread may send
+    what is in it. A list that the call made, also in a function that it calls, is its own.
   - A read of a database before the one request is a look only when it is plainly one: `execute` on an
     open `sqlite3` connection or cursor with one SELECT that is written in the call and has no
     parenthesis (it could call a function of yours), and a fetch from it. Everything else a tool does
@@ -1438,7 +1443,9 @@ a proof only when no other step of the call can have acted (below):
   - What it takes at its word, or does not see: a call into an installed package is one act, so one
     that charges and then fails inside itself reads as refused (a payment SDK makes one request per
     call; a package of your own with several steps raises `OutcomeUnknown`). Telemetry (`logging`,
-    OpenTelemetry, Sentry) counts as harmless. A GET that changes something counts as looking. An
+    OpenTelemetry, Sentry) counts as harmless. A GET that changes something counts as looking. What
+    goes into a dictionary, a set or an attribute is a note or a cache, though another thread could
+    send that too: counting it would hold up every tool that keeps a token or a counter. An
     argument annotated `str` is a text. A library's function, or a `functools.partial`, that took the
     place of another one as an attribute of a module, during the call (`settings.send = client.get`),
     is taken for the one that ran. Not seen: what an operator, a loop or an attribute does on an object
@@ -2819,8 +2826,8 @@ where a crash was, among its agents or paid calls. And a read that names no `max
 report a cost while calls run beside it, that cost can end the budget, and the process can die
 before the read ends: the log does not say whether the read had begun by then or a hook spent it.
 That happens with the default settings too. And with `sequential_side_effects=False` the log does
-not always say how far each of the calls side by side had come when the budget, a cancel or a crash
-ended the others (4 of about 5,000 runs made at random). Last, workers whose agents have different
+not always say how far each of the calls side by side had come when the budget, a cancel, a hook's stop
+or a crash ended the others (4 of about 5,000 runs made at random). Last, workers whose agents have different
 budgets can drive one run in turn. A log holds the limits that its run started with and each raise,
 not the stricter ones that a later worker had, so where such a worker stopped at its own budget, a
 replay finds another step there. What a replay prints goes into a CI log, so registered secrets and

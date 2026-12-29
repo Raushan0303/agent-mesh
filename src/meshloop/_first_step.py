@@ -153,11 +153,12 @@ def _places(
     """What each function had done. A function that the error passed twice, since it caught it and
     raised it again, counts once, as far as it had come at the end."""
     places: list[_Place] = []
+    made: set[int] = set()  # the ids of what these functions made, for those that they call
     for index, step in enumerate(steps):
         following = steps[index + 1] if index + 1 < len(steps) else None
         if _is_counted_around(step.tb_frame.f_code, error):
             continue
-        place = _place(step, following, home)
+        place = _place(step, following, home, made)
         if place is None:
             return None
         if index and steps[index - 1].tb_frame is step.tb_frame and places:
@@ -186,9 +187,10 @@ def _is_counted_around(code: types.CodeType, error: BaseException) -> bool:
 
 
 def _place(
-    step: types.TracebackType, following: types.TracebackType | None, home: str
+    step: types.TracebackType, following: types.TracebackType | None, home: str, made: set[int]
 ) -> _Place | None:
-    """Where in its function ``step`` was. None when its source cannot be read."""
+    """Where in its function ``step`` was. None when its source cannot be read. Adds to ``made``
+    what the function made."""
     frame = step.tb_frame
     definition, at = read_function(frame.f_code), _position(step)
     if definition is None or at is None:
@@ -203,8 +205,11 @@ def _place(
         outside=frame.f_globals,
         home=home,
         filled=filled(definition),
+        made=frozenset(made),
         leads=leads,
     )
+    made |= scope.made_here()
+    scope = dataclasses.replace(scope, made=frozenset(made))
     return _Finder(step, at[0], scope).place(definition.body)
 
 

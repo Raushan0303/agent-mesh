@@ -82,5 +82,6 @@ jobs:
       # Only reached when the proof ran and passed: what a reader who has no Docker can point at.
       - run: |
           version="$(docker version --format '{{.Server.Version}}')"
-          echo "The sandbox held in a real container: \`$MESHLOOP_DOCKER_IMAGE\`, Docker $version," \
-            "commit $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' "$MESHLOOP_DOCKER_IMAGE")"
+          echo "The sandbox held in a real container: \`$MESHLOOP_DOCKER_IMAGE\` (\`$image\`)," \
+            "Docker $version, commit $GITHUB_SHA." | tee -a "$GITHUB_STEP_SUMMARY"

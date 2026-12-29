@@ -1299,9 +1299,21 @@
     "result": "killed",
     "fingerprint": "b68388fe366403e9"
   },
+  "only-step-a-list-of-jobs-is-a-note": {
+    "result": "killed",
+    "fingerprint": "e174517345908a8d"
+  },
   "only-step-a-name-meant-what-it-holds-now": {
     "result": "killed",
     "fingerprint": "519e05c7912376e8"
+  },
+  "only-step-a-row-in-a-file-is-in-memory": {
+    "result": "killed",
+    "fingerprint": "93b587d7a60969fd"
+  },
+  "only-step-every-list-is-somebody-elses": {
+    "result": "killed",
+    "fingerprint": "e87d7a0381b97f9d"
   },
   "only-step-every-refusal-asks-a-person": {
     "result": "killed",
@@ -1310,6 +1322,10 @@
   "only-step-nobody-looks": {
     "result": "killed",
     "fingerprint": "2974f0bf497cf265"
+  },
+  "only-step-print-writes-to-no-other-program": {
+    "result": "killed",
+    "fingerprint": "9f556365071edc7b"
   },
   "only-step-what-came-before-is-forgotten": {
     "result": "killed",
@@ -1507,6 +1523,10 @@
     "result": "killed",
     "fingerprint": "2befaa935d5ac3e0"
   },
+  "replay-counts-an-amount-too-late": {
+    "result": "killed",
+    "fingerprint": "e6f44e2333659f28"
+  },
   "replay-forgets-a-cancel": {
     "result": "killed",
     "fingerprint": "ac94f57063443ac2"
@@ -1519,9 +1539,17 @@
     "result": "killed",
     "fingerprint": "ce491cd88f445b66"
   },
+  "replay-misses-an-agent-that-kept-a-run-going": {
+    "result": "killed",
+    "fingerprint": "acb83a4c5cac9a00"
+  },
   "replay-runs-the-tools": {
     "result": "killed",
     "fingerprint": "36da98d49ebe9ddf"
+  },
+  "replay-starts-a-call-that-found-no-money": {
+    "result": "killed",
+    "fingerprint": "b526a6520ec44212"
   },
   "reserved-a-lost-attempt-costs-nothing": {
     "result": "killed",

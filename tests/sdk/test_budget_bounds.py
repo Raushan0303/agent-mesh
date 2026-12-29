@@ -64,6 +64,7 @@ from meshloop.testing import FakeLLM, call, calls, reply
 from meshloop.tools import ToolResult
 from meshloop.types import RunLimits, StopRun
 from meshloop.verify import Verdict, happened
+from tests.sdk.test_evals_replay import MONEY_DECIDED
 
 pytestmark = pytest.mark.asyncio
 
@@ -1189,6 +1190,7 @@ async def test_a_raise_is_shared_by_agents_that_both_wait_for_a_person():
     assert result.stop_reason is StopReason.BUDGET and 0.1 <= tree.spent + 1e-9 < 0.1 + STEP
 
 
+@pytest.mark.proof(MONEY_DECIDED)
 async def test_an_agent_in_the_middle_that_goes_on_with_one_that_ran_short_replays():
     """COST-R4: a person went on with both agents of an agent that had only a share. One of them answered, and the other ran short. Its caller took the answer and went on with the short one in the same arun. The log does not say that the first was over by then, and a replay that took it for one still at work ended the run there, for want of money."""
     tree = Tree(
@@ -1983,6 +1985,7 @@ async def test_a_run_that_ends_counts_what_the_agents_of_its_agents_spent(
     assert await replays(boss())
 
 
+@pytest.mark.proof(MONEY_DECIDED)
 @pytest.mark.parametrize("acts", [True, False], ids=["acts", "reads"])
 async def test_a_run_that_ends_at_what_the_arun_before_could_not_store_replays(acts: bool):
     """An agent used the budget up, and storing that failed. The next arun stored it first, and the run was over: it did not go on with the agent, and only noted how it stood. A replay counted the amount too late, and started the agent."""

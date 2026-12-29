@@ -501,7 +501,9 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
     no ``journal=``) and run this against the live journal before the release. When it lists
     runs, let them finish on the old version first, or give the new release an agent with the old
     configuration as well. A run that waits for an agent whose run ended for want of budget, and
-    that the new release could not open again, is listed too. It only reads, so a run that starts after it is not covered: start
+    that the new release could not open again, is listed too. A run is not listed because an agent
+    that it calls lost its gate or an approval: until that agent's own run has begun, the rules of
+    the new release hold for it. It only reads, so a run that starts after it is not covered: start
     none on the old version once you have checked."""
     every = _with_their_agents(agents)
     stranded = []

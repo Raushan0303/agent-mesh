@@ -81,6 +81,10 @@ SAME = (
     "a recorded run, whole or cut off after any record, replays with no model call and no tool run "
     "and comes out as it was recorded, or is refused by name, but for the limits in DESIGN.md"
 )
+MONEY_DECIDED = (
+    "a recorded run in which spent money or an agent that had ended decided what came next replays "
+    "as it was recorded: a call that found no money left does not start, and the run ends where it did"
+)
 CHANGED = (
     "a golden case fails when the agent would now send another byte or its loop would decide "
     "differently, and names the part, the byte and the model calls"
@@ -366,6 +370,7 @@ async def test_a_crash_after_any_record_leaves_a_log_that_replays(case, monkeypa
     journal = MemoryJournal()
     make = await _record_row(case, journal)
     records = await journal.load("r")
+    monkeypatch.setattr(conformance, "HANGS_S", 0)  # only the crash above needed it to hang
     logs = [(make(journal), records[:end]) for end in range(1, len(records))]
     for _, begun in list(logs):
         for cancelled in (False, True):
@@ -1570,7 +1575,7 @@ def test_a_read_that_the_most_of_another_kept_from_starting_replays():
     assert found.ok, found.text()
 
 
-@pytest.mark.proof(SAME)
+@pytest.mark.proof(MONEY_DECIDED)
 @pytest.mark.parametrize(
     "asked, places, done",
     [
