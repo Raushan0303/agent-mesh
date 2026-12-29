@@ -17,8 +17,9 @@ import logging
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
+from typing import Any, get_args
 
 import pytest
 
@@ -31,8 +32,10 @@ from meshloop import (
     MemoryJournal,
     ModelRequest,
     ModelResponse,
+    Price,
     ProviderError,
     RunBusyError,
+    RunLimits,
     StopReason,
     StorageError,
     ToolCall,
@@ -42,7 +45,9 @@ from meshloop import (
 from meshloop.agent import MODEL_ATTEMPTS, _Run
 from meshloop.events import (
     CancelRequested,
+    CompactionRequested,
     Event,
+    LimitsRaised,
     ModelFailed,
     ModelRequested,
     ModelResponded,
@@ -53,6 +58,7 @@ from meshloop.events import (
     RunPickedUp,
     RunStarted,
     ToolFinished,
+    ToolSpent,
     ToolStarted,
 )
 from meshloop.journal import LeasingJournal
@@ -67,7 +73,7 @@ from meshloop.recovery import (
     set_aside,
     try_again,
 )
-from meshloop.state import RunState
+from meshloop.state import RunState, is_progress
 from meshloop.testing import call, calls, reply
 from meshloop.tools import idempotency_key
 
@@ -345,6 +351,11 @@ POISON = (
     "pickups in a row with nothing done"
 )
 
+DONE_COUNTS = (
+    "only something done starts the count of a run's pickups again, in the run or in an agent it "
+    "runs: not that a call starts, and not what it costs"
+)
+
 DEADLY = """
 import asyncio, os, signal, sys
 from pathlib import Path
@@ -482,25 +493,274 @@ async def test_the_runs_that_may_be_to_blame_go_on_last_and_alone(open_journal):
     assert at_work[4:] == [1] * 6
 
 
-@pytest.mark.proof(POISON)
-async def test_any_record_starts_the_count_again(open_journal):
-    """A long run that a deploy stops every day gets a little further each time. It has been
-    picked up often, and never three times in a row with nothing done."""
+@pytest.mark.proof(DONE_COUNTS)
+async def test_only_something_done_starts_the_count_again(open_journal):
+    """A long run that a deploy stops every day gets a little further each time: with a reply in
+    its log it was never picked up three times in a row with nothing done. That its model was
+    asked is nothing done. But the scan that asked was only stopped, so its pickup is taken back."""
     journal = open_journal()
     await crashed(journal, "run-1", "email ada", ASKED)
     await picked_up(journal, "run-1", PICKUP_LIMIT - 1)
-    assert await set_aside(journal) == []
-    # This pickup is the third, and the model is asked again before the scan is stopped.
     slow = make_agent(journal, provider=Stuck())
     stopped_scan = asyncio.create_task(scan(journal, [slow]))
     await slow.provider.asked_once.wait()  # type: ignore[attr-defined]
     stopped_scan.cancel()
     await asyncio.gather(stopped_scan, return_exceptions=True)
     log = [record.event.type for record in await journal.load("run-1")]
-    assert log[-2:] == ["run_picked_up", "model_requested"]
-    assert await set_aside(journal) == []
+    assert log[-3:] == ["run_picked_up", "model_requested", "run_picked_up"]
+    assert await counted(journal) == PICKUP_LIMIT - 1 and await set_aside(journal) == []
+
+    class Breaks(Hooks):
+        def before_tool(self, call: ToolCall, ctx: ToolContext) -> str | None:
+            raise RuntimeError("a bug")
+
+    broken = make_agent(journal, hooks=[Breaks()])
+    assert await scan(journal, [broken], outage_wait=0) == []  # it raises after the reply
+    assert await counted(journal) == 0
     (result,) = await scan(journal, [make_agent(journal)])
     assert (result.stop_reason, sent) == (StopReason.ANSWER, ["ada"])
+
+
+# Every kind of record, and whether it says that something was done since the last pickup.
+DONE = {
+    "model_responded",
+    "model_failed",
+    "context_compacted",
+    "compaction_failed",
+    "tool_finished",
+    "tool_output_stored",
+    "approval_requested",
+    "approval_decided",
+    "outcome_requested",
+    "cancel_requested",
+    "run_paused",
+    "stop_requested",
+    "answer_rejected",
+    "limits_raised",
+    "run_finished",
+}
+BEGUN = {
+    "run_started",
+    "model_requested",
+    "compaction_requested",
+    "tool_started",
+    "tool_reserved",
+    "tool_spent",
+    "children_waiting",
+    "run_picked_up",
+    "run_resumed",
+}
+
+
+async def test_every_kind_of_record_is_something_done_or_only_begun():
+    """A kind that is added later has to be put on one of the two lists by hand: taken for
+    something done, a record that a run writes before it kills its process hides that it does."""
+    kinds = {kind.model_fields["type"].default: kind for kind in get_args(get_args(Event)[0])}
+    assert kinds.keys() == DONE | BEGUN and not DONE & BEGUN
+    found = {name for name, kind in kinds.items() if is_progress(kind.model_construct())}
+    assert found == DONE
+    given = LimitsRaised(limits=RunLimits(), by_parent=True)
+    assert not is_progress(given)  # a parent gives it to its child each time it goes on
+
+
+class Workers:
+    """A worker that dies, and is started again, as often as its runs kill it. Its journal stays,
+    and a dead worker writes nothing more. ``die`` is what a tool calls to kill it."""
+
+    def __init__(self, journal: Mortal) -> None:
+        self.journal, self.deaths = journal, 0
+        self.now: asyncio.Task[object] | None = None
+
+    async def die(self) -> None:
+        self.journal.dead = True
+        assert self.now is not None
+        self.now.cancel()
+        await asyncio.sleep(3600)
+
+    async def run(self, work: Callable[[], Awaitable[object]], most: int = 1) -> None:
+        """Do ``work`` until it is done, and again after each death, ``most`` times in all."""
+        for _ in range(most):
+            self.now = asyncio.ensure_future(work())
+            await asyncio.gather(self.now, return_exceptions=True)
+            if not self.journal.dead:
+                self.now.result()  # what went wrong, if anything
+                return
+            self.journal.dead = False
+            self.deaths += 1
+
+
+KINDS: dict[str, dict[str, Any]] = {  # what the tool is that kills the worker
+    "most": {"max_cost_usd": 1.0},
+    "idempotent": {"idempotent": True},
+}
+
+
+def poisoned(workers: Workers, kind: str) -> Agent:
+    """The agent of a worker. Its "bad" runs kill the worker from inside a tool, which has by then
+    written what a tool of ``kind`` writes: "read" nothing, "report" what it spent. "child": two
+    agents side by side do it, which share a budget, so what each holds is written each time too.
+    The model of every other run is still at work when that happens."""
+    journal = workers.journal
+    spends = kind in ("report", "child")
+
+    @tool(**KINDS.get(kind, {}))
+    async def deadly(to: str, ctx: ToolContext) -> str:
+        """Read a file, with a library that crashes on it."""
+        if spends:
+            ctx.report_cost(1.0)
+            while (await journal.load(ctx.run_id))[-1].event.type != "tool_spent":  # noqa: ASYNC110
+                await asyncio.sleep(0)
+        await workers.die()
+        return "never"
+
+    class Asks(Model):
+        async def complete(_, request: ModelRequest) -> ModelResponse:
+            if "bad" not in str(request.messages[0].content):
+                await asyncio.sleep(0.05)
+                return reply("fine", cost_usd=0.001)
+            if request.model == "boss":
+                both = (call("ask", {"input": f"bad {n}"}, id=f"c{n}") for n in (1, 2))
+                return calls(*both, cost_usd=0.001)
+            return calls(call("deadly", {"to": "it"}, id="c1"), cost_usd=0.001)
+
+    settings: dict[str, Any] = {
+        "provider": Asks(),
+        "journal": journal,
+        "prices": {name: Price(input=1, output=1) for name in ("reader", "boss")},
+        "max_output_tokens": 10,
+    }
+    reader = Agent("reader", tools=[deadly], **settings)
+    if kind != "child":
+        return reader
+    return Agent("boss", tools=[reader.as_tool("ask", "Reads.")], budget_usd=50.0, **settings)
+
+
+@pytest.mark.proof(DONE_COUNTS)
+@pytest.mark.parametrize(
+    "kind, killers",
+    [("report", 1), ("most", 1), ("idempotent", 2), ("read", 4), ("child", 1), ("report", 4)],
+)
+async def test_a_run_that_writes_before_it_kills_its_process_stops_no_other(kind, killers):
+    """A tool that reports a cost, one that says what it can cost, one that is announced, and an
+    agent whose own tool does it: each wrote a record that started the count again. So the run was
+    never set aside, was paid for each time, and was driven beside the healthy runs, whose model
+    calls were cut off five times: then they ended with ``error``, for good."""
+    journal = Mortal()
+    workers = Workers(journal)
+    names = [f"bad-{n}" for n in range(killers)] + ["one", "two", "three"]
+
+    async def begin() -> None:
+        agent = poisoned(workers, kind)
+        await asyncio.gather(*(agent.arun(name, run_id=name) for name in names))
+
+    await workers.run(begin)
+    await workers.run(
+        lambda: scan(journal, [poisoned(workers, kind)], outage_wait=0, at_once=len(names)), most=30
+    )
+    agent = poisoned(workers, kind)
+    for name in ("one", "two", "three"):
+        result = await agent.aget(name)
+        assert result is not None and result.stop_reason is StopReason.ANSWER, result
+        assert sum(isinstance(event, ModelRequested) for event in result.events) <= 3
+    # The first two deaths take all of them down. From then on each killer is alone.
+    if kind == "idempotent":  # started three times: a person is asked, as for any side effect
+        assert workers.deaths == 2 + killers and await journal.unfinished() == []
+        return
+    assert workers.deaths == 2 + killers * (PICKUP_LIMIT - 1)
+    found = await set_aside(journal)
+    assert [(f.run_id, f.pickups) for f in found] == [(n, PICKUP_LIMIT) for n in names[:killers]]
+    picked = [r.at for r in await journal.load("bad-0") if isinstance(r.event, RunPickedUp)]
+    assert found[0].last_at == picked[-1]
+    await try_again(journal, "bad-0")
+    assert "bad-0" not in [f.run_id for f in await set_aside(journal, pickup_limit=1)]
+
+
+KILLERS = """
+import asyncio, os, signal, sys, time
+from pathlib import Path
+from tests.conformance.test_recovery import *
+
+def deadly(name, **options):
+    def kill(ctx: ToolContext) -> str:
+        \"\"\"Do some work, with a library that crashes on it.\"\"\"
+        if name == "report":
+            ctx.report_cost(1.0)
+            time.sleep(0.2)  # the cost is stored while the tool runs
+        os.kill(os.getpid(), signal.SIGKILL)
+    return tool(kill, name=name, **options)
+
+class Asks(Model):
+    async def complete(self, request):
+        task = request.messages[0].content
+        if task == "healthy":
+            await asyncio.sleep(0.5)  # still at work when a tool beside it kills the process
+            return reply("fine", cost_usd=0.0)
+        given = {"input": "report"} if task == "child" else {}
+        return calls(call(task, given, id="c1"), cost_usd=0.0)
+
+async def main(folder):
+    journal = SqliteJournal(folder / "runs.db")
+    options = {"provider": Asks(), "journal": journal}
+    child = Agent("child", tools=[deadly("report")], **options)
+    tools = [
+        deadly("report"),
+        deadly("most", max_cost_usd=1.0),
+        deadly("again", idempotent=True),
+        child.as_tool("child", "Works."),
+    ]
+    agent = Agent("m", tools=tools, **options)
+    tasks = {name: name for name in ("report", "most", "again", "child")}
+    tasks |= {f"healthy-{n}": "healthy" for n in range(3)}
+    begun = {run_id for run_id in tasks if await journal.load(run_id)}
+    new = tasks.keys() - begun
+    await asyncio.gather(*(agent.arun(tasks[run_id], run_id=run_id) for run_id in new))
+    await scan(journal, [agent, child], outage_wait=0, at_once=7)
+
+asyncio.run(main(Path(sys.argv[1])))
+"""
+
+
+@pytest.mark.proof(DONE_COUNTS)
+@pytest.mark.skipif(sys.platform == "win32", reason="a killed worker's lease ends with it on POSIX")
+async def test_killers_of_every_kind_stop_no_other_run_when_the_process_really_dies(tmp_path):
+    """The same with SIGKILL and SQLite, and with all four kinds in one store."""
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), str(ROOT)])}
+    deaths = 0
+    while deaths < 20:
+        worker = await asyncio.create_subprocess_exec(
+            *(sys.executable, "-c", KILLERS, str(tmp_path)), cwd=ROOT, env=environment
+        )
+        if await worker.wait() == 0:
+            break
+        assert worker.returncode == -9
+        deaths += 1
+    assert 0 < deaths <= 4 * (PICKUP_LIMIT + 1)
+    journal = SqliteJournal(tmp_path / "runs.db")
+    for n in range(3):
+        state = RunState.from_records(await journal.load(f"healthy-{n}"))
+        assert state.finished is not None and state.finished.stop_reason is StopReason.ANSWER
+    aside = {found.run_id for found in await set_aside(journal)}
+    assert aside | {"again"} == {"report", "most", "child", "again"}
+    # Started three times, a person is asked about it. Another may have killed it before it started.
+    again = RunState.from_records(await journal.load("again"))
+    assert ("again" in aside) != (again.outcome_requests.keys() == {"c1"})
+
+
+@pytest.mark.proof(DONE_COUNTS)
+async def test_a_log_whose_count_began_again_with_each_start_is_read_and_counted():
+    """A log of the version before: each pickup says 1, since the cost between them started the
+    count again. It loads, the next pickup counts from there, and the run is set aside at last."""
+    journal = Mortal()
+    workers = Workers(journal)
+    await workers.run(lambda: poisoned(workers, "report").arun("bad", run_id="run-1"))
+    spent = (await journal.load("run-1"))[-1].event
+    for n in range(5):
+        for event in (RunPickedUp(pickups=1, child_records=0, attempt_id=f"old-{n}"), spent):
+            await add(journal, event, "run-1")
+    assert await counted(journal) == 1
+    await workers.run(lambda: scan(journal, [poisoned(workers, "report")]), most=10)
+    assert workers.deaths == 1 + PICKUP_LIMIT - 1
+    assert [found.run_id for found in await set_aside(journal)] == ["run-1"]
 
 
 class Stuck(Model):
@@ -527,14 +787,17 @@ class Mortal(MemoryJournal):
         await super().append(run_id, record)
 
 
-async def stopped_in_a_tool(journal: LeasingJournal) -> None:
+async def stopped_in_a_tool(journal: LeasingJournal, cost: float = 0.0) -> None:
     """Start run-1, or scan, and stop the worker as a deploy does while a tool that only reads
     is at work: the log cannot show progress."""
     at_work = asyncio.Event()
 
     @tool
-    async def look(to: str) -> str:
+    async def look(to: str, ctx: ToolContext) -> str:
         """Look somebody up."""
+        while cost and (await journal.load("run-1"))[-1].event.type != "tool_spent":
+            ctx.report_cost(cost)
+            await asyncio.sleep(0.01)
         at_work.set()
         await asyncio.sleep(3600)
         return "never"
@@ -582,11 +845,13 @@ async def test_an_outage_of_something_a_hook_needs_sets_no_run_aside(open_journa
 
 
 @pytest.mark.proof(POISON)
-async def test_scans_that_are_cancelled_set_no_run_aside(open_journal):
-    """Deploys that stop the worker in the middle of one slow tool that only reads."""
+@pytest.mark.parametrize("cost", [0.0, 0.5])
+async def test_scans_that_are_cancelled_set_no_run_aside(open_journal, cost):
+    """Deploys that stop the worker in the middle of one slow tool that only reads, and that may
+    have written what it spent by then."""
     journal = open_journal()
     for _ in range(PICKUP_LIMIT + 2):
-        await stopped_in_a_tool(journal)
+        await stopped_in_a_tool(journal, cost)
         assert await counted(journal) == 0
     log = [record.event for record in await journal.load("run-1")]
     assert [e.pickups for e in log if isinstance(e, RunPickedUp)] == [1, 0] * (PICKUP_LIMIT + 1)
@@ -664,41 +929,49 @@ async def test_a_pickup_that_cannot_be_taken_back_counts_and_stops_nobody(caplog
     assert await counted(journal) == 3
 
 
-@pytest.mark.proof(POISON)
+@pytest.mark.proof(DONE_COUNTS)
 async def test_a_child_run_that_gets_further_is_progress_of_its_parent():
     """The parent's log cannot grow while its tool waits for the child agent. Three deploys in a
-    row killed the worker there, and each time the child had got further. A parent whose child
-    stands still is set aside, and the child stays with it."""
+    row killed the worker there, and each time the child's model had answered once more. That it
+    was only asked is no progress: a parent whose child stands still is set aside, and the child
+    stays with it."""
     journal = Mortal()
-    before = Family(journal, kind=PLAIN, stuck=True)
-    await stopped(before.parent, before)
-    child = await key_of_the_cut_off_call(journal, "zz-parent")
+    workers = Workers(journal)
+    turns = 1  # how many the child gets done before it hangs
+
+    @tool
+    async def look(to: str) -> str:
+        """Look somebody up."""
+        return "found"
+
+    class Child(Model):
+        async def complete(_, request: ModelRequest) -> ModelResponse:
+            done = sum(message.role == "tool" for message in request.messages)
+            if done >= turns:
+                await workers.die()
+            return calls(call("look", {"to": str(done)}, id=f"l{done}"))
+
+    child = Agent("m", system="child", provider=Child(), tools=[look], journal=journal)
+    parent = parent_of(child, "parent", kind=PLAIN)
 
     async def killed_scan() -> int:
-        family = Family(journal, kind=PLAIN, stuck=True)
-        worker = asyncio.create_task(scan(journal, [family.parent, family.child]))
-        await family.child_asked.wait()
-        journal.dead = True
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
-        journal.dead = False
-        log = await journal.load("zz-parent")
-        assert isinstance(log[-1].event, RunPickedUp)
-        return log[-1].event.pickups
+        await workers.run(lambda: scan(journal, [parent, child], outage_wait=0))
+        return await counted(journal, "zz-parent")
 
-    # Each scan asks the child's model once more, which is a record in the child's log.
-    assert [await killed_scan() for _ in range(3)] == [1, 1, 1]
-    assert await set_aside(journal) == []
-    # Now the child stands still: as if its own work killed each scan before it wrote anything.
-    records = len([r for r in await journal.load(child) if not isinstance(r.event, RunPickedUp)])
-    for pickups in range(1, PICKUP_LIMIT + 1):
-        event = RunPickedUp(pickups=pickups, child_records=records, attempt_id=f"scan-{pickups}")
-        await add(journal, event)
+    await workers.run(lambda: parent.arun("go", run_id="zz-parent"))
+    counts = []
+    for _ in range(3):
+        turns += 1
+        counts.append(await killed_scan())
+    assert counts == [1, 1, 1] and await set_aside(journal) == []
+    # Now the child stands still: its model is asked, and the worker dies each time. The first of
+    # these scans still sees what the last one got done.
+    assert [await killed_scan() for _ in range(PICKUP_LIMIT)] == [1, 2, PICKUP_LIMIT]
     (found,) = await set_aside(journal)
     assert (found.run_id, found.pickups) == ("zz-parent", PICKUP_LIMIT)
-    family = Family(journal, kind=PLAIN)
-    assert await scan(journal, [family.parent, family.child]) == []
-    assert not family.child_asked.is_set()
+    before = workers.deaths
+    assert await scan(journal, [parent, child], outage_wait=0) == []
+    assert workers.deaths == before
 
 
 async def test_a_run_that_is_set_aside_can_still_be_driven_by_hand(open_journal):
@@ -832,6 +1105,130 @@ async def test_a_scan_every_minute_does_not_end_the_open_runs_of_an_outage(monke
     results = await scan(journal, [make_agent(journal)])
     assert [r.stop_reason for r in results] == [StopReason.ANSWER] * 2
     assert sorted(sent) == ["ada", "bob"]
+
+
+class Loop:
+    """A worker that dies soon after each start, for no fault of any run, while its runs wait for
+    their model: a bad deploy, or a machine that is short of memory."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.clock, self.journal = Clock(monkeypatch), Mortal()
+        self.workers = Workers(self.journal)
+        self.asked: list[tuple[float, str]] = []  # when (minutes since the start), and which run
+        self.began = self.clock.now
+        self.mended = False
+
+        class Waits(Model):
+            async def complete(_, request: ModelRequest) -> ModelResponse:
+                self.asked.append((self.minute, str(request.messages[0].content)))
+                if not self.mended:
+                    await self.workers.die()
+                return reply("fine")
+
+        self.agent = Agent("m", provider=Waits(), journal=self.journal)
+
+    @property
+    def minute(self) -> float:
+        return round((self.clock.now - self.began) / 60, 1)
+
+    async def restart(self, **options: Any) -> None:
+        await self.workers.run(lambda: scan(self.journal, [self.agent], **options))
+
+
+NOT_A_FAULT = (
+    "a worker that dies again and again soon after each start ends no open run: a scan waits longer "
+    "each time before it repeats a model call that ended with its process, and sets the run aside "
+    "before the last one"
+)
+
+
+@pytest.mark.proof(NOT_A_FAULT)
+async def test_workers_that_die_one_after_another_end_no_run_whose_model_was_at_work(monkeypatch):
+    """Five deaths within seconds used up the requests of every open run, and each ended with
+    ``error``, which no raise of a limit opens again. Now a run is asked again at once after the
+    first death only. Once the cause is gone, a scan finishes every run."""
+    loop = Loop(monkeypatch)
+    names = ("a", "b", "c")
+
+    async def begin() -> None:
+        await asyncio.gather(*(loop.agent.arun(name, run_id=name) for name in names))
+
+    await loop.workers.run(begin)
+    for _ in range(30):  # restarted every second
+        loop.clock.now += 1
+        await loop.restart()
+    assert await loop.journal.unfinished() == list(names)
+    assert await set_aside(loop.journal) == []
+    asked = [name for _, name in loop.asked]
+    assert all(1 <= asked.count(name) <= 2 for name in names)
+    loop.mended = True
+    loop.clock.now += 60
+    results = await scan(loop.journal, [loop.agent])
+    assert [(r.run_id, r.stop_reason) for r in results] == [(n, StopReason.ANSWER) for n in names]
+
+
+@pytest.mark.proof(NOT_A_FAULT)
+@pytest.mark.parametrize("limit", [PICKUP_LIMIT, None])
+async def test_workers_that_die_for_hours_set_a_run_aside_and_do_not_end_it(monkeypatch, limit):
+    """After a few deaths with nothing done a run is set aside: it can be put back, and the scan
+    named it. Only a scan that sets no run aside goes on to the fifth request, the guard against
+    paying for a call without end."""
+    loop = Loop(monkeypatch)
+    await loop.workers.run(lambda: loop.agent.arun("a", run_id="a"))
+    for _ in range(4 * 60):
+        await loop.restart(pickup_limit=limit)
+        loop.clock.now += 60
+    asked_at = [minute for minute, _ in loop.asked]
+    result = await loop.agent.aget("a")
+    assert result is not None
+    if limit is None:
+        assert asked_at == [0, 0, 1, 7, 43]  # at once, then after 1, 6 and 36 minutes
+        assert result.stop_reason is StopReason.ERROR and "sent 5 times" in str(result.error)
+        return
+    assert asked_at == [0, 0, 1, 7] and not result.finished
+    assert [found.run_id for found in await set_aside(loop.journal)] == ["a"]
+    loop.mended = True
+    await try_again(loop.journal, "a")
+    (done,) = await scan(loop.journal, [loop.agent])
+    assert done.stop_reason is StopReason.ANSWER
+
+
+@pytest.mark.proof(NOT_A_FAULT)
+async def test_a_parent_waits_as_long_as_the_child_that_its_cut_off_call_started(monkeypatch):
+    """The parent's tool asks the child's model again as soon as the parent goes on, so quick
+    restarts would use up the child's requests, and the parent would end with a wrong answer."""
+    loop = Loop(monkeypatch)
+    parent = parent_of(loop.agent, "parent", kind=PLAIN)
+    agents = [parent, loop.agent]
+    await loop.workers.run(lambda: parent.arun("go", run_id="zz-parent"))
+    for _ in range(10):
+        await loop.workers.run(lambda: scan(loop.journal, agents, pickup_limit=None))
+    assert len(loop.asked) == 2 and len(await loop.journal.unfinished()) == 2
+    loop.mended = True
+    loop.clock.now += 60
+    (result,) = await scan(loop.journal, agents)
+    assert (result.run_id, result.answer) == ("zz-parent", "the child said: fine")
+
+
+async def test_a_call_for_a_summary_that_ended_with_its_process_waits_too(monkeypatch):
+    """A turn has three tries for its summary, and the wait counts those. A cost that a thread of
+    an earlier turn reports meanwhile changes nothing."""
+    clock, journal = Clock(monkeypatch), MemoryJournal()
+    await crashed(journal, "run-1", "email ada", RETURNED)
+    records = await journal.load("run-1")
+    answered = records[ANSWERED - 1].event
+    assert isinstance(answered, ModelResponded)
+    for n in (1, 2):
+        ask = CompactionRequested(turn=2, through_turn=1, reserved_usd=None, attempt_id=f"try-{n}")
+        await add(journal, ask, "run-1")
+    (asked,) = answered.message.tool_calls
+    late = ToolSpent(turn=1, call_id=asked.id, cost_usd=0.1, child_run_id=None)
+    clock.now += 59
+    await add(journal, late, "run-1")
+    assert await scan(journal, [make_agent(journal)]) == []
+    clock.now += 1
+    (result,) = await scan(journal, [make_agent(journal)])
+    assert result.stop_reason is StopReason.ANSWER
 
 
 async def test_only_a_recent_failure_that_may_pass_holds_a_run_back(monkeypatch):
@@ -1389,7 +1786,8 @@ async def test_no_more_than_at_once_runs_are_driven_together(open_journal):
     assert (len(results), most) == (5, 2)
 
 
-async def test_a_cancelled_scan_stops_and_the_next_one_goes_on(open_journal):
+async def test_a_cancelled_scan_stops_and_a_later_one_goes_on(open_journal):
+    """Its model call was the second that got no reply, so the next one is held back for a while."""
     await crashed(open_journal(), "run-1", "email ada", ASKED)
 
     class Hangs(Model):
@@ -1401,7 +1799,8 @@ async def test_a_cancelled_scan_stops_and_the_next_one_goes_on(open_journal):
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.5):
             await scan(journal, [make_agent(journal, provider=Hangs())])
-    (result,) = await scan(journal, [make_agent(journal)])
+    assert await scan(journal, [make_agent(journal)]) == []
+    (result,) = await scan(journal, [make_agent(journal)], outage_wait=0)
     assert (result.stop_reason, sent) == (StopReason.ANSWER, ["ada"])
 
 

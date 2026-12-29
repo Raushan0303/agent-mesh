@@ -121,7 +121,9 @@ test_a_run_left_open_by_an_outage_is_continued = (
 test_the_runs_that_may_be_to_blame_go_on_last_and_alone = (
     recovery.test_the_runs_that_may_be_to_blame_go_on_last_and_alone
 )
-test_any_record_starts_the_count_again = recovery.test_any_record_starts_the_count_again
+test_only_something_done_starts_the_count_again = (
+    recovery.test_only_something_done_starts_the_count_again
+)
 test_a_run_that_is_set_aside_can_still_be_driven_by_hand = (
     recovery.test_a_run_that_is_set_aside_can_still_be_driven_by_hand
 )

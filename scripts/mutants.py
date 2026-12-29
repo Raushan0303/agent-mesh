@@ -137,6 +137,19 @@ POISON = (
     "a run that kills its process stops the recovery of no other run, and is set aside after 3 "
     "pickups in a row with nothing done"
 )
+DONE_COUNTS = (
+    "only something done starts the count of a run's pickups again, in the run or in an agent it "
+    "runs: not that a call starts, and not what it costs"
+)
+NOT_A_FAULT = (
+    "a worker that dies again and again soon after each start ends no open run: a scan waits longer "
+    "each time before it repeats a model call that ended with its process, and sets the run aside "
+    "before the last one"
+)
+NEVER_BEGAN = (
+    "nobody is asked what an agent run as a tool did when its journal says that its run never "
+    "began and the calling run stops: after a raise of the budget it starts, and a cancel ends it"
+)
 CHECKED = (
     "a side effect whose tool has a check is checked after it ran and before a person is asked, "
     "and a call whose verdict is in the log is never checked or run again"
@@ -2160,6 +2173,38 @@ MUTANTS: tuple[Mutant, ...] = (
         "a tool that paid through an agent, and then raised, reads as if it had done nothing",
     ),
     Mutant(
+        "child-that-never-began-is-asked-about-at-a-cancel",
+        NEVER_BEGAN,
+        AGENT,
+        "            if unstarted and action.stopping is not None:\n",
+        "            if False:\n",
+        "a cancelled run waits for a person to say what an agent did that never ran",
+    ),
+    Mutant(
+        "child-that-never-began-is-asked-about-at-the-budget",
+        NEVER_BEGAN,
+        AGENT,
+        "            if not spent or not await self._never_started(run.state, call, ctx):\n",
+        "            if True:\n",
+        "a spent budget settles the call, and a raise no longer starts the agent",
+    ),
+    Mutant(
+        "child-whose-log-is-gone-counts-as-never-begun",
+        NEVER_BEGAN,
+        AGENT,
+        "        if not isinstance(tool, AgentTool) or _was_there(state, call, ctx):\n",
+        "        if not isinstance(tool, AgentTool):\n",
+        "an agent that had paid before its log was lost is said to have done nothing",
+    ),
+    Mutant(
+        "child-whose-journal-is-silent-counts-as-never-begun",
+        NEVER_BEGAN,
+        SUBAGENT,
+        "            return await self.started(ctx)\n        except Exception:\n            return True\n",
+        "            return await self.started(ctx)\n        except Exception:\n            return False\n",
+        "a journal that does not answer is read as one that has no such run",
+    ),
+    Mutant(
         "child-spend-not-in-the-cost",
         CHILD_SPEND,
         STATE,
@@ -3326,8 +3371,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "poison-count-never-rises",
         POISON,
         RECOVERY,
-        "        self.written = self._event(pickups + 1)\n",
-        "        self.written = self._event(1)\n",
+        "        self.written = self._event(self.so_far(run.state.events) + 1)\n",
+        "        self.so_far(run.state.events)\n        self.written = self._event(1)\n",
         "each pickup counts as the first one, so no run ever reaches the limit",
     ),
     Mutant(
@@ -3348,11 +3393,67 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     Mutant(
         "poison-ignores-the-progress-of-a-child",
+        DONE_COUNTS,
+        RECOVERY,
+        "    if last is None or last.child_records != child_records:\n",
+        "    if last is None:\n",
+        "a parent whose child run gets further with each scan is set aside all the same",
+    ),
+    Mutant(
+        "poison-hides-behind-a-call-that-starts",
+        DONE_COUNTS,
+        STATE,
+        "    ToolStarted,\n    ToolReserved,\n    ToolSpent,\n    ChildrenWaiting,\n    RunPickedUp,\n",
+        "    ChildrenWaiting,\n    RunPickedUp,\n",
+        "a run whose tool is paid for or announced starts the count again each time it kills",
+    ),
+    Mutant(
+        "poison-hides-behind-the-wait-of-an-agent",
+        DONE_COUNTS,
+        STATE,
+        "    ToolSpent,\n    ChildrenWaiting,\n",
+        "    ToolSpent,\n",
+        "what its agents still hold is written at each start, and starts the count again",
+    ),
+    Mutant(
+        "poison-hides-in-a-child",
+        DONE_COUNTS,
+        RECOVERY,
+        "            total += sum(is_progress(record.event) for record in child)\n",
+        "            total += len(child)\n",
+        "a child that writes that its work starts counts as one that got further",
+    ),
+    Mutant(
+        "poison-counts-a-scan-stopped-in-a-paid-tool",
         POISON,
         RECOVERY,
-        "    if not isinstance(last, RunPickedUp) or last.child_records != child_records:\n",
-        "    if not isinstance(last, RunPickedUp):\n",
-        "a parent whose child run gets further with each scan is set aside all the same",
+        "                last = last_pickup([record.event for record in records])\n",
+        "                last = records[-1].event\n",
+        "deploys that stop a healthy tool after it has reported a cost set its run aside",
+    ),
+    Mutant(
+        "crash-loop-asks-at-once",
+        NOT_A_FAULT,
+        RECOVERY,
+        "    cut_off = isinstance(last.event, ModelRequested | CompactionRequested)\n",
+        "    cut_off = False\n",
+        "five deaths within seconds use up every request of each open run",
+    ),
+    Mutant(
+        "crash-loop-asking-is-progress",
+        NOT_A_FAULT,
+        STATE,
+        "    RunStarted,\n    ModelRequested,\n    CompactionRequested,\n    ToolStarted,\n",
+        "    RunStarted,\n    CompactionRequested,\n    ToolStarted,\n",
+        "a run that only asks its model is never set aside, and ends with the fifth request",
+    ),
+    Mutant(
+        "crash-loop-forgets-the-child",
+        NOT_A_FAULT,
+        RECOVERY,
+        "        left = max(left, await _asks_left(journal, agents, child, outage_wait))\n",
+        "",
+        "a parent goes on at once, and its tool uses up the requests of its child",
     ),
     Mutant(
         "check-not-asked-after-the-tool-ran",

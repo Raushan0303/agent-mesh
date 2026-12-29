@@ -126,11 +126,15 @@ If that tool is `idempotent=True`, give it `key_valid_s=None`: a run id is never
 
 A run that an outage left open (`provider_unavailable`) ends with `error` after 5 requests for one
 turn without a reply. So `scan` spreads them out: it leaves such a run alone for a minute after its
-first failure, then for 6, 36 and 216 minutes. `scan(..., outage_wait=0)` asks again at once, for
-when you know that the provider is back.
+first failure, then for 6, 36 and 216 minutes. A model call that ended with its process is spread out
+the same way, but the first one is repeated at once. So a worker that dies again and again soon after
+each start does not end your open runs. `scan(..., outage_wait=0)` asks again at once, for when you
+know that the provider is back, or that the worker stays up.
 
 A run whose tool kills the process would kill every `scan` that continues it. So `scan` takes the
-runs it may be last, one at a time, and after 3 pickups with nothing done it sets the run aside.
+runs it may be last, one at a time, and after 3 pickups with nothing done (no reply, no result, no
+decision) it sets the run aside. That a paid tool was started again, or has reported a cost, is
+nothing done.
 `await meshloop.recovery.set_aside(journal)` lists such runs, and `try_again(journal, run_id)` puts
 one back once its cause is fixed. Look at that list: nobody else will. A run that only raises an
 exception, during an outage say, is never set aside: each scan tries it again.

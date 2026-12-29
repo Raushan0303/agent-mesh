@@ -90,7 +90,7 @@ from ._outside import as_started, gone_quiet, outside_tools
 from ._redact import mask_known
 from ._repeats import held_back, out_of_view
 from ._shares import Share, fits, given_by_parent, left_for_agents, used_up
-from ._subagent import AgentTool, NoBudgetLeft
+from ._subagent import NOT_STARTED, AgentTool, NoBudgetLeft
 from ._verdicts import (
     Checked,
     after_cut_off,
@@ -297,6 +297,11 @@ _OLD_COPY = (
     "was not run as well, because what makes the two one action may be forgotten (their shared "
     "idempotency key, or the run it started), and it could be done twice. Use the result of the "
     "earlier call."
+)
+_DID_NOT_START = ToolOutcome(
+    output="Error (exception): the run stopped before the agent had started. It did nothing.",
+    error="exception",
+    duration_ms=0.0,
 )
 _NOT_APPROVED = ToolOutcome(
     output="Error (blocked): this call needs a person's approval, and nobody was asked, because "
@@ -2508,6 +2513,9 @@ class Agent:
                 elif await self._stays_open(run, call, action.turn, child, ctx, errors):
                     continue
             seen = await self._look(call, ctx)
+            unstarted = seen is None and await self._never_started(run.state, call, ctx)
+            if unstarted and action.stopping is not None:
+                seen = _DID_NOT_START  # the run stops, so it never will
             if seen is not None:
                 if seen.waiting is None:  # its agent's run ended: nobody needs asking
                     await self._record(run, call, action.turn, seen, _of_last_start(run, ctx))
@@ -2522,7 +2530,7 @@ class Agent:
                 why = left.attempt or self._why_asking(run.state, call, action, said)
                 note = "; ".join(filter(None, (why, left.check))) or None
                 if isinstance(child, AgentTool):
-                    note = _child_note(ctx, seen, note)
+                    note = _child_note(ctx, seen, note, unstarted=unstarted)
                 await run.append(OutcomeRequested(turn=action.turn, call=call, note=note))
         _raise_first(errors, run.run_id)
         return waiting
@@ -2537,12 +2545,23 @@ class Agent:
         errors: list[Exception],
     ) -> bool:
         """For a call that runs an agent, before a person is asked about it. True: that agent has
-        used up what it was given, so nobody needs asking. The call stays open, and goes on when
-        there is more to give: now, or after a raise of this run's budget, when that is spent."""
+        used up what it was given, or never started and there is nothing left to give it, so nobody
+        needs asking. The call stays open, and goes on when there is more to give: now, or after a
+        raise of this run's budget, when that is spent."""
         stop = self._stop(run.state, self._limits(run.state), cancelled=False)
         short = await child.short(ctx) if stop is None or stop[0] == "budget" else None
         if short is None:
-            return False
+            spent = stop is not None and stop[0] == "budget"
+            if not spent or not await self._never_started(run.state, call, ctx):
+                return False
+            wait = WaitingChild(
+                call_id=call.id,
+                run_id=ctx.idempotency_key,
+                stop_reason=StopReason.BUDGET,
+                note=NOT_STARTED,
+            )
+            await self._write_waits(run, turn, {call.id: wait}, errors)
+            return True
         cost, waits = short
         await run.spend(turn, call.id, [(cost, waits.run_id)], errors)
         await self._write_waits(run, turn, {call.id: waits}, errors)
@@ -2739,7 +2758,9 @@ class Agent:
                 note = "; ".join(filter(None, (note, left.attempt, left.check)))
                 if isinstance(self.toolbox.get(call.name), AgentTool):
                     ctx = run.context(call, turn)
-                    note = _child_note(ctx, await self._look(call, ctx), note)
+                    seen = await self._look(call, ctx)
+                    never = await self._never_started(run.state, call, ctx)
+                    note = _child_note(ctx, seen, note, unstarted=never)
                 await run.append(OutcomeRequested(turn=turn, call=call, note=note))
             _raise_first(raised, run.run_id)
             return
@@ -3014,8 +3035,7 @@ class Agent:
         work twice, so a person is asked. (A call without side effects may simply start again.)
         A copy of that call, which shares its run and never started, is not run either; what a
         person says about the first call is the answer to both."""
-        known = ctx.idempotency_key in run.state.child_costs or call.id in run.state.child_waits
-        if not known or not tool.side_effect:
+        if not _was_there(run.state, call, ctx) or not tool.side_effect:
             return True
         try:
             if await tool.started(ctx):
@@ -3029,6 +3049,14 @@ class Agent:
         note = f"the log of the run it started, {ctx.idempotency_key}, is gone"
         await run.append(OutcomeRequested(turn=turn, call=call, note=note), hook_errors=errors)
         return False
+
+    async def _never_started(self, state: RunState, call: ToolCall, ctx: ToolContext) -> bool:
+        """Whether ``call`` runs an agent whose run never began: that agent's journal answers that
+        it has no such run, and this log does not say that it was there."""
+        tool = self.toolbox.get(call.name)
+        if not isinstance(tool, AgentTool) or _was_there(state, call, ctx):
+            return False
+        return not await tool._may_have_started(ctx)
 
     async def _write_costs(
         self,
@@ -4575,12 +4603,24 @@ def _children_note(waiting: tuple[WaitingChild, ...]) -> str:
     return "; ".join(parts)
 
 
-def _child_note(ctx: ToolContext, seen: ToolOutcome | None, why: str | None) -> str:
+def _was_there(state: RunState, call: ToolCall, ctx: ToolContext) -> bool:
+    """Whether the log says that the run of the agent ``call`` runs had begun."""
+    wait = state.child_waits.get(call.id)
+    return ctx.idempotency_key in state.child_costs or (
+        wait is not None and wait.note != NOT_STARTED
+    )
+
+
+def _child_note(
+    ctx: ToolContext, seen: ToolOutcome | None, why: str | None, *, unstarted: bool
+) -> str:
     """What a person who is asked about a call that runs an agent should know: which run to
     look at. Its log says what it did, and once it has ended nobody needs to report it."""
     note = f"it runs an agent, as run {ctx.idempotency_key}"
-    if seen is None:
-        note += ", whose log is not there or cannot be read"
+    if unstarted:
+        note += ", which never began: its journal has no such run"
+    elif seen is None:
+        note += ", whose log is gone or cannot be read"
     else:
         note += ": go on with that run, then with this one, which reads how it ended"
     return f"{note}; {why}" if why else note

@@ -5,6 +5,22 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: runs that kill their process, and workers that die in a loop
+
+- `recovery.scan` sets a run aside after 3 pickups also when its tool reports a cost, has a `max_cost_usd`, is
+  idempotent, or runs an agent that kills the process. Before, a record of a call that started, or of what it had
+  spent, started the count again: the run was paid for at each scan, and the healthy runs beside it ended with
+  `error`. Only a reply, a result, a failure that the process outlived or a person's part counts as something done now.
+- A worker that dies again and again soon after each start no longer ends every open run whose model call was at
+  work. `scan` repeats the first call that was cut off at once, and then waits 1 and 6 minutes (`outage_wait`)
+  before it asks again. After 3 pickups the run is set aside, and `try_again` puts it back. So a scan can now leave a
+  run alone after a second crash, or a second stop, in the same model call; `outage_wait=0` goes on with it at once.
+  A run whose tool call started another run waits as long as that run (defaults taken 2026-12-29, owner to confirm).
+- Nobody is asked any more what an agent run as a tool did when its journal says that its run never began and the
+  caller stops: at a spent budget the call waits for a raise, and a cancel ends it.
+- Logs of the version before load and go on. An older meshloop can refuse a log that a scan of this one wrote
+  (`LogError`, "run_picked_up counts 2 after 0"), so stop the old workers before you start new ones.
+
 ### Changed: long runs that compact, and runs that ended `context_full`
 
 (Defaults taken 2026-12-27, owner to confirm; ADR 0011, points 4, 7, 9, 13 and 14.)

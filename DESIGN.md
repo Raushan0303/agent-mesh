@@ -87,6 +87,12 @@ stored its request".
 is loaded and after every new event. So a resumed run and a run that never stopped are in the same
 state by construction: there is no separate replay mode.
 
+The loop's own time grows with the length of the run, since each turn builds and compares the whole
+request again. Measured once (2026-12-29, Apple M4 Pro, Python 3.14, one read-only tool whose results
+have 200 characters, a journal in memory): 1.6 ms of processor time a turn in a run of 100 turns, 2.9
+ms in one of 400, and 6.9 ms in one of 1,200. A model call takes far longer, so nothing is done about
+it.
+
 ### The decision order
 
 `decide` checks, in this order:
@@ -428,6 +434,21 @@ that somebody, once per call:
   The price is that a run may wait on after the provider is back; `outage_wait=0` continues it now
   (default taken 2026-12-26, owner to confirm). A run whose last model call may have been billed
   goes on the same way, with a new request, and its reservation stays charged.
+- A model call that ended with its process got no reply either, so it uses up one of the 5 requests.
+  A worker that dies again and again soon after each start (a bad deploy, a machine without memory)
+  would use them all up within seconds, and end every open run for good, for no fault of theirs. So
+  a scan holds such a run back as well. The first call that was cut off is repeated at once, because
+  most crashes happen once and one crash should delay nothing. After that a scan waits `outage_wait`
+  from the last request, then six times longer each time: 0, 1, 6 and 36 minutes. A run whose cut-off
+  tool call started another run waits as long as that one has to, since the tool asks that run's
+  model again at once. Three pickups with nothing done set the run aside (below), so deaths alone
+  never bring a scan to the end after the fifth request. That end still guards against paying for
+  ever: when calls failed as well, with `pickup_limit=None`, after `try_again`, and for a program that
+  calls `arun` itself. `arun`
+  never waits (the wait after a cut-off call: default taken 2026-12-29, owner to confirm). Proof: "a
+  worker that dies again and again soon after each start ends no open run: a scan waits longer each
+  time before it repeats a model call that ended with its process, and sets the run aside before the
+  last one".
 - When a tool of one agent runs another on the same journal, a crash leaves both runs open, and the
   parent's tool is what continues the child and takes its answer. A scan that drove the child as
   well would hold its lease when the tool asks for it, and the parent would get `RunBusyError` as
@@ -459,11 +480,16 @@ that somebody, once per call:
 - A run can kill whatever process drives it: a tool that crashes the interpreter, or one that needs
   more memory than there is. No code of meshloop runs after that, and before this rule every scan
   died in the same run and the runs after it were never finished. So a scan writes `run_picked_up`
-  to a run's log before it goes on with it, with the number of pickups in a row. Any other record
-  starts the count again, and so does a record in a child run that the run waits for. Two things
-  follow:
+  to a run's log before it goes on with it, with the number of pickups in a row. Only something done
+  starts the count again: a reply of the model, a failed call that the process outlived, a result, a
+  question to a person or what they decided (`state.is_progress`). Something done in a child run that
+  the run waits for counts too. A record that only says that work starts or what it costs does not
+  (`model_requested`, `tool_started`, `tool_reserved`, `tool_spent`, `run_resumed`,
+  `children_waiting`): a run that kills its process writes those each time. Two things follow:
   - Runs whose last pickup came to nothing go on after all the others, one at a time, the fewest
-    pickups first. So a run that kills takes no healthy run down with it a second time.
+    pickups first. So a run that kills takes the runs beside it down once, with the scan that first
+    picks it up. After that it is alone, however many such runs there are, and the runs it took down
+    finish.
   - After `PICKUP_LIMIT` (3) pickups in a row a run is **set aside**: no scan picks it up, and each
     scan names it in a WARNING. `set_aside(journal)` lists these runs with their count and the time
     of the last pickup, `try_again(journal, run_id)` puts one back, and `arun(run_id=...)` drives
@@ -473,19 +499,21 @@ that somebody, once per call:
   Only a pickup that nobody came back from counts. When the run raises (a bug in a hook, a service
   that a hook needs is down) or the scan is cancelled, the process is alive, so the run did not kill
   it, and the scan takes the pickup back: it writes `run_picked_up` once more, with the count from
-  before. So an outage of any length sets no run aside, and the first scan after it goes on. The
+  before. It does the same when the run came back with nothing done, as one does whose agents still
+  wait. So an outage of any length sets no run aside, and the first scan after it goes on. The
   price is two records in the log of such a run for each scan. What the log cannot tell apart is a
   crash and a deploy that kills the process (SIGKILL): three of those in the middle of one slow
-  read-only tool set a healthy run aside. It is only delayed: nothing in it is lost or ended. (A
-  model call and a side effect write a record before they start, and have limits of their own: 5
-  requests, and 3 starts of an idempotent call. A read-only tool with a `max_cost_usd` writes
-  `tool_reserved` before it starts and has no such limit: a run with one that kills its process is
-  never set aside. Each start counts for its most, so a budget ends such a run in time.) When the disk is too full to take a pickup back, it
-  counts, and a WARNING says so. The count covers what a scan does. A program that calls `arun` in a
+  read-only tool, or of one model call, set a healthy run aside. It is only delayed: nothing in it is
+  lost or ended. An idempotent side effect that kills its process has a limit of its own as well:
+  after 3 starts a person is asked. A paid tool that kills its process is paid for once by the `arun`
+  that started it and at most 3 times more by scans. When the disk is too full to take a pickup back,
+  it counts, and a WARNING says so. The count covers what a scan does. A program that calls `arun` in a
   loop of its own must count for itself, or leave every run that has a log to the scan, as
   `examples/worker.py` does. A log too large to load into memory kills the scan before the pickup is
   written, and is not covered. Proof: "a run that kills its process stops the recovery of no other
-  run, and is set aside after 3 pickups in a row with nothing done".
+  run, and is set aside after 3 pickups in a row with nothing done", and "only something done starts
+  the count of a run's pickups again, in the run or in an agent it runs: not that a call starts, and
+  not what it costs".
 - A run whose last record is `children_waiting` paused because an agent it runs waits (see
   [Agents that call agents](#agents-that-call-agents)). A scan reads that child's log, and continues
   the parent once the child no longer waits for a person: it ended, or its `outage_wait` is over. It
@@ -1465,6 +1493,17 @@ A child's run ends the call in one of these ways:
 If the child's log is gone while the parent's says that it was there, a child with side effects is not started
 again: the parent asks a person. An agent that keeps its log cannot use one that keeps its runs in
 memory (`ConfigError`).
+
+A process can also die after the parent's `tool_started` and before the child's first record. The
+child's journal then answers that there is no such run, and the parent's log does not say that there
+was: nothing was done. When the parent goes on, it starts the child. When it has to stop instead,
+nobody is asked. At a spent budget the call stays open (a `children_waiting` record with the note "it
+has not started yet"), and a raise of the budget starts the child. At any other stop, a cancel say,
+the call ends with an error that says it did nothing. A person is still asked when that journal
+cannot be read, when a hook blocks the call, and after three starts that all died there, since
+something is wrong then; the question says that no such run exists. Proof: "nobody is asked what an
+agent run as a tool did when its journal says that its run never began and the calling run stops:
+after a raise of the budget it starts, and a cancel ends it".
 
 A cancel of the parent reaches the child and ends it, also when the parent goes on after a crash. A
 call to a child that only reads leaves nothing in the parent's log until it ends, so the parent looks
@@ -2704,6 +2743,9 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | The same for an agent that runs another one, with summaries and a raised limit ([The random-kill suite](#the-random-kill-suite)) | an agent that runs another one, summarizes its old turns and has its limit raised, killed with SIGKILL at any crash point or at a random moment and resumed, repeats no side effect, loses no result and counts what each child run cost once |
 | A scan continues every open run once ([Recovery](#recovery-after-a-crash)) | after a crash, one scan continues every open run once, and two scans never drive one twice |
 | A run that kills its process cannot stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | a run that kills its process stops the recovery of no other run, and is set aside after 3 pickups in a row with nothing done |
+| A record of a call that starts, or of its cost, hides no run that kills its process ([Recovery after a crash](#recovery-after-a-crash)) | only something done starts the count of a run's pickups again, in the run or in an agent it runs: not that a call starts, and not what it costs |
+| A crash loop of the worker ends no open run ([Recovery after a crash](#recovery-after-a-crash)) | a worker that dies again and again soon after each start ends no open run: a scan waits longer each time before it repeats a model call that ended with its process, and sets the run aside before the last one |
+| Nobody is asked about a child agent that never started ([Agents that call agents](#agents-that-call-agents)) | nobody is asked what an agent run as a tool did when its journal says that its run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends it |
 | A side effect can be checked against the outside system ([A check for a side effect](#a-check-for-a-side-effect)) | a side effect whose tool has a check is checked after it ran and before a person is asked, and a call whose verdict is in the log is never checked or run again |
 | A check cannot cause a second side effect by being asked too early here, nor be overruled in silence ([A check for a side effect](#a-check-for-a-side-effect)) | a check is never asked while an attempt of its call still runs in this process, and where a tool and its check disagree a person decides |
 | A storage failure is a `StorageError`, and the run resumes | a storage failure raises StorageError, and the run resumes once it is fixed |
