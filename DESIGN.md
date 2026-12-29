@@ -485,18 +485,32 @@ that somebody, once per call:
   to a run's log before it goes on with it, with the number of pickups in a row. Only something done
   starts the count again: a reply of the model, a failed call that the process outlived, a result, a
   question to a person or what they decided (`state.is_progress`). Something done in a child run that
-  the run waits for counts too. A record that only says that work starts or what it costs does not
-  (`model_requested`, `tool_started`, `tool_reserved`, `tool_spent`, `run_resumed`,
-  `children_waiting`): a run that kills its process writes those each time. Two things follow:
-  - Runs whose last pickup came to nothing go on after all the others, one at a time, the fewest
-    pickups first. So a run that kills takes the runs beside it down once, with the scan that first
-    picks it up. After that it is alone, however many such runs there are, and the runs it took down
-    finish.
+  the run waits for counts too, when it is on the same journal. A child with a journal of its own is
+  out of the scan's sight: three deploys while it works set its parent aside, however far it got.
+  `try_again` puts that parent back, and the child goes on from its own log. A record that only says
+  that work starts or what it costs does not (`model_requested`, `tool_started`, `tool_reserved`,
+  `tool_spent`, `run_resumed`, `children_waiting`): a run that kills its process writes those each
+  time. Two things follow:
+  - Runs whose last pickup came to nothing go on after all the others, the fewest pickups first.
+    The next one starts once the one before has got something done, by the logs, or has ended. So at
+    most one of them can be to blame for the next crash, and only that one is counted again. Those
+    that got something done go on beside it: a run that takes hours does not hold up the rest (one
+    deploy right after a scan began can leave every run it had picked up under suspicion). The price
+    is that the next crash can stop such a run too, and a person is asked about a side effect of it
+    that was cut off (default taken 2026-12-29, owner to confirm). A single step does hold the rest
+    up, for as long as its timeout allows, since nobody can tell yet what it will do. Several workers
+    that scan at the same moment keep to this as well: when a log shows a pickup that was not there
+    when the scan first read it, the run goes on with these last ones. Proof: "after a crash, the
+    runs that may have caused it go on one after another, each as soon as the one before has got
+    something done, also when several workers scan at once; and no run is set aside while a worker
+    drives it".
   - After `PICKUP_LIMIT` (3) pickups in a row a run is **set aside**: no scan picks it up, and each
     scan names it in a WARNING. `set_aside(journal)` lists these runs with their count and the time
     of the last pickup, `try_again(journal, run_id)` puts one back, and `arun(run_id=...)` drives
-    one at any time. `scan(..., pickup_limit=)` changes the limit, and None switches it off (default
-    taken 2026-12-27, owner to confirm).
+    one at any time. A worker that drives a run for the third time has written that pickup already,
+    so both take the run's lease for a moment first: a run that somebody drives is not set aside.
+    `scan(..., pickup_limit=)` changes the limit, and None switches it off (default taken
+    2026-12-27, owner to confirm).
 
   Only a pickup that nobody came back from counts. When the run raises (a bug in a hook, a service
   that a hook needs is down) or the scan is cancelled, the process is alive, so the run did not kill
@@ -1511,15 +1525,37 @@ again: the parent asks a person. An agent that keeps its log cannot use one that
 memory (`ConfigError`).
 
 A process can also die after the parent's `tool_started` and before the child's first record. The
-child's journal then answers that there is no such run, and the parent's log does not say that there
-was: nothing was done. When the parent goes on, it starts the child. When it has to stop instead,
-nobody is asked. At a spent budget the call stays open (a `children_waiting` record with the note "it
-has not started yet"), and a raise of the budget starts the child. At any other stop, a cancel say,
-the call ends with an error that says it did nothing. A person is still asked when that journal
-cannot be read, when a hook blocks the call, and after three starts that all died there, since
-something is wrong then; the question says that no such run exists. Proof: "nobody is asked what an
-agent run as a tool did when its journal says that its run never began and the calling run stops:
-after a raise of the budget it starts, and a cancel ends it".
+journal then has no such run, and the parent's log does not say that there was one. When the parent
+goes on, it starts the child. When it has to stop instead, nobody is asked, if parent and child
+share one journal:
+
+- At a spent budget the call stays open (a `children_waiting` record with the note "it has not
+  started yet"), and a raise of the budget starts the child.
+- At any other stop, a cancel say, the child's run is begun and ended at once, as `cancelled`, under
+  its own lease, and then the call gets that as its result. The process that wrote `tool_started` may
+  be frozen and not dead (a paused machine). It can wake up long after its lease was taken, and it
+  would start the child then. Now it finds a run that is over. Without this the parent's log said
+  that nothing was done, and the child paid the bill a moment later. The child's run costs nothing. A
+  crash between these records asks nobody either: the next `arun` of a cancelled parent, or the next
+  scan, ends the child's run and stores the result. (After another stop than a cancel, a person can be
+  asked about such a child, as about any that has begun.)
+
+"No such run" proves nothing when the child has a journal of its own. That one may be lost while the
+parent's is kept, as when it was on the disk of a pod, and the child may have paid before. So a person
+is asked then, at a cancel and at a spent budget. Two journal objects count as one journal when both
+are meshloop's own and name one directory, one database file, or one schema and tenant with the same
+connection string (`journal.same_store`). In any other case they count as two. A log that somebody
+deleted from a shared journal is not noticed. And a parent that does not stop starts the child
+again, also one whose own journal was lost after it had paid: give both agents one journal.
+
+A person is also asked when the journal cannot be read, when another process holds the lease of the
+child's run at that moment (the next `arun` settles it, without an answer), when a hook blocks the
+call, and after three starts that all died there, since something is wrong then. Proofs: "nobody is
+asked what an agent run as a tool did when the journal it shares with the calling run says that its
+run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends
+it. With a journal of its own a person is asked", and "a cancel ends an agent run as a tool before it
+can begin: a process that was only frozen, and wakes up later to start it, finds a run that is over
+and does nothing".
 
 A cancel of the parent reaches the child and ends it, also when the parent goes on after a crash. A
 call to a child that only reads leaves nothing in the parent's log until it ends, so the parent looks
@@ -2776,8 +2812,10 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A scan continues every open run once ([Recovery](#recovery-after-a-crash)) | after a crash, one scan continues every open run once, and two scans never drive one twice |
 | A run that kills its process cannot stop recovery ([Recovery after a crash](#recovery-after-a-crash)) | a run that kills its process stops the recovery of no other run, and is set aside after 3 pickups in a row with nothing done |
 | A record of a call that starts, or of its cost, hides no run that kills its process ([Recovery after a crash](#recovery-after-a-crash)) | only something done starts the count of a run's pickups again, in the run or in an agent it runs: not that a call starts, and not what it costs |
+| One long run does not hold up the others after a crash ([Recovery after a crash](#recovery-after-a-crash)) | after a crash, the runs that may have caused it go on one after another, each as soon as the one before has got something done, also when several workers scan at once; and no run is set aside while a worker drives it |
 | A crash loop of the worker ends no open run ([Recovery after a crash](#recovery-after-a-crash)) | a worker that dies again and again soon after each start ends no open run: a scan waits longer each time before it repeats a model call that ended with its process, and sets the run aside before the last one |
-| Nobody is asked about a child agent that never started ([Agents that call agents](#agents-that-call-agents)) | nobody is asked what an agent run as a tool did when its journal says that its run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends it |
+| Nobody is asked about a child agent that never started ([Agents that call agents](#agents-that-call-agents)) | nobody is asked what an agent run as a tool did when the journal it shares with the calling run says that its run never began and the calling run stops: after a raise of the budget it starts, and a cancel ends it. With a journal of its own a person is asked |
+| A frozen process that wakes up after a cancel starts no agent ([Agents that call agents](#agents-that-call-agents)) | a cancel ends an agent run as a tool before it can begin: a process that was only frozen, and wakes up later to start it, finds a run that is over and does nothing |
 | A side effect can be checked against the outside system ([A check for a side effect](#a-check-for-a-side-effect)) | a side effect whose tool has a check is checked after it ran and before a person is asked, and a call whose verdict is in the log is never checked or run again |
 | A check cannot cause a second side effect by being asked too early here, nor be overruled in silence ([A check for a side effect](#a-check-for-a-side-effect)) | a check is never asked while an attempt of its call still runs in this process, and where a tool and its check disagree a person decides |
 | A storage failure is a `StorageError`, and the run resumes | a storage failure raises StorageError, and the run resumes once it is fixed |

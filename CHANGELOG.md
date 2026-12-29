@@ -36,8 +36,16 @@ change is listed under "Unreleased".
   before it asks again. After 3 pickups the run is set aside, and `try_again` puts it back. So a scan can now leave a
   run alone after a second crash, or a second stop, in the same model call; `outage_wait=0` goes on with it at once.
   A run whose tool call started another run waits as long as that run (defaults taken 2026-12-29, owner to confirm).
-- Nobody is asked any more what an agent run as a tool did when its journal says that its run never began and the
-  caller stops: at a spent budget the call waits for a raise, and a cancel ends it.
+- `scan` drives the runs that may have killed the last one after all others, as before, but starts the next one as
+  soon as the one before has got something done, and not only once it has ended. A run that took hours held up all
+  of them. A run that another worker picked up since the scan read its log is now one of them too, so workers that
+  scan together no longer set a healthy run aside with the one that kills. The wait for a cut-off model call holds
+  for an agent of an agent too. A run that a worker drives right now is no longer named as set aside; `set_aside`
+  takes the lease of each run it lists for a moment. A scan over many waiting runs takes half the processor time.
+- Nobody is asked any more what an agent run as a tool did when its run never began and the caller stops: at a spent
+  budget the call waits for a raise. A cancel begins and ends that run at once, as `cancelled`, so a process that was
+  only frozen cannot start it later. This holds when both agents share one journal. With two, a person is asked, as
+  before, since a lost journal has no such run either.
 - Logs of the version before load and go on. An older meshloop can refuse a log that a scan of this one wrote
   (`LogError`, "run_picked_up counts 2 after 0"), so stop the old workers before you start new ones.
 

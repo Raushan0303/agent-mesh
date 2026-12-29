@@ -208,6 +208,16 @@ class LeasingJournal(Journal, Protocol):
         ...
 
 
+def same_store(one: Journal, other: Journal) -> bool:
+    """Whether two journals keep their runs in one place, so that what one has lost the other has
+    lost too: one object, or two of meshloop's own on one directory, file or database schema. False
+    when nothing says so, for a journal of your own say."""
+    if one is other:
+        return True
+    shares = getattr(one, "_shares_store", None)
+    return type(one) is type(other) and shares is not None and bool(shares(other))
+
+
 def _check_version(record: Record, run_id: str) -> None:
     if type(record.v) is not int or record.v != SCHEMA_VERSION:  # True == 1: check the type
         raise LogError(
@@ -487,6 +497,9 @@ class JsonlJournal:
         # file, a pin, a log being written without the lease. See _open_held.
         self._held: set[int] = set()
         _JOURNALS.add(self)
+
+    def _shares_store(self, other: JsonlJournal) -> bool:  # see same_store
+        return os.path.realpath(self.directory) == os.path.realpath(other.directory)
 
     def path(self, run_id: str) -> Path:
         """The file for a run: ``<prefix>-<hash>.jsonl``.

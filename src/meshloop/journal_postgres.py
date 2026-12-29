@@ -1426,6 +1426,11 @@ class PostgresJournal:
     def __repr__(self) -> str:
         return f"PostgresJournal(schema={self.schema!r}, tenant={self.tenant!r})"
 
+    def _shares_store(self, other: PostgresJournal) -> bool:  # see journal.same_store
+        """Not when the two name their database in other words: nobody can say then."""
+        same_runs = (self.schema, self.tenant) == (other.schema, other.tenant)
+        return same_runs and self._conninfo == other._conninfo
+
     # ---- the protocol ----------------------------------------------------------------
 
     @contextlib.asynccontextmanager

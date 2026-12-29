@@ -23,6 +23,7 @@ Whichever it is, what the agent has cost so far is reported (``ToolContext.repor
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import time
@@ -43,10 +44,11 @@ from .tools import (
     _failed,
     _of_child,
     _outcome,
+    _redact_urls,
     _with_costs,
     idempotency_key,
 )
-from .types import StopReason
+from .types import StopReason, ToolCall
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -216,11 +218,9 @@ class AgentTool(Tool):
         """Pass a cancel on to the call's run, so that it ends and nobody is asked about it. One
         that cannot end now (a side effect of its own nobody has checked, another caller driving
         it) stays open, and ``look`` says so."""
-        cancel = asyncio.Event()
-        cancel.set()
         try:
             if await self.started(ctx):
-                await self.agent.arun(run_id=ctx.idempotency_key, cancel=cancel)
+                await self.agent.arun(run_id=ctx.idempotency_key, cancel=_cancelled())
         except Exception as exc:
             logger.warning(
                 "the cancel of run %r did not reach run %r, which it started: %s",
@@ -228,6 +228,22 @@ class AgentTool(Tool):
                 ctx.idempotency_key,
                 _exception_text(exc),
             )
+
+    async def never_start(self, call: ToolCall, ctx: ToolContext) -> str | None:
+        """Begin the call's run and end it at once, as cancelled, so that it can do nothing any
+        more. For a calling run that stops before this one has begun. An earlier process may not be
+        dead, only frozen, and about to begin it: it then finds a run that is over. Returns why it
+        could not be done, if so (that process has the run's lease by now, say): nobody knows then
+        what the call will do."""
+        free = dataclasses.replace(ctx, budget_left_usd=None)  # no budget is needed to do nothing
+        try:
+            task = self.parse(call.arguments)["input"]
+            await self.agent.arun(
+                task, run_id=ctx.idempotency_key, parent=free, cancel=_cancelled()
+            )
+        except Exception as exc:
+            return _redact_urls(_exception_text(exc))  # it is stored, as a result would be
+        return None
 
     async def started(self, ctx: ToolContext) -> bool:
         """Whether the call's run is in the agent's journal."""
@@ -314,6 +330,13 @@ async def _cost_with_agents(result: RunResult, agent: Agent) -> float | None:
             return None
         cost += spent - (state.child_costs.get(key) or 0.0)
     return max(0.0, cost)
+
+
+def _cancelled() -> asyncio.Event:
+    """The ``cancel=`` of an ``arun`` that is to end a run at once."""
+    cancel = asyncio.Event()
+    cancel.set()
+    return cancel
 
 
 def _why_open(result: RunResult) -> str | None:

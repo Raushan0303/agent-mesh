@@ -356,6 +356,9 @@ class SqliteJournal:
     def __repr__(self) -> str:
         return f"SqliteJournal({os.fspath(self.path)!r})"
 
+    def _shares_store(self, other: SqliteJournal) -> bool:  # see journal.same_store
+        return os.path.realpath(self.path) == os.path.realpath(other.path)
+
     # ---- the protocol ----------------------------------------------------------------
 
     @contextlib.asynccontextmanager

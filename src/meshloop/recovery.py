@@ -22,7 +22,7 @@ itself; an agent that a tool of your own runs must be in the list.
 
 A run whose own work kills the process (a segmentation fault, the out-of-memory killer) would
 kill every scan that picks it up. So ``scan`` counts its pickups in the run's log, drives the
-runs that may be to blame last and alone, and sets a run aside after ``PICKUP_LIMIT`` pickups
+runs that may be to blame last, one after another, and sets a run aside after ``PICKUP_LIMIT`` pickups
 with nothing done: no reply, no result, no decision of a person. A pickup that the process
 survived is taken back: it does not count.
 ``set_aside`` lists those runs, and ``try_again`` puts one back:
@@ -38,6 +38,7 @@ this scan; who calls it, when, and on how many machines is the application's cho
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import math
 import time
@@ -48,13 +49,12 @@ from dataclasses import dataclass
 from typing import Protocol, cast
 
 from ._copies import first_copies
-from .agent import MODEL_ATTEMPTS, Agent, AwaitOutcome, Finish, _Run
+from .agent import MODEL_ATTEMPTS, Agent, AwaitOutcome, Finish, _Run, _run_result
 from .context import COMPACTION_ATTEMPTS
-from .errors import ConfigError, LogError, RunBusyError
+from .errors import ConfigError, LogError, RunBusyError, StorageError
 from .events import (
     CompactionFailed,
     CompactionRequested,
-    Event,
     ModelFailed,
     ModelRequested,
     Record,
@@ -77,6 +77,9 @@ __all__ = ["PICKUP_LIMIT", "SetAside", "deploy_check", "scan", "set_aside", "try
 # (default taken 2026-12-27, owner to confirm). One is too few: a deploy can kill a scan too.
 PICKUP_LIMIT = 3
 
+# How often a scan looks whether a run that may have killed one has got something done.
+_LOOK_S = 1.0
+
 # How long a scan that is being stopped may take to write that its pickup does not count.
 _TAKE_BACK_S = 5.0
 
@@ -98,6 +101,37 @@ class SetAside:
     run_id: str
     pickups: int
     last_at: float | None
+
+
+class _Log:
+    """A run's records, and the state they add up to, worked out once and only when asked for: with
+    a thousand open runs that is most of a scan's work."""
+
+    def __init__(self, records: Sequence[Record]) -> None:
+        self.records = records
+
+    @functools.cached_property
+    def state(self) -> RunState:
+        return RunState.from_records(self.records)
+
+    @property
+    def started(self) -> RunStarted | None:
+        """The first event, or None when the log is empty or starts with another one."""
+        first = self.records[0].event if self.records else None
+        return first if isinstance(first, RunStarted) else None
+
+    @functools.cached_property
+    def last_pickup(self) -> RunPickedUp | None:
+        return last_pickup([record.event for record in self.records])
+
+    @property
+    def pickups(self) -> int:
+        """How many pickups in a row came to nothing, by this log alone (``RunState.pickups``)."""
+        return self.last_pickup.pickups if self.last_pickup is not None else 0
+
+
+async def _read(journal: Journal, run_id: str) -> _Log:
+    return _Log(await journal.load(run_id))
 
 
 class _Unfinished(Protocol):
@@ -167,15 +201,16 @@ async def scan(
     the pickup (``run_picked_up``). Only something done starts the count again: a model's reply, a
     tool's result, a person's decision. That a call starts, or what it has spent, does not: a run
     that kills its process can write that each time. The runs whose last pickup came to nothing
-    go on after all the others and one at a time, so the next crash stops no healthy run and
-    shows which one is to blame. After ``pickup_limit`` pickups
-    in a row a run is set aside: no scan picks it up, a WARNING names it each time, and
-    ``set_aside`` lists it. ``try_again`` puts it back, and ``arun(run_id=...)`` drives it at
-    any time. A pickup counts only when nobody came back from it: when the continuation raises
+    go on after all the others, and the next one starts only once the one before has got something
+    done, so the next crash counts against one of them. After ``pickup_limit`` pickups in a row a
+    run is set aside: no scan picks it up, a WARNING names it each time, and ``set_aside`` lists
+    it. ``try_again`` puts it back, and ``arun(run_id=...)`` drives it at any time. A pickup
+    counts only when nobody came back from it: when the continuation raises
     (a service that a hook needs is down, say), or the scan is cancelled, the process is alive,
     so the scan takes the pickup back and the next one goes on with the run as before. What is
     left cannot be told apart: a crash, and a deploy that kills the process. Something done in a
-    child run, of the kind described above, counts for its parent too.
+    child run, of the kind described above, counts for its parent too, but not when the child has a
+    journal of its own, which no scan of this one reads.
 
     One run cannot stop the others. A run that no agent here can continue, one whose log
     cannot be read, and one whose continuation raises (a bug in a hook, a full disk) is
@@ -222,22 +257,23 @@ async def scan(
     # answers, a call of it that a crash cut off goes on with the child run it had started.
     waiting = set(await _unfinished(journal)(paused=True)) - set(run_ids)
     slots = asyncio.Semaphore(at_once)
-    pickups: dict[str, int] = {}
+    suspects: dict[str, int] = {}  # the runs whose last pickup came to nothing, and their counts
 
     async def cut_off(run_id: str) -> set[str] | None:
         async with slots:
             try:
-                records = await journal.load(run_id)
-                keys = _cut_off_calls(records, agents)
-                pickups[run_id] = _pickups(records)
-                return keys
+                return _cut_off_calls(await _read(journal, run_id), agents)
             except Exception as exc:
                 _warn(_NOT_CONTINUED, run_id, exc)
                 return None
 
-    async def one(run_id: str) -> RunResult | None:
+    async def one(run_id: str, pickup: _Pickup) -> RunResult | None:
         async with slots:
-            return await _continue(journal, agents, run_id, where, outage_wait, pickup_limit)
+            try:
+                return await _continue(journal, agents, run_id, where, outage_wait, pickup)
+            except _IsSuspect as exc:
+                suspects[run_id] = exc.args[0]
+                return None
 
     # Every log is read for its cut-off calls before any run goes on: once a parent has gone on,
     # its log no longer says whose child the other run was. A run whose log could not be read is
@@ -258,32 +294,38 @@ async def scan(
             )
     mine = [run_id for run_id in calls if run_id not in parents and run_id not in waiting]
     async with asyncio.TaskGroup() as group:
-        tasks = {run_id: group.create_task(one(run_id)) for run_id in mine if not pickups[run_id]}
-    results = {run_id: task.result() for run_id, task in tasks.items()}
-    # The runs that may have killed the last scan, once no other run is left to go down with
-    # them: alone, and the one with the fewest pickups first.
-    for run_id in sorted(mine, key=lambda run_id: pickups[run_id]):
-        if pickups[run_id]:
-            results[run_id] = await one(run_id)
-    return [result for run_id in mine if (result := results[run_id]) is not None]
+        tasks = {
+            run_id: group.create_task(one(run_id, _Pickup(pickup_limit, suspect=False)))
+            for run_id in mine
+        }
+    # Then the runs that may have killed a scan, which were left out above, once no other run is left
+    # to go down with them: the one with the fewest pickups first, and the next one once that has
+    # got something done. So a crash counts against one run only, and a run that takes hours does
+    # not hold up the rest.
+    async with asyncio.TaskGroup() as group:
+        for run_id in sorted(suspects, key=lambda r: (suspects[r], r)):
+            pickup = _Pickup(pickup_limit, suspect=True)
+            tasks[run_id] = group.create_task(one(run_id, pickup))
+            await pickup.came_to_something(journal, run_id, tasks[run_id])
+    return [result for run_id in mine if (result := tasks[run_id].result()) is not None]
 
 
 async def set_aside(journal: Journal, *, pickup_limit: int = PICKUP_LIMIT) -> list[SetAside]:
     """The runs that ``scan`` with this ``pickup_limit`` no longer picks up, in order: each was
-    picked up that many times in a row and got nothing done. It only reads. A run whose log
-    cannot be read is not one of them: ``scan`` names it in a WARNING of its own."""
+    picked up that many times in a row and got nothing done. A run that a worker drives right now is
+    not one of them: to see that, this takes the lease of each for a moment. It writes nothing. A
+    run whose log cannot be read is not one of them either: ``scan`` names it in a WARNING."""
     _check_pickup_limit(pickup_limit)
     found = []
     for run_id in await _unfinished(journal)():
         try:
-            records = await journal.load(run_id)
-            child_records = await _child_records(journal, records)
+            log = await _read(journal, run_id)
+            pickups = await _came_to_nothing(journal, log)
         except LogError as exc:
             _warn("run %r cannot be read: %s", run_id, exc)
             continue
-        pickups = _in_a_row([record.event for record in records], child_records)
-        if pickups >= pickup_limit:
-            last = next(r for r in reversed(records) if isinstance(r.event, RunPickedUp))
+        if pickups >= pickup_limit and not await _is_driven(journal, run_id):
+            last = next(r for r in reversed(log.records) if isinstance(r.event, RunPickedUp))
             found.append(SetAside(run_id, pickups, last.at))
     return found
 
@@ -302,10 +344,10 @@ async def try_again(journal: Journal, run_id: str) -> None:
     if not await journal.load(run_id):  # read first: a lease can create a lock file
         raise ValueError(f"run {run_id!r} does not exist")
     async with journal.lease(run_id):
-        records = await journal.load(run_id)
-        if _pickups(records):
+        log = await _read(journal, run_id)
+        if log.pickups:
             put_back = RunPickedUp(pickups=0, child_records=0, attempt_id=uuid.uuid4().hex)
-            record = Record(seq=len(records), at=time.time(), event=put_back)
+            record = Record(seq=len(log.records), at=time.time(), event=put_back)
             await journal.append(run_id, record)
 
 
@@ -325,7 +367,7 @@ async def deploy_check(journal: Journal, agents: Sequence[Agent]) -> list[str]:
     stranded = []
     for run_id in await _unfinished(journal)(paused=True):
         try:
-            started = _started(await journal.load(run_id))
+            started = (await _read(journal, run_id)).started
         except LogError as exc:
             _warn("run %r cannot be read: %s", run_id, exc)
             stranded.append(run_id)
@@ -359,19 +401,13 @@ def _unfinished(journal: Journal) -> _Unfinished:
     return cast(_Unfinished, found)
 
 
-def _started(records: Sequence[Record]) -> RunStarted | None:
-    """A log's first event, or None when the log is empty or starts with another one."""
-    first = records[0].event if records else None
-    return first if isinstance(first, RunStarted) else None
-
-
-def _cut_off_calls(records: Sequence[Record], agents: Sequence[Agent]) -> set[str]:
+def _cut_off_calls(log: _Log, agents: Sequence[Agent]) -> set[str]:
     """The idempotency keys of the run's tool calls that a crash may have cut off: every call
     of the last reply that has no result. Not only the ones with a ``tool_started``, which is
     written for a side effect alone: a plain ``@tool`` that was running leaves no trace. A
     call that a person was asked about is not one of them: it never runs again, and its
     result will be the answer. Its key still counts when a copy of it has yet to run."""
-    state = _state(records)
+    state = log.state
     started, turn = state.started, state.last_turn
     if started is None or turn is None or state.finished is not None:
         return set()
@@ -397,25 +433,21 @@ def _cut_off_calls(records: Sequence[Record], agents: Sequence[Agent]) -> set[st
     return keys
 
 
-def _calls_to_repeat(records: Sequence[Record], agents: Sequence[Agent]) -> set[str]:
+def _calls_to_repeat(log: _Log, agents: Sequence[Agent]) -> set[str]:
     """The keys of the cut-off calls whose tools run again when this run goes on: none when
     its agent would first ask a person what a call did, or end the run. A run that none of
     ``agents`` can continue may be one that a tool continues, so all of its calls count."""
-    keys = _cut_off_calls(records, agents)
-    agent = _agent_for(_started(records), agents)
+    keys = _cut_off_calls(log, agents)
+    agent = _agent_for(log.started, agents)
     if not keys or agent is None:
         return keys
     # The agent's own decision, so that this can never disagree with what arun does.
-    action = agent._decide(_state(records), cancelled=False, now=time.time())
+    action = agent._decide(log.state, cancelled=False, now=time.time())
     if isinstance(action, AwaitOutcome) and any(
         agent.toolbox.verifier(c.name) for c in action.calls
     ):
         return keys  # a tool's check may settle those calls, and then the others run
     return set() if isinstance(action, AwaitOutcome | Finish) else keys
-
-
-def _state(records: Sequence[Record]) -> RunState:
-    return RunState.from_records(records)
 
 
 def _agent_for(started: RunStarted | None, agents: Sequence[Agent]) -> Agent | None:
@@ -439,20 +471,41 @@ async def _check_free(journal: LeasingJournal, agents: Sequence[Agent], run_id: 
     find its child busy because of this check. A call that started no run is checked like one
     that did. A worker that died before the child's first record left a lease and no log."""
     async with journal.lease(run_id):
-        for key in sorted(_calls_to_repeat(await journal.load(run_id), agents)):
+        for key in sorted(_calls_to_repeat(await _read(journal, run_id), agents)):
             await _check_free(journal, agents, key)
+
+
+async def _is_driven(journal: Journal, run_id: str) -> bool:
+    """Whether somebody holds the run's lease right now. False when nobody can say, as for a process
+    that may only read the store."""
+    if not isinstance(journal, LeasingJournal):
+        return False
+    try:
+        async with journal.lease(run_id):
+            return False
+    except RunBusyError:
+        return True
+    except StorageError:
+        return False
 
 
 class _IsSetAside(Exception):
     """The run was picked up too many times in a row, so this scan does not go on with it."""
 
 
+class _IsSuspect(Exception):
+    """An earlier scan picked the run up, or another one just now, and nothing has come of it yet.
+    So this scan goes on with it last, with the others that may kill it."""
+
+
 class _Pickup:
     """One pickup of one run by this scan: counted before the run goes on, and taken back when
-    the run stopped without stopping the process."""
+    the run stopped without stopping the process. ``suspect``: the scan drives the run as one that
+    may kill it."""
 
-    def __init__(self, limit: int | None, child_records: int) -> None:
-        self.limit, self.child_records = limit, child_records
+    def __init__(self, limit: int | None, *, suspect: bool) -> None:
+        self.limit, self.suspect = limit, suspect
+        self.child_records = 0
         self.written: RunPickedUp | None = None
 
     async def count(self, run: _Run) -> None:
@@ -462,16 +515,33 @@ class _Pickup:
             return  # another worker drove it that far since this scan read it: nothing goes on
         if run.result().paused and not run.state.child_waits:
             return  # the same. (A run that waits for its agents goes on: it asks them again.)
-        self.written = self._event(self.so_far(run.state.events) + 1)
+        last = last_pickup(run.state.events)
+        before = _in_a_row(last, self.child_records)
+        self.check(last, before)
+        self.written = self._event(before + 1)
         await run.append(self.written)
 
-    def so_far(self, events: Sequence[Event]) -> int:
-        """How many pickups in a row came to nothing before this one. Raises ``_IsSetAside`` when
-        that is the limit."""
-        pickups = _in_a_row(events, self.child_records)
-        if self.limit is not None and pickups >= self.limit:
-            raise _IsSetAside(pickups)
-        return pickups
+    def check(self, last: RunPickedUp | None, before: int) -> None:
+        """Whether the run may go on now, when ``before`` pickups in a row came to nothing and
+        ``last`` was the last one. Raises ``_IsSetAside`` or ``_IsSuspect`` when not."""
+        if self.limit is not None and before >= self.limit:
+            raise _IsSetAside(before)
+        if last is not None and last.pickups and not self.suspect:
+            raise _IsSuspect(last.pickups)
+
+    async def came_to_something(
+        self, journal: Journal, run_id: str, drive: asyncio.Task[RunResult | None]
+    ) -> None:
+        """Wait until the logs say that the run got something done since this pickup, itself or in a
+        child run, or until ``drive`` is over."""
+        while not (await asyncio.wait({drive}, timeout=_LOOK_S))[0]:
+            try:
+                if self.written and not await _came_to_nothing(
+                    journal, await _read(journal, run_id)
+                ):
+                    return
+            except Exception as exc:  # what is wrong with it, its drive says
+                logger.debug("run %r cannot be read: %s", run_id, _redact_urls(str(exc)))
 
     async def take_back(self, journal: LeasingJournal, run_id: str) -> None:
         """Set the count back to what it was, unless the run got something done since, or
@@ -482,12 +552,11 @@ class _Pickup:
             return  # it was never counted
         try:
             async with asyncio.timeout(_TAKE_BACK_S), journal.lease(run_id):
-                records = await journal.load(run_id)
-                last = last_pickup([record.event for record in records])
-                if last == counted:  # its attempt_id is this pickup's
+                log = await _read(journal, run_id)
+                if log.last_pickup == counted:  # its attempt_id is this pickup's
                     event = self._event(counted.pickups - 1)
                     await journal.append(
-                        run_id, Record(seq=len(records), at=time.time(), event=event)
+                        run_id, Record(seq=len(log.records), at=time.time(), event=event)
                     )
         except RunBusyError:
             pass
@@ -500,50 +569,48 @@ class _Pickup:
         )
 
 
-def _pickups(records: Sequence[Record]) -> int:
-    """How many pickups in a row came to nothing, by the run's own log (``RunState.pickups``)."""
-    last = last_pickup([record.event for record in records])
-    return last.pickups if last is not None else 0
-
-
-def _in_a_row(events: Sequence[Event], child_records: int) -> int:
-    """How many pickups in a row came to nothing. The count starts again when a child run the run
-    waits for got further since the last one."""
-    last = last_pickup(events)
+def _in_a_row(last: RunPickedUp | None, child_records: int) -> int:
+    """How many pickups in a row came to nothing, when ``last`` was the last one. The count starts
+    again when a child run that the run waits for got further since."""
     if last is None or last.child_records != child_records:
         return 0
     return last.pickups
 
 
-async def _child_records(journal: Journal, records: Sequence[Record]) -> int:
+async def _came_to_nothing(journal: Journal, log: _Log) -> int:
+    """``_in_a_row`` of a run as its log and those of its child runs are now."""
+    return _in_a_row(log.last_pickup, await _child_records(journal, log) if log.pickups else 0)
+
+
+async def _child_records(journal: Journal, log: _Log) -> int:
     """How many records say that something was done (``is_progress``) in the runs that this run's
     cut-off calls may have started, and in the runs that those started in their turn. A log that
     cannot be read is left out: ``scan`` warns of it. Without the agents, so ``set_aside`` counts
     the same."""
     total = 0
-    for key in sorted(_cut_off_calls(records, ())):
+    for key in sorted(_cut_off_calls(log, ())):
         try:
-            child = await journal.load(key)
-            total += sum(is_progress(record.event) for record in child)
+            child = await _read(journal, key)
+            total += sum(is_progress(record.event) for record in child.records)
             total += await _child_records(journal, child)
         except LogError:
             continue
     return total
 
 
-def _outage_left(records: Sequence[Record], outage_wait: float) -> float:
+def _outage_left(log: _Log, outage_wait: float) -> float:
     """How many seconds a run must still be left alone, because its last model call failed in a
     way that may pass, or ended with its process, and asking again too soon would waste one of
     its attempts. 0: go on."""
     beside = RunPickedUp | ToolSpent  # a thread of an earlier turn can report a cost at any time
-    last = next((r for r in reversed(records) if not isinstance(r.event, beside)), None)
+    last = next((r for r in reversed(log.records) if not isinstance(r.event, beside)), None)
     if last is None or last.at is None:
         return 0.0
     cut_off = isinstance(last.event, ModelRequested | CompactionRequested)
     failed = isinstance(last.event, ModelFailed | CompactionFailed) and last.event.retryable
     if not (cut_off or failed):
         return 0.0
-    state = _state(records)
+    state = log.state
     requests, attempts = state.unanswered_requests, MODEL_ATTEMPTS
     if isinstance(last.event, CompactionRequested | CompactionFailed):
         # asked for a number of times of its own (ADR 0011)
@@ -560,40 +627,57 @@ def _outage_left(records: Sequence[Record], outage_wait: float) -> float:
 
 
 async def _asks_left(
-    journal: Journal, agents: Sequence[Agent], records: Sequence[Record], outage_wait: float
+    journal: Journal, agents: Sequence[Agent], log: _Log, outage_wait: float
 ) -> float:
     """``_outage_left`` of the run, or of a run that a call it will repeat had started, if that
     has to wait longer: it asks its model again as soon as its parent goes on. The agents that the
     run waits for are not looked at: ``_children_left`` has."""
-    left = _outage_left(records, outage_wait)
-    waits = {child.run_id for child in _state(records).child_waits.values()}
-    for key in sorted(_calls_to_repeat(records, agents) - waits):
-        child = await journal.load(key)
+    left = _outage_left(log, outage_wait)
+    waits = {child.run_id for child in log.state.child_waits.values()}
+    for key in sorted(_calls_to_repeat(log, agents) - waits):
+        child = await _read(journal, key)
         left = max(left, await _asks_left(journal, agents, child, outage_wait))
     return left
 
 
-async def _children_left(journal: Journal, state: RunState, outage_wait: float) -> float:
+async def _children_left(
+    journal: Journal, agents: Sequence[Agent], state: RunState, outage_wait: float
+) -> float:
     """How many seconds a run that waits for its agents must still be left alone: until the
     first of them may go on, by its own log. 0: go on now. Infinite: they all wait for a person."""
-    if not state.child_waits:
-        return 0.0
-    return min([await _child_left(journal, w, outage_wait) for w in state.child_waits.values()])
+    waits = state.child_waits.values()
+    return min([await _child_left(journal, agents, w, outage_wait) for w in waits], default=0.0)
 
 
-async def _child_left(journal: Journal, child: WaitingChild, outage_wait: float) -> float:
-    records = await journal.load(child.run_id)
-    if not records:  # in a journal of its own: only what the parent last heard is known here
+async def _child_left(
+    journal: Journal, agents: Sequence[Agent], child: WaitingChild, outage_wait: float
+) -> float:
+    log = await _read(journal, child.run_id)
+    if not log.records:  # in a journal of its own: only what the parent last heard is known here
         return math.inf if child.stop_reason in _FOR_A_PERSON else 0.0
-    state = _state(records)
+    state = log.state
     if state.finished is not None:
         return 0.0
-    if state.child_waits:
-        return await _children_left(journal, state, outage_wait)
-    undecided = any(call_id not in state.decisions for call_id in state.requested)
-    if undecided or any(c.id in state.outcome_requests for c in state.cut_off_calls()):
-        return math.inf
-    return _outage_left(records, outage_wait)
+    left = await _children_left(journal, agents, state, outage_wait)
+    if not state.child_waits:
+        undecided = any(call_id not in state.decisions for call_id in state.requested)
+        if undecided or any(c.id in state.outcome_requests for c in state.cut_off_calls()):
+            left = math.inf
+    if left == math.inf:
+        return left  # it waits for a person, whatever its other agents do
+    return max(left, await _asks_left(journal, agents, log, outage_wait))
+
+
+async def _check_pickups(journal: LeasingJournal, run_id: str, pickup: _Pickup, log: _Log) -> None:
+    """``pickup.check`` for a run as it is in ``log``. A worker that drives the run right now has
+    counted its own pickup, and got nothing done yet: so a run is set aside only when its lease is
+    free. Raises ``RunBusyError`` when it is not."""
+    try:
+        pickup.check(log.last_pickup, await _came_to_nothing(journal, log))
+    except _IsSetAside:
+        async with journal.lease(run_id):
+            log = await _read(journal, run_id)
+            pickup.check(log.last_pickup, await _came_to_nothing(journal, log))
 
 
 def _warn(message: str, run_id: str, exc: BaseException) -> None:
@@ -612,12 +696,14 @@ async def _continue(
     run_id: str,
     where: Callable[[RunStarted], bool] | None,
     outage_wait: float,
-    pickup_limit: int | None,
+    pickup: _Pickup,
 ) -> RunResult | None:
-    """Continue one run, or return None when there is nothing to do or it cannot be done."""
+    """Continue one run, or return None when there is nothing to do or it cannot be done. Raises
+    ``_IsSuspect`` when it can, but not now. Most open runs wait, so what they wait for is looked at
+    before anything that takes longer."""
     try:
-        records = await journal.load(run_id)
-        started = _started(records)
+        log = await _read(journal, run_id)
+        started = log.started
         if started is None or (where is not None and not where(started)):
             return None
         agent = _agent_for(started, agents)
@@ -629,21 +715,21 @@ async def _continue(
                 len(agents),
             )
             return None
-        state = _state(records)
-        if (left := await _children_left(journal, state, outage_wait)) == math.inf:
+        left = await _children_left(journal, agents, log.state, outage_wait)
+        if left == math.inf:
             return None  # an agent it runs waits for a person
-        # Its last record need not be the pause: another call of the turn may have ended after
-        # it, or a person may have decided only some of the calls.
-        found = await agent.aget(run_id)
-        waits = found is not None and found.paused and not state.child_waits
-        if found is None or waits or found.finished:
-            return None  # finished: by another worker, since this scan listed it
-        pickup = _Pickup(pickup_limit, await _child_records(journal, records))
-        pickup.so_far(state.events)  # a run that is set aside is named now, not after its wait
-        if (left := max(left, await _asks_left(journal, agents, records, outage_wait))) > 0:
+        if log.pickups:  # a run that is set aside is named now, not after its wait
+            await _check_pickups(journal, run_id, pickup, log)
+        if (left := max(left, await _asks_left(journal, agents, log, outage_wait))) > 0:
             logger.info("run %r waits %.0f s more before its model is asked again", run_id, left)
             return None
-        if _calls_to_repeat(records, agents):
+        # Its last record need not be the pause: another call of the turn may have ended after
+        # it, or a person may have decided only some of the calls.
+        found = _run_result(agent, run_id, log.state)
+        if found.finished or (found.paused and not log.state.child_waits):
+            return None  # finished: by another worker, since this scan listed it
+        pickup.child_records = await _child_records(journal, log)
+        if _calls_to_repeat(log, agents):
             await _check_free(journal, agents, run_id)
         try:
             result = await agent._drive(run_id, opened=pickup.count)
@@ -657,6 +743,8 @@ async def _continue(
             # it is about to end the process, like a crash.)
             await pickup.take_back(journal, run_id)
             raise
+    except _IsSuspect:
+        raise
     except _IsSetAside as exc:
         logger.warning(
             "run %r is set aside: it was picked up %d times in a row and the process ended each "
