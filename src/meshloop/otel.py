@@ -21,6 +21,7 @@ the run id and the run's nonce (``run_trace_id``)::
       invoke_agent          segment 1: the run, until it pauses, its provider fails, or it ends
         chat <model>            one per model request: answered, failed, or cut off
         execute_tool <tool>     one per tool result, and one per attempt that was cut off
+                                (and one for money that a call reports after its result)
       invoke_agent          segment 2: the run after a person answered
         ...
 
@@ -49,13 +50,15 @@ failed in a way that may pass (``provider_unavailable``): the run stays open unt
 ``arun`` asks again. Approval and outcome requests, decisions and reports, and cancel requests
 are events on the segment spans. Money is read from the SDK's own fold (``RunState``), never
 summed here: a segment's ``meshloop.usage.cost_usd`` is what the run spent during it, the
-reservations of model calls with no reply included, so a run's segments add up to its
+reservations of calls whose end nobody saw included, so a run's segments add up to its
 ``RunResult.cost_usd``. The keys backends read money from, ``gen_ai.usage.cost`` and
 ``operation.cost``, are on the ``chat`` spans only, each with what its call cost, reservations
 included. So a backend's sum over a trace is what the run's model calls cost, and counts nothing
-twice. It leaves out what tools report that they spent: that is on the span of the tool call, as
-``meshloop.usage.cost_usd``. The two together are the run's cost, except for what a call spends
-after its last span (a thread that works on after its timeout), which only the segment has.
+twice. It leaves out what tools report that they spent, and what stays reserved for a paid call
+that was cut off: that is on the spans of the tool call, as ``meshloop.usage.cost_usd``. The two
+together are the whole cost of a run that has ended. For that, a call that was still open then has a
+span, also when no record says that it started, and so has what a call spends after its result (a
+thread that works on after its timeout), marked ``meshloop.tool.late_cost``.
 ``adr/0004-opentelemetry.md`` explains why.
 
 Message content is recorded only with ``capture_content=True``: prompts, replies, tool
@@ -276,6 +279,8 @@ _COMPACTION = "meshloop.compaction"
 _COMPACTED_THROUGH = "meshloop.compaction.through_turn"
 _ATTEMPT = "meshloop.tool.attempt"
 _COST_UNKNOWN = "meshloop.tool.cost_unknown"  # it spent money, and could not say how much
+# On a span that holds only what a call spent after its own span was sent.
+_LATE_COST = "meshloop.tool.late_cost"
 _VERDICT = "meshloop.tool.verdict"  # what the tool's own check said of the call
 _VERDICT_NOTE = "meshloop.tool.verdict_note"  # with capture_content only
 _PARTLY_DONE = "meshloop.tool.partly_done"  # it failed after it had changed the outside world
@@ -355,7 +360,8 @@ def _span_id(run_id: str, nonce: str, kind: str, *key: str | int) -> int:
     array ``["meshloop/otel/span/v1", run_id, nonce, kind, *key]``, encoded as in ``_run_ids``.
     The parts: ``segment`` and the ``seq`` of its first record; ``chat`` and the ``seq`` of the
     call's request (of its reply or failure, in a log with no requests); ``tool``, the call id
-    and the attempt (1 for a tool whose starts are not logged, 0 for a call that never ran).
+    and the attempt (1 for a tool whose starts are not logged, or the next number when the run had
+    ended before it did; 0 for a call that never ran); ``late_cost`` and the ``seq`` of the record.
     A test pins the values, since a changed recipe would tear a run in progress apart."""
     parts = json.dumps(["meshloop/otel/span/v1", run_id, nonce, kind, *key], separators=(",", ":"))
     return int.from_bytes(hashlib.sha256(parts.encode()).digest()[:8], "big") or 1
@@ -780,15 +786,70 @@ class _Totals:
 class _Money:
     """What the SDK's fold says a run has spent at one point in its log (rule R5: readers
     take money from ``RunState``, never from sums of their own): ``cost_usd``, the part of it
-    that is reservations (``reserved_usd``), and whether the cost is known (``cost_known``)."""
+    that is reservations (``reserved_usd``), the part that is tool calls, reservations included,
+    and whether the cost is known (``cost_known``)."""
 
     cost: float = 0.0
     reserved: float = 0.0
+    tools: float = 0.0
     known: bool = True
 
     @classmethod
     def of(cls, state: RunState) -> _Money:
-        return cls(state.cost_usd, state.reserved_usd, state.cost_known)
+        tools = state.tool_cost_usd + state.tool_reserved_usd
+        return cls(state.cost_usd, state.reserved_usd, tools, state.cost_known)
+
+
+@dataclass(slots=True)
+class _CallSpans:
+    """One tool call as its spans show it: its attempts, and what its next span has to say."""
+
+    attempt: int = 0  # the last attempt the log tells of: a part of its span's id
+    began: int | None = None  # when that one started; None when the log does not say
+    shown: bool = False  # that one has its span
+    known: bool = False  # a record proves that the agent has the tool
+    child: str | None = None  # a run that the call started
+    told: int = 0  # when the log last told of its money or its run
+    spent: float = 0.0  # what it reported, and no span shows yet
+    unpriced: bool = False  # it spent an amount it could not name, and no span says so yet
+    held: float = 0.0  # what its attempt may have cost beyond its reports (RunState.reported_by)
+    held_shown: float = 0.0  # the part of ``held`` that is on a span
+    held_before: float = 0.0  # the same difference, left over from the attempts before
+
+    def begins(self, at: int, held: float) -> None:
+        """A record says that an attempt starts. The one before it has its span by now."""
+        self.attempt, self.began, self.shown, self.known = self.attempt + 1, at, False, True
+        self.held_before += self.held - self.held_shown
+        self.held, self.held_shown = held, 0.0
+
+    def takes(self) -> Attributes:
+        """The money that no span of the call shows yet, for the one that is made now: nothing
+        when there is none. As on a segment, the reservation is a part of the cost, and a later
+        span takes back (below zero) what a report took the place of. An amount the call could
+        not name is said, since no attribute would look like that."""
+        held = self.held_before + self.held - self.held_shown
+        cost = self.spent + held
+        attributes: Attributes = {}
+        if (self.spent or held) and math.isfinite(cost):
+            attributes[_COST] = cost
+        if held and math.isfinite(held):
+            attributes[_RESERVED] = held
+        if self.unpriced:
+            attributes[_COST_UNKNOWN] = True
+        self.spent, self.unpriced = 0.0, False
+        self.held_shown, self.held_before = self.held, 0.0
+        return attributes
+
+    @property
+    def owes(self) -> bool:
+        """Whether the call has something that only a span of it can show: money, or being the
+        call that its child run's trace links to (the first attempt)."""
+        held = self.held_before + self.held - self.held_shown
+        return bool(self.spent or held or self.unpriced) or self.unlinked
+
+    @property
+    def unlinked(self) -> bool:
+        return self.child is not None and self.attempt == 0
 
 
 def _cost(event: _Answered | CompactionFailed) -> float | None:
@@ -924,17 +985,13 @@ class _Trace:
         self.totals = _Totals()  # tokens of the replies emitted under the current segment
         self.base = _Money()  # what the run had spent when the current segment began
         self.lost = 0  # model attempts lost under the current segment
-        self.call_base = 0.0  # what the run had spent before the model call in flight
+        self.call_base = _Money()  # what the run had spent before the model call in flight
         self.request_ns = 0  # when the model call in flight was requested
         self.request_timed = False  # that request's record had a time of its own
         self.request_seq = 0  # that request's place in the log, which names the call's span
+        self.request_shown = False  # it has its span: the run ended with it in the air
         self.seq = 0  # the place of the record being folded
-        # This turn: what each call spent that no span of it shows yet, and the calls that spent
-        # an amount they could not name.
-        self.tool_spent: dict[str, float] = {}
-        self.tool_unpriced: set[str] = set()
-        self.starts: dict[str, list[int]] = {}  # this turn: call id -> its tool_started times
-        self.cut_off: set[tuple[str, int]] = set()  # (call id, attempt) given a cut-off span
+        self.calls: dict[str, _CallSpans] = {}  # the tool calls that ran or spent, by call id
         self._system: tuple[str | None, bool] | None = None  # see _system_instructions
 
     @property
@@ -967,10 +1024,10 @@ class _Trace:
         before, by_tools = _Money.of(self.state), self.state.tool_cost_usd
         self.state.apply(event)
         if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
-            self._note_spent(event, self.state.tool_cost_usd - by_tools)
+            self._note_spent(event, self.state.tool_cost_usd - by_tools, at)
         cost = self._call_cost(event, pending, before)
         if isinstance(event, _Asked):
-            self.call_base = before.cost
+            self.call_base = before
         self.clock_ns = max(self.clock_ns, at)
         ops: list[_Op] = []
         if isinstance(event, RunPaused) and self.phase != "open":
@@ -1027,44 +1084,49 @@ class _Trace:
     def _call_cost(self, event: Event, pending: _Asked | None, before: _Money) -> float | None:
         """What the model call that ``event`` ends cost the run: its reply's cost, and the
         reservation of each attempt that got none. It is how far the fold's ``cost_usd`` moved
-        over the call, so the calls of a run add up to it, whichever process sent each span.
-        Called once the fold holds ``event``; ``before`` is what the run had spent until then.
+        over the call, less what tools moved it meanwhile (a report that came late), which is on
+        spans of theirs. Called once the fold holds ``event``; ``before`` is what the run had spent
+        until then.
 
         None when ``event`` ends no model call, or when the log cannot tell the call's cost: a
         reply with no price, or an attempt lost with no reservation."""
         match event:
             case ModelResponded() | ModelFailed() | ContextCompacted() | CompactionFailed():
-                base = self.call_base if pending is not None else before.cost
-                spent, lost = self.state.cost_usd - base, event.lost_attempts
+                base = self.call_base if pending is not None else before
+                now, lost = _Money.of(self.state), event.lost_attempts
                 if (isinstance(event, _Answered) or _replied(event)) and _cost(event) is None:
                     return None
             case ModelRequested() | CompactionRequested() | RunFinished() if pending is not None:
                 # It was cut off.
-                spent, lost = before.cost - self.call_base, 1
+                base, now, lost = self.call_base, before, 1
             case _:
                 return None
+        spent = now.cost - base.cost - (now.tools - base.tools)
         reserved = pending.reserved_usd if pending is not None else None
         return spent if math.isfinite(spent) and not (lost and reserved is None) else None
 
-    def _note_spent(self, event: ToolFinished | ToolOutputStored | ToolSpent, moved: float) -> None:
+    def _spans_of(self, call_id: str) -> _CallSpans:
+        return self.calls.setdefault(call_id, _CallSpans())
+
+    def _note_spent(
+        self, event: ToolFinished | ToolOutputStored | ToolSpent, moved: float, at: int
+    ) -> None:
         """Keep what a call spent for its next span. ``moved``: how far the fold's own count of
         the tools' money went with this record. So a run that two records or two copies of a call
         report is on one span, as it is counted once in the run's cost."""
-        self.tool_spent[event.call_id] = self.tool_spent.get(event.call_id, 0.0) + moved
+        call = self._spans_of(event.call_id)
+        call.told, call.spent = at, call.spent + moved
+        call.held = self._held_by(event.call_id)
         if event.cost_usd is None:
-            self.tool_unpriced.add(event.call_id)
+            call.unpriced = True
         elif event.child_run_id is not None:  # all that run cost: it replaces what was unknown
-            self.tool_unpriced.discard(event.call_id)
+            call.unpriced = False
+        call.child = event.child_run_id or call.child
 
-    def _spent_by(self, call_id: str) -> Attributes:
-        """What a call spent since its last span, for its next one: nothing when it reported
-        nothing. An amount it could not name is said, since no attribute would look like that."""
-        spent = self.tool_spent.pop(call_id, 0.0)
-        attributes: Attributes = {_COST: spent} if spent and math.isfinite(spent) else {}
-        if call_id in self.tool_unpriced:
-            self.tool_unpriced.discard(call_id)
-            attributes[_COST_UNKNOWN] = True
-        return attributes
+    def _held_by(self, call_id: str) -> float:
+        """What the fold counts for a call beyond its reports: the rest of its reservation."""
+        reserved, reported = self.state.reported_by(call_id)
+        return max(0.0, (reserved or 0.0) - reported)
 
     # ---- segments -----------------------------------------------------------------------
 
@@ -1246,7 +1308,7 @@ class _Trace:
         turn, state = self.state.last_turn, self.state
         assert turn is not None
         return all(
-            c not in self.starts or c in turn.results or c in state.outcome_requests
+            c not in state.started_calls or c in turn.results or c in state.outcome_requests
             for c in self._later_calls(call_id)
         )
 
@@ -1276,14 +1338,8 @@ class _Trace:
         match event:
             case ModelRequested() | CompactionRequested():
                 lost = pending  # asked again: the last request got no reply and no failure
-            case ModelResponded():
-                self.starts.clear()  # attempts are per turn
-                self.cut_off.clear()
-                self.tool_spent.clear()  # what comes late is on the segment alone
-                self.tool_unpriced.clear()
-            case ToolStarted():
-                if event.call_id in self.starts:  # started again: the last attempt was cut off
-                    cut.append(event.call_id)
+            case ToolStarted() | ToolReserved():  # again: the attempt before it was cut off
+                cut.append(event.call_id)
             case ToolFinished(reported=True) | ToolFinished(verified=True) | OutcomeRequested():
                 cut.append(event.call_id if isinstance(event, ToolFinished) else event.call.id)
             case ToolFinished() if event.error in _NOT_RUN:
@@ -1294,27 +1350,27 @@ class _Trace:
                 lost = pending  # the run ended with a model call in the air
                 turn = self.state.last_turn
                 calls = turn.pending if turn is not None else ()
-                cut += [c.id for c in calls if c.id in self.starts]
+                cut += [c.id for c in calls]
         ops: list[_Op] = []
-        if lost is not None:
+        if lost is not None and not self.request_shown:  # else a raise opened the run again
+            self.request_shown = True
             self.lost += 1
             if emit:
                 ops.append(self._lost_request(lost, cost))
         for call_id in cut:
-            attempt = len(self.starts.get(call_id, ()))
-            if attempt and (call_id, attempt) not in self.cut_off:
-                self.cut_off.add((call_id, attempt))
-                span = self._cut_off_span(call_id, attempt)
+            if self._was_cut_off(event, self._spans_of(call_id)):
+                span = self._cut_off_span(call_id)
                 if emit:
                     ops.append(span)
-        if isinstance(event, ToolStarted):
-            self.starts.setdefault(event.call_id, []).append(at)
+        if isinstance(event, ToolStarted | ToolReserved):
+            self._spans_of(event.call_id).begins(at, self._held_by(event.call_id))
         elif isinstance(event, _Asked):
             self.request_ns, self.request_timed, self.request_seq = at, timed, self.seq
+            self.request_shown = False
         match event:
             case RunStarted() | RunFinished():
                 pass  # a segment begins and ends in apply
-            case ModelRequested() | CompactionRequested() | ToolStarted():
+            case ModelRequested() | CompactionRequested() | ToolStarted() | ToolReserved():
                 pass  # its span waits for the result, a failure, or proof of a cut-off
             case ModelResponded() | ContextCompacted():
                 self.totals.add(event.usage)
@@ -1331,15 +1387,15 @@ class _Trace:
                 if emit:
                     ops.append(self._failed(event, start, at, sent, timed=measured, cost=cost))
             case ToolFinished(verified=True):  # no run of the tool gave this result
-                ops.append(self._outcome(OUTCOME_VERIFIED, event, at))
+                ops += self._outcome(OUTCOME_VERIFIED, event, at, emit=emit)
             case ToolFinished(reported=False) if self._has_its_span(event):
-                ops.append(self._outcome(OUTCOME_FOUND, event, at))
+                ops += self._outcome(OUTCOME_FOUND, event, at, emit=emit)
             case ToolFinished(reported=False):
                 span = self._tool(event, start, at, timed=timed)
                 if emit:
                     ops.append(span)
             case ToolFinished():
-                ops.append(self._outcome(OUTCOME_REPORTED, event, at))
+                ops += self._outcome(OUTCOME_REPORTED, event, at, emit=emit)
             case ApprovalRequested():
                 ops.append(self._mark(APPROVAL_REQUESTED, at, event.call.id, arguments=True))
             case OutcomeRequested():
@@ -1361,10 +1417,15 @@ class _Trace:
                 pass  # what follows shows it: another model call, or a new segment
             case RunPickedUp() | RunResumed():
                 pass  # the segment it begins is what a trace shows of it
-            case ToolSpent() | ToolReserved():
-                pass  # money only: on the segment, and on the call's next span (_spent_by)
-            case ChildrenWaiting():
-                pass  # the segment ends here, with the reason (see _maybe_end)
+            case ToolSpent():
+                # On the segment, and on the call's next span. A call that has its result gets no
+                # other one, so what it spends after it has a span of its own.
+                if event.call_id in self.state.turns[event.turn - 1].results:
+                    ops += self._late(event.call_id, event.turn, at, emit=emit)
+            case ChildrenWaiting():  # the segment ends here, with the reason (see _maybe_end)
+                for child in event.children:
+                    call = self._spans_of(child.call_id)
+                    call.child, call.known, call.told = child.run_id, True, at
             case _:
                 assert_never(event)
         return ops
@@ -1383,11 +1444,11 @@ class _Trace:
             _RUN_ID: self.run_label,
         }
 
-    def _call(self, call_id: str) -> tuple[str, str, int]:
-        """(tool name, arguments, turn) of a call of the current turn."""
-        turn = self.state.last_turn
-        call = turn.call(call_id) if turn is not None else None
-        assert turn is not None and call is not None  # the fold checked that it exists
+    def _call(self, call_id: str, number: int = 0) -> tuple[str, str, int]:
+        """(tool name, arguments, turn) of a call of turn ``number``, by default the current."""
+        turn = self.state.turns[number - 1]
+        call = turn.call(call_id)
+        assert call is not None  # the fold checked that it exists
         return call.name, call.arguments, turn.number
 
     def _chat(
@@ -1524,7 +1585,7 @@ class _Trace:
         the call this turn, or the result is one only a real tool can give (``_KNOWN_TOOL``).
         Otherwise just ``execute_tool``: backends index span names, and a name the model made
         up must not create new ones. The name is in ``gen_ai.tool.name`` either way."""
-        proven = event.call_id in self.starts or (
+        proven = self._spans_of(event.call_id).known or (
             event.error in _KNOWN_TOOL
             and not (event.error == "exception" and event.output == CANCELLED_INSIDE)
             and not (event.error == "bad_arguments" and self._cut_by_limit(event.call_id))
@@ -1550,14 +1611,18 @@ class _Trace:
     def _tool(self, event: ToolFinished, start: int, at: int, *, timed: bool) -> _Leaf:
         name, arguments, turn = self._call(event.call_id)
         attributes = self._tool_attributes(event.call_id, name, turn)
-        attempts = len(self.starts.get(event.call_id, ()))
+        call = self._spans_of(event.call_id)
         ran = event.error not in _NOT_RUN  # a call that did not run is no attempt
-        if attempts and ran:
-            attributes[_ATTEMPT] = attempts
+        if ran:
+            if not call.attempt or call.shown:  # no record says that this attempt started
+                call.attempt, call.began = call.attempt + 1, None
+            if call.began is not None or call.attempt > 1:
+                attributes[_ATTEMPT] = call.attempt
+        call.shown = True
         child = getattr(event, "child_run_id", None)  # not in every log: see _parent_of
         if isinstance(child, str):
             attributes[_CHILD_RUN] = clean_text(child)
-        attributes.update(self._spent_by(event.call_id))
+        attributes.update(call.takes())
         attributes.update(self._verdict(event))
         if event.partly_done:
             attributes[_PARTLY_DONE] = True
@@ -1580,7 +1645,7 @@ class _Trace:
             start,
             at,
             attributes,
-            self._id("tool", event.call_id, max(attempts, 1) if ran else 0),
+            self._id("tool", event.call_id, call.attempt if ran else 0),
             error=event.error,
             description=description,
             measured=timed and ran,
@@ -1588,10 +1653,42 @@ class _Trace:
 
     def _has_its_span(self, event: ToolFinished) -> bool:
         """Whether the attempt that this result is of was already shown as cut off: a person was
-        asked, and then the run it had started ended by itself. A second span would have the same
-        id, and a backend that keeps one for each would lose what the other says was spent."""
-        attempt = len(self.starts.get(event.call_id, ()))
-        return event.error not in _NOT_RUN and (event.call_id, attempt) in self.cut_off
+        asked, and then the run it had started ended by itself."""
+        asked = event.call_id in self.state.outcome_requests
+        return asked and event.error not in _NOT_RUN and self._spans_of(event.call_id).shown
+
+    def _was_cut_off(self, event: Event, call: _CallSpans) -> bool:
+        """Whether ``event`` shows that an attempt of ``call`` was cut off which has no span yet.
+
+        No record says that a plain read started. When the run ends without its result, what it
+        spent or the run it started tells of it, and that needs a span. So it does each time the
+        run ends again, after a raise, when the call has spent more."""
+        if call.began is None or call.shown:
+            ends = isinstance(event, RunFinished) and call.owes
+            blocked = isinstance(event, ToolFinished) and call.unlinked
+            if not ends and not blocked:
+                return False
+            call.attempt, call.began = call.attempt + 1, None
+        call.shown = True
+        return True
+
+    def _late(self, call_id: str, turn: int, at: int, *, emit: bool) -> list[_Op]:
+        """A zero-length span for what a call spent after its last one: a thread went on after its
+        timeout, or a person's report ended a call that had been shown as cut off. Nothing when
+        that is nothing. Such a span is no attempt, and its id is that of the record, unless the
+        call has a run that links to it and no other span."""
+        call = self._spans_of(call_id)
+        span_id, first, money = self._id("late_cost", self.seq), call.unlinked, call.takes()
+        if first:
+            call.attempt, span_id = 1, self._id("tool", call_id, 1)
+        if not emit or not (money or first):
+            return []
+        name, _, turn = self._call(call_id, turn)
+        attributes = self._tool_attributes(call_id, name, turn) | money | {_LATE_COST: True}
+        if call.child is not None:
+            attributes[_CHILD_RUN] = clean_text(call.child)
+        title = f"execute_tool {_label(name)}" if call.known else "execute_tool"
+        return [_Leaf(title, "internal", at, at, attributes, span_id)]
 
     def _verdict(self, event: ToolFinished) -> Attributes:
         """What the tool's own check said of the call. Its note may quote anything: content."""
@@ -1604,19 +1701,23 @@ class _Trace:
             said.update(content.attributes)
         return said
 
-    def _cut_off_span(self, call_id: str, attempt: int) -> _Leaf:
+    def _cut_off_span(self, call_id: str) -> _Leaf:
         """A zero-length span at the time the attempt started: the log says when it began,
-        not when, or whether, it ended. Only a tool the agent has is started, so its name is
-        a real tool's."""
+        not when, or whether, it ended. For a read that no record says started, at the time the
+        log last told of it. Only a tool the agent has is started, so its name is a real tool's."""
+        call = self._spans_of(call_id)
         name, arguments, turn = self._call(call_id)
         attributes = self._tool_attributes(call_id, name, turn)
-        attributes.update({_ATTEMPT: attempt, _ERROR_TYPE: _CUT_OFF, **self._spent_by(call_id)})
+        attributes.update({_ATTEMPT: call.attempt, _ERROR_TYPE: _CUT_OFF, **call.takes()})
+        if call.child is not None:
+            attributes[_CHILD_RUN] = clean_text(call.child)
         if self.settings.capture_content:
             content = _Content(self.settings.max_content_chars)
             content.text(_TOOL_ARGUMENTS, arguments)
             attributes.update(content.attributes)
-        at, span_id = self.starts[call_id][attempt - 1], self._id("tool", call_id, attempt)
-        title = f"execute_tool {_label(name)}"
+        at = call.began if call.began is not None else call.told
+        span_id = self._id("tool", call_id, call.attempt)
+        title = f"execute_tool {_label(name)}" if call.known else "execute_tool"
         return _Leaf(title, "internal", at, at, attributes, span_id, error=_CUT_OFF)
 
     def _decision(self, event: ApprovalDecided) -> Attributes:
@@ -1635,13 +1736,15 @@ class _Trace:
             decided.update(content.attributes)
         return decided
 
-    def _outcome(self, name: str, event: ToolFinished, at: int) -> _Mark:
+    def _outcome(self, name: str, event: ToolFinished, at: int, *, emit: bool) -> list[_Op]:
         """A result that no attempt of the call gave while it had a span of its own: a person's
-        report, its check's word, or what the log of the run it started says."""
-        extra = self._spent_by(event.call_id) | self._verdict(event)
+        report, its check's word, or what the log of the run it started says. With it, what the
+        call has spent since that span."""
+        extra = self._verdict(event)
         if name == OUTCOME_FOUND and event.error is not None:
             extra[_ERROR_TYPE] = event.error
-        return self._mark(name, at, event.call_id, result=event.output, extra=extra)
+        mark = self._mark(name, at, event.call_id, result=event.output, extra=extra)
+        return [mark, *self._late(event.call_id, event.turn, at, emit=emit)]
 
     def _mark(
         self,

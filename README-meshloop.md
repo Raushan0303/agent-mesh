@@ -980,8 +980,10 @@ provider.shutdown()
   repairs a trace by itself when its run goes on. A backend that keeps every copy would count the
   cost of the calls it already had twice, after an export too.
 - **What a backend shows as cost is what the model calls cost.** What a tool says it spent
-  (`ToolResult(cost_usd=)`, `ctx.report_cost`) is on that tool's span, as
-  `meshloop.usage.cost_usd`, and backends do not add it up. `result.cost_usd` has both.
+  (`ToolResult(cost_usd=)`, `ctx.report_cost`) is on that call's spans, as
+  `meshloop.usage.cost_usd`, and backends do not add it up. So is what the run still holds back for a
+  call that was cut off (`max_cost_usd=`), with that part also as `meshloop.usage.reserved_usd`. Once a
+  run has ended, the two together are `result.cost_usd`, in an export of its log.
 - **Prompts, replies, tool arguments and results, and who approved a call are left out**, since
   they may hold personal data. `capture_content=True` records them.
 - **A backend that is down does not stop a run.** An exporter that hangs holds the run for
