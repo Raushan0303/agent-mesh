@@ -316,6 +316,10 @@ HANDED_ON = (
     "itself or through an agent below it, call a read-only tool with a URL argument that no gate "
     "checks"
 )
+OTHER_ARGUMENT = (
+    "a gate that checks only some other argument of a read-only tool with a URL argument does not "
+    "count as one that asks: in run mode, a task for its agent needs a person first"
+)
 GATED = "an argument copied from outside text runs no side effect without a person's decision"
 WORKED_OUT = (
     "after outside text, the taint gate's value mode asks for a person about an address, a URL, an "
@@ -2285,6 +2289,30 @@ MUTANTS: tuple[Mutant, ...] = (
         '        return self.mode == "run" or tool.side_effect or named',
         "        return False",
         "a hand-over asks although the other agent's own gate asks at the right moment",
+    ),
+    Mutant(
+        "other-argument-any-name-in-sinks-will-do",
+        OTHER_ARGUMENT,
+        GUARD,
+        "checked is not None and set(checked).issuperset(_url_arguments(tool))",
+        "checked is not None",
+        "a gate that looks at the method of a request counts as one that asks about its URL",
+    ),
+    Mutant(
+        "other-argument-one-url-of-two-will-do",
+        OTHER_ARGUMENT,
+        GUARD,
+        "set(checked).issuperset(_url_arguments(tool))",
+        "not set(checked).isdisjoint(_url_arguments(tool))",
+        "a gate that looks at one of two URLs lets data out in the other",
+    ),
+    Mutant(
+        "other-argument-an-empty-always-ask-will-do",
+        OTHER_ARGUMENT,
+        GUARD,
+        "bool(self.always_ask.get(tool.name))",
+        "tool.name in self.always_ask",
+        "a list that names no argument counts as a question",
     ),
     Mutant(
         "echo-every-trusted-result-vouches",

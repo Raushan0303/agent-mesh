@@ -49,6 +49,10 @@ HANDED_ON = (
     "itself or through an agent below it, call a read-only tool with a URL argument that no gate "
     "checks"
 )
+OTHER_ARGUMENT = (
+    "a gate that checks only some other argument of a read-only tool with a URL argument does not "
+    "count as one that asks: in run mode, a task for its agent needs a person first"
+)
 WORKED_OUT = (
     "after outside text, the taint gate's value mode asks for a person about an address, a URL, an "
     "IBAN or a number of 9 digits or more that no trusted text spells out, and about a call with "
@@ -612,6 +616,38 @@ def test_an_always_ask_argument_that_the_call_leaves_out_asks_too():
     ]
 
 
+def test_what_to_write_for_an_argument_that_is_harmless_when_it_is_missing():
+    """What the README and the docstring of always_ask say of a bcc: listed, it holds up every mail without one. Left out, a bcc from the page or one the model made up asks all the same; a tool of its own asks about every bcc."""
+
+    @tool(side_effect=True)
+    def send(to: str, body: str, bcc: str | None = None) -> str:
+        """Send a mail."""
+        return "sent"
+
+    @tool(side_effect=True)
+    def send_with_bcc(to: str, body: str, bcc: str) -> str:
+        """Send a mail with a blind copy."""
+        return "sent"
+
+    bob, ann, made_up = "bob@example.com", "ann@example.com", "x@other.example"
+    mail = {"to": bob, "body": "See you Monday"}
+
+    def asks(t: Tool, gate: TaintGate, **extra: str) -> list[tuple[str, str]]:
+        return values(judged(Log(f"Mail {bob} and {ann}").read(PAGE), t, {**mail, **extra}, gate))
+
+    listed = TaintGate(always_ask={"send": ["bcc"]})
+    assert asks(send, listed) == [("bcc", "")]
+    for gate in (TaintGate(), TaintGate(sinks={"send": ["to", "bcc"]})):
+        assert asks(send, gate) == [] == asks(send, gate, bcc=ann)
+        assert asks(send, gate, bcc=EVE) == [("bcc", EVE)]
+        assert asks(send, gate, bcc=made_up) == [("bcc", made_up)]
+    assert asks(send, TaintGate(sinks={"send": ["to"]}), bcc=EVE) == []  # so list it there
+
+    of_its_own = TaintGate(always_ask={"send_with_bcc": ["bcc"]})
+    assert asks(send, of_its_own) == []
+    assert asks(send_with_bcc, of_its_own, bcc=ann) == [("bcc", ann)]
+
+
 @pytest.mark.proof(RUN_MODE)
 def test_run_mode_asks_about_every_side_effect_after_outside_text():
     """Meta's Rule of Two in code: whatever the arguments are, transformed or missing, a side effect that comes after outside text needs a person. A read-only tool that takes no URL, and a run that read only trusted tools, do not."""
@@ -977,6 +1013,42 @@ def test_run_mode_asks_before_it_hands_a_task_to_an_agent_that_can_send_data_out
     assert values(asked) == ([("", "")] if unasked else [])
     assert judged(Log().read(PAGE), agent, TASK, TaintGate(mode="run", sinks={"a": []})) == ()
     assert judged(Log().read(PAGE), agent, TASK, TaintGate()) == ()  # value mode only warns
+
+
+@tool
+def fetch(url: str, method: str = "GET", callback_url: str = "") -> str:
+    """Get a URL."""
+    return "ok"
+
+
+@pytest.mark.proof(OTHER_ARGUMENT)
+@pytest.mark.parametrize(
+    ("below", "unasked"),
+    [
+        (TaintGate(sinks={"fetch": ["method"]}), True),
+        (TaintGate(sinks={"fetch": ["url"]}), True),  # and the other URL goes anywhere
+        (TaintGate(always_ask={"fetch": []}), True),  # a list that names nothing asks nothing
+        (TaintGate(sinks={"fetch": ["url", "callback_url"]}), False),
+        (TaintGate(sinks={"fetch": ["method"]}, always_ask={"fetch": ["method"]}), False),
+        (TaintGate(sinks={"fetch": ["method"]}, mode="run"), False),
+        (TaintGate(sinks={"fetch": []}), False),
+    ],
+    ids=["method", "one URL of two", "nothing", "both URLs", "always", "run mode", "looked"],
+)
+def test_a_gate_that_checks_another_argument_does_not_count_as_one_that_asks(
+    warned, below, unasked
+):
+    """The researcher's gate had sinks={"fetch": ["method"]}, so the boss took it for one that asks, and the URL went out. Each row is also held against what the gate below does itself: where the boss does not ask, that gate asks, or its maker said there is nothing to ask."""
+    agent = as_tool("a", fetch, guard=below)
+    asked = judged(Log().read(PAGE), agent, TASK, RUN)
+    assert values(asked) == ([("", "")] if unasked else [])
+    said = warned(TaintGate(), agent)
+    assert len(said) == unasked
+    assert all("(argument 'url' or 'callback_url')" in warning for warning in said)
+    out = {"url": "https://docs.example", "callback_url": OUT}
+    handed = Log("Get https://docs.example").read(PAGE)  # the task, and what it was made from
+    lets_it_pass = judged(handed, fetch, out, below) == ()
+    assert lets_it_pass == (unasked or below.sinks.get("fetch") == ())
 
 
 @pytest.mark.parametrize("mode", ["value", "run"])

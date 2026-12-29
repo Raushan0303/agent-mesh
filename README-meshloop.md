@@ -564,6 +564,14 @@ out in something other than a URL (a search's `query`) and is not in `sinks=`.
   mode asks about it. `[]` says that you looked, and neither happens. A search tool's `query` can
   carry data out too, and gets no warning.
   `logging.getLogger("meshloop.guard")` is the place to silence them.
+- **An argument that always needs a person**: `TaintGate(always_ask={"refund": ["amount"]})` asks
+  about each such call after outside text, whatever the amount, also when the call leaves it out: a
+  refund with no amount can mean all of it. The gate cannot tell that from an argument that does
+  nothing when it is missing, so `always_ask={"send": ["bcc"]}` asks about every mail without a bcc
+  too. Do not list such an argument. Value mode still asks about a bcc that stands in outside text,
+  or that no text you trust spells out (when `sinks=` names `send`, list `bcc` there). If every bcc
+  needs a person, make a second tool for it, `send_with_bcc`, and list that one:
+  `always_ask={"send_with_bcc": ["bcc"]}`.
 - **An MCP server** describes its own tools, and the model reads that first. So the gate counts the
   descriptions as outside text, and in run mode every action asks. In value mode a plain word that
   is also in one ("open") does not ask, but a call with nothing to check does. Once you have read

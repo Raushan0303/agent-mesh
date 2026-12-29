@@ -726,7 +726,13 @@ class TaintGate:
                 (value mode warns about it) or a query. An empty list (``{"fetch_page": []}``)
                 says that it needs no check.
             always_ask: arguments, by tool, that need a person whenever the run has read
-                outside text, whatever their value, also when the call leaves them out.
+                outside text, whatever their value, also when the call leaves them out: a
+                refund with no ``amount`` can mean all of it. So an argument that is harmless
+                when it is missing does not belong here: ``{"send": ["bcc"]}`` asks about every
+                mail without a bcc too. Not listed, value mode still asks about a ``bcc``
+                that stands in outside text or that no trusted text spells out (when ``sinks``
+                names ``send``, list ``bcc`` there). If every bcc needs a person, make a tool of
+                its own for it, ``send_with_bcc``, and list that one.
             min_chars: the shortest text argument that counts as copied. Numbers, and values
                 of an enum or a pattern, count at any length.
             mark_untrusted: show the model which text came from outside (``mark``).
@@ -828,11 +834,14 @@ class TaintGate:
         """Whether this gate looks at a call of ``tool`` that follows a task written by another
         agent that had read outside text, or its maker said that there is nothing to look at.
         For the gate of that other agent, which asks before the hand-over when this one does not."""
-        if self.sinks.get(tool.name) == ():
+        checked = self.sinks.get(tool.name)
+        if checked == ():
             return True
         if PARENT_SOURCE in self.trusted_sources:
             return False
-        named = tool.name in self.sinks or tool.name in self.always_ask
+        # A gate that looks at some other argument lets a URL pass.
+        looks = checked is not None and set(checked).issuperset(_url_arguments(tool))
+        named = looks or bool(self.always_ask.get(tool.name))
         return self.mode == "run" or tool.side_effect or named
 
     def explain(
@@ -1347,9 +1356,10 @@ def _about_an_agent(tool: Tool, below: Tool, gate: TaintGate) -> str:
         if gate.mode == "run"
         else "the taint gate does not check the task it is given"
     )
+    arguments = " or ".join(map(repr, _url_arguments(below)))
     return (
         f"the tool {tool.name!r} runs an agent that can carry data out to any address with its "
-        f"tool {below.name!r} (argument {_url_arguments(below)[0]!r}), and no gate asks about that. "
+        f"tool {below.name!r} (argument {arguments}), and no gate asks about that. "
         f"So {asked}, and nobody is asked about what that agent reads and sends by itself. Give the "
         f"agent that has {below.name!r} a guard=TaintGate(...) that checks it. "
         f"TaintGate(sinks={{{tool.name!r}: []}}) here says that its code reaches only hosts you chose."
