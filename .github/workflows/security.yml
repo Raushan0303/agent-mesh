@@ -42,7 +42,7 @@ jobs:
   # installing the newest allowed versions, so that a release that breaks meshloop is noticed.
   locked:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       LOCK: .github/ci-lock.txt
     steps:
