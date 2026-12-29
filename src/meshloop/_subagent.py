@@ -71,6 +71,8 @@ _PARAMETERS: dict[str, Any] = {
 _NOT_RUN = ("unknown_tool", "bad_arguments", "denied", "blocked")
 # The note of a wait for a run that stopped without a word: only its process can tell more.
 CUT_OFF = "it is running, or cut off"
+# The note of a wait for a run that is in no log yet: the budget was spent before it began.
+NOT_STARTED = "it has not started yet"
 _SHOWN_CALLS = 10  # how many finished side effects an error names
 _SHOWN_CHARS = 300  # how much of each one's arguments, and of its result
 

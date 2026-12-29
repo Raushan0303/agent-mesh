@@ -31,6 +31,7 @@ from meshloop import (
     ProviderError,
     ReplayError,
     RunBusyError,
+    RunLimits,
     RunResult,
     StopReason,
     StorageError,
@@ -41,6 +42,7 @@ from meshloop import (
     Usage,
     tool,
 )
+from meshloop.evals.replay import areplay
 from meshloop.events import ChildrenWaiting, OutcomeRequested, RunStarted, ToolSpent
 from meshloop.recovery import deploy_check, scan, set_aside
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
@@ -380,6 +382,122 @@ async def test_the_log_of_a_child_that_is_gone_is_a_question_for_a_person():
     assert f"the log of the run it started, {child}, is gone" in asks.error
     done = await desk.again(outcomes={"ask1": "The bill is paid."})
     assert done.ok and len(desk.payments) == 1
+
+
+NEVER_BEGAN = (
+    "nobody is asked what an agent run as a tool did when its journal says that its run never "
+    "began and the calling run stops: after a raise of the budget it starts, and a cancel ends it"
+)
+
+
+async def cut_off_before_the_child_began(starts: int = 1, **settings: Any) -> Desk:
+    """A caller whose process died ``starts`` times after it wrote that it starts the billing agent,
+    and before that agent's first record. By then a hook had spent 0.02 on the call."""
+    asks, says = calls(call("pay", {"bill": "b1"}, id="p1")), reply("The bill is paid.")
+    free = [step.model_copy(update={"cost_usd": 0.0}) for step in (asks, says)]
+    desk = Desk()
+    desk.llm = FakeLLM(*free)
+    whole = await bounded(desk.boss(**settings).arun("Pay my bill once.", run_id="boss"))
+    (started,) = events_of(whole, ToolStarted)
+    kept = [r for r in desk.journal._runs["boss"] if r.seq <= whole.events.index(started)]
+    for n in range(1, starts):
+        again = started.model_copy(update={"attempt_id": f"try-{n}"})
+        kept.append(kept[-1].model_copy(update={"seq": len(kept), "event": again}))
+    spent = ToolSpent(turn=1, call_id="ask1", cost_usd=0.02, child_run_id=None)
+    kept.append(kept[-1].model_copy(update={"seq": len(kept), "event": spent}))
+    desk.journal._runs = {"boss": kept}
+    desk.payments.clear()
+    desk.model.read.clear()
+    desk.llm = FakeLLM(*free)
+    return desk
+
+
+@pytest.mark.proof(NEVER_BEGAN)
+async def test_an_agent_that_never_began_waits_for_a_raise_and_nobody_is_asked():
+    """The budget was spent when the caller went on. A person was asked what the call did, though
+    the agent's journal had answered that there is no such run. They said, rightly, that it never
+    ran, and then it never did, also after a raise. Now the raise starts it, and a crash right
+    then is no question either."""
+    poor = {"budget_usd": 0.01, "prices": {"boss": FREE}, "max_output_tokens": 9}
+    desk = await cut_off_before_the_child_began(**poor)
+    ended = await bounded(desk.boss(**poor).arun(run_id="boss"))
+    assert ended.stop_reason is StopReason.BUDGET and not events_of(ended, OutcomeRequested)
+    (wait,) = ended.waiting_children
+    assert wait.note == "it has not started yet" and desk.payments == []
+    assert (await areplay(desk.boss(**poor), desk.journal._runs["boss"])).ok
+
+    hangs, load = Hangs(), desk.journal.load
+
+    async def slow(run_id: str) -> Any:
+        if run_id != "boss":
+            await hangs(None)  # type: ignore[arg-type]
+        return await load(run_id)
+
+    desk.journal.load = slow
+    more = RunLimits(budget_usd=5.0)
+    await killed(desk.boss(**poor).arun(run_id="boss", raise_limits=more), hangs)
+    desk.journal.load = load
+    done = await bounded(desk.boss(**poor).arun(run_id="boss"))
+    assert done.ok and len(desk.payments) == 1 and not events_of(done, OutcomeRequested)
+    assert (await areplay(desk.boss(**poor), desk.journal._runs["boss"])).ok
+
+
+@pytest.mark.proof(NEVER_BEGAN)
+async def test_a_cancel_ends_a_call_whose_agent_never_began():
+    desk = await cut_off_before_the_child_began()
+    cancel = asyncio.Event()
+    cancel.set()
+    ended = await desk.again(cancel=cancel)
+    assert ended.stop_reason is StopReason.CANCELLED and not events_of(ended, OutcomeRequested)
+    (result,) = events_of(ended, ToolFinished)
+    assert result.error == "exception" and "It did nothing" in result.output
+    assert desk.payments == [] and list(desk.journal._runs) == ["boss"]
+    assert (await areplay(desk.boss(), desk.journal._runs["boss"])).ok
+
+
+@pytest.mark.proof(NEVER_BEGAN)
+@pytest.mark.parametrize("why", ["it was there", "it cannot be read", "it began"])
+async def test_a_person_is_still_asked_about_an_agent_that_may_have_acted(why):
+    """The caller's log says that the run was there and its log is gone, the journal does not
+    answer, or the run is open with a payment that was cut off."""
+    desk = await cut_off_before_the_child_began()
+    child = desk.journal._runs["boss"][-2].event.idempotency_key
+    if why == "it was there":
+        log = desk.journal._runs["boss"]
+        spent = ToolSpent(turn=1, call_id="ask1", cost_usd=0.5, child_run_id=child)
+        log.append(log[-1].model_copy(update={"seq": len(log), "event": spent}))
+    elif why == "it cannot be read":
+        load = desk.journal.load
+
+        async def broken(run_id: str) -> Any:
+            if run_id == child:
+                raise StorageError("the disk does not answer")
+            return await load(run_id)
+
+        desk.journal.load = broken
+    else:
+        hangs = Hangs()
+        desk.llm = FakeLLM(hangs)
+        await killed(desk.again(), hangs)
+    cancel = asyncio.Event()
+    cancel.set()
+    ended = await desk.again(cancel=cancel)
+    if why == "it began":  # the cancel reaches it: that is no question, and not "never began"
+        assert ended.stop_reason is StopReason.CANCELLED
+        assert "ended with cancelled" in events_of(ended, ToolFinished)[0].output
+        return
+    assert ended.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert "whose log is gone or cannot be read" in str(ended.error)
+
+
+async def test_a_person_who_is_asked_about_an_agent_that_never_began_reads_that():
+    """Three processes died before it began: something is wrong there, so a person looks. The
+    question says that no such run exists."""
+    desk = await cut_off_before_the_child_began(starts=3)
+    asks = await desk.again()
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN and "started 3 times" in str(asks.error)
+    assert "which never began: its journal has no such run" in str(asks.error)
+    assert (await desk.again(outcomes={"ask1": "The bill is paid."})).ok and not desk.payments
 
 
 @pytest.mark.proof(ONE_PAYMENT)

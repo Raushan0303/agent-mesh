@@ -566,16 +566,17 @@ class RunPickedUp(Frozen):
     """A recovery scan is about to go on with this run (``meshloop.recovery.scan``). Written
     before anything else, so a run that kills its process each time leaves a count behind.
 
-    ``pickups`` counts the pickups in a row, this one included, with nothing done in between:
-    any other record starts the count again. A scan whose process survived the pickup (the run
-    raised, or the scan was cancelled) writes a second one that sets the count back. 0: that, or
-    somebody put a run that had been set aside back (``recovery.try_again``).
+    ``pickups`` counts the pickups in a row, this one included, with nothing done in between: no
+    reply, no result, no decision (``state.is_progress``). A record that only says that something
+    starts, or what it costs, does not start the count again. A scan whose process survived the
+    pickup (the run raised, or the scan was cancelled) writes a second one that sets the count
+    back. 0: that, or somebody put a run that had been set aside back (``recovery.try_again``).
     """
 
     type: Literal["run_picked_up"] = "run_picked_up"
     pickups: int = Field(ge=0)
-    # How many records the runs that its cut-off calls had started held: a child run that got
-    # further is progress too, although its parent's log cannot show it.
+    # How many records of something done the runs that its cut-off calls had started held: a child
+    # run that got further is progress too, although its parent's log cannot show it.
     child_records: int = Field(ge=0)
     # Random per pickup, so two scans that both reach this point write different records.
     attempt_id: str = Field(min_length=1)

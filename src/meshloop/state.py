@@ -21,7 +21,7 @@ import itertools
 import json
 import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -78,6 +78,39 @@ LIMIT_BEHIND: dict[StopReason, str] = {
     StopReason.CONTEXT_FULL: "max_context_tokens",
     StopReason.MAX_TOOL_CALLS: "max_tool_calls",
 }
+
+
+# Records that a run writes before it has done anything: that something starts, what it costs on
+# the way, or that it goes on. A run that kills its process writes the same ones each time.
+_NOT_YET_DONE = (
+    RunStarted,
+    ModelRequested,
+    CompactionRequested,
+    ToolStarted,
+    ToolReserved,
+    ToolSpent,
+    ChildrenWaiting,
+    RunPickedUp,
+    RunResumed,
+)
+
+
+def is_progress(event: Event) -> bool:
+    """Whether ``event`` says that something came of the work before it: a reply, a result, what
+    a person decided, a failure that the process outlived."""
+    if isinstance(event, LimitsRaised):  # a parent gives a child its part each time it goes on
+        return not event.by_parent
+    return not isinstance(event, _NOT_YET_DONE)
+
+
+def last_pickup(events: Sequence[Event]) -> RunPickedUp | None:
+    """The last pickup by a recovery scan, or None when the run got something done since."""
+    for event in reversed(events):
+        if isinstance(event, RunPickedUp):
+            return event
+        if is_progress(event):
+            return None
+    return None
 
 
 def call_signature(call: ToolCall) -> str:
@@ -813,9 +846,9 @@ class RunState:
     @property
     def pickups(self) -> int:
         """How many times in a row a recovery scan picked the run up and nothing came of it: 0
-        as soon as any other record follows."""
-        last = self.events[-1] if self.events else None
-        return last.pickups if isinstance(last, RunPickedUp) else 0
+        as soon as the run gets something done (``is_progress``)."""
+        last = last_pickup(self.events)
+        return last.pickups if last is not None else 0
 
     @property
     def last_turn(self) -> Turn | None:
