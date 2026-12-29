@@ -18,7 +18,7 @@ import logging
 import shutil
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any, get_args
@@ -42,6 +42,9 @@ from meshloop import (
     RunLimits,
     StopReason,
     Tool,
+    ToolCall,
+    ToolContext,
+    ToolFailure,
     Usage,
     tool,
 )
@@ -60,21 +63,23 @@ from meshloop.evals.replay import (
     _Recording,
     play,
 )
-from meshloop.events import Event, RunPaused, RunStarted
+from meshloop.events import Event, RunPaused, RunResumed, RunStarted
 from meshloop.guard import Outside as MarkedOutside
 from meshloop.guard import TaintGate
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.prompt import render
+from meshloop.recovery import scan
 from meshloop.secrets import SecretRegistry
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.types import Deny
+from meshloop.types import Deny, StopRun
+from meshloop.verify import did_not_happen, happened
 from tests.conformance import test_conformance as conformance
-from tests.sdk.data import golden_loop_shapes
+from tests.sdk.data import golden_loop_shapes, golden_money_shapes
 
 DATA = Path(__file__).parent / "data"
 SAME = (
-    "a recorded run whose side effects took turns, whole or cut off after any record, replays with "
-    "no model call and no tool run and comes out as it was recorded, or is refused by name"
+    "a recorded run, whole or cut off after any record, replays with no model call and no tool run "
+    "and comes out as it was recorded, or is refused by name, but for the limits in DESIGN.md"
 )
 CHANGED = (
     "a golden case fails when the agent would now send another byte or its loop would decide "
@@ -326,9 +331,11 @@ async def _record_row(case: Any, journal: MemoryJournal) -> Any:
     return agent
 
 
-async def _continued(make: Any, records: list[Record], *, cancelled: bool) -> tuple[Agent, Any]:
+async def _continued(
+    make: Any, records: list[Record], *, cancelled: bool, scans: bool = False
+) -> tuple[Agent, Any]:
     """The run after a crash that left ``records``: a new process goes on with it, a person
-    answers what it asks, and the model has nothing more to do."""
+    answers what it asks, and the model has nothing more to do. ``scans``: a recovery scan finds it."""
     journal, cancel = MemoryJournal(), asyncio.Event()
     for record in records:
         await journal.append("r", record)
@@ -337,7 +344,10 @@ async def _continued(make: Any, records: list[Record], *, cancelled: bool) -> tu
     agent = make(journal, FakeLLM(*[reply("done")] * 9))
     said: dict[str, Any] = {}
     for _ in range(4):
-        result = await agent.arun(run_id="r", cancel=cancel, **said)
+        if scans and not said:
+            [result] = await scan(journal, [agent])
+        else:
+            result = await agent.arun(run_id="r", cancel=cancel, **said)
         said = {
             "approvals": {call.id: True for call in result.pending_approvals},
             "outcomes": {call.id: "checked: it went through" for call in result.unknown_outcomes},
@@ -457,8 +467,8 @@ def test_a_call_that_was_cut_off_next_to_one_that_ended_replays_whatever_its_arg
         assert found.ok, found.text()
 
 
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_calls_that_a_crash_cut_off_next_to_a_payment_replay(cancelled):
+@pytest.mark.parametrize("cancelled, scans", [(False, False), (True, False), (False, True)])
+def test_calls_that_a_crash_cut_off_next_to_a_payment_replay(cancelled, scans):
     """With sequential_side_effects=False two reads and two payments run at once. The process dies with one payment announced; the next one asks a person about it first, or is told to stop, and only then runs the reads again. The replay follows that order, and calls nothing changed."""
     settings = two_payments(sequential_side_effects=False)
     script = calls(
@@ -476,9 +486,10 @@ def test_calls_that_a_crash_cut_off_next_to_a_payment_replay(cancelled):
 
     begun = [r for r in _cut_after(log, "tool_started") if r.event.type != "tool_finished"]
     begun = [record.model_copy(update={"seq": seq}) for seq, record in enumerate(begun)]
-    agent, whole = asyncio.run(_continued(make, begun, cancelled=cancelled))
+    agent, whole = asyncio.run(_continued(make, begun, cancelled=cancelled, scans=scans))
     kinds = [record.event.type for record in whole]
     assert "outcome_requested" in kinds and kinds[-1] == "run_finished"
+    assert ("run_picked_up" in kinds, "run_resumed" in kinds) == (scans, not scans)
     found = replay(agent, whole)
     assert found.ok, found.text()
 
@@ -517,13 +528,158 @@ def test_a_crash_while_calls_start_again_replays():
     log = recorded(script, reply("done"), **settings)
     of = {(r.event.type, getattr(r.event, "call_id", "")): r for r in log}
     first, second = of["tool_started", "p1"], of["tool_started", "p2"]
-    begun = [*_cut_after(log, "model_responded"), first, second, second, of["tool_finished", "p2"]]
+    resumed = first.model_copy(update={"event": RunResumed(attempt_id="2")})
+    begun = [*_cut_after(log, "model_responded"), first, second, resumed, second]
+    begun += [of["tool_finished", "p2"]]
     begun = [record.model_copy(update={"seq": seq}) for seq, record in enumerate(begun)]
     found = replay(today(**settings), begun)
     assert found.ok, found.text()
 
 
 # ---- 2. A change to what is sent ----------------------------------------------------------------
+
+
+def _cuts_replay(agent: Agent, log: list[Record]) -> None:
+    """The log replays, whole and cut off after any record."""
+    for cut in range(1, len(log) + 1):
+        found = replay(agent, log[:cut])
+        assert found.ok, f"cut off after {cut}: {found.text()}"
+
+
+@pytest.mark.proof(SAME)
+def test_a_paid_read_that_was_refused_by_its_own_server_replays():
+    """The first call of the reply set aside what it can cost, so it ran: that it says "blocked" is its tool's word. The replay took it for a hook's, waited for the call to run, and mixed up what came after another process had gone on."""
+    paid = answering(look_up(max_cost_usd=0.01), ToolFailure("blocked", "not for you"))
+    settings = {"tools": [paid], "max_turns": 2}
+    asks = calls(call("lookup", {"order": "7"}))
+    agent = Agent(**{**BASE, **settings, "provider": FakeLLM(asks, asks, asks, reply("done"))})
+    asyncio.run(agent.arun("Look.", run_id="r"))
+    result = asyncio.run(agent.arun(run_id="r", raise_limits=RunLimits(max_turns=5)))
+    assert result.answer == "done"
+    log = asyncio.run(agent.journal.load("r"))
+    _cuts_replay(agent, log)
+    free = replay(Agent(**{**BASE, **settings, "tools": [look_up()], "provider": FakeLLM()}), log)
+    assert free.ok, (
+        free.text()
+    )  # today's tool sets nothing aside: the replay waits for no such record
+    assert "tools['lookup'].max_cost_usd was 0.01 and is None" in free.notes
+
+
+@pytest.mark.proof(SAME)
+def test_a_person_who_did_not_answer_twice_replays():
+    """The process died when it had written down that nobody answered about the first call. The next one asked again, nobody answered again, and it went on to the second call. The log says the first of these only once, and the replay gave the answer of a later day there."""
+    tools = [answering(pay(), "refunded")]
+    asks = [call("refund", {"order": o, "cents": 1}, id=f"p{o}") for o in ("7", "8")]
+
+    async def silent(call: ToolCall, ctx: ToolContext) -> bool:
+        await asyncio.sleep(9)
+        return True
+
+    def make(journal: MemoryJournal, *script: Any) -> Agent:
+        given = {**BASE, "tools": tools, "approve": silent, "hook_timeout_s": 0.01}
+        return Agent(**{**given, "provider": FakeLLM(*script), "journal": journal})
+
+    async def story() -> list[Record]:
+        first, later = MemoryJournal(), MemoryJournal()
+        await make(first, calls(*asks)).arun("Refund both.", run_id="r")
+        for record in _cut_after(await first.load("r"), "approval_requested"):
+            await later.append("r", record)
+        agent = make(later, reply("done"))
+        paused = await agent.arun(run_id="r")
+        assert [asked.id for asked in paused.pending_approvals] == ["p7", "p8"]
+        await agent.arun(run_id="r", approvals={"p7": True, "p8": True})
+        return await later.load("r")
+
+    log = asyncio.run(story())
+    kinds = [record.event.type for record in log]
+    assert kinds.count("approval_requested") == 2 and kinds[-1] == "run_finished"
+    _cuts_replay(make(MemoryJournal()), log)
+
+
+@pytest.mark.proof(SAME)
+@pytest.mark.parametrize("third", ["act", "read", "pay"])
+@pytest.mark.parametrize("first", ["lost", "quick"])
+def test_a_call_that_began_in_the_place_of_another_replays(first, third):
+    """Two calls run at a time. The one that ends the run is slow; the other is over soon, or nobody knows how it ended, and the third begins in its place. The replay let a lost call hold its place until the others were over, or let the slow one end first: the third never began."""
+
+    async def story() -> tuple[Agent, list[Record]]:
+        begun, over = asyncio.Event(), asyncio.Event()
+
+        async def soon(id: str) -> str:
+            if id == "lost":
+                raise OutcomeUnknown("no reply")
+            return "ok"
+
+        async def ends(id: str) -> Any:
+            await begun.wait()
+            over.set()
+            return StopRun("that is all", stop_reason=StopReason.ERROR)
+
+        async def works(id: str) -> str:
+            begun.set()
+            await over.wait()
+            return "ok"
+
+        tools = [
+            tool(soon, description="Is over soon.", side_effect=True),
+            tool(ends, description="Ends the run.", side_effect=True),
+            tool(works, name="act", description="Acts.", side_effect=True),
+            tool(works, name="read", description="Reads."),
+            tool(works, name="pay", description="Reads for money.", max_cost_usd=0.01),
+        ]
+        asks = [call("ends", {"id": "ends"}, id="ends"), call("soon", {"id": first}, id=first)]
+        asks = [*(asks if first == "quick" else reversed(asks)), call(third, {"id": "3"}, id="3")]
+        side = {"sequential_side_effects": False, "max_parallel_tools": 2}
+        agent = Agent(**{**BASE, "tools": tools, "provider": FakeLLM(calls(*asks)), **side})
+        await agent.arun("Go.", run_id="r")
+        if first == "lost":
+            await agent.arun(run_id="r", outcomes={"lost": "It was done."})
+        return agent, await agent.journal.load("r")
+
+    agent, log = asyncio.run(story())
+    ended = [r.event.call_id for r in log if r.event.type == "tool_finished"]
+    assert ended == (["ends", "3", "lost"] if first == "lost" else ["quick", "ends", "3"])
+    assert log[-1].event.type == "run_finished"
+    _cuts_replay(agent, log)
+
+
+@pytest.mark.proof(SAME)
+def test_an_agent_that_spent_the_budget_last_replays():
+    """An agent ran short after the calls beside it were over, and the run waits for a raise. The log says when the agent had spent what: the replay counted that at once, and the third call, which waited for a free place, never began."""
+
+    async def story() -> tuple[Agent, list[Record]]:
+        over = asyncio.Event()
+
+        async def act(id: str) -> str:
+            if id == "last":
+                over.set()
+            return "ok"
+
+        async def works(request: Any) -> Any:
+            await over.wait()
+            if request.messages[-1].role == "tool":
+                return reply("helped", cost_usd=0.1)
+            return calls(call("act", {"id": "below"}), cost_usd=1.0)
+
+        acts = tool(act, description="Acts.", side_effect=True)
+        journal, side = MemoryJournal(), {"sequential_side_effects": False, "max_parallel_tools": 2}
+        given = {**BASE, **side, "journal": journal}
+        helper = Agent(**{**given, "tools": [acts], "provider": FakeLLM(*[works] * 3)})
+        asks = [call("act", {"id": one}, id=one) for one in ("first", "last")]
+        script = FakeLLM(
+            calls(call("helper", {"input": "help"}, id="helper"), *asks, cost_usd=0.0),
+            reply("done", cost_usd=0.0),
+        )
+        tools = [helper.as_tool("helper", "Helps."), acts]
+        agent = Agent(**{**given, "tools": tools, "provider": script, "budget_usd": 1.0})
+        assert (await agent.arun("Go.", run_id="r")).stop_reason == "budget"
+        await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=9.0))
+        return agent, await journal.load("r")
+
+    agent, log = asyncio.run(story())
+    ended = [r.event.call_id for r in log if r.event.type == "tool_finished"]
+    assert ended == ["first", "last", "helper"] and log[-1].event.stop_reason == "answer"
+    _cuts_replay(agent, log)
 
 
 def described(text: str) -> dict[str, Any]:
@@ -649,6 +805,72 @@ def test_a_bare_log_says_what_it_cannot_see():
     assert found.ok
     assert "not checked: temperature, max_output_tokens, prices" in found.text()
     assert "not checked" not in golden().replay(today()).text()
+
+
+@pytest.mark.parametrize("name", ["lookup", "refund"])
+@pytest.mark.parametrize("was, now", [(0.5, 0.25), (0.5, None), (None, 0.5)])
+def test_a_bare_log_names_a_changed_most_that_a_call_can_cost(name, was, now):
+    """What a call had set aside before it ran is in the log, so a changed ``max_cost_usd`` is a note. With a budget it decides which calls run side by side, and the replay passed without a word of it."""
+    make = {"lookup": look_up, "refund": pay}
+
+    def tools(most: float | None) -> list[Tool]:
+        return [make[each](max_cost_usd=most if each == name else None) for each in make]
+
+    log = recorded(tools=tools(was))
+    found = replay(today(tools=tools(now)), log)
+    assert found.ok
+    assert f"tools['{name}'].max_cost_usd was {was} and is {now}" in found.notes
+    assert replay(today(tools=tools(was)), log).notes == ()
+
+
+def test_a_most_that_is_gone_is_no_difference_where_the_same_calls_run():
+    """The process died after a paid read. The read had set aside what it can cost, and the replay waited for today's tool, which names no most, to do that too."""
+    script = (STORY[0], reply("done"))
+    log = recorded(*script, tools=[look_up(max_cost_usd=0.5), pay()], budget_usd=5.0)
+    found = replay(today(budget_usd=5.0), _cut_after(log, "tool_finished"))
+    assert found.ok, found.text()
+    assert found.notes == ("tools['lookup'].max_cost_usd was 0.5 and is None",)
+
+
+def _held_back(most: float | None, **settings: Any) -> dict[str, Any]:
+    """An agent with $0.04 to spend, whose paid reads and payments can cost this much each."""
+    reads = look_up(max_cost_usd=most)
+    acts = pay(requires_approval=False, side_effect=True, max_cost_usd=most)
+    free = {"fake": Price(input=0, output=0)}
+    return {"tools": [reads, acts], "budget_usd": 0.04, "prices": free, **settings}
+
+
+@pytest.mark.parametrize("name", ["lookup", "refund"])
+def test_a_smaller_most_that_lets_another_call_run_is_a_difference(name):
+    """The first of two paid calls held the whole budget, and spent it, so the second never ran. Now each may cost a fourth of that, and both would run. The replay went by the log, and passed with a note."""
+
+    def paid(order: str, ctx: ToolContext, cents: int = 0) -> str:
+        ctx.report_cost(0.04)
+        return "ok"
+
+    arguments = {"lookup": {}, "refund": {"cents": 1}}[name]
+    asks = calls(*(call(name, {"order": n, **arguments}, id=f"c{n}") for n in "12"), cost_usd=0.0)
+    was = _held_back(0.04, sequential_side_effects=False)
+    spends = [copy.copy(t) for t in was["tools"]]
+    for each in spends:
+        each.invoke = tool(paid, description="Pays.").invoke  # type: ignore[method-assign]
+    journal = MemoryJournal()
+    agent = Agent(**{**BASE, **was, "tools": spends, "provider": FakeLLM(asks), "journal": journal})
+    assert agent.run("Go.", run_id="r").stop_reason is StopReason.BUDGET
+    log = asyncio.run(journal.load("r"))
+    case = Golden.record(today(**was), log, name="held")
+    less = today(**_held_back(0.01, sequential_side_effects=False))
+    for found in (replay(less, log), case.replay(less)):
+        assert found.decision is not None and f"{name} (c2)" in found.decision.now, found.text()
+
+
+def test_a_bare_log_says_that_the_most_of_a_tool_nobody_called_is_not_checked():
+    """No call of it set anything aside, so its ``max_cost_usd`` is in no part of the log."""
+    log = recorded(reply("Nothing to do."))
+    found = replay(today(tools=[look_up(max_cost_usd=0.5), pay()]), log)
+    assert found.ok and found.notes == ()
+    (unseen,) = found.not_checked
+    assert "the max_cost_usd of a tool that this run never called" in unseen
 
 
 # ---- 4. A change to what the loop does ----------------------------------------------------------
@@ -912,6 +1134,7 @@ ANOTHER_TOOL: dict[str, Tool] = {
     "key_valid_s": look_up(side_effect=True, idempotent=True, key_valid_s=60.0),
     "timeout_s": look_up(timeout_s=1.0),
     "max_output_chars": look_up(max_output_chars=300),
+    "max_cost_usd": look_up(max_cost_usd=0.5),
 }
 
 
@@ -1080,6 +1303,36 @@ def test_what_a_waiting_agent_has_cost_counts_before_the_next_call_starts():
 
 
 @pytest.mark.proof(SAME)
+def test_two_equal_costs_of_one_call_both_count():
+    """A hook and the tool each reported $0.02 for the same call, and that spent the budget. The replay took the second for the first, and called the model once more."""
+
+    class Asks(Hooks):
+        def before_tool(self, call: ToolCall, ctx: ToolContext) -> None:
+            ctx.report_cost(0.02)
+
+    @tool(max_cost_usd=0.02)
+    def look(ctx: ToolContext) -> str:
+        """Look."""
+        ctx.report_cost(0.02)
+        raise ValueError("no")
+
+    agent = Agent(
+        "fake",
+        provider=FakeLLM(calls(call("look"), cost_usd=0.01), reply("done")),
+        tools=[look],
+        hooks=[Asks()],
+        journal=MemoryJournal(),
+        budget_usd=0.05,
+        max_output_tokens=10,
+        prices={"fake": Price(input=0, output=0)},
+    )
+    result = agent.run("go", run_id="r")
+    assert result.stop_reason is StopReason.BUDGET and result.cost_usd == pytest.approx(0.05)
+    replayed = replay(agent, "r")
+    assert replayed.ok, replayed.text()
+
+
+@pytest.mark.proof(SAME)
 def test_limits_raised_twice_while_an_agent_waits_replay():
     """The budget is raised to $0.01 and then to $0.05 while the agent below waits for a person. Neither ``arun`` found anything new to write about the wait. Then that agent spends $0.02 and waits once more. The replay must not go past the wait at the first raise."""
 
@@ -1140,8 +1393,206 @@ def test_a_cancel_after_a_waiting_agent_has_ended_comes_there_in_the_replay_too(
     result = asyncio.run(agent.arun(run_id="r", cancel=cancel))
     assert result.stop_reason is StopReason.CANCELLED
     log = asyncio.run(journal.load("r"))
-    assert [r.event.type for r in log][-3:] == ["children_waiting", "tool_finished", "run_finished"]
+    assert [r.event.type for r in log][-4:] == [
+        "children_waiting",
+        "run_resumed",
+        "tool_finished",
+        "run_finished",
+    ]
     found = replay(agent, "r")
+    assert found.ok, found.text()
+
+
+async def _one_task_asked_twice(
+    order: str, budgets: tuple[float, ...], *, asks_a_person: str = ""
+) -> tuple[Callable[..., Agent], list[Record]]:
+    """A run whose reply calls an agent that acts in this order: A and B with one task, so they
+    share a run, C with another. P is a payment that says its most, R a read that does, and whose
+    process dies the first time. Each stop at a budget is followed by the next raise, and a person
+    says yes to the agent of ``asks_a_person``."""
+    journal, reading = MemoryJournal(), asyncio.Event()
+
+    async def act() -> str:
+        return "ok"
+
+    async def pays(ctx: ToolContext) -> str:
+        await ctx.report_cost(0.02)
+        return "paid"
+
+    async def reads() -> str:
+        if not reading.is_set():
+            reading.set()
+            await asyncio.Event().wait()
+        return "read"
+
+    def works(request: Any) -> Any:
+        said = [str(m.content) for m in request.messages if m.role == "user"]
+        steps = sum(m.role == "assistant" for m in request.messages)
+        name = "ask" if asks_a_person in said and steps == 0 else "act"
+        step = calls(call(name, id=f"s{steps}"), cost_usd=0.01)
+        return step if steps < 2 else reply("done", cost_usd=0.01)
+
+    acts = [
+        tool(act, name=name, description="Acts.", side_effect=True, requires_approval=name == "ask")
+        for name in ("act", "ask")
+    ]
+    below = {**BASE, "max_output_tokens": 10, "journal": journal, "system": None}
+    kid = Agent(**{**below, "tools": acts, "provider": FakeLLM(*[works] * 20)})
+    tasks = {"A": "one", "B": "one", "C": "other"}
+    asks = {c: call("kid", {"input": task}, id=c) for c, task in tasks.items()}
+    asks |= {"P": call("pays", id="P"), "R": call("reads", id="R")}
+    script = calls(*(asks[c] for c in order), cost_usd=0.0)
+    model = FakeLLM(script, reply("done", cost_usd=0.0))
+
+    def boss(**changed: Any) -> Agent:
+        pay = tool(pays, description="Pays.", side_effect=True, max_cost_usd=0.02)
+        read = tool(reads, description="Reads.", max_cost_usd=0.02)
+        tools = [kid.as_tool("kid", "Works."), pay, read]
+        given = {**BASE, "tools": tools, "provider": model, "journal": journal}
+        return Agent(**{**given, "budget_usd": budgets[0], **changed})
+
+    result = await boss().arun("Go.", run_id="r")
+    for waits in result.waiting_children if asks_a_person else ():
+        await kid.arun(run_id=waits.run_id, approvals={"s0": True})
+        if "R" in order:
+            doomed = asyncio.create_task(boss().arun(run_id="r"))
+            async with asyncio.timeout(30):
+                await reading.wait()
+            doomed.cancel()
+            await asyncio.wait([doomed])
+        result = await boss().arun(run_id="r")
+    for budget in budgets[1:]:
+        assert result.stop_reason is StopReason.BUDGET
+        result = await boss().arun(run_id="r", raise_limits=RunLimits(budget_usd=budget))
+    assert result.ok, result
+    return boss, await journal.load("r")
+
+
+@pytest.mark.proof(SAME)
+@pytest.mark.parametrize(
+    "order, budgets, asks_a_person, began",
+    [
+        pytest.param("ACPB", (1.0,), "other", "ACBP", id="one that waited was over too"),
+        pytest.param("ACB", (0.03, 1.0), "", "ABC", id="only the copy was over"),
+        pytest.param("CAPB", (1.0,), "other", "CAPB", id="the copy began in its turn"),
+        pytest.param("APCB", (0.05, 1.0), "", "APBC", id="after a payment"),
+        pytest.param("ARB", (1.0,), "one", "AB", id="the copy went first in the next process"),
+    ],
+)
+def test_two_calls_that_share_one_agent_replay_in_the_order_they_went(
+    order, budgets, asks_a_person, began
+):
+    """The second of two equal calls has its answer in the run of the first. An arun that goes on takes such a call first, whatever stands before it in the reply. The log does not say which agents were over, and the replay took one too few or one too many: the same agent was called changed, with no crash and with the default settings."""
+    boss, log = asyncio.run(_one_task_asked_twice(order, budgets, asks_a_person=asks_a_person))
+    starts = [r.event.call_id for r in log if r.event.type == "tool_started"]
+    assert "".join(starts) == began
+    _cuts_replay(boss(), log)
+
+
+def test_an_agent_that_leaves_the_log_is_a_difference_and_no_error():
+    """The same run, by an agent whose side effects no longer take turns. It wants to start the second of the two equal calls before the first has its result. That raised a ``LogError``, which called it a bug of meshloop."""
+    boss, log = asyncio.run(_one_task_asked_twice("ABC", (0.01, 0.03, 1.0)))
+    found = replay(boss(sequential_side_effects=False), log)
+    assert found.decision is not None and "lost its place" in found.decision.now, found.text()
+    assert found.decision.recorded == "kid (A) ends"
+
+
+def test_a_replay_that_leads_nowhere_says_that_it_lost_its_place():
+    """A payment was started, and the process died. Today the tool only reads, so nothing that the agent does leads to that start. The replay said that the run ends with an error, which it never would."""
+    tools = {
+        acts: [look_up(), pay(requires_approval=False, side_effect=acts, max_cost_usd=0.5)]
+        for acts in (True, False)
+    }
+    log = _cut_after(recorded(STORY[1], reply("done"), tools=tools[True]), "tool_started")
+    found = replay(today(tools=tools[False]), log)
+    assert found.decision is not None
+    assert found.decision.recorded == "starts refund (c2)"
+    assert found.decision.now.startswith("nothing that fits the log: the replay lost its place")
+
+
+def test_a_read_that_acts_today_is_a_difference_though_the_log_ends_there():
+    """The process died in a paid read, whose log ends with what it set aside. Today the tool acts, so it would write that it starts. Every event of the log has its match, and still it is not the same."""
+    tools = {acts: [look_up(side_effect=acts, max_cost_usd=0.5)] for acts in (True, False)}
+    log = _cut_after(recorded(STORY[0], reply("done"), tools=tools[False]), "tool_reserved")
+    assert replay(today(tools=tools[False]), log).ok
+    found = replay(today(tools=tools[True]), log)
+    assert found.decision is not None and found.decision.recorded == "nothing more"
+    assert "lost its place" in found.decision.now
+
+
+@pytest.mark.proof(SAME)
+def test_a_read_that_the_most_of_another_kept_from_starting_replays():
+    """Two reads run at a time. The second sets aside more than the budget, so the third does not start in the place of the first, and runs after a raise. The replay gave it that place before the second had set its most aside, and it ran."""
+    ended = asyncio.Event()
+
+    async def look(n: int) -> str:
+        for _ in range(20):  # the paid read has set its most aside
+            await asyncio.sleep(0)
+        ended.set()
+        return "seen"
+
+    async def dear(ctx: ToolContext) -> str:
+        await ended.wait()
+        for _ in range(20):  # and the first read's place is free
+            await asyncio.sleep(0)
+        await ctx.report_cost(0.05)
+        return "seen"
+
+    tools = [
+        tool(look, description="Looks."),
+        tool(dear, description="Looks well.", max_cost_usd=0.05),
+    ]
+    asks = [call("look", {"n": 1}, id="l1"), call("dear", id="d"), call("look", {"n": 2}, id="l2")]
+    model = FakeLLM(calls(*asks, cost_usd=0.0), reply("done", cost_usd=0.0))
+    free = {"fake": Price(input=0, output=0)}
+    settings = {"tools": tools, "budget_usd": 0.02, "prices": free, "max_parallel_tools": 2}
+    agent = Agent(**{**BASE, **settings, "provider": model, "journal": MemoryJournal()})
+
+    async def story() -> list[Record]:
+        first = await agent.arun("Go.", run_id="r")
+        assert first.stop_reason is StopReason.BUDGET
+        assert (await agent.arun(run_id="r", raise_limits=RunLimits(budget_usd=1.0))).ok
+        return await agent.journal.load("r")
+
+    log = asyncio.run(story())
+    done = [r.event.call_id for r in log if r.event.type == "tool_finished"]
+    assert done == ["l1", "d", "l2"]
+    found = replay(agent, log)
+    assert found.ok, found.text()
+
+
+@pytest.mark.proof(SAME)
+def test_a_read_that_a_cancel_kept_from_starting_replays():
+    """Two calls run at a time: a payment and a read. The cancel comes while they run, so the second read never gets their place. The log says no more of it, and the replay let it run."""
+
+    async def story() -> tuple[Agent, list[Record]]:
+        cancel, over = asyncio.Event(), asyncio.Event()
+
+        async def pays() -> str:
+            cancel.set()
+            over.set()
+            return "paid"
+
+        async def look(n: int) -> str:
+            await over.wait()
+            for _ in range(20):  # the payment's result is stored first
+                await asyncio.sleep(0)
+            return "seen"
+
+        tools = [
+            tool(pays, description="Pays.", side_effect=True),
+            tool(look, description="Looks."),
+        ]
+        asks = [call("pays", id="p"), *(call("look", {"n": n}, id=f"l{n}") for n in (1, 2))]
+        side = {"sequential_side_effects": False, "max_parallel_tools": 2}
+        agent = Agent(**{**BASE, "tools": tools, "provider": FakeLLM(calls(*asks)), **side})
+        await agent.arun("Go.", run_id="r", cancel=cancel)
+        return agent, await agent.journal.load("r")
+
+    agent, log = asyncio.run(story())
+    ended = [r.event.call_id for r in log if r.event.type == "tool_finished"]
+    assert ended == ["p", "l1"] and log[-1].event.stop_reason == "cancelled"
+    found = replay(agent, log)
     assert found.ok, found.text()
 
 
@@ -1200,6 +1651,128 @@ async def test_a_person_who_reported_an_outcome_reports_it_again():
     await agent.arun(run_id="r", outcomes={"c1": "Charged: ch_1."})
     done = await areplay(agent, "r")
     assert paused.ok and paused.calls == 1 and done.ok and done.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_a_report_about_a_call_that_now_ends_by_itself_is_a_difference():
+    """The tool returned, its check said that nothing had happened, and a person said that it had. Today's tool is idempotent and has no such check. The replay gave the report to a call that had a result, and raised that ValueError in the place of the difference."""
+
+    def charge(n: int) -> str:
+        return "ok"
+
+    def agent(**settings: Any) -> Agent:
+        charges = tool(description="Charge the card.", side_effect=True, **settings)(charge)
+        asks = calls(*(call("charge", {"n": 1}, id=one) for one in ("a", "b")))
+        llm = FakeLLM(asks, reply("done"))
+        always = {"approve": lambda call, ctx: True, "journal": journal}
+        return Agent("fake", provider=llm, tools=[charges], **always)
+
+    journal = MemoryJournal()
+    recording = agent(verify=lambda call, ctx: did_not_happen("not there"))
+    for said in (None, {"a": "Charged."}, {"b": "Charged."}):
+        await recording.arun(None if said else "go", run_id="r", outcomes=said)
+    assert (await areplay(recording, "r")).ok
+    changed = await areplay(agent(idempotent=True), "r")
+    assert changed.decision is not None, changed.text()
+
+
+@pytest.mark.parametrize(
+    ("name", "made"),
+    [
+        ("golden-v1-shapes-child-share", golden_money_shapes.search),
+        ("golden-v1-shapes-share-raised", golden_money_shapes.pay),
+    ],
+)
+def test_the_run_of_an_agent_with_a_share_of_its_callers_budget_replays(name, made, tmp_path):
+    """What the calling run gave it, at the start and later, is in the log, so a replay ends the run at the same place and goes on with it there. A price that would have stopped it earlier is seen."""
+    run_id, journal = old_log(tmp_path, name)
+    settings: dict[str, Any] = {
+        "model": "fake",
+        "provider": Outside(),
+        "tools": [made],
+        "journal": journal,
+        "max_output_tokens": 500,
+    }
+    same = replay(Agent(**settings, prices=golden_money_shapes.PRICES), run_id)
+    assert same.ok and same.calls == 2, same
+    dearer = {"fake": Price(input=0.0, output=100.0)}  # one reply can pass the share
+    assert not replay(Agent(**settings, prices=dearer), run_id).ok
+
+
+@pytest.mark.asyncio
+async def test_a_raise_after_a_crash_replays_wherever_the_crash_fell():
+    """A run was cut off between two calls of one reply, and whoever went on with it raised its budget. The replay did not stop there, ran the second call first, and said that the agent had changed."""
+    asks = calls(call("lookup", {"order": "7"}, id="a"), call("lookup", {"order": "8"}, id="b"))
+    log = await asyncio.to_thread(recorded, asks, reply("Done."), budget_usd=1.0)
+    assert len(log) == 8
+    for cut in range(1, len(log)):
+        journal = MemoryJournal()
+        for record in log[:cut]:
+            await journal.append("r", record)
+        asked = any(record.event.type == "model_responded" for record in log[:cut])
+        script = [reply("Done.")] if asked else [asks, reply("Done.")]
+        goes_on = Agent(
+            **BASE,
+            provider=FakeLLM(*script),
+            tools=[answering(t, "delivered, $25") for t in (look_up(), pay())],
+            journal=journal,
+            budget_usd=1.0,
+        )
+        done = await goes_on.arun(run_id="r", raise_limits=RunLimits(budget_usd=2.0))
+        assert done.ok, (cut, done.error)
+        found = await areplay(today(budget_usd=1.0), await journal.load("r"))
+        assert found.ok, (cut, found.text())
+
+
+@pytest.mark.proof(SAME)
+@pytest.mark.parametrize("found", [happened("sent"), did_not_happen("not there")])
+def test_a_call_that_spent_the_budget_and_was_settled_by_its_check_replays(found):
+    """A call may run again, but its first attempt spent the whole budget and nobody knew what it did. So the loop asked the tool's check, and did not run it again. What the attempt had spent comes right before the check's result in the log, and the replay counted it only after that: it ran the call again."""
+
+    async def sends(ctx: ToolContext) -> str:
+        await ctx.report_cost(1.0)
+        raise ConnectionResetError("no answer")
+
+    sent = tool(
+        sends,
+        description="Sends.",
+        side_effect=True,
+        idempotent=True,
+        key_valid_s=None,
+        verify=lambda call, ctx: found,
+    )
+    model = FakeLLM(calls(call("sends", id="c1")), reply("done"))
+    settings = {"tools": [sent], "budget_usd": 0.5, "journal": MemoryJournal()}
+    agent = Agent(**{**BASE, **settings, "provider": model})
+    agent.run("Send it.", run_id="r")
+    log = asyncio.run(agent.journal.load("r"))
+    seen = [r.event.type for r in log if r.event.type.startswith("tool_")]
+    assert seen == ["tool_started", "tool_spent", "tool_finished"]
+    _cuts_replay(agent, log)
+
+
+@pytest.mark.proof(SAME)
+@pytest.mark.asyncio
+async def test_limits_raised_after_a_decision_that_a_crash_cut_off_replay():
+    """A person approved one of two payments, and the process died when that was written down. The next one was given a raise. A replay that gives both to one ``arun`` writes the raise first, as an ``arun`` does, and says that the agent had changed."""
+    asks = [call("refund", {"order": o, "cents": 1}, id=f"p{o}") for o in ("7", "8")]
+    tools = [answering(pay(), "refunded")]
+
+    def make(journal: MemoryJournal, *script: Any) -> Agent:
+        return Agent(**{**BASE, "tools": tools, "provider": FakeLLM(*script), "journal": journal})
+
+    first, second = MemoryJournal(), MemoryJournal()
+    agent = make(first, calls(*asks))
+    await agent.arun("Refund both.", run_id="r")
+    await agent.arun(run_id="r", approvals={"p7": True})
+    for record in _cut_after(await first.load("r"), "approval_decided"):
+        await second.append("r", record)
+    await make(second).arun(run_id="r", raise_limits=RunLimits(max_turns=20))
+    log = await second.load("r")
+    seen = [r.event.type for r in log if r.event.type in ("approval_decided", "limits_raised")]
+    assert seen == ["approval_decided", "limits_raised"]
+    found = await areplay(agent, log)
+    assert found.ok, found.text()
 
 
 # ---- 6. Every setting and event has a place -----------------------------------------------------

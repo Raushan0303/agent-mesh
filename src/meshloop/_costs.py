@@ -11,6 +11,9 @@ write can fail, or be cancelled. Then the next ``arun`` writes it. A write that 
 landed all the same, so each amount remembers the records that were to hold it, and the next
 ``arun`` looks for them in the log first: nothing is lost, and nothing is counted twice.
 
+While a call runs, the run's log gets what it reports at once (``AtOnce``), and not only with the
+call's result: a process that is killed in between would take the amount with it (COST-N2).
+
 Once the run has ended its log takes nothing more: a later amount is refused, and the caller logs
 it, so that money never goes missing without a word. A run that ended at a limit and goes on
 because somebody raised that limit takes amounts again (``go_on``).
@@ -18,6 +21,8 @@ because somebody raised that limit takes amounts again (``go_on``).
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import contextlib
 import decimal
 import logging
@@ -25,9 +30,9 @@ import math
 import os
 import threading
 import weakref
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .events import Record, ToolFinished, ToolOutputStored, ToolSpent
@@ -41,6 +46,13 @@ ToolCost = tuple[float | None, str | None]
 # How many runs with an amount that is not in their log are remembered. Each is one that stopped
 # in this process and did not go on here, so the oldest is the least likely to.
 _MOST_WAITING = 50_000
+
+# How long a tool's thread waits for the log to hold what it has reported. A disk that takes longer
+# must not hold the tool up: the amount is kept here meanwhile, as before.
+_STORE_WAIT_S = 5.0
+# The least time between two writes of what async code reports without waiting for it. What comes
+# meanwhile goes into one record, so a tool that reports in a loop does not flood the log.
+_STORE_PAUSE_S = 0.05
 
 # One lock for all of it. It is held for a few instructions, by the event loop and by the tools'
 # threads, so an amount is never between two owners.
@@ -60,9 +72,10 @@ class Amount:
 
 class CallCosts:
     """What one call has reported and nobody has read yet: ``take`` hands each amount out once,
-    whichever thread reported it. Without a ``run``, only its owner reads it."""
+    whichever thread reported it. Without a ``run``, only its owner reads it. ``at_once``: what
+    stores a report right away, while the call runs; None at any other time."""
 
-    __slots__ = ("_copy", "_own", "_run", "_runs", "call_id", "turn")
+    __slots__ = ("_copy", "_own", "_run", "_runs", "at_once", "call_id", "turn")
 
     def __init__(
         self, run: RunCosts | None = None, turn: int = 0, call_id: str = "", *, copy: bool = False
@@ -72,6 +85,7 @@ class CallCosts:
         self._copy = copy  # of a context: nobody will ever read it
         self._own: float | None = 0.0
         self._runs: dict[str, float | None] = {}
+        self.at_once: AtOnce | None = None
 
     def add(self, usd: float | None, child_run_id: str | None) -> bool:
         """Note an amount. False: too late, or on a copy, so nobody will count it."""
@@ -100,6 +114,116 @@ class CallCosts:
         return (*costs, *((usd, run_id) for run_id, usd in runs.items()))
 
 
+class Stored:
+    """What ``report_cost`` returns. A tool's thread need not look at it: by then the log holds the
+    amount. Async code cannot be held up that way, so there the write starts at once and
+    ``await ctx.report_cost(...)`` goes on when it is done. It never raises: a log that cannot be
+    written is the run's problem, and the amount is kept for the next ``arun``."""
+
+    __slots__ = ("_at_once",)
+
+    def __init__(self, at_once: AtOnce | None = None) -> None:
+        self._at_once = at_once
+
+    def __await__(self) -> Generator[Any, None, None]:
+        if self._at_once is not None:
+            yield from asyncio.wrap_future(self._at_once.now()).__await__()
+
+
+class AtOnce:
+    """Stores what running calls report as soon as they report it, one write after another. It
+    belongs to one step of one run, on that run's event loop; ``soon``, ``now`` and ``wait`` may be
+    called from any thread. ``write`` stores every amount that nobody has taken yet."""
+
+    def __init__(self, write: Callable[[], Awaitable[None]]) -> None:
+        self.failed: BaseException | None = None  # the first write that failed: no other is tried
+        self._write = write
+        self._loop = asyncio.get_running_loop()
+        self._task: asyncio.Task[None] | None = None
+        self._waiting: list[concurrent.futures.Future[None]] = []
+        self._more = False
+        self._hurry = asyncio.Event()  # somebody waits, so the pause between writes ends
+        self._closed = False
+        self._slow = False  # a write took too long for a thread that waited: the next one does not
+
+    def soon(self) -> None:
+        """Have what was reported stored, without waiting for it."""
+        with contextlib.suppress(RuntimeError):  # the loop is closed, and the run with it
+            self._loop.call_soon_threadsafe(self._begin, None)
+
+    def now(self) -> concurrent.futures.Future[None]:
+        """Done once what was reported before this call is stored, or cannot be."""
+        done: concurrent.futures.Future[None] = concurrent.futures.Future()
+        try:
+            self._loop.call_soon_threadsafe(self._begin, done)
+        except RuntimeError:
+            done.set_result(None)
+        return done
+
+    def wait(self) -> None:
+        """``now``, for a thread that has no event loop to hold up."""
+        done = self.now()
+        if self._slow:
+            return
+        try:
+            done.result(timeout=_STORE_WAIT_S)
+        except TimeoutError:
+            self._slow = True
+
+    async def close(self) -> None:
+        """No more after this. What is being written now is written to its end; an amount that
+        nobody has taken by then waits for whoever stores the costs of the step."""
+        self._closed = True
+        self._hurry.set()
+        if self._task is not None:
+            try:
+                await asyncio.wait({self._task})
+            except asyncio.CancelledError:  # a second cancel: do not wait for a slow disk
+                if self._task is not None:
+                    self._task.cancel()
+                raise
+
+    # These run on the event loop.
+
+    def _begin(self, done: concurrent.futures.Future[None] | None) -> None:
+        if self._closed or self.failed is not None:
+            _settle([done] if done is not None else [])
+            return
+        if done is None:
+            self._more = True
+        else:
+            self._waiting.append(done)
+            self._hurry.set()
+        if self._task is None:
+            self._task = self._loop.create_task(self._store())
+
+    async def _store(self) -> None:
+        batch: list[concurrent.futures.Future[None]] = []
+        try:
+            while (self._waiting or self._more) and self.failed is None and not self._closed:
+                batch, self._waiting, self._more = self._waiting, [], False
+                self._hurry.clear()
+                try:
+                    await self._write()
+                except Exception as exc:
+                    self.failed = exc
+                _settle(batch)
+                if not self._waiting and not self._closed:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(_STORE_PAUSE_S):
+                            await self._hurry.wait()
+        finally:
+            _settle([*batch, *self._waiting])
+            self._waiting, self._task = [], None
+
+
+def _settle(waiting: Sequence[concurrent.futures.Future[None]]) -> None:
+    for done in waiting:
+        # Already done: whoever waited gave up, or it was settled before.
+        with contextlib.suppress(concurrent.futures.InvalidStateError):
+            done.set_result(None)
+
+
 class RunCosts:
     """Every amount of one run that its log does not hold yet."""
 
@@ -120,6 +244,15 @@ class RunCosts:
             for costs in list(self._unread):
                 self._taken(costs, costs._take())
             return tuple(self._unstored)
+
+    def take_unread(self) -> tuple[Amount, ...]:
+        """What was reported and nobody has taken, and only that: a call that has ended may hold an
+        outcome with an amount in it, which its result will store."""
+        with _lock:
+            before = len(self._unstored)
+            for costs in list(self._unread):
+                self._taken(costs, costs._take())
+            return tuple(self._unstored[before:])
 
     def writing(self, record: Record, event: ToolFinished | ToolOutputStored | ToolSpent) -> None:
         """``record`` is about to be written, and holds what ``event`` says was spent."""

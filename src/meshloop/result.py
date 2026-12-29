@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from .events import ContextCompacted, Event, ModelResponded, RunStarted, ToolFinished, WaitingChild
+from .events import (
+    CompactionFailed,
+    ContextCompacted,
+    Event,
+    ModelResponded,
+    RunStarted,
+    ToolFinished,
+    WaitingChild,
+)
 from .types import Frozen, Message, ModelCost, PrefixPart, StopReason, ToolCall, Usage
 
 
@@ -26,7 +34,8 @@ class RunResult(Frozen):
     run with ``error``, and ``answer`` keeps its text.
     ``usage`` is None when some model reply came without token counts, and ``cost_usd``
     when some call had no reported cost and no known price. ``cost_usd`` includes the
-    reservation of every model call whose reply never reached the log (ADR 0007).
+    reservation of every model call whose reply never reached the log (ADR 0007), and of every
+    tool call that was cut off, when its tool says the most it can cost (``tool(max_cost_usd=)``).
     ``prefix_breaks`` counts calls whose request did not start with the previous request
     byte for byte: each one forced the provider to recompute part of the prompt cache. The
     first call after a compaction is not counted: its prompt was shortened on purpose.
@@ -42,6 +51,8 @@ class RunResult(Frozen):
     ``stop_reason`` is then why they wait, and what they wait for is in their own logs: continue
     each one with its own agent (``child.arun(run_id=...)``), then this run. For
     ``provider_unavailable`` continuing this run is enough, since that continues the child.
+    One whose own ``stop_reason`` is ``budget`` used up what this run gave it, and this run has
+    none left: raise this run's budget (``raise_limits=``), and it goes on where it stopped.
     """
 
     run_id: str
@@ -96,12 +107,15 @@ class RunResult(Frozen):
 
     @property
     def cost_by_model(self) -> tuple[ModelCost, ...]:
-        """What each model used and cost in this run's replies, in the order they first
-        answered. A model's cost is None when one of its calls has no known cost.
+        """What each model used and cost in this run's calls, those that wrote summaries
+        (``compactions``) included, in the order they first answered. A model's cost is None when
+        one of its calls has no known cost.
 
-        They are the replies' costs. ``cost_usd`` also counts each attempt whose reply was
-        lost, in a call that was answered in the end too, and those are in no model's part:
-        nobody knows which model served them. Without lost attempts, the parts add up to it."""
+        They are the replies' costs. ``cost_usd`` also counts two things that are in no model's
+        part: each attempt whose reply was lost, in a call that was answered in the end too, since
+        nobody knows which model served it; and what tools spent and may have spent, the agents
+        among them included (each has its own run, with its own ``cost_by_model``). Without
+        those, the parts add up to it."""
         return _cost_by_model(self.events)
 
     @property
@@ -121,13 +135,22 @@ def _cost_by_model(events: tuple[Event, ...]) -> tuple[ModelCost, ...]:
     asked = next((e.model for e in events if isinstance(e, RunStarted)), "")
     totals: dict[str, ModelCost] = {}
     for event in events:
-        if not isinstance(event, ModelResponded):
-            continue
-        alone = ModelCost(model=event.model or asked, usage=event.usage, cost_usd=event.cost_usd)
-        for part in event.cost_by_model or (alone,):
+        for part in _parts(event, asked):
             total = totals.get(part.model)
             totals[part.model] = part if total is None else _add(total, part)
     return tuple(totals.values())
+
+
+def _parts(event: Event, asked: str) -> tuple[ModelCost, ...]:
+    """What each model cost in the call that ``event`` ends: a reply or a summary, also one that
+    could not be used. ``asked``: the run's model, for an answer that does not name its own."""
+    if not isinstance(event, ModelResponded | ContextCompacted | CompactionFailed):
+        return ()
+    if isinstance(event, ModelResponded) and event.cost_by_model:
+        return event.cost_by_model
+    if isinstance(event, CompactionFailed) and not event.replied:
+        return ()  # a lost attempt: nobody knows which model served it
+    return (ModelCost(model=event.model or asked, usage=event.usage, cost_usd=event.cost_usd),)
 
 
 def _add(a: ModelCost, b: ModelCost) -> ModelCost:

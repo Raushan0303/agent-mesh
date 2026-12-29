@@ -2538,6 +2538,7 @@ THE_STORY = [  # the log B leaves: A's start of the run, then B's takeover and a
     "run_started",
     "model_requested",
     "model_responded",
+    "run_resumed",
     "tool_started",
     "tool_finished",
     "model_requested",
@@ -2565,7 +2566,7 @@ async def test_a_worker_paused_past_its_lease_cannot_send_the_email_again(
     new_journal, db, monkeypatch, attempts
 ):
     """A's next record is the ToolStarted of the call B already ran, at the seq where B wrote
-    its own. The epoch check runs first in the write transaction and refuses it, so A's
+    that it goes on (``run_resumed``). The epoch check runs first in the write transaction and refuses it, so A's
     arun raises FencedError before the tool runs: the email went out once, and the log is
     B's, intact. It holds whether or not the attempt ids tell A's start from B's."""
     if attempts == "the same":
@@ -2578,29 +2579,22 @@ async def test_a_worker_paused_past_its_lease_cannot_send_the_email_again(
     assert (attempt_ids(records) == [SAME_ATTEMPT.hex]) is (attempts == "the same")
 
 
-@pytest.mark.parametrize(
-    ("attempts", "sends"),
-    [("the same", 2), ("random", 1)],
-    ids=["the same attempt ids: the email goes out twice", "random attempt ids: a conflict"],
-)
-async def test_without_the_fence_only_the_attempt_id_stands_between_the_workers(
-    new_journal, monkeypatch, attempts, sends
+@pytest.mark.parametrize("attempts", ["the same", "random"], ids=lambda a: f"{a} attempt ids")
+async def test_without_the_fence_the_log_itself_stands_between_the_workers(
+    new_journal, monkeypatch, attempts
 ):
-    """The same story with the epoch check switched off, to show what each guard does. With
-    the same attempt ids, the seq rule alone takes A's ToolStarted for a harmless retry of
-    B's, and A sends the email a second time: the fence is what the test above proves. With
-    the random attempt ids the agent writes, A's start is another record at a taken seq, a
-    conflict (a plain LogError), and A stops before its tool runs: the second guard."""
+    """The same story with the epoch check switched off, to show the second guard. B wrote that it
+    goes on with the run (``run_resumed``) at the seq of A's ToolStarted. That is another record at
+    a taken seq, a conflict (a plain LogError), and A stops before its tool runs. It holds even
+    with the same attempt ids. Two workers that both take the run over write the same event first,
+    and there only the attempt ids tell them apart (``stale_worker_first_story``)."""
     monkeypatch.setattr(SqliteJournal, "_fence", lambda self, conn, run_id, mine: None)
     if attempts == "the same":
         same_attempt_ids(monkeypatch)
     sent, a_ended = await paused_worker_story(new_journal)
-    assert sent == ["ops@example.com"] * sends
-    assert isinstance(a_ended, LogError | AssertionError)
-    assert not isinstance(a_ended, FencedError)
-    if attempts == "random":
-        assert isinstance(a_ended, LogError)
-        assert "already holds a different event" in str(a_ended)
+    assert sent == ["ops@example.com"]
+    assert isinstance(a_ended, LogError) and not isinstance(a_ended, FencedError)
+    assert "already holds a different event" in str(a_ended)
     records = await new_journal().load("r")
     assert [r.event.type for r in records] == THE_STORY
 
@@ -2690,7 +2684,8 @@ async def test_without_the_fence_a_stale_worker_that_wakes_first_takes_the_run_f
     assert isinstance(b_ended, LogError) and not isinstance(b_ended, FencedError)
     assert "already holds a different event" in str(b_ended)
     records = await new_journal().load("r")
-    assert [r.event.type for r in records][:5] == THE_STORY[:5]
+    of_a = [kind for kind in THE_STORY if kind != "run_resumed"]  # A never stopped, so it says none
+    assert [r.event.type for r in records][:5] == of_a[:5]
 
 
 # ---- 12. Real processes -------------------------------------------------------------------------------
@@ -3008,6 +3003,7 @@ async def test_a_worker_frozen_past_its_lease_wakes_up_fenced(new_journal, db):
             "model_requested",
             "model_responded",
             "tool_started",
+            "run_resumed",
             "outcome_requested",
             "run_paused",
         ]

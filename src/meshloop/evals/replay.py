@@ -27,16 +27,22 @@ random ids, costs and the wording of a run's final error are not compared; a cal
 case reserved for it, and now has none, is. Nor is what a person was told about a call that was
 cut off: its failure and its check's words are not all in the log.
 
-One kind of run may come out as changed when it is not: calls that act on the outside world ran
-side by side (``sequential_side_effects=False``) while the run was cancelled, or while its process
-died. Which of them had already begun is then not in the log.
+A run that its process left, by a crash or a pause, is replayed one ``arun`` after another. The log
+says where another one went on (``run_resumed``), so what each did, and which calls it never came
+to, is what the log holds between two such places. Three things the log does not say, and there a
+run can be called changed when nothing did: where a crash was, in a log from before that event
+existed; when a read without ``max_cost_usd`` reports a cost beside other calls and it ends the
+budget, whether the read had begun by then or a hook had spent it; and, with
+``sequential_side_effects=False``, how far each of the calls side by side had come when the budget,
+a cancel or a crash ended the others.
 
 A bare log does not hold the requests, only the system prompt and one hash for the prompt, the
 tools and the reply settings of each call. So a replay of a bare log can say that the tools
-changed, not which one, and cannot see a change of ``temperature`` or of ``prices``. A golden case
-(``Golden``) keeps the requests' bytes and the agent's other settings next to the log, and says
-all of it: a new price is then charged for the recorded tokens, so a budget that would now stop
-the run does stop it.
+changed, not which one, and cannot see a change of ``temperature`` or of ``prices``. A changed
+``max_cost_usd`` is a note, by what the calls of that tool had set aside before they ran, and a
+difference when other calls would run because of it. A golden case (``Golden``) keeps the requests'
+bytes and the agent's other settings next to the log, and says all of it: a new price is then
+charged for the recorded tokens, so a budget that would now stop the run does stop it.
 """
 
 from __future__ import annotations
@@ -48,10 +54,11 @@ import functools
 import itertools
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
-from typing import Any, NoReturn, TypeVar
+from typing import Any, NamedTuple, NoReturn, TypeVar
 
 from .._controls import HookTimeout
 from .._copies import first_copies
+from .._shares import Share
 from .._subagent import AgentTool
 from ..agent import (
     _MAX_COUNT,
@@ -66,8 +73,9 @@ from ..agent import (
     _finished_from,
     _plausible,
     _Run,
+    _RunUnusable,
 )
-from ..errors import ProviderError, ReplayError
+from ..errors import LogError, ProviderError, ReplayError
 from ..events import (
     AnswerRejected,
     ApprovalDecided,
@@ -84,10 +92,14 @@ from ..events import (
     OutcomeRequested,
     Record,
     RunFinished,
+    RunPaused,
+    RunPickedUp,
+    RunResumed,
     RunStarted,
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
     WaitingChild,
@@ -180,6 +192,7 @@ TOOL_KEPT: tuple[str, ...] = (
     "key_valid_s",
     "timeout_s",
     "max_output_chars",
+    "max_cost_usd",
 )
 TOOL_REPLACED: tuple[str, ...] = ("verify",)
 # The events a replay can bring about again, and compares. A test checks that every event of the
@@ -209,8 +222,12 @@ COMPARED: frozenset[str] = frozenset(
 )
 # Events that only say again what the others show. A replay skips them in both logs, so a log
 # from before one existed still replays.
-# (What a call spent beside its result is given back all the same: a budget counts it.)
-NOT_COMPARED: frozenset[str] = frozenset({"run_paused", "run_picked_up", "tool_spent"})
+# (What a call spent beside its result is given back all the same: a budget counts it.
+# ``tool_reserved`` follows from the tool's own ``max_cost_usd``, so today's loop writes its own,
+# and ``Played._notes`` says when that is another amount.)
+NOT_COMPARED: frozenset[str] = frozenset(
+    {"run_paused", "run_picked_up", "run_resumed", "tool_reserved", "tool_spent"}
+)
 
 # What is never compared: times, random ids, what follows from today's prices, and texts of
 # another library (pydantic words an answer that does not fit its own way in each version).
@@ -234,7 +251,7 @@ _IGNORED: dict[str, frozenset[str]] = {
     "compaction_failed": frozenset({"usage", "cost_usd", "error"}),
     "answer_rejected": frozenset({"feedback"}),  # the next request shows it
     "outcome_requested": frozenset({"note"}),
-    "tool_started": frozenset({"idempotency_key", "attempt_id"}),
+    "tool_started": frozenset({"idempotency_key", "attempt_id", "reserved_usd"}),
     "tool_finished": frozenset({"duration_ms", "cost_usd", "verdict_note"}),
     "tool_output_stored": frozenset({"duration_ms", "cost_usd", "verdict_note"}),
     "run_finished": frozenset({"error"}),
@@ -246,6 +263,7 @@ _SHOWN_RUNS = 3  # runs of an agent below, named in one line
 # How the loop begins a question to a person, or a part of one (``outcome_requested.note``).
 _OLD_KEY = "its idempotency key was first used"
 _DISPUTED = "the tool returned, but its check says"
+_LEADS_NOWHERE = "internal error: "  # how it ends a run whose next step leads nowhere
 
 
 class Divergence(Frozen):
@@ -313,8 +331,8 @@ async def areplay(agent: Agent, log: str | Iterable[Record], *, name: str | None
     runs, on a journal in memory. Nothing is written to the agent's.
 
     Raises ``ReplayError`` for a log that cannot be replayed (an unknown run, a tool call that
-    outlived its timeout inside its process, a restart that a hook blocked), and ``LogError``
-    for one that no run could have written.
+    outlived its timeout inside its process, a restart that a hook blocked), and ``LogError`` for
+    one that no run could have written.
     """
     records = await records_of(agent, log)
     played = await play(agent, records)
@@ -509,7 +527,14 @@ class Played:
                 recorded=hidden(was),
                 now=hidden(is_now),
             )
-        return None
+        if self.note is None:
+            return None
+        return Divergence(
+            step=len(recorded) + 1,
+            after_calls=sum(isinstance(event, ModelResponded) for event in recorded),
+            recorded=_words(None),
+            now=hidden(self.note),
+        )
 
     def _is_missing(self, old: Event | None) -> bool:
         """The replay stopped in this call, and holds only what other calls next to it did."""
@@ -524,6 +549,8 @@ class Played:
 
     def _said(self, old: Event | None, new: Event | None) -> tuple[str, str]:
         """Both steps in words; for two of a kind, the fields that differ."""
+        if new is not None and _lost_its_place(new):
+            return _words(old), _LOST
         if old is None or new is None or old.type != new.type:
             return _words(old), _words(new)
         was, now = _shape(old, self.recorded.events), _shape(new, self.events)
@@ -571,6 +598,9 @@ class Played:
                 yield f"{name} was {was[name]} and is {now.get(name)}"
         if self.was is not None:
             yield from self.was.changes(Settings.of(agent))
+        else:
+            for tool, most in self.recorded.other_mosts(agent.toolbox):
+                yield f"tools[{tool.name!r}].max_cost_usd was {most} and is {tool.max_cost_usd}"
         if not changed and fingerprint != agent.fingerprint:
             yield (
                 "the agent's fingerprint changed in a way this run does not show (a tool's flag, "
@@ -606,9 +636,24 @@ _ENDS_A_CALL = (ToolFinished, ToolOutputStored, OutcomeRequested)
 _BARE = (
     "temperature, max_output_tokens, prices, metadata, sequential_side_effects, "
     "max_parallel_tools, offload_over_chars, reset_tool_choice, output_retries, compaction, a "
-    "tool's timeout_s, key_valid_s and max_output_chars, and the bytes of the messages: this log "
-    "does not hold them (a golden case does)",
+    "tool's timeout_s, key_valid_s and max_output_chars, the max_cost_usd of a tool that this run "
+    "never called, and the bytes of the messages: this log does not hold them (a golden case does)",
 )
+
+
+class _Place(NamedTuple):
+    """A place in a log: how many records are before it, and how many of those are compared."""
+
+    records: int
+    compared: int
+
+
+class _Drive(NamedTuple):
+    """What one ``arun`` did: the records between two places."""
+
+    start: _Place
+    end: _Place
+    died: bool  # nothing says that it came to an end: its process may have died there
 
 
 class _Recording:
@@ -627,13 +672,26 @@ class _Recording:
         # A log from before model calls were written down has replies and no requests.
         self.announced = any(isinstance(event, ModelRequested) for event in events)
         self.events: list[Event] = []
-        # What calls spent beside their results, each with how many compared events it follows.
-        self.spent: list[tuple[int, ToolSpent]] = []
-        for event in events:
+        # What calls spent beside their results.
+        self.spent: list[tuple[_Place, ToolSpent]] = []
+        # Where each read-only call set aside what it can cost, once each time it started.
+        self.reserved: dict[str, list[_Place]] = {}
+        self.drives: list[_Drive] = []
+        self._next_start = _Place(0, 0)
+        for at, event in enumerate(events):
+            place = _Place(at, len(self.events))
+            if _begins_a_drive(event, events[at - 1] if at else None):
+                self._end_drive(place, died=not isinstance(events[at - 1], RunPaused | RunFinished))
+            if isinstance(event, ToolReserved):
+                self.reserved.setdefault(event.call_id, []).append(place)
             if self.compares(event):
                 self.events.append(event)
             elif isinstance(event, ToolSpent):
-                self.spent.append((len(self.events), event))
+                self.spent.append((place, event))
+        self._end_drive(
+            _Place(len(events), len(self.events)),
+            died=not isinstance(events[-1], RunPaused | RunFinished),
+        )
         self.results = {
             call_id: result for turn in self.state.turns for call_id, result in turn.results.items()
         }
@@ -642,13 +700,73 @@ class _Recording:
         }
         self.started_calls = self.state.started_calls
         self.blocked = _blocked_by_a_hook(events)
-        self._new_drives = _new_drives(self.events)
+        self.cancelled_from: set[int] = set()  # see look_for_cancels
+
+    def _end_drive(self, end: _Place, *, died: bool) -> None:
+        """A drive ends at ``end``. One that did nothing which a replay has to do is left out."""
+        start = self._next_start
+        self._next_start = end
+        drive = _Drive(start, end, died)
+        if end.compared > start.compared or self.set_aside_in(drive):
+            self.drives.append(drive)
+
+    def reserved_in(self, drive: _Drive, call_id: str) -> _Place | None:
+        """Where a read-only call that says what it can cost started in a drive."""
+        starts = self.reserved.get(call_id, ())
+        return next((at for at in starts if drive.start <= at < drive.end), None)
+
+    def set_aside_in(self, drive: _Drive) -> set[str]:
+        """The read-only calls that set aside what they can cost in a drive. It counts as spent when
+        the process dies in such a call."""
+        return {call_id for call_id in self.reserved if self.reserved_in(drive, call_id)}
+
+    def look_for_cancels(self, agent: Agent) -> None:
+        """Find where each cancel reached the run: before the ends of agents that only read, when
+        those come right before it. It ended them, or found them over (``Agent._end_agents``). So
+        until then the calls that run them have no end."""
+        ends = 0
+        for place, event in enumerate(self.events):
+            tool = agent.toolbox.get(event.name) if isinstance(event, ToolFinished) else None
+            if isinstance(tool, AgentTool) and not tool.side_effect:
+                ends += 1
+                continue
+            if _is_a_cancel(event):
+                self.cancelled_from.add(place - ends)
+            ends = 0
 
     def result(self, call: ToolCall) -> ToolFinished | None:
         """How the call ended. A crash can fall between a stored output and its result: the
         tool returned, so that is a result too."""
         found, stored = self.results.get(call.id), self.stored.get(call.id)
         return _finished_from(stored) if found is None and stored is not None else found
+
+    def most_of_tools(self) -> list[tuple[str, float | None]]:
+        """The most that a call of each tool could cost (``max_cost_usd``), by what its calls set
+        aside before they ran. None: nothing. Only of the tools that ran."""
+        found: dict[tuple[str, float | None], None] = {}
+        names = {call.id: call.name for turn in self.state.turns for call in turn.calls}
+        for event in self.state.events:
+            if isinstance(event, ToolReserved | ToolStarted):
+                found[names[event.call_id], event.reserved_usd] = None
+            elif isinstance(event, ToolFinished) and self._ran_unbounded(event):
+                found[event.name, None] = None
+        return list(found)
+
+    def other_mosts(self, toolbox: Toolbox) -> list[tuple[Tool, float | None]]:
+        """The tools whose ``max_cost_usd`` is not what the log shows today, and what it was."""
+        found = [(toolbox.get(name), most) for name, most in self.most_of_tools()]
+        return [(t, most) for t, most in found if t and (t.max_cost_usd or None) != most]
+
+    def _ran_unbounded(self, result: ToolFinished) -> bool:
+        """Whether a read-only call ran, and had set nothing aside."""
+        call = self.state.turns[result.turn - 1].call(result.call_id)
+        return (
+            call is not None
+            and call.id not in self.reserved
+            and call.id not in self.started_calls
+            and result.error not in ("unknown_tool", "denied")
+            and not self.never_ran(call)
+        )
 
     def never_ran(self, call: ToolCall) -> bool:
         """Whether the loop itself wrote the call's result, for a call it did not run. A tool
@@ -662,79 +780,26 @@ class _Recording:
             or result.repeats is not None  # held back after a summary (_repeats.py)
         )
 
-    def cut_off(self, call: ToolCall, attempt: int, done: int) -> bool:
-        """Whether this attempt left no result: its process died, or nobody knew what it did
-        and a person, or the loop itself, gave it one later. It holds whatever today's tool
-        makes of the arguments: what a call that was cut off did, only the log can say.
-        ``done``: how many of the log's records the replay has behind it."""
-        result, starts = self.result(call), self.state.attempts[call.id]
-        if (starts and attempt < starts) or self._died_first(call, done):
-            return True
-        if result is None:  # the log ends while it runs, or a cancelled run did
-            return bool(starts) or not self.finished or self._cancelled
-        return result.reported or _is_settled(result) or result.output == CANCELLED_INSIDE
-
-    def next_of(self, call_id: str, done: Sequence[Event]) -> Event | None:
-        """What the log says next of a call: that it starts, ends, or that a person is asked
-        what it did. ``done``: what the replay has written so far. Counted by the call's own
-        records, since calls next to each other end in another order here."""
-        place = self._next_place(call_id, done)
-        return None if place is None else self.events[place]
-
-    def _next_place(self, call_id: str, done: Sequence[Event]) -> int | None:
+    def next_place(self, call_id: str, done: Sequence[Event], drive: _Drive) -> int | None:
+        """Where the log says next, of what this drive did, something about a call: that it starts,
+        ends or waits, or that a person is asked what it did. ``done``: what the replay has written so
+        far. Counted by the call's own records, since calls next to each other end in another order
+        here."""
         behind = sum(_is_about(event, call_id) for event in done)
         places = (at for at, event in enumerate(self.events) if _is_about(event, call_id))
-        return next(itertools.islice(places, behind, None), None)
+        place = next(itertools.islice(places, behind, None), None)
+        return None if place is None or place >= drive.end.compared else place
 
-    def waits_for(self, call_id: str, begun: set[str], done: Sequence[Event]) -> bool:
-        """Whether a call next to this one still has to end: one that has ``begun`` or that the
-        log says had started, and that ended there before what comes next of this one."""
-        place = self._next_place(call_id, done)
+    def waits_for(self, place: int | None, done: Sequence[Event]) -> bool:
+        """Whether a call still has to end that ended in the log before ``place``. It may still wait
+        for a free place."""
         if place is None:
             return False
-        others = begun | {e.call_id for e in self.events[:place] if isinstance(e, ToolStarted)}
         before, now = (
-            Counter(
-                _call_of(event)
-                for event in events
-                if isinstance(event, _ENDS_A_CALL) and _call_of(event) in others - {call_id}
-            )
+            Counter(_call_of(event) for event in events if isinstance(event, _ENDS_A_CALL))
             for events in (self.events[:place], done)
         )
-        return any(now[other] < count for other, count in before.items())
-
-    def _died_first(self, call: ToolCall, done: int) -> bool:
-        """Whether the process died while this call ran next to others: a new drive takes the
-        run up later on, and only there, run again, did this one end."""
-        end = next((place for place in self._new_drives if place > done), None)
-        if end is None or not all(isinstance(e, _OF_A_CALL) for e in self.events[done:end]):
-            return False
-        return any(
-            isinstance(event, ToolFinished) and event.call_id == call.id and not event.reported
-            for event in self.events[end:]
-        )
-
-    def new_drive_at(self, done: int) -> bool:
-        return done in self._new_drives
-
-    def ends_before(self, event: Event, before: Sequence[Event]) -> bool:
-        """Whether the process died just before it would have written this: the result of an
-        output it had stored, or one more start of a call it had started. The calls next to
-        it went on for a moment, so their records may still follow. ``before``: what the
-        replay has written so far."""
-        if self.finished:
-            return False
-        if isinstance(event, ToolFinished):
-            return event.call_id in self.stored and event.call_id not in self.results
-        if not isinstance(event, ToolStarted):
-            return False
-        known = self.state.attempts[event.call_id]
-        if not known:  # it may have been about to start for the first time
-            after = self.events[len(before) :]
-            of_the_reply = (*_OF_A_CALL, OutcomeRequested)
-            return all(isinstance(e, of_the_reply) and e.turn == event.turn for e in after)
-        starts = sum(isinstance(e, ToolStarted) and e.call_id == event.call_id for e in before)
-        return known <= starts
+        return any(now[call_id] < count for call_id, count in before.items())
 
     def compares(self, event: Event) -> bool:
         if isinstance(event, ModelRequested) and not self.announced:
@@ -746,7 +811,7 @@ class _Recording:
         return self.state.finished is not None
 
     @property
-    def _cancelled(self) -> bool:
+    def cancelled(self) -> bool:
         ended = self.state.finished
         return ended is not None and ended.stop_reason is StopReason.CANCELLED
 
@@ -776,40 +841,15 @@ def _refuse_what_cannot_be_replayed(run_id: str, events: Sequence[Event]) -> Non
                 _no_replay(run_id, event.call.id, "the log of the agent it runs was gone")
 
 
-def _new_drives(events: Sequence[Event]) -> list[int]:
-    """The places in a log where a new step may be another process's: before a person decides
-    what the run had paused for, before one, or the tool's check, says what a call did that was
-    cut off, before the limits are raised (only a new ``arun`` does that, and the run may have been
-    cut off in the middle of a step), and before a call starts again that started since the last
-    such place. A hook is asked before anything of a step runs, so the calls that are open when one
-    ends the run were cut off too."""
-    places: list[int] = []
-    started: set[str] = set()
-    requested = {event.call.id for event in events if isinstance(event, ApprovalRequested)}
-    for place, event in enumerate(events):
-        again = isinstance(event, ToolStarted) and event.call_id in started
-        asked = isinstance(event, OutcomeRequested) and not _is_disputed(event)
-        told = (
-            asked
-            or _is_settled(event)
-            or isinstance(event, LimitsRaised)
-            or (isinstance(event, ToolFinished) and event.reported)
-            or (isinstance(event, ApprovalDecided) and event.call_id in requested)
-        )
-        if again or told or isinstance(event, StopRequested):
-            places.append(place)
-            started = set()
-        if isinstance(event, ToolStarted):
-            started.add(event.call_id)
-    return places
-
-
-def _ended_by_itself(event: Event) -> bool:
-    return (
-        isinstance(event, ToolFinished | ToolOutputStored)
-        and not getattr(event, "reported", False)
-        and not _is_settled(event)
-    )
+def _begins_a_drive(event: Event, before: Event | None) -> bool:
+    """Whether another ``arun`` than the one that wrote ``before`` wrote this. The log says so
+    (``RunResumed``), and it shows where one was given something: raised limits, or what a person
+    said. (A raise, decisions and reports that one ``arun`` was given together are one place.)"""
+    if before is None:
+        return False
+    if isinstance(event, RunResumed | RunPickedUp | LimitsRaised):
+        return True
+    return isinstance(before, RunPaused)
 
 
 def _is_about(event: Event, call_id: str) -> bool:
@@ -827,6 +867,10 @@ def _wait_of(event: Event | None, call_id: str) -> WaitingChild | None:
 def _call_of(event: Any) -> str:
     """The id of the call that an event of one is about."""
     return event.call.id if isinstance(event, OutcomeRequested) else event.call_id
+
+
+def _has_started(call_id: str, events: Iterable[Event]) -> bool:
+    return any(isinstance(event, ToolStarted) and event.call_id == call_id for event in events)
 
 
 def _is_settled(event: Event) -> bool:
@@ -853,12 +897,13 @@ def _blocked_by_a_hook(events: Sequence[Event]) -> set[str]:
     for event in events:
         if isinstance(event, ModelResponded):
             ran = False
-        elif isinstance(event, ToolStarted | ToolOutputStored):
+        elif isinstance(event, ToolReserved | ToolStarted | ToolOutputStored):
             ran = True
         elif isinstance(event, ToolFinished):
             if event.error == "denied" or event.output in _NEVER_RAN or event.repeats is not None:
                 continue
-            if event.error == "blocked" and event.output.startswith(_BLOCKED) and not ran:
+            by_a_hook = event.error == "blocked" and event.output.startswith(_BLOCKED)
+            if by_a_hook and not ran and not event.cost_usd:
                 blocked.add(event.call_id)
             else:
                 ran = True
@@ -881,8 +926,7 @@ class _Stop(BaseException):
 
 
 class _Cut(_Stop):
-    """The recorded process may have died here, or was told to stop: the replay goes on in a
-    new drive of the same log."""
+    """The recorded ``arun`` ended here, or was told to stop: the replay goes on in a new one."""
 
 
 class _End(_Stop):
@@ -897,45 +941,78 @@ class _Tape(MemoryJournal):
     """The replay's own journal. After each record it looks at what the recording holds next: a
     cancel that came there comes again, and where an open log ends, so does the replay."""
 
-    def __init__(self, recorded: _Recording, cancel: asyncio.Event, begun: set[str]) -> None:
+    def __init__(self, recorded: _Recording, cancel: asyncio.Event) -> None:
         super().__init__()
-        self._begun = begun  # the calls that have run here
+        self.drive = recorded.drives[0]
+        self._to_set_aside: set[str] = set()
+        self.lost = False  # a result that this arun wrote is not in the log
+        self._stored = 0  # so the replay's own log has fewer records than the arun thinks
         self._recorded = recorded
         self._cancel = cancel
         self.events: list[Event] = []
+        self.spent: list[ToolSpent] = []
+
+    def begin(self, drive: _Drive, to_set_aside: set[str]) -> None:
+        self.drive, self._to_set_aside = drive, to_set_aside
+        if drive.start.compared in self._recorded.cancelled_from:
+            self._cancel.set()
+
+    @property
+    def drive_is_over(self) -> bool:
+        """Whether all is done that the recorded drive did."""
+        return len(self.events) >= self.drive.end.compared and not self._to_set_aside
 
     async def append(self, run_id: str, record: Record) -> None:
-        await super().append(run_id, record)
         event, recorded = record.event, self._recorded
-        if not recorded.compares(event) or recorded.ends_before(event, self.events):
+        if isinstance(event, ToolFinished) and self.never_does(event.call_id, event.turn):
+            self.lost = True  # it had not come that far
+            return
+        if self.lost and isinstance(event, ModelRequested | CompactionRequested):
+            raise _Cut  # nor did it ask the model with a call still open
+        await super().append(run_id, record.model_copy(update={"seq": self._stored}))
+        self._stored += 1
+        if isinstance(event, ToolSpent):
+            self.spent.append(event)
+        if isinstance(event, ToolReserved):
+            self._to_set_aside.discard(event.call_id)
+        if not recorded.compares(event):
             return
         self.events.append(event)
-        after = recorded.events[len(self.events) :]
-        cancelled = bool(after) and _is_a_cancel(after[0])
-        if isinstance(event, ToolStarted):
-            self._begun.add(event.call_id)
-        # A run that begins to wait for its agents is left alone: its calls run no more, and the
-        # cancel is one that a later drive was given.
-        waits = isinstance(event, ChildrenWaiting)
-        if cancelled or (not waits and self._only_ends_come_before_a_cancel(after)):
+        after = recorded.events[len(self.events) : self.drive.end.compared]
+        cancelled = bool(after) and len(self.events) in recorded.cancelled_from
+        if cancelled:
             self._cancel.set()
         if isinstance(event, ModelRequested | CompactionRequested):
             return  # let through: what it holds is worth comparing even if no reply came
-        if cancelled or recorded.new_drive_at(len(self.events)):
+        if cancelled or self.drive_is_over:
             # The next step reads only the log and the cancel, so it is the same one in
             # whichever process it runs. Going on in a new one also leaves behind what was
             # still running next to it when the recorded process died.
             raise _Cut
-        if not after and not recorded.finished:
-            raise _End
 
-    def _only_ends_come_before_a_cancel(self, after: Sequence[Event]) -> bool:
-        """Whether the calls that run now are the last ones that did. The cancel has come by
-        then, or one that waits for a free place (``max_parallel_tools``) would start."""
-        ends = list(itertools.takewhile(lambda event: not _is_a_cancel(event), after))
-        return len(ends) < len(after) and all(
-            _ended_by_itself(event) and _call_of(event) in self._begun for event in ends
-        )
+    def sets_aside(self, place: int | None) -> bool:
+        """Whether a paid read still has to set its most aside that did so in the log before
+        ``place``: a call that gets the free place of the one that ends there counts it."""
+        began = (self._recorded.reserved_in(self.drive, call_id) for call_id in self._to_set_aside)
+        return place is not None and any(at and at.compared <= place for at in began)
+
+    def next_place(self, call_id: str) -> int | None:
+        """Where the log says next, of this drive, something about a call. None: nothing more."""
+        return self._recorded.next_place(call_id, self.events, self.drive)
+
+    def next_of(self, call_id: str) -> Event | None:
+        place = self.next_place(call_id)
+        return None if place is None else self._recorded.events[place]
+
+    def never_does(self, call_id: str, turn: int) -> bool:
+        """Whether this drive did nothing more about a call that had its turn, as its process died.
+        A call that made the run ask a person first is not in the log either. But where calls that
+        act side by side with this one did start, it did not ask: they come after the answers."""
+        if self.next_place(call_id) is not None:
+            return False
+        did = self._recorded.events[self.drive.start.compared : self.drive.end.compared]
+        beside = any(isinstance(event, ToolStarted) and event.turn == turn for event in did)
+        return self.drive.died or beside
 
 
 class _Player(Hooks):
@@ -951,15 +1028,20 @@ class _Player(Hooks):
         self._steps = list(recorded.steps)
         self._cancel = asyncio.Event()
         self._tools = agent.toolbox
-        self._begun: set[str] = set()  # the calls that have run here
-        self.tape = _Tape(recorded, self._cancel, self._begun)
+        # Of these the log no longer says which calls fit beside the others.
+        self._fits_anew = {tool.name for tool, _ in recorded.other_mosts(agent.toolbox)}
+        if was is not None and was.max_parallel_tools != agent.max_parallel_tools:
+            self._fits_anew.update(tool.name for tool in agent.toolbox.tools())
+        self.tape = _Tape(recorded, self._cancel)
         self.requests: list[ModelRequest] = []
         self.unpriced: list[int] = []
         self.counted = False
-        self._unspent = list(recorded.spent)
+        self._unspent = self._not_stored()
+        self._set_aside: set[str] = set()  # the paid reads that started in this drive
         self._asked_hooks = False  # since costs were last stored
         if agent._can_count:  # only then is the replay a provider that can count, too
             self.count_tokens = self._fits_as_then
+        recorded.look_for_cancels(agent)
         self._agent = self._stand_in(agent)
 
     def _stand_in(self, agent: Agent) -> Agent:
@@ -969,7 +1051,10 @@ class _Player(Hooks):
         for name, value in {
             "run": self._run_tool,
             "verify": self._verdict,
-            "_tools": {tool.name: _described(tool) for tool in tools.tools()},
+            "_tools": {
+                tool.name: _AgentOfTheLog(tool) if isinstance(tool, AgentTool) else tool
+                for tool in tools.tools()
+            },
         }.items():
             object.__setattr__(tools, name, value)
         twin = copy.copy(agent)
@@ -986,9 +1071,12 @@ class _Player(Hooks):
             "_toolbox_for": self._toolbox_for,
             "_shown": self._shown,
             "_look": self._look,
+            "_note_open_agents": self._note_open_agents,
+            "_stays_open": self._stays_open,
             "_key_too_old": self._key_too_old,
             "_send_back": self._send_back,
             "_store_late_costs": self._store_late_costs,
+            "_announce": self._announce,
         }.items():
             object.__setattr__(twin, name, value)
         return twin
@@ -997,39 +1085,62 @@ class _Player(Hooks):
         """Play the run to its end, pauses and restarts included. Returns what the loop asked
         for that the log has no answer to, if it did."""
         recorded, said = self._recorded, dict[str, Any]()
+        drives = list(recorded.drives)
+        self._begin(drives.pop(0))
         while True:
             done = len(self.tape.events)
+            while self.tape.drive_is_over:
+                if not drives:
+                    return None
+                self._begin(drives.pop(0))
+            self.tape.lost = False
+            self._unspent = self._not_stored()
             try:
                 await self._agent.arun(
                     _input_of(recorded.started) if not done else None,
                     run_id=recorded.run_id,
                     cancel=self._cancel,
-                    parent=_parent_of(recorded.started) if not done else None,
+                    parent=self._parent(done),
                     **said,
                 )
             except BaseException as raised:
                 stop = _the_stop(raised)
-                if isinstance(raised, ValueError) and said.get("raise_limits") is not None:
-                    return f"the limits cannot be raised: {raised}"
+                if isinstance(raised, ValueError) and any(said.values()):
+                    return f"what the run was told next does not fit it: {raised}"
                 if stop is None:
                     refused = _the_refusal(raised)
                     if refused is not None:
                         raise refused from None
+                    if _breaks_the_log(raised):
+                        return _LOST
                     raise
                 if not isinstance(stop, _Cut):
                     return str(stop) or None
+                if not self._ended_as_recorded():
+                    return "goes no further: a call that the log holds next is not made"
             else:
-                now = len(self.tape.events)
-                if now == done or now >= len(recorded.events) or self._off_the_recording():
+                if len(self.tape.events) == done:
                     return None
             said = self._what_was_said_next()
 
-    def _off_the_recording(self) -> bool:
-        """What was done is not what the log holds up to there, in any order: nothing in it
-        answers this."""
-        done = self.tape.events
-        then = self._recorded.events[: len(done)]
-        return Counter(event.type for event in done) != Counter(event.type for event in then)
+    def _begin(self, drive: _Drive) -> None:
+        bounded = {
+            call.id
+            for turn in self._recorded.state.turns
+            for call in turn.calls
+            if getattr(self._tools.get(call.name), "max_cost_usd", None)
+        }
+        self.tape.begin(drive, self._recorded.set_aside_in(drive) & bounded)
+        self._set_aside.clear()
+
+    def _ended_as_recorded(self) -> bool:
+        """Whether the replay stopped where the log has a place for it: at the end of a drive, for a
+        cancel, or in a model call without a reply."""
+        return (
+            self.tape.drive_is_over
+            or len(self.tape.events) in self._recorded.cancelled_from
+            or isinstance(self.tape.events[-1], ModelRequested | CompactionRequested)
+        )
 
     def _what_was_said_next(self) -> dict[str, Any]:
         """What a person told the paused run, or one that a limit had ended: the limits raised,
@@ -1039,9 +1150,11 @@ class _Player(Hooks):
         outcomes: dict[str, str] = {}
         asked = {e.call.id for e in self.tape.events if isinstance(e, ApprovalRequested)}
         for event in self._recorded.events[len(self.tape.events) :]:
+            if isinstance(event, LimitsRaised) and event.by_parent:
+                continue  # _parent
             if isinstance(event, LimitsRaised) and not (raised or approvals or outcomes):
                 raised = event.limits
-            elif isinstance(event, ApprovalDecided) and event.call_id in asked and not outcomes:
+            elif isinstance(event, ApprovalDecided) and event.call_id in asked:
                 approvals[event.call_id] = _as_said(event)  # any other was approve()'s
             elif isinstance(event, ToolFinished) and event.reported:
                 outcomes[event.call_id] = event.output
@@ -1049,10 +1162,24 @@ class _Player(Hooks):
                 break
         return {"raise_limits": raised, "approvals": approvals, "outcomes": outcomes}
 
+    def _parent(self, done: int) -> ToolContext | None:
+        """The call that runs this agent, where it gives the run something: at its start, and
+        where it raised its limits. The person who raised them may have been that call too."""
+        event = self._recorded.events[done] if done < len(self._recorded.events) else None
+        if not done:
+            return _parent_of(self._recorded.started)
+        if not isinstance(event, LimitsRaised):
+            return None
+        given = event.share_usd if event.by_parent else None
+        budget = event.limits.budget_usd or self._agent._limits(self._state()).budget_usd
+        return _parent_of(self._recorded.started, budget, given, raised=event.by_parent)
+
+    def _state(self) -> RunState:
+        return RunState.from_events(self.tape.events)
+
     def _next(self) -> Event | None:
         """What the log says happened after all that the replay has done."""
-        after = self._recorded.events[len(self.tape.events) :]
-        return after[0] if after else None
+        return next(iter(self._recorded.events[len(self.tape.events) :]), None)
 
     # ---- the model
 
@@ -1093,10 +1220,12 @@ class _Player(Hooks):
     # ---- a person, and the agent's own hooks
 
     def _approve(self, call: ToolCall, ctx: ToolContext) -> Approve | Deny | Awaitable[Any]:
-        event = self._next()
-        if isinstance(event, ApprovalRequested) and event.call.id == call.id:
-            return _no_answer()
+        done, events = len(self.tape.events), self._recorded.events
         decided = self._recorded.state.decided.get(call.id)
+        # The log says once that nobody answered: here, or in an earlier drive that asked too.
+        asked = [e.call.id for e in events[: done + 1] if isinstance(e, ApprovalRequested)]
+        if call.id in asked and decided not in events[done : self.tape.drive.end.compared]:
+            return _no_answer()
         if decided is None:
             raise _Diverged(f"asks a person about {_name(call)}")
         return _as_said(decided)
@@ -1117,7 +1246,7 @@ class _Player(Hooks):
         result = self._recorded.result(call)
         if self._tools.verifier(call.name) is None:
             return None
-        if _is_disputed(self._recorded.next_of(call.id, self.tape.events)):
+        if _is_disputed(self.tape.next_of(call.id)):
             return Verdict(kind="did_not_happen", text="as recorded")
         if result is None or result.verdict is None:
             return None
@@ -1139,7 +1268,7 @@ class _Player(Hooks):
         """In the place of ``Agent._key_too_old``. The clock of the recorded run is gone, so
         what the loop then did about the key says how old it was."""
         tool = self._agent.toolbox.get(call.name)
-        event = self._recorded.next_of(call.id, self.tape.events)
+        event = self.tape.next_of(call.id)
         copied = isinstance(event, ToolFinished) and event.output == _OLD_COPY
         if copied and isinstance(self._tools.get(call.name), AgentTool):
             return True  # a copy of a call whose agent's run was gone, whatever its key
@@ -1149,8 +1278,8 @@ class _Player(Hooks):
             return _OLD_KEY in (event.note or "")
         if copied:
             return True
-        if isinstance(self._next(), StopRequested):
-            return False  # it was about to run again when a hook ended the run
+        if isinstance(self._next(), StopRequested | ChildrenWaiting):
+            return False  # it was about to run again when a hook ended the run, or had to wait
         # Only the check of a call that may not simply run again is asked before it does.
         found = isinstance(event, ToolFinished | ToolOutputStored) and event.verified
         return found and self._tools.verifier(call.name) is not None
@@ -1160,35 +1289,68 @@ class _Player(Hooks):
     async def _run_tool(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:
         """In the place of ``Toolbox.run``: what the call gave when the run was recorded, once
         the calls next to it have ended that ended before it then."""
-        self._begun.add(call.id)
+        if self.tape.drive.died and self.tape.next_place(call.id) is None:
+            # The process died in it, or it had ended before that and nobody knew how. What the
+            # log still holds of this drive the others do.
+            if self.tape.drive_is_over:
+                raise _Cut
+            return _CUT_OFF
+        drive = self.tape.drive
+        spent = [at.compared for at, e in self._unspent if e.call_id == call.id and at < drive.end]
         outcome = await self._outcome_of(call, ctx)
+        ends = self.tape.next_place(call.id)
+        if outcome.unknown:
+            # The log does not say when, only what it had spent by then. It waits for no more than
+            # that: another call may have started in its place (``max_parallel_tools``).
+            ends = max(spent, default=None)
+        await self._let_the_others_end(
+            lambda: self._recorded.waits_for(ends, self.tape.events) or self.tape.sets_aside(ends)
+        )
+        return outcome
+
+    async def _let_the_others_end(self, waits: Callable[[], bool]) -> None:
+        """Let the calls that run next to this one go on while it ``waits`` and they do."""
         patience = _PATIENCE
-        while patience and self._recorded.waits_for(call.id, self._begun, self.tape.events):
+        while patience and waits():
             before = len(self.tape.events)
             await asyncio.sleep(0)
             patience = _PATIENCE if len(self.tape.events) > before else patience - 1
-        return outcome
+
+    def _cut_off(self, call: ToolCall) -> bool:
+        """Whether this attempt left no result: nobody knew what it did, and then it ran again, or a
+        person or the tool's check said it. It holds whatever today's tool makes of the arguments."""
+        event = self.tape.next_of(call.id)
+        if event is None:  # the run ended, or paused, without an end of the call
+            return self._recorded.cancelled or _has_started(call.id, self.tape.events)
+        if isinstance(event, ToolStarted) and not _has_started(call.id, self.tape.events):
+            return False  # it was a side effect then, and is none today
+        if not isinstance(event, ToolFinished | ToolOutputStored):
+            return True
+        by_a_person = isinstance(event, ToolFinished) and event.reported
+        inside = isinstance(event, ToolFinished) and event.output == CANCELLED_INSIDE
+        return by_a_person or inside or _is_settled(event)
 
     async def _outcome_of(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome:
         tool = self._tools.get(call.name)
         if tool is None:  # today's agent has no such tool: its own error, and nothing runs
             return await self._answer_of_the_loop(self._tools, call, ctx)
-        if _is_disputed(self._recorded.next_of(call.id, self.tape.events)):
+        if _is_disputed(self.tape.next_of(call.id)):
             spent = self._spent_before_the_result(call)
             return _Logged(output="", error=None, duration_ms=0.0, spent_before=spent)
-        waits = _wait_of(self._recorded.next_of(call.id, self.tape.events), call.id)
+        event = self.tape.next_of(call.id)
+        waits = _wait_of(event, call.id)
+        if event is None:  # it still waits as it did
+            waits = self._state().child_waits.get(call.id)
         if waits is not None:
             ours = waits.model_copy(update={"run_id": ctx.idempotency_key})
             spent = self._spent_before_the_result(call)
             return dataclasses.replace(_CUT_OFF, waiting=ChildWaits(ours), spent_before=spent)
-        if self._recorded.cut_off(call, ctx.attempt, len(self.tape.events)):
+        if self._cut_off(call):
             return _CUT_OFF
         result = self._recorded.result(call)
         refused = _refused(tool, call, ctx)
         if refused is not None and (result is None or result.error != "bad_arguments"):
             return refused
-        if result is None and self._recorded.state.stop_request is not None:
-            _no_replay(ctx.run_id, call.id, "it waited for a free place when another ended the run")
         if result is None or self._recorded.never_ran(call) or result.error == "unknown_tool":
             raise _Diverged(f"runs {_name(call)}, which did not run")
         ended = dataclasses.replace(
@@ -1222,7 +1384,7 @@ class _Player(Hooks):
         """A result that needs nothing from outside: the error for a tool that does not exist,
         or a page of a stored output. It is today's, unless a hook may have rewritten it: no
         hook runs here, so the text is then the one it left in the log."""
-        if self._recorded.cut_off(call, ctx.attempt, len(self.tape.events)):
+        if self._cut_off(call):
             return _CUT_OFF
         outcome = await Toolbox.run(tools, call, ctx)
         result = self._recorded.result(call)
@@ -1262,11 +1424,100 @@ class _Player(Hooks):
         tool = self._tools.get(call.name)
         if not isinstance(tool, AgentTool):
             return None
-        event = self._recorded.next_of(call.id, self.tape.events)
         result = self._recorded.result(call)
-        if isinstance(event, ToolStarted | OutcomeRequested) or result is None or result.reported:
+        if result is None or result.reported:
             return None
         return self._as_it_ended(tool, call, result)
+
+    async def _note_open_agents(
+        self,
+        run: _Run,
+        turn: int,
+        calls: Sequence[ToolCall],
+        errors: list[Exception],
+        *,
+        ends: bool = False,
+    ) -> None:
+        """In the place of ``Agent._note_open_agents``, which reads the logs of the agents a crash
+        cut off. What it wrote down is what the log holds here."""
+        run.cut_off_turn = None
+        await self._wait_as_recorded(run, turn, errors)
+        run.unasked = self._agent._waits_for_others(run.state)
+        run.ended = self._agents_that_were_over(run, calls)
+
+    def _agents_that_were_over(self, run: _Run, calls: Sequence[ToolCall]) -> set[str]:
+        """The calls whose agent had ended when the recorded ``arun`` read its log. That was not
+        written down, but it shows: their results come before anything else, in the order asked.
+
+        Where an agent begins in its turn, both ways look the same. One that waited could have gone
+        on just then too, so it is taken for over only when the next agent comes before its turn:
+        the loop goes from one to the other past a call between them only when both were over."""
+        order = [call.id for call in calls]
+        agents = {call.id for call in calls if isinstance(self._tools.get(call.name), AgentTool)}
+        waited: set[str] = set()  # had been waiting, and ended before any other began
+        begun: set[str] = set()
+        ended: set[str] = set()
+        over: set[str] = set()
+        last = -1
+        for event in self._recorded.events[len(self.tape.events) : self.tape.drive.end.compared]:
+            if not isinstance(event, _OF_A_CALL) or event.call_id not in agents:
+                return over
+            ends = isinstance(event, ToolFinished)
+            if event.call_id in run.state.child_waits:
+                if begun or not ends:
+                    return over
+                waited.add(event.call_id)
+                continue
+            if event.call_id not in begun:
+                place = order.index(event.call_id)
+                in_turns = self._agent.sequential_side_effects and isinstance(event, ToolStarted)
+                if in_turns and place < last:
+                    return over
+                passed = in_turns and not waited.union(begun).issuperset(order[:place])
+                if waited and not passed:
+                    return over
+                last = place if in_turns else last
+                begun.add(event.call_id)
+            if ends:
+                ended.add(event.call_id)
+            if begun == ended:
+                over = ended | waited
+        # The process died before one that had begun could end.
+        return begun | waited if begun and self.tape.drive.died else over
+
+    async def _stays_open(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        child: AgentTool,
+        ctx: ToolContext,
+        errors: list[Exception],
+    ) -> bool:
+        """In the place of ``Agent._stays_open``, which asks an agent whether it only ran short."""
+        waits = _wait_of(self._next(), call.id)
+        if waits is None or waits.stop_reason is not StopReason.BUDGET:
+            return False
+        await self._wait_as_recorded(run, turn, errors)
+        return True
+
+    async def _wait_as_recorded(self, run: _Run, turn: int, errors: list[Exception]) -> None:
+        """Write down what the log says next of agents that wait, if it does, and what they had
+        spent by then."""
+        event = self._next()
+        if not isinstance(event, ChildrenWaiting):
+            return
+        for spent in self._now_spent(len(self.tape.events), lambda _, spent: spent.turn == turn):
+            cost = (spent.cost_usd, spent.child_run_id)
+            await run.spend(turn, spent.call_id, [cost], errors)
+        now = run.state.turns[turn - 1]
+        keys = {call.id: run.key_of(call, turn) for call in now.calls if call.id not in now.results}
+        waits = {
+            child.call_id: child.model_copy(update={"run_id": keys[child.call_id]})
+            for child in event.children
+            if child.call_id in keys
+        }
+        await self._agent._write_waits(run, turn, waits, errors)
 
     async def _shown(self, call: ToolCall, outcome: ToolOutcome, ctx: ToolContext) -> str:
         """In the place of ``Agent._shown``, which redacts a text and shows it to the hooks: a
@@ -1290,43 +1541,124 @@ class _Player(Hooks):
     def _spent_before_the_result(
         self, call: ToolCall
     ) -> tuple[tuple[float | None, str | None], ...]:
-        """What the call reported beside the cost in its result, and before that was stored."""
-        done = len(self.tape.events)
-        ends = next(
-            place
-            for place, event in enumerate([*self._recorded.events[done:], None], start=done)
-            if event is None
-            or (isinstance(event, ToolFinished | ToolOutputStored) and event.call_id == call.id)
-        )
+        """What the call reported beside the cost in its result, and before that was stored, or
+        before the log says that its agent waits."""
+        place = self.tape.next_place(call.id)
+        ends = self.tape.drive.end.compared if place is None else place
         return tuple(
             (event.cost_usd, event.child_run_id)
-            for event in self._now_spent(ends, lambda event: event.call_id == call.id)
+            for event in self._now_spent(ends, lambda _, e: e.call_id == call.id)
         )
 
     async def _store_late_costs(self, run: _Run, errors: list[Exception] | None = None) -> None:
         """In the place of ``Agent._store_late_costs``: what the log says was spent by now, by an
         attempt that was cut off or by a hook, so the budget counts it here too.
 
-        What the log holds right before a call runs may be what a hook spent once it was decided
-        to run it. The next decision did not count that, so it waits for the hooks here too."""
-        turns, place, event = run.state.turns, len(self.tape.events), self._next()
+        What the log holds right before a call's result was spent after the decision to run that
+        call, which did not count it: by a hook, or by the call itself while it ran. Of a read-only
+        call the log says which only if the call set aside what it can cost: a hook is asked before
+        that. Of any other it says no more than that the call ran: so its amounts keep no call from
+        starting here, and are counted with its result. A result that the tool's check gave is not
+        the call's own: what the call spent was there when it was decided to ask the check."""
+        place, event = len(self.tape.events), self._next()
         deciding = errors is None and not self._asked_hooks
-        ran = event is not None and (isinstance(event, ToolStarted) or _ended_by_itself(event))
-        if deciding and (ran or isinstance(event, StopRequested)):
+        ends = isinstance(event, ToolFinished | ToolOutputStored) and not _is_settled(event)
+        if deciding and ends:
             place -= 1
         self._asked_hooks = False
-        for event in self._now_spent(
-            place,
-            lambda e: e.turn <= len(turns) and turns[e.turn - 1].call(e.call_id) is not None,
-        ):
+
+        def is_due(at: _Place, spent: ToolSpent) -> bool:
+            began = self._recorded.reserved_in(self.tape.drive, spent.call_id)
+            if began is not None:  # by a hook before that, or by the call once it has started here
+                return at < began or spent.call_id in self._set_aside
+            following = self.tape.next_of(spent.call_id)
+            if isinstance(following, ToolFinished | ToolOutputStored):
+                return deciding
+            return not isinstance(following, ChildrenWaiting)
+
+        for event in self._now_spent(place, is_due):
             cost = (event.cost_usd, event.child_run_id)
             await run.spend(event.turn, event.call_id, [cost], errors)
 
-    def _now_spent(self, place: int, wanted: Callable[[ToolSpent], bool]) -> list[ToolSpent]:
-        """Takes the wanted amounts that the log holds before its compared event ``place``."""
-        now = [(at, event) for at, event in self._unspent if at <= place and wanted(event)]
-        self._unspent = [amount for amount in self._unspent if amount not in now]
-        return [event for _, event in now]
+    async def _announce(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        halted: Callable[[], bool],
+        errors: list[Exception],
+        started: ToolStarted | None = None,
+    ) -> bool:
+        """Around ``Agent._announce``: a call that did not fit beside the others, by what its tool
+        says it can cost, ran after them or never. How long the others ran is gone, so what the log
+        says of the call decides. It also says which calls a cancel, or the end of the process, kept
+        from starting."""
+        agent, tool = self._agent, self._tools.get(call.name)
+        as_then = call.name not in self._fits_anew
+        acts = tool is not None and tool.side_effect and (as_then or self.tape.drive.died)
+        if acts and self.tape.never_does(call.id, turn):
+            return False
+        if as_then and agent._most_of_tool(run.state, call) and self._came_later(call):
+            async with run.reserving:  # as it did then, after the calls that were asked before it
+                return False
+        if not await Agent._announce(agent, run, call, turn, halted, errors, started):
+            return False
+        if started is None and agent._most_of_tool(run.state, call):
+            self._set_aside.add(call.id)
+        return True
+
+    def _next_start(self, call: ToolCall) -> int | None:
+        """Where the log says that a call starts next in this drive."""
+        tool, drive = self._tools.get(call.name), self.tape.drive
+        if tool is not None and tool.side_effect:
+            return self.tape.next_place(call.id)
+        began = self._recorded.reserved_in(drive, call.id)
+        return None if began is None else began.compared
+
+    def _came_later(self, call: ToolCall) -> bool:
+        """Whether the log says that a paid call ran only after agents did, which start once the
+        paid calls beside them are over, or never."""
+        place, tool = self._next_start(call), self._tools.get(call.name)
+        if place is None:
+            if call.id not in self._recorded.reserved and not (tool and tool.side_effect):
+                return self._recorded.result(call) is None  # else it said no most when it ran
+            return True
+        return any(
+            isinstance(event, ToolStarted | ToolFinished)
+            and isinstance(self._tools.get(event.name), AgentTool)
+            for event in self._recorded.events[len(self.tape.events) : place]
+        )
+
+    def _not_stored(self) -> list[tuple[_Place, ToolSpent]]:
+        """The amounts of the log that are not in the replay's own yet. A call that was given one
+        may have been cut off before it was stored."""
+
+        def what(spent: ToolSpent) -> tuple[Any, ...]:
+            return spent.turn, spent.call_id, spent.cost_usd, spent.child_run_id
+
+        stored = Counter(map(what, self.tape.spent))
+        left: list[tuple[_Place, ToolSpent]] = []
+        for place, spent in self._recorded.spent:
+            if stored[what(spent)]:
+                stored[what(spent)] -= 1
+            else:
+                left.append((place, spent))
+        return left
+
+    def _now_spent(
+        self, place: int, wanted: Callable[[_Place, ToolSpent], bool]
+    ) -> list[ToolSpent]:
+        """Takes the wanted amounts that this drive spent before the log's compared event ``place``,
+        and all that were spent before it."""
+        start, end, _ = self.tape.drive
+        now = [
+            event
+            for at, event in self._unspent
+            if at < start or (at < end and at.compared <= place and wanted(at, event))
+        ]
+        taken = {id(event) for event in now}
+        self._unspent = [each for each in self._unspent if id(each[1]) not in taken]
+        return now
 
 
 class _Logged(ToolOutcome):
@@ -1367,44 +1699,44 @@ def _input_of(started: RunStarted) -> RunInput:
     return [*parts, started.input[end:]]
 
 
-def _parent_of(started: RunStarted) -> ToolContext | None:
-    """The call that started the run, when an agent used as a tool made it. The run got a share
-    of what was left of the other run's budget, and only its log says how much."""
+def _parent_of(
+    started: RunStarted,
+    budget: float | None = None,
+    share: float | None = None,
+    *,
+    raised: bool | None = None,
+) -> ToolContext | None:
+    """The call that started the run, when an agent used as a tool made it. The run got a part
+    of what was left of the other run's budget, and only its log says how much: at its start, or,
+    with ``raised``, in the raise that comes next."""
     if started.parent_run_id is None or started.parent_call_id is None:
         return None
+    if raised is None:
+        budget, share = started.limits.budget_usd, started.share_usd
     return ToolContext(
         run_id=started.parent_run_id,
         call_id=started.parent_call_id,
         turn=1,
         idempotency_key=started.run_id,
-        budget_left_usd=started.limits.budget_usd,
+        budget_left_usd=budget if share is None else share,
+        _share=Share(0.0, share is not None, False, bool(raised)),
     )
 
 
-class _AgentAsDescribed(Tool):
-    """In the place of an agent used as a tool, which would read that agent's journal: it says
-    and takes the same, and runs nothing."""
+class _AgentOfTheLog(AgentTool):
+    """In the place of an agent used as a tool. The loop treats it as one, and asks the ``_Player``
+    how its run stood: here it reads no journal and drives nothing."""
 
     def __init__(self, tool: AgentTool) -> None:
-        super().__init__(
-            name=tool.name,
-            description=tool.description,
-            parameters=tool.parameters,
-            requires_approval=tool.requires_approval,
-            side_effect=tool.side_effect,
-            idempotent=tool.idempotent,
-            key_valid_s=tool.key_valid_s,
-            timeout_s=tool.timeout_s,
-            max_output_chars=tool.max_output_chars,
-        )
-        self._parse = tool.parse
+        vars(self).update(vars(tool))  # past Tool.__setattr__: its flags are fixed
+        self.agent = copy.copy(tool.agent)
+        object.__setattr__(self.agent, "journal", MemoryJournal())
 
-    def parse(self, arguments: str) -> dict[str, Any]:
-        return self._parse(arguments)
+    async def started(self, ctx: ToolContext) -> bool:
+        return True  # a run whose log was gone is refused, or shows in _key_too_old
 
-
-def _described(tool: Tool) -> Tool:
-    return _AgentAsDescribed(tool) if isinstance(tool, AgentTool) else tool
+    async def stop(self, ctx: ToolContext) -> None:
+        """The cancel reached it when the run was recorded, or did not: the log says which."""
 
 
 def _refused(tool: Tool, call: ToolCall, ctx: ToolContext) -> ToolOutcome | None:
@@ -1423,11 +1755,12 @@ def _rewrites_results(hook: Hooks) -> bool:
 
 def _the_stop(raised: BaseException) -> _Stop | None:
     """The replay's own way out of ``arun``, also when calls that ran together each raised one
-    (a divergence says more than an end). None for anything else, which is a real error."""
+    (a divergence says more than an end), and a write after it was refused. None for anything
+    else, which is a real error."""
     if not isinstance(raised, BaseExceptionGroup):
         return raised if isinstance(raised, _Stop) else None
-    stops = [_the_stop(inner) for inner in raised.exceptions]
-    if any(stop is None for stop in stops):
+    stops = [_the_stop(e) for e in raised.exceptions if not isinstance(e, _RunUnusable)]
+    if not stops or any(stop is None for stop in stops):
         return None
     return next((s for s in stops if isinstance(s, _Diverged)), stops[0])
 
@@ -1438,7 +1771,24 @@ def _the_refusal(raised: BaseException) -> ReplayError | None:
     return next((exc for exc in inner if isinstance(exc, ReplayError)), None)
 
 
+def _breaks_the_log(raised: BaseException) -> bool:
+    """Whether today's agent was about to store what cannot follow the replay's own log."""
+    inner = raised.exceptions if isinstance(raised, BaseExceptionGroup) else (raised,)
+    return any(isinstance(exc, LogError) for exc in inner)
+
+
 # ---- comparing and saying it -------------------------------------------------------------------
+
+# In the place of an error that the loop ends with, or raises, when what the replay gives it leads
+# nowhere. It calls that a bug of meshloop, and in a replay it is none.
+_LOST = (
+    "nothing that fits the log: the replay lost its place here (the agent decides otherwise, or "
+    "the log does not say enough)"
+)
+
+
+def _lost_its_place(event: Event) -> bool:
+    return isinstance(event, RunFinished) and (event.error or "").startswith(_LEADS_NOWHERE)
 
 
 def _is_a_cancel(event: Event) -> bool:

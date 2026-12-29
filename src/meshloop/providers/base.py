@@ -44,6 +44,9 @@ class Provider(Protocol):
       reserves money for each of them, so a provider that turns fallbacks on must say so. It
       is read once, when the Agent is made; a value of any other shape is not used, and an
       Agent with ``prices=`` warns about it.
+    * ``max_retries``: how often it may send one call again by itself, after the first time. Each
+      attempt may be billed, so an agent that shares a budget with others sets that many aside
+      before each call. Without it, a call counts as one attempt there. It is read once, too.
     * ``cache_ttl``: how long the cache entries it writes live (``"5m"``, ``"1h"``), or None
       when it is told to cache nothing. A provider with one is expected to read back what it
       wrote, so the agent warns at the first call that reads nothing; without the attribute,

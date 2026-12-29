@@ -14,7 +14,7 @@ This file holds that promise in three parts:
    every stop, a budget whose cost is unknown before a cancel, a cancel before a spent budget,
    every stop before the calls of the last reply, a loop before an approval, the calls of the
    last reply before max_turns, and max_turns before the breaker.
-3. Every pair of steps (153, the last step "call the model" aside) is a row of one table: a log
+3. Every pair of steps (171, the last step "call the model" aside) is a row of one table: a log
    where both steps hold, which the earlier one must decide (110 pairs), or the reason the two
    cannot hold at once in a log a run writes (43). A pair left out fails the table test.
 
@@ -111,6 +111,12 @@ def refund(order: int) -> str:
 def send_email(to: str) -> str:
     """Send an email."""
     return f"sent to {to}"
+
+
+@tool(max_cost_usd=0.5)
+def search(query: str) -> str:
+    """Search. A paid call, which says what it can cost at most."""
+    return f"found {query}"
 
 
 # ---- logs, written by hand --------------------------------------------------------------------
@@ -238,7 +244,7 @@ def agent(**settings: Any) -> Agent:
     if options.get("budget_usd") is not None:
         options.setdefault("prices", PRICES)
         options.setdefault("max_output_tokens", 100)
-    return Agent(MODEL, provider=FakeLLM(), tools=[lookup, refund, send_email], **options)
+    return Agent(MODEL, provider=FakeLLM(), tools=[lookup, refund, send_email, search], **options)
 
 
 def decide(state: RunState, *, cancelled: bool = False, **settings: Any) -> tuple[str, Any]:
@@ -264,6 +270,18 @@ def stops(reason: StopReason) -> Callable[[Any], bool]:
 
 EMAIL = ToolCall(id="e1", name="send_email", arguments='{"to": "a@example.com"}')
 REFUND = ToolCall(id="f1", name="refund", arguments='{"order": 7}')
+SEARCH = ToolCall(id="s1", name="search", arguments='{"query": "order 7"}')
+# What the worst case of a model call is told from.
+PRICED: dict[str, Any] = {"prices": PRICES, "max_output_tokens": 100}
+
+
+def shared(log: Log) -> Log:
+    """``log`` as that of an agent that runs beside others, with too small a part of its caller's
+    budget for one more call of the model, or of ``search``."""
+    started = log.events[0]
+    assert isinstance(started, RunStarted)
+    log.events[0] = started.model_copy(update={"share_usd": 0.0001})
+    return log
 
 
 def breaker_log() -> Log:
@@ -327,6 +345,10 @@ STEPS: dict[str, Case] = {
     "approval": Case(
         lambda: Log().reply(1, REFUND),
         lambda action: isinstance(action, AskApproval) and action.calls == (REFUND,),
+    ),
+    "share": Case(
+        lambda: shared(Log().reply(1, SEARCH)),
+        lambda action: stops(StopReason.BUDGET)(action) and "other agents run" in action.error,
     ),
     "run_tools": Case(
         lambda: Log().reply(1, lookup_call(1)),
@@ -557,6 +579,7 @@ SHAPE: dict[str, Callable[[Any], bool]] = {
     "max_tool_calls": stops(StopReason.MAX_TOOL_CALLS),
     "loop": stops(StopReason.LOOP_DETECTED),
     "approval": lambda action: isinstance(action, AskApproval),
+    "share": stops(StopReason.BUDGET),
     "run_tools": lambda action: isinstance(action, RunTools),
     "max_turns": stops(StopReason.MAX_TURNS),
     "breaker": stops(StopReason.ERROR),
@@ -761,12 +784,48 @@ CONTROL_PAIRS: dict[tuple[str, str], Meet | str] = {
     ("max_tool_calls", "compact"): Meet(two_lookups, settings={**ONE_CALL, **COMPACTS}),
 }
 
+# The pairs of step 9b: an agent that runs beside others, whose next call its share has no room for.
+SHARE_PAIRS: dict[tuple[str, str], Meet | str] = {
+    ("refused", "share"): Meet(lambda: shared(refusal(2)(Log().turn(1))), settings=PRICED),
+    ("send_back", "share"): Meet(
+        lambda: shared(STEPS["send_back"].log()), settings={**ONE_RETRY, **PRICED}
+    ),
+    ("final", "share"): Meet(lambda: shared(STEPS["final"].log()), settings=PRICED),
+    ("model_failed", "share"): Meet(lambda: shared(STEPS["model_failed"].log()), settings=PRICED),
+    ("finish_stored", "share"): Meet(
+        lambda: shared(Log().reply(1, SEARCH, lookup_call(1)).store(1, lookup_call(1)))
+    ),
+    ("cut_off", "share"): Meet(lambda: shared(Log().reply(1, SEARCH, EMAIL).start(1, EMAIL))),
+    **{
+        (stop, "share"): with_stop(stop, lambda cost: shared(Log().reply(1, SEARCH, cost_usd=cost)))
+        for stop in STOP_BY_STEP
+    },
+    ("stop_run", "share"): Meet(lambda: shared(Log().reply(1, SEARCH).stop_run(1))),
+    ("max_tool_calls", "share"): Meet(
+        lambda: shared(Log().reply(1, SEARCH, lookup_call(9))), settings=ONE_CALL
+    ),
+    ("loop", "share"): Meet(
+        lambda: shared(Log().turn(1).turn(2).reply(3, SEARCH, lookup_call(3))),
+        settings={"loop_limit": 2},
+    ),
+    ("approval", "share"): Meet(lambda: shared(Log().reply(1, SEARCH, REFUND))),
+    ("share", "run_tools"): Meet(STEPS["share"].log),
+    ("share", "max_turns"): Meet(
+        lambda: shared(Log().turn(1)), settings={"max_turns": 1, **PRICED}
+    ),
+    ("share", "breaker"): Meet(lambda: shared(crashes()), settings=PRICED),
+    ("share", "compact"): Meet(
+        lambda: shared(Log().turn(1).turn(2)), settings={**COMPACTS, **PRICED}
+    ),
+}
+
 # Every pair of steps of the order, the earlier first: a log where both hold (the earlier one
 # must decide), or the reason they cannot meet. "call_model" is left out: it decides only when
 # no other step holds, which each row of STEPS shows for its step. A step added to the order
 # without its pairs here fails the table test below.
 PAIRS: dict[tuple[str, str], Meet | str] = {
     **CONTROL_PAIRS,
+    **SHARE_PAIRS,
     ("refused", "final"): Meet(STEPS["refused"].log),
     ("refused", "model_failed"): AFTER_THE_END,
     ("refused", "finish_stored"): NOTHING_STORED,
@@ -964,6 +1023,17 @@ def _last_steps(ag: Agent, state: RunState, limits: RunLimits) -> str:
     return step
 
 
+def _next_passes_the_share(ag: Agent, state: RunState, limits: RunLimits) -> bool:
+    turn = state.last_turn
+    if turn is not None and turn.pending:
+        if state.share_usd is not None and state.short_children:
+            return True  # an agent it runs needs more than it can give
+        most = ag._most_of_tool(state, turn.pending[0])
+    else:
+        most = ag._most_of_next(state, ag._next_call(state, limits, None)[1])
+    return ag._past_share(state, most) is not None
+
+
 def _full_without_a_summary(ag: Agent, state: RunState, limits: RunLimits) -> bool:
     plain = agent(max_context_tokens=limits.max_context_tokens)
     return _last_steps(plain, state, limits) == "context_full"
@@ -1006,6 +1076,7 @@ HOLDS: dict[str, Callable[[Agent, RunState, RunLimits, bool], bool]] = {
     "run_tools": lambda ag, state, limits, cancelled: (
         state.last_turn is not None and bool(state.last_turn.pending)
     ),
+    "share": lambda ag, state, limits, cancelled: _next_passes_the_share(ag, state, limits),
     "max_turns": lambda ag, state, limits, cancelled: (
         limits.max_turns is not None and len(state.turns) >= limits.max_turns
     ),

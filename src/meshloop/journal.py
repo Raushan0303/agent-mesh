@@ -42,8 +42,9 @@ default. A change that stops one of them loading is a breaking change of the log
 A snapshot of the record schema sits next to them, so that any change to the schema is
 seen and decided on. Version 1 is not released yet, so
 ``RunStarted.nonce``, ``RunStarted.system``, ``ToolFinished.reported``, the
-``outcome_requested`` event, the shapes of ADR 0007, the ``run_picked_up`` event and the
-verdict fields of ``ToolFinished`` and ``ToolOutputStored`` were added to it in place.
+``outcome_requested`` event, the shapes of ADR 0007, the ``run_picked_up`` and
+``run_resumed`` events and the verdict fields of ``ToolFinished`` and ``ToolOutputStored`` were
+added to it in place.
 """
 
 from __future__ import annotations

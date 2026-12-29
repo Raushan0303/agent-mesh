@@ -1,6 +1,7 @@
 # 0001: How a run counts tokens and money
 
-- Status: accepted; amended 2026-12-27 (prices with steps, cost per model, non-goals)
+- Status: accepted; amended 2026-12-27 (prices with steps, cost per model, what bounds
+  a budget besides a model call, non-goals)
 - Date: 2026-12-24
 
 ## Context
@@ -128,6 +129,48 @@ is gone after a crash. The cache hit rate is not stored: it is a sum over what i
 Logs from before load and fold as they did. Every reply is recorded with the two new fields from now
 on (null and an empty list, most of the time), so an older meshloop refuses a new log, as with every
 new field.
+
+## Amendment, 2026-12-27: what bounds a budget besides a model call
+
+Each choice here is a default taken 2026-12-27, owner to confirm. DESIGN.md
+([Budget, reservations and crashes](../DESIGN.md#budget-reservations-and-crashes)) has the rules; this
+says why they are so.
+
+**A report is written when it is made (COST-N2).** The log had what a tool spent only with the tool's
+result, so a kill in the middle lost it. `report_cost` now returns once the log holds the amount. The
+price is one write per report, which holds up a sync tool's thread, for 5 seconds at most.
+*Rejected:* writing it in the background only. That is quicker, and leaves a shorter gap of the same
+kind.
+
+**The most a call can cost is the tool's to say (HL-8).** `max_cost_usd` does for a tool call what a
+reservation does for a model call. A call that was cut off counts for its most, though it may have cost
+less: a budget that is a little too careful can be raised, and money that nobody counted cannot be
+found again. For a side effect the amount is in `tool_started`, so that no crash can fall between the
+two; a read-only call has no such record, so it gets `tool_reserved`.
+*Rejected:* making the cost unknown after a crash in any tool. meshloop cannot tell which tools are
+paid, and every run with a budget would then end with `error` after a crash.
+
+**Agents side by side share (COST-N4).** Each gets an equal part of what is left and starts no model
+call, and no tool with a `max_cost_usd`, that could pass it. One that stops there goes on once the
+others are done, alone, with all that is left. What an agent that waits for a person has left of its
+share stays its own (`holds_usd`): the person may go on with its run while the parent goes on with
+another, and the same money would be spent twice. So nothing else of the reply goes on until that
+agent is done, and paid tools of the reply that say their most run before the agents, not beside them.
+The price is waiting. *Rejected:* letting the others go on with what the waiting one does not hold.
+Each of them may then pass that by its last call, so the overrun grew with their number (8.4 calls
+with eight of them).
+*Rejected:* one purse that every agent looks into before each call. It needs a record in the caller's
+log for each call of each agent, and those runs may be in other processes. Also rejected: running
+agents one at a time whenever there is a budget, which is slow when there is plenty.
+
+**An agent that its caller's money stopped is not over.** It waits for more, so what it did is not paid
+for twice. Only its caller can give it more once it has ended: the caller's model has read how it
+ended.
+
+**A memory backend's own model calls (COST-N3).** `Episode.cost_usd` says what a write cost, or None.
+Graphiti counts tokens and knows no price, so `GraphitiMemory` needs `price=`. Without it the cost is
+unknown, and a run with a budget ends, as it does with a model whose cost nobody knows. To count
+nothing would make the budget wrong without a word.
 
 ## Non-goals
 

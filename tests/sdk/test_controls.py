@@ -484,7 +484,9 @@ async def test_a_stop_survives_a_crash_before_the_run_ended(last: type[Any]):
     left = await cut_after(journal, last)
     llm = FakeLLM()
     again = await drive(agent(left, llm, tools=tools))
-    assert again == first and again.stop_reason is StopReason.ERROR
+    went_on = [e for e in again.events if e.type != "run_resumed"]  # its last call has no result
+    assert again.model_copy(update={"events": tuple(went_on)}) == first
+    assert again.stop_reason is StopReason.ERROR
     assert again.error == "the refund desk is closed" and llm.calls_made == 0
 
 

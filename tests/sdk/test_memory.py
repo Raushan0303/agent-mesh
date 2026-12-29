@@ -50,6 +50,7 @@ from meshloop import (
     JsonlJournal,
     LogError,
     MemoryJournal,
+    Price,
     ProviderError,
     ReplayError,
     RunStarted,
@@ -94,7 +95,7 @@ from meshloop.memory.graphiti import (
     text_digest,
 )
 from meshloop.memory.ingest import QUESTION_CHARS
-from meshloop.memory.tools import SEARCH_OUTPUT_CHARS
+from meshloop.memory.tools import SEARCH_OUTPUT_CHARS, UNAVAILABLE_NOW
 from meshloop.prompt import prefix_hash, render
 from meshloop.testing import FakeLLM, call, calls, refusal, reply
 from meshloop.types import AssistantMessage, ModelRequest, RunLimits, ToolMessage, UserMessage
@@ -278,6 +279,13 @@ class FakeGraphiti:
         self.leak: list[SimpleNamespace] = []  # edges search returns whatever groups it asks for
         self.writing: collections.Counter[str] = collections.Counter()  # add_episode now
         self.most: collections.Counter[str] = collections.Counter()  # add_episode at once, ever
+        self.uses = (0, 0)  # the tokens each extraction uses, in and out
+        self.used = [0, 0]  # by all of them, as graphiti_core counts it
+        self.token_tracker = SimpleNamespace(
+            get_total_usage=lambda: SimpleNamespace(
+                input_tokens=self.used[0], output_tokens=self.used[1]
+            )
+        )
         self.nodes = SimpleNamespace(
             episode=SimpleNamespace(get_by_uuid=self._get, save=self._save, update=self._update)
         )
@@ -363,6 +371,7 @@ class FakeGraphiti:
         previous_episode_uuids,
         group_id,
     ):
+        self.used = [was + more for was, more in zip(self.used, self.uses, strict=True)]
         await self._step("add_episode")
         self.add_calls.append(
             {"uuid": uuid, "previous": previous_episode_uuids, "group_id": group_id, "name": name}
@@ -2991,6 +3000,118 @@ async def test_graphiti_memory_works_through_both_agent_integrations(graphiti_ap
         repeat = await remember_run(memory, writer, "w1", group="acme")
     assert "Acme prefers SMS notices." in first_user_text(reader_llm.requests[0])
     assert ingested is not None and ingested.created and repeat is not None and not repeat.created
+
+
+# ---- what a write costs (COST-N3)
+
+# 1,000 tokens in and 100 out at this price are $0.03.
+MODEL_PRICE = Price(input=10.0, output=200.0)
+WRITE_COST = 0.03
+
+
+def paid_graphiti(api: SimpleNamespace) -> FakeGraphiti:
+    graphiti = FakeGraphiti(api)
+    graphiti.uses = (1_000, 100)
+    return graphiti
+
+
+def saving(memory: Memory, facts: int = 1, **settings: Any) -> Agent:
+    """An agent whose model saves this many facts, one after another, and then answers."""
+    adds = [calls(call("memory_add", {"fact": f"Fact {n}."}), cost_usd=0.0) for n in range(facts)]
+    return Agent(
+        "fake",
+        provider=FakeLLM(*adds, reply("Saved.", cost_usd=0.0)),
+        tools=memory_tools(memory, group="acme"),
+        prices={"fake": Price(input=0, output=0)},
+        **settings,
+    )
+
+
+async def test_what_graphiti_spends_on_a_fact_is_in_the_runs_budget(graphiti_api):
+    """Each saved fact is several model calls of Graphiti's. No cost or budget ever saw them: a run with $0.05 saved facts for as long as its model asked for it."""
+    memory = GraphitiMemory(paid_graphiti(graphiti_api), price=MODEL_PRICE)
+    async with asyncio.timeout(TIMEOUT_S):
+        one = await saving(memory).arun("Remember.")
+        many = await saving(memory, facts=9, budget_usd=0.05).arun("Remember.")
+    assert one.ok and one.cost_usd == pytest.approx(WRITE_COST)
+    assert many.stop_reason is StopReason.BUDGET and many.cost_usd == pytest.approx(2 * WRITE_COST)
+
+
+@pytest.mark.parametrize("why", ["no price", "no tokens", "no tracker"])
+async def test_a_write_whose_cost_nobody_knows_is_unknown_and_not_free(graphiti_api, why):
+    """Without a price, or with a client that counts no tokens, the cost is None. A run with a budget cannot go on uncounted, so it ends and says why; one without a budget goes on."""
+    graphiti = FakeGraphiti(graphiti_api) if why == "no tokens" else paid_graphiti(graphiti_api)
+    if why == "no tracker":
+        del graphiti.token_tracker
+    memory = GraphitiMemory(graphiti, price=None if why == "no price" else MODEL_PRICE)
+    async with asyncio.timeout(TIMEOUT_S):
+        free = await saving(memory).arun("Remember.")
+        bounded = await saving(memory, facts=9, budget_usd=0.05).arun("Remember.")
+    assert free.ok and free.cost_usd is None
+    assert bounded.stop_reason is StopReason.ERROR and "unknown" in (bounded.error or "")
+    assert len(graphiti.add_calls) == 2
+
+
+async def test_a_write_that_fails_still_cost_what_it_spent(graphiti_api):
+    """The graph went down after the extraction's model calls. The model reads that memory is down, the run goes on, and the money is counted."""
+    graphiti = paid_graphiti(graphiti_api)
+    graphiti.fail["add_episode"] = ConnectionError("bolt://neo4j:pw@db")
+    memory = GraphitiMemory(graphiti, price=MODEL_PRICE)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await saving(memory, budget_usd=1.0).arun("Remember.")
+    assert result.ok and UNAVAILABLE_NOW in tool_outputs(result)[0]
+    assert result.cost_usd == pytest.approx(WRITE_COST)
+
+
+async def test_writes_side_by_side_count_every_token_once(graphiti_api):
+    """Graphiti counts the tokens of the whole object. Two groups written at once, and what the application itself used before: each token of the writes is on one of them, and none on both."""
+    graphiti = paid_graphiti(graphiti_api)
+    graphiti.hang["add_episode"] = 0.01
+    graphiti.used = [50_000, 9_000]
+    memory = GraphitiMemory(graphiti, price=MODEL_PRICE)
+    async with asyncio.timeout(TIMEOUT_S):
+        written = await asyncio.gather(
+            *(
+                memory.remember(f"Fact {n}.", group=f"g{n % 3}", at=T0, source="s", key=f"k{n}")
+                for n in range(6)
+            )
+        )
+        repeat = await memory.remember("Fact 0.", group="g0", at=T0, source="s", key="k0")
+    assert graphiti.most["*"] == 3
+    assert sum(e.cost_usd for e in written) == pytest.approx(6 * WRITE_COST)
+    assert repeat.cost_usd == 0.0 and not repeat.created
+
+
+async def test_a_write_its_caller_left_tells_its_cost_to_the_one_that_waits_for_it(graphiti_api):
+    """A call that timed out leaves the write going, and the agent's retry waits for it. The retry reports the cost, and one more caller does not report it again."""
+    graphiti = paid_graphiti(graphiti_api)
+    graphiti.gate["add_episode"] = asyncio.Event()
+    memory = GraphitiMemory(graphiti, price=MODEL_PRICE)
+
+    def write() -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            memory.remember("Acme.", group="acme", at=T0, source="s", key="k")
+        )
+
+    async with asyncio.timeout(TIMEOUT_S):
+        first = write()
+        await graphiti.reached["add_episode"].wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second, third = write(), write()
+        await asyncio.sleep(0)
+        graphiti.gate["add_episode"].set()
+        costs = [(await task).cost_usd for task in (second, third)]
+    assert sorted(costs) == [0.0, pytest.approx(WRITE_COST)] and len(graphiti.add_calls) == 1
+
+
+async def test_the_most_a_save_can_cost_is_the_tools(graphiti_api):
+    memory = GraphitiMemory(FakeGraphiti(graphiti_api))
+    _, add = memory_tools(memory, group="acme", add_max_cost_usd=0.25)
+    assert add.max_cost_usd == 0.25
+    with pytest.raises(ConfigError, match="price must be a Price"):
+        GraphitiMemory(FakeGraphiti(graphiti_api), price=0.03)
 
 
 # ---------------------------------------------------------------------------------------------

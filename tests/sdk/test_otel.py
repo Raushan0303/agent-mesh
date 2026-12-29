@@ -1318,6 +1318,7 @@ EVENT_SPANS = {
     "tool_started": "starts an execute_tool span, and shows the attempt before it was cut off",
     "tool_finished": "an execute_tool span, or a reported or verified outcome on the segment",
     "tool_output_stored": "nothing of its own: the tool_finished after it is the tool's span",
+    "tool_reserved": "nothing of its own: what it holds is in the cost of the segment",
     "tool_spent": "nothing of its own: its amount is in the cost of the segment",
     "children_waiting": "ends the segment: the run waits for agents its tools run",
     "approval_requested": "an event; the last of a pause ends the segment",
@@ -1329,6 +1330,7 @@ EVENT_SPANS = {
     "answer_rejected": "nothing of its own: the chat span after it shows the message",
     "limits_raised": "opens a segment, as any record after an end does",
     "run_picked_up": "opens a segment, or goes on with the one a crash cut off",
+    "run_resumed": "opens a segment, or goes on with the one a crash cut off",
     "run_finished": "ends the last segment, with the stop reason",
 }
 
@@ -1360,6 +1362,7 @@ TRACED = {
     "answer_rejected": "",
     "limits_raised": "",
     "run_picked_up": "",
+    "run_resumed": "",
     "run_finished": "answer error stop_reason",
 }
 THE_RESULT_HAS_IT = "the tool_finished that follows holds it"
@@ -1399,9 +1402,18 @@ UNTRACED = {
     "answer_rejected.turn": BETWEEN,
     "answer_rejected.feedback": "the next chat span shows it as a message, with content",
     "limits_raised.limits": "the stop reason names the limit that ended a run",
+    "limits_raised.by_parent": "who raised a limit: a new segment shows that the run went on",
+    "limits_raised.share_usd": "as run_started.share_usd",
+    "run_started.share_usd": "its part of its caller's budget: the stop reason says it ran out",
+    "tool_started.reserved_usd": "what the call may cost: what it did cost is on its span",
+    "tool_reserved.attempt_id": "random, to keep two writers apart",
+    "tool_reserved.call_id": "the span of the call has it",
+    "tool_reserved.reserved_usd": "what the call may cost: what it did cost is on its span",
+    "tool_reserved.turn": "the span of the call has it",
     "run_picked_up.attempt_id": "random, to keep two writers apart",
     "run_picked_up.pickups": "how often a recovery scan tried: recovery.set_aside reads it",
     "run_picked_up.child_records": "as pickups",
+    "run_resumed.attempt_id": "random, to keep two writers apart",
 }
 
 

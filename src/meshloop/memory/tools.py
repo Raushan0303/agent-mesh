@@ -32,6 +32,11 @@ the same key (the retry waits for that same write), and after ``IDEMPOTENT_ATTEM
 starts, or at once on a backend that is not idempotent, the run pauses for a person
 (``outcome_unknown``). So a store that hangs on every write pauses each run that saves a fact.
 
+What a backend's own model calls cost (Graphiti makes several for each fact it saves) is in the
+run's cost and budget: ``memory_add`` reports ``Episode.cost_usd``, also for a write that failed.
+A write that outlives its call is reported by the attempt that waits for it. If none does, only
+``add_max_cost_usd`` counts it. What ``recall`` spends (Graphiti embeds the query) is not counted.
+
 The JSON schemas are written out by hand rather than generated, so the bytes the model sees,
 and so the agent's fingerprint, are the same under every pydantic version.
 """
@@ -52,6 +57,7 @@ from .base import (
     MAX_FACT_CHARS,
     MAX_QUERY_CHARS,
     Memory,
+    MemoryBackendError,
     backend_failure,
     check_group,
     check_memory,
@@ -104,6 +110,7 @@ def memory_tools(
     approve_writes: bool = False,
     search_timeout_s: float = 30.0,
     add_timeout_s: float = 120.0,
+    add_max_cost_usd: float | None = None,
 ) -> tuple[Tool, ...]:
     """``(memory_search, memory_add)``, or ``(memory_search,)`` when ``writable`` is False.
 
@@ -124,6 +131,9 @@ def memory_tools(
             again (up to three starts in all) and the new attempt waits for that same write.
             So a call has three times ``add_timeout_s`` in all: N facts saved in one turn,
             E seconds each, need ``add_timeout_s`` of at least N x E / 3, or the run pauses.
+        add_max_cost_usd: the most one ``memory_add`` can cost in model calls of the backend
+            (``tool(max_cost_usd=...)``). It counts as spent while a write runs, and for one
+            that was cut off.
     """
     check_memory(memory)
     if type(limit) is not int or not 1 <= limit <= MAX_SEARCH_LIMIT:
@@ -137,7 +147,7 @@ def memory_tools(
     search = _MemorySearch(memory, resolve, limit, search_s)
     if not writable:
         return (search,)
-    return search, _MemoryAdd(memory, resolve, approve_writes, add_s)
+    return search, _MemoryAdd(memory, resolve, approve_writes, add_s, add_max_cost_usd)
 
 
 class _MemorySearch(Tool):
@@ -216,6 +226,7 @@ class _MemoryAdd(Tool):
         group: Callable[[ToolContext], Awaitable[str]],
         requires_approval: bool,
         timeout_s: float,
+        max_cost_usd: float | None,
     ) -> None:
         super().__init__(
             name=ADD,
@@ -243,6 +254,7 @@ class _MemoryAdd(Tool):
             idempotent=memory.idempotent is True,
             key_valid_s=None,  # the key is stored with the fact, so it is known as long
             timeout_s=timeout_s,
+            max_cost_usd=max_cost_usd,
         )
         self._memory, self._group = memory, group
 
@@ -259,11 +271,15 @@ class _MemoryAdd(Tool):
                 source=run_source(ctx.run_id),
                 key=ctx.idempotency_key,  # the same when a cut-off call runs again
             )
-            created = episode.created
+            created, cost = episode.created, episode.cost_usd
         except Exception as error:  # a cancel is not an Exception: it passes through
+            if isinstance(error, MemoryBackendError) and error.cost_usd != 0.0:
+                await ctx.report_cost(error.cost_usd)
             raise _unavailable(
                 ADD, backend_failure("save", error), " The fact may not have been saved."
             ) from None
+        if cost != 0.0:
+            await ctx.report_cost(cost)
         if created:
             return "Saved to memory."
         return "Saved to memory (an earlier attempt of this same call had saved it already)."

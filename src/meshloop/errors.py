@@ -154,7 +154,11 @@ class MemoryBackendError(MeshloopError):
     reaches tool results, run logs and application logs. The original exception stays on
     ``__context__`` for local debugging; tracebacks do not print it. Import it from
     ``meshloop.memory``: no core module raises it, so it is not in ``meshloop.__all__``.
+
+    ``cost_usd``: what the call had spent on models before it failed, as in ``Episode``.
     """
+
+    cost_usd: float | None = 0.0
 
 
 # meshloop.net's error. meshloop.net imports it from here (``from meshloop.net import

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -45,10 +46,12 @@ from .events import (
     RunFinished,
     RunPaused,
     RunPickedUp,
+    RunResumed,
     RunStarted,
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
     WaitingChild,
@@ -108,6 +111,19 @@ def _index_of_reply(messages: list[Message], number: int) -> int:
     """Where reply ``number`` (from 1) stands in ``messages``; the end when it is not there."""
     replies = (i for i, m in enumerate(messages) if isinstance(m, AssistantMessage))
     return next(itertools.islice(replies, number - 1, None), len(messages))
+
+
+@dataclass
+class _Hold:
+    """What the last attempt of a call whose tool said its most (``max_cost_usd``) counts for."""
+
+    reserved: float
+    reported: float = 0.0  # by the call itself, since this attempt began
+
+    @property
+    def left(self) -> float:
+        """The part of the reservation that no report has taken the place of."""
+        return max(0.0, self.reserved - self.reported)
 
 
 # What a run that is not over can be waiting for, the one that needs a person first.
@@ -174,8 +190,10 @@ class RunState:
     every model call that has no reply in the log: one still in flight, one cut off by a
     crash, and each attempt a provider reported as lost. A reply replaces its call's
     reservation, so nothing is counted twice. What tool calls report is in it too
-    (``tool_cost_usd``). ``cost_known`` is False once any of those amounts is unknown. The call
-    that writes a summary (ADR 0011) counts like any other, but it is no turn.
+    (``tool_cost_usd``), and what a call that has no end yet can cost, when its tool says so
+    (``reserved_usd`` of ``tool_started`` and ``tool_reserved``). ``cost_known`` is False once any
+    of those amounts is unknown. The call that writes a summary (ADR 0011) counts like any other,
+    but it is no turn.
 
     Loops (CORE-8, CORE-M3): ``signatures`` counts the replies that asked for each call
     signature (tool and arguments), once per reply however often the reply asks for it, and
@@ -198,6 +216,8 @@ class RunState:
     stored_outputs: dict[str, ToolOutputStored] = field(default_factory=dict)  # by handle
     # The agents the current turn's calls run (``Agent.as_tool``) that are waiting, by call id.
     child_waits: dict[str, WaitingChild] = field(default_factory=dict)
+    # What such an agent may still spend, by call id, until the call has a result (holds_usd).
+    child_holds: dict[str, float] = field(default_factory=dict)
     # Tools with a call that failed after it had changed the outside world: the turn of the
     # first one, by tool name.
     half_done: dict[str, int] = field(default_factory=dict)
@@ -230,6 +250,8 @@ class RunState:
     pause: RunPaused | None = None
     stop_request: StopRequested | None = None  # the first StopRun of a hook or a tool
     raised: RunLimits = field(default_factory=RunLimits)  # limits raised since (limits_raised)
+    # The run's part of its parent's budget while other agents run beside it (run_started).
+    share_usd: float | None = None
     prefix_breaks: int = 0  # requests that did not repeat the one before, and should have
     planned_breaks: int = 0  # the same, for the first request after a compaction
     finished: RunFinished | None = None
@@ -241,6 +263,8 @@ class RunState:
     _unknown_costs: int = field(default=0, repr=False)  # replies or lost calls of unknown cost
     _tool_cost: float = field(default=0.0, repr=False)  # what tools spent themselves
     _tool_cost_unknown: bool = field(default=False, repr=False)
+    _tool_holds: dict[str, _Hold] = field(default_factory=dict, repr=False)  # by call id
+    _lost_tool_cost: float = field(default=0.0, repr=False)  # of earlier attempts nobody saw end
     # What each run a tool call started has cost so far (None: unknown), by that run's id.
     _child_costs: dict[str, float | None] = field(default_factory=dict, repr=False)
 
@@ -290,8 +314,21 @@ class RunState:
     @property
     def reserved_usd(self) -> float:
         """The part of ``cost_usd`` that is reservations rather than reported or priced
-        costs: model calls whose replies the log does not have."""
-        return self._lost_cost + sum(call.reserved_usd or 0.0 for call in self._pending_calls)
+        costs: model calls whose replies the log does not have, and tool calls that said what
+        they can cost at most and whose end it does not have."""
+        calls = sum(call.reserved_usd or 0.0 for call in self._pending_calls)
+        return self._lost_cost + calls + self.tool_reserved_usd
+
+    @property
+    def tool_reserved_usd(self) -> float:
+        """The part of ``reserved_usd`` that is for tool calls (``tool(max_cost_usd=...)``)."""
+        return self._lost_tool_cost + sum(hold.left for hold in self._tool_holds.values())
+
+    def reported_by(self, call_id: str) -> tuple[float | None, float]:
+        """The most the running attempt of a call can cost, when its tool says so, and what that
+        attempt has reported so far."""
+        hold = self._tool_holds.get(call_id)
+        return (None, 0.0) if hold is None else (hold.reserved, hold.reported)
 
     @property
     def _pending_calls(self) -> list[ModelRequested | CompactionRequested]:
@@ -304,6 +341,12 @@ class RunState:
         reservation (its worst case could not be bounded), or a tool spent an unknown amount."""
         pending_unknown = any(call.reserved_usd is None for call in self._pending_calls)
         return self._unknown_costs == 0 and not self.tool_cost_unknown and not pending_unknown
+
+    @property
+    def short_children(self) -> frozenset[str]:
+        """The calls whose agent used up what this run gave it, and goes on once it gets more."""
+        waits = self.child_waits.values()
+        return frozenset(w.call_id for w in waits if w.stop_reason is StopReason.BUDGET)
 
     @property
     def tool_calls_asked(self) -> int:
@@ -325,6 +368,7 @@ class RunState:
         match event:
             case RunStarted():
                 self.started = event
+                self.share_usd = event.share_usd
             case ModelRequested():
                 self._give_up_pending()
                 self.pending_request = event
@@ -380,9 +424,14 @@ class RunState:
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
                 self.child_waits.pop(event.call_id, None)
+                self.child_holds.pop(event.call_id, None)
+                self._hold(event.call_id, event.reserved_usd)
+            case ToolReserved():
+                self._hold(event.call_id, event.reserved_usd)
             case ToolFinished():
                 if event.call_id not in self.turns[-1].stored:  # else counted with its output
                     self._spend(event)
+                    self._settle_hold(event)
                 self.turns[-1].results[event.call_id] = event
                 if event.stop is not None and self.stop_request is None:
                     self.stop_request = StopRequested(
@@ -391,16 +440,22 @@ class RunState:
                         reason=event.output or f"the tool {event.name} stopped the run",
                     )
                 self.child_waits.pop(event.call_id, None)
+                self.child_holds.pop(event.call_id, None)
                 if event.partly_done:
                     self.half_done.setdefault(event.name, event.turn)
             case ToolOutputStored():
                 self._spend(event)
+                self._settle_hold(event)
                 self.turns[-1].stored[event.call_id] = event
                 self.stored_outputs[event.handle] = event
             case ToolSpent():
                 self._spend(event)
             case ChildrenWaiting():
                 self.child_waits = {child.call_id: child for child in event.children}
+                for child in event.children:
+                    self.child_holds.pop(child.call_id, None)
+                    if child.holds_usd is not None:
+                        self.child_holds[child.call_id] = child.holds_usd
             case ApprovalRequested():
                 self.requested[event.call.id] = event
             case ApprovalDecided():
@@ -423,8 +478,12 @@ class RunState:
                     self.compaction_failure = None
                 self.raised = self.raised.replaced_by(event.limits)
                 self.finished = None
+                if event.by_parent or event.limits.budget_usd is not None:
+                    self.share_usd = event.share_usd  # a person's own number ends a share
             case RunPickedUp():
                 pass  # ``pickups`` reads it
+            case RunResumed():
+                pass  # for a reader, and a replay
             case RunFinished():
                 self.finished = event
 
@@ -432,11 +491,42 @@ class RunState:
         """Count what a call says it spent. A run it started is counted at its latest total,
         however many records (or copies of the call) report it."""
         if event.child_run_id is not None:
+            self._take_from_hold(event)
             self._child_costs[event.child_run_id] = event.cost_usd
-        elif event.cost_usd is None:
-            self._tool_cost_unknown = True
+        elif event.cost_usd is None or not math.isfinite(self._tool_cost + event.cost_usd):
+            self._tool_cost_unknown = True  # each amount is a number, and their sum may be none
         else:
             self._tool_cost += event.cost_usd
+            if event.call_id in self._tool_holds:
+                self._tool_holds[event.call_id].reported += event.cost_usd
+
+    def _take_from_hold(self, event: ToolFinished | ToolOutputStored | ToolSpent) -> None:
+        """What a waiting agent has spent since comes out of what it may still spend. The next
+        ``children_waiting`` says what is left, but a crash can fall before that one, and the money
+        would then count twice: as spent, and as still to be spent."""
+        held = self.child_holds.get(event.call_id)
+        if held is not None and event.cost_usd is not None:
+            more = event.cost_usd - (self._child_costs.get(event.child_run_id or "") or 0.0)
+            self.child_holds[event.call_id] = max(0.0, held - max(0.0, more))
+
+    def _settle_hold(self, event: ToolFinished | ToolOutputStored) -> None:
+        """The call ended. When its tool said how, all it spent is reported, and nothing is held
+        for it any more. A call that was cut off, by its timeout or by a crash after which a
+        person or the tool's check gave the result, may have spent what nobody heard of."""
+        cut_off = event.verified or (
+            isinstance(event, ToolFinished) and (event.reported or event.error == "timeout")
+        )
+        if not cut_off:
+            self._tool_holds.pop(event.call_id, None)
+
+    def _hold(self, call_id: str, reserved: float | None) -> None:
+        """An attempt of the call begins, which can cost ``reserved`` (None: nobody said). If there
+        was one before it, nobody saw how that ended."""
+        lost = self._tool_holds.pop(call_id, None)
+        if lost is not None:
+            self._lost_tool_cost += lost.left
+        if reserved is not None:
+            self._tool_holds[call_id] = _Hold(reserved)
 
     def _charge_reply(
         self,
@@ -533,6 +623,10 @@ class RunState:
                 self._check_children(event)
             case ToolSpent():
                 self._check_spent(event)
+            case ToolReserved():
+                self._check_call(event.turn, event.call_id, event.type)
+                if event.call_id in self.outcome_requests:
+                    raise LogError(f"{event.type} for {event.call_id!r}, which waits for a person")
             case ToolStarted() | ToolFinished() | ToolOutputStored():
                 self._check_call(event.turn, event.call_id, event.type)
                 if isinstance(event, ToolStarted):
@@ -567,6 +661,9 @@ class RunState:
             case RunPickedUp():
                 if event.pickups > self.pickups + 1:
                     raise LogError(f"run_picked_up counts {event.pickups} after {self.pickups}")
+            case RunResumed():
+                if turn is None or not turn.pending:
+                    raise LogError("run_resumed, and no call of the last reply is open")
 
     def _check_pause(self, event: RunPaused) -> None:
         """A pause names calls of the current turn that really wait for what it says."""
@@ -589,18 +686,21 @@ class RunState:
     def _check_raise(self, event: LimitsRaised) -> None:
         """A raise only goes up, and opens only a run that one of the raised limits ended. The
         one limit that may be named again as it is: ``max_context_tokens``, by an agent that has
-        compaction since, for a run whose conversation did not fit."""
+        compaction since, for a run whose conversation did not fit. What a parent gives can be
+        less than it was: others may have spent the rest."""
         full = self._is_full
         for name, value in event.limits:
             if value is None:
                 continue
-            before = getattr(self.raised, name) or 0
+            before = None if event.by_parent else getattr(self.raised, name)
             again = full and name == LIMIT_BEHIND[StopReason.CONTEXT_FULL] and value == before
-            if name not in LIMIT_BEHIND.values() or not (value > before or again):
+            if name not in LIMIT_BEHIND.values() or not (value > (before or 0) or again):
                 raise LogError(f"limits_raised does not raise {name} (to {value!r})")
         if self.finished is None:
             return
         limit = LIMIT_BEHIND.get(self.finished.stop_reason)
+        if event.by_parent and limit == "budget_usd":
+            return  # its share ended it: having it alone is enough to go on
         if limit is None or getattr(event.limits, limit) is None:
             raise LogError(
                 f"limits_raised after a run that ended with {self.finished.stop_reason}, which "
@@ -644,7 +744,8 @@ class RunState:
     def _check_children(self, event: ChildrenWaiting) -> None:
         for child in event.children:
             self._check_call(event.turn, child.call_id, event.type)
-            if child.stop_reason is not None and child.stop_reason not in _WAITS:
+            known = (None, *_WAITS, StopReason.BUDGET)
+            if child.stop_reason not in known:
                 raise LogError(f"{event.type} for a run that stopped with {child.stop_reason}")
         if len({child.call_id for child in event.children}) != len(event.children):
             raise LogError(f"{event.type} names one call twice")

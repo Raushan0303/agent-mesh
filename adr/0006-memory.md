@@ -359,9 +359,17 @@ scripted, so this measures what the prompt holds, not answer quality.
   module merges (M4); `meshloop.memory` and `meshloop.memory.base` re-export it, so existing
   imports keep working. It is not in the top-level `meshloop` namespace, since no core module
   raises it.
+- A write's own model calls count in the run that asked for it (COST-N3, 2026-12-27; default taken,
+  owner to confirm): `Episode.cost_usd`, `MemoryBackendError.cost_usd`, and
+  `GraphitiMemory(price=Price(...))`, which prices the tokens that Graphiti's own counter saw during
+  the write. Without `price=` the cost is unknown, and a run with a budget ends with `error` after
+  its first save. A backend that spends nothing, such as `InMemoryMemory`, says nothing: 0 is the
+  default.
 
 ## Limits (not handled yet)
 
+- **Embeddings, rerankers and searches are not counted.** Graphiti's counter sees its model calls and
+  not those, so what a write and a recall spend on them is in no budget.
 - **Words, not meaning, in the reference.** `InMemoryMemory` has no stemming ("ship" does not
   find "shipping") and an English stop-word list. Semantic recall is Graphiti's job.
 - **Stale facts come last, and are still there.** A fact that a newer episode invalidated has

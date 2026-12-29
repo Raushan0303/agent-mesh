@@ -39,6 +39,26 @@
     "result": "killed",
     "fingerprint": "c903ca7ec585907d"
   },
+  "at-once-a-hook-comes-first": {
+    "result": "killed",
+    "fingerprint": "164d1ee09510e2e0"
+  },
+  "at-once-await-does-not-wait": {
+    "result": "killed",
+    "fingerprint": "a250e3872328b7ea"
+  },
+  "at-once-only-with-the-result": {
+    "result": "killed",
+    "fingerprint": "5452b0c3e7e25949"
+  },
+  "at-once-the-thread-does-not-wait": {
+    "result": "killed",
+    "fingerprint": "1f03b92ff28d6a55"
+  },
+  "at-once-two-writers-take-the-same-amount": {
+    "result": "killed",
+    "fingerprint": "c2517e8929bc72cb"
+  },
   "boxed-a-cancel-stops-the-removal": {
     "result": "killed",
     "fingerprint": "a342433a6eee95de"
@@ -127,6 +147,14 @@
     "result": "killed",
     "fingerprint": "5ac41bb18a5b680c"
   },
+  "cancelled-one-that-another-drives-is-free": {
+    "result": "killed",
+    "fingerprint": "3d4f2ffeab5722cc"
+  },
+  "cancelled-the-readers-go-on": {
+    "result": "killed",
+    "fingerprint": "b30048476f2f4448"
+  },
   "changed-case-quiet": {
     "result": "killed",
     "fingerprint": "ff5cb9384a6c7a30"
@@ -201,7 +229,7 @@
   },
   "child-budget-not-shared": {
     "result": "killed",
-    "fingerprint": "12a824c477024d22"
+    "fingerprint": "644bdcd979820167"
   },
   "child-open-and-reported": {
     "result": "killed",
@@ -363,6 +391,26 @@
     "result": "killed",
     "fingerprint": "0a7bba3daa04cffa"
   },
+  "crashed-shares-an-agent-that-went-on-is-still-short": {
+    "result": "killed",
+    "fingerprint": "c9e039d27f11f4a2"
+  },
+  "crashed-shares-an-ended-agent-comes-late": {
+    "result": "killed",
+    "fingerprint": "e5b873d384a50796"
+  },
+  "crashed-shares-nobody-asks-the-agents": {
+    "result": "killed",
+    "fingerprint": "64c4470de656a98f"
+  },
+  "crashed-shares-the-run-ends-before-it-asks": {
+    "result": "killed",
+    "fingerprint": "1fabf83a37987a47"
+  },
+  "crashed-shares-what-they-spent-is-not-counted": {
+    "result": "killed",
+    "fingerprint": "336d237c93810846"
+  },
   "cut-off-every-call-reruns": {
     "result": "killed",
     "fingerprint": "c5d558f190b8b1f7"
@@ -485,7 +533,7 @@
   },
   "exact-budget-goes-on": {
     "result": "killed",
-    "fingerprint": "ec93fe77d56d8620"
+    "fingerprint": "2f47ca29db4723af"
   },
   "exact-budget-runs-the-last-tools": {
     "result": "killed",
@@ -675,6 +723,22 @@
     "result": "killed",
     "fingerprint": "6f9def9f20f70461"
   },
+  "held-a-hold-does-not-shrink": {
+    "result": "killed",
+    "fingerprint": "79c28d33a7805545"
+  },
+  "held-an-agent-that-can-go-on-is-over": {
+    "result": "killed",
+    "fingerprint": "aee821f4fc858802"
+  },
+  "held-money-is-given-twice": {
+    "result": "killed",
+    "fingerprint": "2e1112ac1b1f48d9"
+  },
+  "held-the-others-go-on": {
+    "result": "killed",
+    "fingerprint": "b3af32f9d315459f"
+  },
   "inferroute-the-preset-reports-no-cost": {
     "result": "killed",
     "fingerprint": "5964f69ffabc0670"
@@ -725,7 +789,7 @@
   },
   "kept-back-the-next-side-effect-starts": {
     "result": "killed",
-    "fingerprint": "d59fc43a0b9ebfca"
+    "fingerprint": "6645f02c21b59eef"
   },
   "kept-back-the-raw-text-is-stored": {
     "result": "killed",
@@ -963,9 +1027,21 @@
     "result": "killed",
     "fingerprint": "191e6f2ee9382656"
   },
+  "observer-down-nobody-hears-of-it": {
+    "result": "killed",
+    "fingerprint": "363a41b251040843"
+  },
+  "observer-down-raises-between-the-two": {
+    "result": "killed",
+    "fingerprint": "7eac0b4422478a73"
+  },
+  "observer-down-the-event-is-not-stored": {
+    "result": "killed",
+    "fingerprint": "3bb3098495f0b589"
+  },
   "on-event-shown-twice": {
     "result": "killed",
-    "fingerprint": "c951182727f0e1dc"
+    "fingerprint": "a0e0d19cb0c8e18a"
   },
   "on-event-the-last-record-shown-again": {
     "result": "killed",
@@ -981,7 +1057,7 @@
   },
   "once-tool-starts-alike": {
     "result": "killed",
-    "fingerprint": "953335fcfd48660b"
+    "fingerprint": "b68388fe366403e9"
   },
   "only-step-a-name-meant-what-it-holds-now": {
     "result": "killed",
@@ -1009,7 +1085,7 @@
   },
   "order-budget-before-cancel": {
     "result": "killed",
-    "fingerprint": "9b50e5188398f4eb"
+    "fingerprint": "b72b006e89f25f46"
   },
   "order-cancel-before-unknown-cost": {
     "result": "killed",
@@ -1087,13 +1163,29 @@
     "result": "killed",
     "fingerprint": "a050980010653591"
   },
+  "queue-a-free-place-is-enough": {
+    "result": "killed",
+    "fingerprint": "d7cc042d226b572b"
+  },
+  "queue-everybody-starts-at-once": {
+    "result": "killed",
+    "fingerprint": "1df14b92620f137c"
+  },
+  "queue-looks-at-everything-but-money": {
+    "result": "killed",
+    "fingerprint": "693e60db82f99a38"
+  },
   "raise-a-lower-value-is-taken": {
     "result": "killed",
     "fingerprint": "44f6fed18cc7753e"
   },
   "raise-an-ended-run-stays-ended": {
     "result": "killed",
-    "fingerprint": "d7dd8ae50cb9cd7b"
+    "fingerprint": "1c01605f4ee04e00"
+  },
+  "raise-behind-the-callers-back": {
+    "result": "killed",
+    "fingerprint": "5c9e4780dfa592e7"
   },
   "raise-it-does-not-hold": {
     "result": "killed",
@@ -1137,19 +1229,43 @@
   },
   "replay-calls-the-model": {
     "result": "killed",
-    "fingerprint": "8deef3155077b4e4"
+    "fingerprint": "2befaa935d5ac3e0"
   },
   "replay-forgets-a-cancel": {
     "result": "killed",
-    "fingerprint": "e007f8e532ebcb1b"
+    "fingerprint": "ac94f57063443ac2"
+  },
+  "replay-is-not-told-of-another-process": {
+    "result": "killed",
+    "fingerprint": "b293749711129ed5"
   },
   "replay-loses-a-stored-output": {
     "result": "killed",
-    "fingerprint": "f8b032038c1a965e"
+    "fingerprint": "ce491cd88f445b66"
   },
   "replay-runs-the-tools": {
     "result": "killed",
-    "fingerprint": "9cea69fc2d88946f"
+    "fingerprint": "36da98d49ebe9ddf"
+  },
+  "reserved-a-lost-attempt-costs-nothing": {
+    "result": "killed",
+    "fingerprint": "fca3387bae941ac6"
+  },
+  "reserved-a-timeout-settles-it": {
+    "result": "killed",
+    "fingerprint": "1f8e7e4e65ccf012"
+  },
+  "reserved-agents-start-beside-paid-calls": {
+    "result": "killed",
+    "fingerprint": "192e1746a9f50653"
+  },
+  "reserved-nobody-looks-at-the-others": {
+    "result": "killed",
+    "fingerprint": "7280680b3ece3d95"
+  },
+  "reserved-the-budget-does-not-count-it": {
+    "result": "killed",
+    "fingerprint": "bd849acadd02bc73"
   },
   "resume-forgets-a-started-call": {
     "result": "killed",
@@ -1235,6 +1351,14 @@
     "result": "killed",
     "fingerprint": "f97014a6eb219567"
   },
+  "sequential-a-payment-before-a-paid-read": {
+    "result": "killed",
+    "fingerprint": "a7ed25b41e094009"
+  },
+  "sequential-a-read-held-back-counts-as-run": {
+    "result": "killed",
+    "fingerprint": "ccb9a53ae142a300"
+  },
   "sequential-goes-on-after-an-unknown-outcome": {
     "result": "killed",
     "fingerprint": "3a58071fff239ce1"
@@ -1254,6 +1378,34 @@
   "shape-events-after-the-end-taken": {
     "result": "killed",
     "fingerprint": "a40680f0f9af6ef8"
+  },
+  "shares-a-retry-is-free": {
+    "result": "killed",
+    "fingerprint": "7a562375f83ff68e"
+  },
+  "shares-an-agent-stopped-by-its-share-is-over": {
+    "result": "killed",
+    "fingerprint": "278cc30827690120"
+  },
+  "shares-an-old-one-stays": {
+    "result": "killed",
+    "fingerprint": "b0dfa30f069946f5"
+  },
+  "shares-are-not-handed-on": {
+    "result": "killed",
+    "fingerprint": "b6d1236f566c476d"
+  },
+  "shares-the-next-call-is-not-counted": {
+    "result": "killed",
+    "fingerprint": "fe8ed36bbb6473b7"
+  },
+  "spent-below-is-left-out": {
+    "result": "killed",
+    "fingerprint": "14d49f483ae9edaf"
+  },
+  "spent-below-one-level-only": {
+    "result": "killed",
+    "fingerprint": "57757cc2ec59e927"
   },
   "stop-a-tools-stop-is-only-text": {
     "result": "killed",
@@ -1281,7 +1433,7 @@
   },
   "stop-the-next-side-effect-starts": {
     "result": "killed",
-    "fingerprint": "69be465716fe44f0"
+    "fingerprint": "14e2cea903842910"
   },
   "stop-the-one-a-generator-yields-is-passed-over": {
     "result": "killed",
@@ -1301,7 +1453,7 @@
   },
   "storage-the-run-writes-on-after-a-failed-write": {
     "result": "killed",
-    "fingerprint": "e9d7be600c08c2a3"
+    "fingerprint": "8fc224c08118cd78"
   },
   "stored-output-counts-as-cut-off": {
     "result": "killed",

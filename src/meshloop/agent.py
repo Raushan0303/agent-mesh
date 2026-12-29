@@ -84,11 +84,12 @@ from ._controls import (
     within,
 )
 from ._copies import first_copies
-from ._costs import RunCosts, ToolCost, costs_of, log_unstored
+from ._costs import AtOnce, RunCosts, ToolCost, costs_of, log_unstored
 from ._offload import OFFLOAD_LEAST, ReadResult
 from ._outside import as_started, gone_quiet, outside_tools
 from ._redact import mask_known
 from ._repeats import held_back, out_of_view
+from ._shares import Share, fits, given_by_parent, left_for_agents, used_up
 from ._subagent import AgentTool, NoBudgetLeft
 from ._verdicts import (
     Checked,
@@ -134,11 +135,14 @@ from .events import (
     Record,
     RunFinished,
     RunPaused,
+    RunPickedUp,
+    RunResumed,
     RunStarted,
     StopRequested,
     ToolErrorKind,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
     WaitingChild,
@@ -319,6 +323,7 @@ _DecisionStep = Literal[
     "max_tool_calls",  # 7c the model asked for more tool calls than the run allows
     "loop",  # 8  the same call, with the same result, again
     "approval",  # 9  a call needs a person's decision
+    "share",  # 9b agents run side by side, and the next call could pass this one's share
     "run_tools",  # 10 calls wait for their results
     "max_turns",  # 11 max_turns model calls were made
     "breaker",  # 12 MODEL_ATTEMPTS requests of one turn got no reply
@@ -329,13 +334,13 @@ _DecisionStep = Literal[
 _DECISION_ORDER: tuple[_DecisionStep, ...] = get_args(_DecisionStep)
 # Why a cut-off call that could run again (idempotent) waits for a person instead, by the
 # stop the run is waiting to make.
-_STOPPING = {
-    StopReason.ERROR: "not run again, because the run is stopping: its budget can no longer "
+_STOPPING = {  # in the past tense: a raise may have changed it by the time somebody reads it
+    StopReason.ERROR: "not run again, because the run was stopping: its budget could no longer "
     "be measured",
-    StopReason.CANCELLED: "not run again, because the run is stopping: it was cancelled",
-    StopReason.BUDGET: "not run again, because the run is stopping: its budget is spent",
-    StopReason.MAX_TOOL_CALLS: "not run again, because the run is stopping: it asked for more "
-    "tool calls than it may",
+    StopReason.CANCELLED: "not run again, because the run was stopping: it was cancelled",
+    StopReason.BUDGET: "not run again, because the run was stopping: its budget was spent",
+    StopReason.MAX_TOOL_CALLS: "not run again, because the run was stopping: it had asked for "
+    "more tool calls than it may",
 }
 
 
@@ -770,6 +775,7 @@ class Agent:
             )
         self.provider = provider
         self._fallbacks = _fallbacks_of(provider)  # read once, so a run never meets a bad one
+        self._attempts = _attempts_of(provider)
         self._cache = _cache_of(provider, self._wire_model)  # the same
         self.max_turns = max_turns
         self.budget_usd = budget_usd
@@ -1137,7 +1143,8 @@ class Agent:
           twice and each call keeps its idempotency key. The raise is stored
           (``limits_raised``) and holds from then on, also over this Agent's own setting. A
           limit left at None stays as it is; ``loop_limit`` cannot be raised. ``ValueError``,
-          and nothing written, when it would lower a limit or the run would stop again at once.
+          and nothing written, when it would lower a limit or the run would stop again at once,
+          and for a run of ``as_tool`` that ended: raise the run that called it instead.
         * ``parent``: the ``ToolContext`` of the tool call that starts this run, when a tool of
           another agent does. ``as_tool`` makes such a tool, and does the rest too. The run's
           log then names that run and call; its budget is the smaller of this agent's own and
@@ -1173,7 +1180,8 @@ class Agent:
         if input is None:  # read first: a load creates nothing (JOURNAL-M1)
             records = await self.journal.load(run_id)
             ended = bool(records) and _fold(records, run_id).finished is not None
-            if not records or (ended and raise_limits is None):
+            # A call that runs this agent may give an ended run more of its own budget (begin).
+            if not records or (ended and raise_limits is None and parent is None):
                 done = _Run(self, run_id, records)
                 await done.check(None, approvals or {}, outcomes or {})  # writes nothing
                 return done.result()
@@ -1219,6 +1227,18 @@ class Agent:
                     action = self._decide(
                         run.state, cancelled=cancelled, counted=counted, now=time.time()
                     )
+                last = run.state.last_turn
+                if isinstance(action, Finish) and last is not None and last.pending:
+                    if action.reason is StopReason.CANCELLED:
+                        await self._end_agents(run, last.number, last.pending)
+                    elif run.cut_off_turn is not None or self._waits_for_others(run.state):
+                        # What its agents spent before the crash counts, and one of them may hold
+                        # money still or have an answer: then this is not the end.
+                        errors: list[Exception] = []
+                        calls = last.pending
+                        await self._note_open_agents(run, last.number, calls, errors, ends=True)
+                        _raise_first(errors, run.run_id)
+                        action = self._decide(run.state, cancelled=cancelled, now=time.time())
                 match action:
                     case Finish():
                         await run.finish(action)
@@ -1228,19 +1248,23 @@ class Agent:
                             return run.result()
                     case AwaitOutcome():
                         if await self._await_outcome(run, action):
-                            await run.pause("outcome", action.turn, action.calls)
+                            # Not for an agent that only ran short: nobody was asked about it.
+                            short = run.state.short_children
+                            asked = [c for c in action.calls if c.id not in short]
+                            await run.pause("outcome", action.turn, asked)
                             return run.result()
                     case SendBack():
                         await run.append(AnswerRejected(turn=action.turn, feedback=action.feedback))
                     case FinishStored():
                         await self._finish_stored(run, action)
                     case RunTools():
-                        await self._run_tools(run, action, cancel)
+                        async with run.storing_at_once():
+                            await self._run_tools(run, action, cancel)
                         # Its agents wait: so does it, once a person was asked about any other
                         # call that was cut off. A cancel or a stop that came meanwhile is read
                         # first.
                         stuck = self._waiting_on_person(run.state, time.time())
-                        waits = run.state.child_waits and not stuck
+                        waits = self._waits_for_others(run.state) and not stuck and not run.unasked
                         halted = _is_set(cancel) or run.state.stop_request is not None
                         if waits and not halted:
                             return run.result()
@@ -1316,12 +1340,14 @@ class Agent:
 
         * **Money.** What the run costs counts in the other run's cost and budget, however it
           ends, and its budget is the smaller of this agent's own and what the other run has left
-          (an equal share of it, when several agents run side by side).
+          (an equal share of it, when several agents run side by side). One that used that up is not
+          over: the other run goes on with it when it has more to give, also after a
+          ``raise_limits`` of its own. The other limits are each agent's own.
         * **A run that waits** (for an approval, for a person to say what a cut-off call did,
           or for its provider) pauses the other run with the same ``stop_reason``.
           ``RunResult.waiting_children`` names it: continue it with this agent, then the other
           run.
-        * **A run that ends without an answer** (its budget, an error, a refusal) is an error
+        * **A run that ends without an answer** (a limit of its own, an error, a refusal) is an error
           result, which says what the run had already done. When that changed the outside world,
           another call of this tool in the same run needs a person's decision, since the model
           may ask for the same work again.
@@ -1412,6 +1438,9 @@ class Agent:
             stuck = (
                 state.cut_off_calls() if stop is not None else self._waiting_on_person(state, now)
             )
+            if stop is not None and stop[0] == "budget":
+                # An agent that used up what it was given goes on once this budget is raised.
+                stuck = tuple(c for c in stuck if c.id not in state.short_children)
             if stuck:
                 return "cut_off", AwaitOutcome(
                     turn.number,
@@ -1436,7 +1465,15 @@ class Agent:
             )
             if undecided:
                 return "approval", AskApproval(turn.number, undecided)
+            passed = self._reply_needs_more(state, turn.pending)
+            if passed is not None:
+                return "share", passed
             return "run_tools", RunTools(turn.number, turn.pending)
+        if state.share_usd is not None:
+            following = self._next_call(state, limits, counted)[1]
+            passed = self._past_share(state, self._most_of_next(state, following))
+            if passed is not None:
+                return "share", passed
         if limits.max_turns is not None and len(state.turns) >= limits.max_turns:
             used = f"used all {limits.max_turns} model calls"
             return "max_turns", Finish(StopReason.MAX_TURNS, error=used)
@@ -1458,7 +1495,7 @@ class Agent:
             return "cost_unknown", Finish(StopReason.ERROR, error=self._unknown_cost(state))
         if cancelled:
             return "cancelled", Finish(StopReason.CANCELLED)
-        if limits.budget_usd is not None and state.cost_usd >= limits.budget_usd:
+        if limits.budget_usd is not None and used_up(state.cost_usd, limits.budget_usd):
             spent = f"spent ${state.cost_usd:.6f} of the ${limits.budget_usd:g} budget"
             return "budget", Finish(StopReason.BUDGET, error=spent)
         asked = state.stop_request
@@ -1470,6 +1507,64 @@ class Agent:
             many += f"max_tool_calls={most:,} of a run, so no more of them run"
             return "max_tool_calls", Finish(StopReason.MAX_TOOL_CALLS, error=many)
         return None
+
+    def _past_share(self, state: RunState, most: float | None) -> Finish | None:
+        """The end of a run that has a share of its caller's budget (``_shares.py``) and whose next
+        call, which can cost ``most``, could take it past that. None: it has none, the call fits,
+        or nobody can say what the call can cost."""
+        share = state.share_usd
+        if share is None or most is None or fits(state.cost_usd + most, share):
+            return None
+        return Finish(
+            StopReason.BUDGET,
+            error=f"spent ${state.cost_usd:.6f} of the ${share:g} it has while other agents run "
+            f"beside it, and its next call can cost ${most:.6f}",
+        )
+
+    def _reply_needs_more(self, state: RunState, pending: tuple[ToolCall, ...]) -> Finish | None:
+        """The end of a run that has a share of its caller's budget, when the calls that are left
+        of a reply need more than that: only its caller has more, once the others are done. None:
+        it has no share, or some of them can still run or be asked how they stand. While an agent
+        of its own waits for somebody, the run does too, and keeps what that agent holds."""
+        if state.share_usd is None or self._waits_for_others(state):
+            return None
+        next_up = self._batches(list(pending))[0]  # as in _in_turns: these start before any other
+        owner = first_copies(state.turns[-1].calls, self.toolbox)
+        others = [
+            call
+            for call in next_up
+            if call.id not in state.short_children
+            and owner.get(call.id, call).id not in state.short_children
+        ]
+        if not others:
+            return Finish(
+                StopReason.BUDGET,
+                error=f"spent ${state.cost_usd:.6f} of the ${state.share_usd:g} it has while other "
+                "agents run beside it, and an agent it runs needs more",
+            )
+        too_dear = [self._past_share(state, self._most_of_tool(state, call)) for call in others]
+        return too_dear[0] if all(too_dear) else None
+
+    def _most_of_next(self, state: RunState, following: Action) -> float | None:
+        """The most the model call ``following`` can cost, for a run that is about to make it. A
+        provider tries again by itself, and each attempt may be billed, so all of them count."""
+        most: float | None = None
+        if isinstance(following, CallModel):
+            most = self._reservation(state, self._request(state))
+        elif isinstance(following, Compact) and self.compaction is not None:
+            asked = self._summary_request(
+                state, self.compaction, following.through, cut=following.cut
+            )
+            if asked is None:  # not even a cut one fits: no call is made
+                return None
+            most = self._reservation(state, asked, following.through + 1)
+        return most * self._attempts if most is not None else None
+
+    def _most_of_tool(self, state: RunState, call: ToolCall) -> float | None:
+        """The most ``call`` can cost, when its tool says so. None too for a call whose agent
+        waits: that is only asked how it stands."""
+        tool = self.toolbox.get(call.name)
+        return tool.max_cost_usd if tool is not None and call.id not in state.child_waits else None
 
     def _send_back(
         self, state: RunState, turn: Turn, limits: RunLimits, *, cancelled: bool
@@ -1686,6 +1781,12 @@ class Agent:
                 or self._key_too_old(state, c, state.started_calls[c.id].idempotency_key, now)
             )
         )
+
+    def _waits_for_others(self, state: RunState) -> bool:
+        """Whether an agent that a call runs waits for somebody: a person, its provider, another
+        driver. One that only used up what it was given waits for nobody but this run, which goes
+        on with it once every other call of the reply has its result (``_shares.py``)."""
+        return not state.child_waits.keys() <= state.short_children
 
     def _after_half_done(self, state: RunState, call: ToolCall, turn: Turn) -> bool:
         """Whether an earlier turn's call to the same tool failed after it had changed the
@@ -2393,12 +2494,19 @@ class Agent:
             await run.append(CancelRequested())
         waiting = False
         errors: list[Exception] = []
+        agents = sum(isinstance(self.toolbox.get(call.name), AgentTool) for call in action.calls)
         for call in action.calls:
-            asked = call.id in run.state.outcome_requests
-            ctx = run.context(call, action.turn)
+            # An agent that went on since, and waits again, is asked about again: its own log says
+            # now what it needs, and the run would otherwise wait without a word (stop_reason None).
+            asked = call.id in run.state.outcome_requests and call.id not in run.state.child_waits
             child = self.toolbox.get(call.name)
-            if isinstance(child, AgentTool) and run.state.cancel_requested:
-                await child.stop(ctx)
+            shares = agents if isinstance(child, AgentTool) else 1
+            ctx = run.context(call, action.turn, shares=shares)
+            if isinstance(child, AgentTool):
+                if run.state.cancel_requested:
+                    await child.stop(ctx)
+                elif await self._stays_open(run, call, action.turn, child, ctx, errors):
+                    continue
             seen = await self._look(call, ctx)
             if seen is not None:
                 if seen.waiting is None:  # its agent's run ended: nobody needs asking
@@ -2418,6 +2526,27 @@ class Agent:
                 await run.append(OutcomeRequested(turn=action.turn, call=call, note=note))
         _raise_first(errors, run.run_id)
         return waiting
+
+    async def _stays_open(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        child: AgentTool,
+        ctx: ToolContext,
+        errors: list[Exception],
+    ) -> bool:
+        """For a call that runs an agent, before a person is asked about it. True: that agent has
+        used up what it was given, so nobody needs asking. The call stays open, and goes on when
+        there is more to give: now, or after a raise of this run's budget, when that is spent."""
+        stop = self._stop(run.state, self._limits(run.state), cancelled=False)
+        short = await child.short(ctx) if stop is None or stop[0] == "budget" else None
+        if short is None:
+            return False
+        cost, waits = short
+        await run.spend(turn, call.id, [(cost, waits.run_id)], errors)
+        await self._write_waits(run, turn, {call.id: waits}, errors)
+        return True
 
     async def _settle_cut_off(
         self,
@@ -2629,8 +2758,10 @@ class Agent:
         undecided = {c.id for c in self._undecided(run.state, run.state.turns[turn - 1])}
 
         def halted() -> bool:  # calls that have not started stay that way
-            stopped = run.state.stop_request is not None
-            return _is_set(cancel) or stopped or run.result_hook_failed
+            if _is_set(cancel) or run.result_hook_failed:
+                return True
+            # A stop of a tool or a hook, and what the calls before this one spent (HL-7).
+            return self._stop(run.state, self._limits(run.state), cancelled=False) is not None
 
         waits: dict[str, WaitingChild] = {}  # by call id: agents that are not over
         unstarted: set[str] = set()  # those of them whose run is in no log
@@ -2666,6 +2797,14 @@ class Agent:
                         return
                     entry.forget()
                 await self._back_off(run, call)
+            acts = tool is not None and tool.side_effect
+            if (
+                not waited
+                and not acts
+                and not await self._announce(run, call, turn, halted, errors)
+            ):
+                begun.discard(call.id)  # it never ran
+                return
             if tool is not None and tool.side_effect and not waited:
                 if halted():  # it came while this call waited to start (a back-off)
                     return
@@ -2684,20 +2823,26 @@ class Agent:
                             OutcomeRequested(turn=turn, call=call, note=note), hook_errors=errors
                         )
                     return
-                await run.append(
-                    ToolStarted(
-                        turn=turn,
-                        call_id=call.id,
-                        name=call.name,
-                        idempotency_key=ctx.idempotency_key,
-                        # Random per start: two drivers that reach this call write different
-                        # records, so the journal refuses the second before its tool runs.
-                        attempt_id=uuid.uuid4().hex,
-                    ),
-                    hook_errors=errors,
+                started = ToolStarted(
+                    turn=turn,
+                    call_id=call.id,
+                    name=call.name,
+                    idempotency_key=ctx.idempotency_key,
+                    # Random per start: two drivers that reach this call write different
+                    # records, so the journal refuses the second before its tool runs.
+                    attempt_id=uuid.uuid4().hex,
                 )
+                if not await self._announce(run, call, turn, halted, errors, started):
+                    begun.discard(call.id)
+                    return
                 run.started_here.add(call.id)
-            outcome = await self._toolbox_for(call, run.state).run(call, ctx)
+            ctx._costs.at_once = run.at_once  # what it reports is stored now, not with its result
+            try:
+                outcome = await self._toolbox_for(call, run.state).run(call, ctx)
+            finally:
+                ctx._costs.at_once = None
+            _warn_of_a_dear_call(run.state, call, outcome)
+            _warn_of_a_lost_attempt(run.state, call, outcome)
             if outcome.unknown:  # no result: the call stays open, and the next step decides
                 await self._write_costs(run, call, turn, outcome, errors)
                 if outcome.waiting is not None:
@@ -2724,12 +2869,21 @@ class Agent:
                 if call.id not in results:
                     return  # cut off: no later copy starts under its key until it has a result
 
+        if run.cut_off_turn == turn:
+            # One call alone gets all that is left, and nothing beside it can be given the same.
+            if self._limits(run.state).budget_usd is not None and len(ready) > 1:
+                await self._note_open_agents(run, turn, ready, errors)
+            run.cut_off_turn = None
         ran: list[ToolCall] = []
-        for batch in self._batches(ready):
+        for batch in self._in_turns(run, turn, ready):
             # Asked before the first batch too: the hooks may have taken long to answer.
             if halted():
                 break  # these calls stay unstarted: the next step, or the next arun, sees to them
+            left_out = any(c.id not in results and c.id not in begun for c in ran)
+            if left_out and self.sequential_side_effects and any(map(self._side_effect, batch)):
+                break  # a paid read did not fit beside the others: it comes before this one
             agents = sum(isinstance(self.toolbox.get(c.name), AgentTool) for c in batch)
+            run.unasked = run.unasked and run.state.child_waits.keys().isdisjoint(_ids(batch))
             try:
                 async with asyncio.TaskGroup() as group:
                     for calls in run.key_groups(turn, batch):
@@ -2744,7 +2898,8 @@ class Agent:
                 raise
             ran += batch
             await self._store_late_costs(run, errors)
-            if any(call.id not in results and self._side_effect(call) for call in batch):
+            unknown = [c for c in batch if c.id not in results and self._side_effect(c)]
+            if unknown and (self.sequential_side_effects or not begun.isdisjoint(_ids(unknown))):
                 break  # nobody knows what it did: no later call of the reply acts on a guess
             if waits:
                 break  # an agent is not over: no later call acts without its result
@@ -2768,6 +2923,43 @@ class Agent:
                 and not self._side_effect(call)
             ):
                 await run.append(_tool_result(turn, call, CANCELLED_INSIDE, "exception"))
+
+    async def _announce(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        halted: Callable[[], bool],
+        errors: list[Exception],
+        started: ToolStarted | None = None,
+    ) -> bool:
+        """Write down that ``call`` is about to run: ``started`` for a side effect, and the most it
+        can cost, when its tool says so. False: it may not run, since what runs beside it can spend
+        all that is left. Calls come here one after another, so each one sees what the others
+        hold."""
+        most = self._most_of_tool(run.state, call)
+        if not most:
+            if started is not None:
+                await run.append(started, hook_errors=errors)
+            return True
+        async with run.reserving:
+            if halted() or self._past_share(run.state, most) is not None:
+                return False
+            holds: Event
+            if started is not None:
+                holds = started.model_copy(update={"reserved_usd": most})
+            else:
+                holds = ToolReserved(
+                    turn=turn, call_id=call.id, reserved_usd=most, attempt_id=uuid.uuid4().hex
+                )
+            await run.append(holds, hook_errors=errors)
+        return True
+
+    def _more_for(self, state: RunState, parent: ToolContext) -> LimitsRaised | None:
+        """What the call ``parent`` has for the run of ``state`` beyond what it was given before,
+        or None (``_shares.py``)."""
+        left, share = parent.budget_left_usd, parent._share
+        return given_by_parent(state, self.limits, self._limits(state), left, share)
 
     async def _look(self, call: ToolCall, ctx: ToolContext) -> ToolOutcome | None:
         """How the run of another agent that ``call`` started stands (see ``AgentTool.look``).
@@ -2855,14 +3047,41 @@ class Agent:
             costs = (*costs, (outcome.cost_usd, outcome.child_run_id))
         await run.spend(turn, call.id, costs, errors)
 
+    def _result_waits(self, call: ToolCall) -> bool:
+        """Whether something that can take long comes between the end of ``call`` and its result in
+        the log: the tool's check, or a hook that reads the result."""
+        return self.toolbox.verifier(call.name) is not None or any(map(_reads_results, self.hooks))
+
+    async def _write_own_costs(
+        self,
+        run: _Run,
+        call: ToolCall,
+        turn: int,
+        outcome: ToolOutcome,
+        errors: list[Exception],
+    ) -> ToolOutcome:
+        """Store what ``call`` spent itself before its result is, and return the outcome without
+        it. What a run that it started has cost stays on the result, which names that run; the
+        money is in that run's own log."""
+        own = [cost for cost in outcome.spent_before if cost[1] is None]
+        others = tuple(cost for cost in outcome.spent_before if cost[1] is not None)
+        last = outcome.cost_usd
+        if outcome.child_run_id is None and last != 0.0:
+            own, last = [*own, (last, None)], 0.0
+        if not own:
+            return outcome
+        await run.spend(turn, call.id, own, errors)
+        return dataclasses.replace(outcome, cost_usd=last, spent_before=others)
+
     async def _store_late_costs(self, run: _Run, errors: list[Exception] | None = None) -> None:
         """Store what calls have reported beside their results: a thread that went on after its
         call timed out, a hook, a task that a tool left behind, a write that failed in an earlier
         ``arun``. What comes in meanwhile waits for the next step (``RunCosts.take_all``). With
         ``errors``, an exception from an observer is kept there instead of raised."""
         kept = errors if errors is not None else []
-        for late in run.costs.take_all():
-            await run.spend(late.turn, late.call_id, [(late.usd, late.child_run_id)], kept)
+        async with run.storing:  # after what is being stored at once: it would be counted twice
+            for late in run.costs.take_all():
+                await run.spend(late.turn, late.call_id, [(late.usd, late.child_run_id)], kept)
         if errors is None:
             _raise_first(kept, run.run_id)
 
@@ -2900,6 +3119,92 @@ class Agent:
                 together = True
         return batches
 
+    async def _note_open_agents(
+        self,
+        run: _Run,
+        turn: int,
+        calls: Iterable[ToolCall],
+        errors: list[Exception],
+        *,
+        ends: bool = False,
+    ) -> None:
+        """Before the calls of a reply that was cut off go on, or the run ends without them: write
+        down what its agents have spent and still hold, by their own logs. The process may have
+        died before it could, and a person may have gone on with one since, or raised its budget.
+        Shares would then be given out a second time (``_shares.py``). ``run.ended``: the calls
+        whose agent is over, and only their result is missing. An agent's log that cannot be read
+        is the run's error, as it is when that agent goes on: nothing is given out until it can be.
+
+        An agent's log can be behind those of its own agents, for the same reason. One that goes on
+        now reads them itself. With ``ends`` none does, so they are counted here: the run would
+        end with a cost that is too low."""
+        run.cut_off_turn = None
+        waits: dict[str, WaitingChild] = {}
+        keys: set[str] = set()  # a copy of a call shares its run, and would count it twice
+        for call in calls:
+            tool, key = self.toolbox.get(call.name), run.key_of(call, turn)
+            if not isinstance(tool, AgentTool) or key in keys:
+                continue
+            keys.add(key)
+            stands = await tool.stands(run.context(call, turn), below=ends)
+            if stands is None:
+                continue
+            cost, wait = stands
+            if wait is None:
+                run.ended.add(call.id)
+                continue
+            await run.spend(turn, call.id, [(cost, key)], errors)
+            waits[call.id] = wait
+        await self._write_waits(run, turn, waits, errors)
+        run.unasked = self._waits_for_others(run.state)
+
+    async def _end_agents(self, run: _Run, turn: int, calls: Iterable[ToolCall]) -> None:
+        """Before a cancel ends the run: end its agents that are open, so that nobody goes on with
+        them and spends more, and count what each has cost. Those that act are over by now
+        (``_await_outcome``): their calls are in the log from the start. A call to one that only
+        reads leaves nothing there when the process dies."""
+        errors: list[Exception] = []
+        for call in calls:
+            child, ctx = self.toolbox.get(call.name), run.context(call, turn)
+            if not isinstance(child, AgentTool) or child.side_effect:
+                continue
+            await child.stop(ctx)
+            seen = await self._look(call, ctx)
+            if seen is not None and seen.waiting is None:
+                await self._record(run, call, turn, seen, ctx, errors)
+            elif seen is not None:  # another caller drives it
+                await self._write_costs(run, call, turn, seen, errors)
+        _raise_first(errors, run.run_id)
+
+    def _in_turns(self, run: _Run, turn: int, ready: list[ToolCall]) -> list[list[ToolCall]]:
+        """The batches of ``ready`` for this step, so that a budget is never given out twice
+        (``_shares.py``). Agents that wait are asked how they stand first, and nothing else starts
+        meanwhile: they hold what is left of their shares.
+
+        Then come the batches, in the order asked. In each one, the calls that say what they can
+        cost (``max_cost_usd``) go before the agents, which share what those have left. Agents that
+        used up their share go on last, one at a time: each may then spend all that is left. A copy
+        of such a call goes right after it, since it shares that agent's run and answer.
+
+        Calls whose agent is over, and whose result a crash kept out of the log (``run.ended``),
+        come before everything: until then nobody counts what those agents have spent."""
+        state = run.state
+        apart = self._batches([call for call in ready if call.id in run.ended])
+        ready = [call for call in ready if call.id not in run.ended]
+        waiting = [c for c in ready if c.id in state.child_waits.keys() - state.short_children]
+        if waiting:
+            return [batch for batch in (*apart, waiting) if batch]
+        for batch in self._batches(ready):
+            keys = {run.key_of(c, turn) for c in batch if c.id in state.short_children}
+            short = [c for c in batch if run.key_of(c, turn) in keys]
+            others = [call for call in batch if call not in short]
+            agents = [c for c in others if isinstance(self.toolbox.get(c.name), AgentTool)]
+            paid = [c for c in others if getattr(self.toolbox.get(c.name), "max_cost_usd", None)]
+            rest = [c for c in others if c not in paid]
+            apart += [paid, rest] if agents and paid else [others]
+            apart += [[call] for call in short]
+        return [batch for batch in apart if batch]
+
     async def _left_running(
         self, call: ToolCall, ctx: ToolContext, *, wait: bool
     ) -> tuple[InFlight | None, ToolOutcome | None]:
@@ -2936,6 +3241,8 @@ class Agent:
         asked first when it has one (``checked``: it was already), and its verdict is stored
         with the result."""
         kept = errors if errors is not None else []
+        if self._result_waits(call):
+            outcome = await self._write_own_costs(run, call, turn, outcome, kept)
         if checked is None and worth_checking(outcome):
             try:
                 verdict = await self.toolbox.verify(call, ctx)
@@ -3187,6 +3494,20 @@ class _Run:
         self._first_copies: dict[int, dict[str, ToolCall]] = {}  # by turn: see key_of
         self._warned_of_estimate = False
         self._costs: RunCosts | None = None  # see costs
+        self.at_once: AtOnce | None = None  # stores what running calls report (storing_at_once)
+        self.storing = asyncio.Lock()  # held while amounts are taken and stored
+        self.reserving = asyncio.Lock()  # held while a call sets its most aside (Agent._announce)
+        # The turn an earlier drive left with calls that have no result, until their agents' logs
+        # are read. unasked: some of those agents are open, and have not been gone on with yet.
+        # ended: the calls of that turn whose agent is over, though the log has no result yet.
+        last = self.state.last_turn
+        self.cut_off_turn = last.number if last is not None and last.pending else None
+        self.unasked = False
+        self.ended: set[str] = set()
+        # Whether the log has to say that another arun went on with that turn (RunResumed). It
+        # says so already after a pause.
+        paused = bool(records) and isinstance(records[-1].event, RunPaused)
+        self._resumes = self.cut_off_turn is not None and self.state.finished is None and not paused
         self.previous_render: bytes | None = None
         self.previous_request: ModelRequest | None = None
         if self.state.turns:  # resuming: rebuild what the last model call was sent
@@ -3223,7 +3544,7 @@ class _Run:
     ) -> None:
         """Check everything the caller passed, then write it. A mistake writes nothing."""
         decisions, reports = await self.check(input, approvals, outcomes, parent)
-        raised = self._check_raise(raise_limits)
+        raised = self._check_raise(raise_limits, parent) or self.given_by(parent)
         agent = self.agent
         if input is not None and not self.state.events:
             text, outside = _split_input(input, parent)
@@ -3242,6 +3563,7 @@ class _Run:
                     parent_call_id=parent.call_id if parent is not None else None,
                     outside=outside,
                     outside_tools=outside_tools(agent.toolbox),
+                    share_usd=left if _is_shared(parent) else None,
                 )
             )
         if raised is not None:
@@ -3303,7 +3625,9 @@ class _Run:
                     )
             if parent is not None and started.parent_run_id is not None:
                 asked = (started.parent_run_id, started.parent_call_id)
-                if asked != (parent.run_id, parent.call_id):
+                # A copy of that call in the same reply has its key, which is the id of this run.
+                copy = asked[0] == parent.run_id and self.run_id == parent.idempotency_key
+                if asked != (parent.run_id, parent.call_id) and not copy:
                     raise ReplayError(
                         f"run {self.run_id!r} belongs to call {asked[1]!r} of run {asked[0]!r}"
                     )
@@ -3319,7 +3643,14 @@ class _Run:
             )
         return decisions, reports
 
-    def _check_raise(self, asked: RunLimits | None) -> LimitsRaised | None:
+    def given_by(self, parent: ToolContext | None) -> LimitsRaised | None:
+        """What the call that runs this agent gives its run now, beyond what it had, as the event
+        to write. None when that is nothing."""
+        return None if parent is None else self.agent._more_for(self.state, parent)
+
+    def _check_raise(
+        self, asked: RunLimits | None, parent: ToolContext | None = None
+    ) -> LimitsRaised | None:
         """The raise to write, or None when ``asked`` changes nothing. A run that ended is opened
         again only if it can then go on: the agent decides once on the log as it would be, so a
         budget raised by too little, a model whose own window is full and a run that a hook
@@ -3339,6 +3670,14 @@ class _Run:
         event = LimitsRaised(limits=new)
         if finished is None:
             return event
+        started = state.started
+        if parent is None and started is not None and started.parent_run_id is not None:
+            raise ValueError(
+                f"run {self.run_id!r} was started by call {started.parent_call_id!r} of run "
+                f"{started.parent_run_id!r}, which has read how it ended and may have acted on "
+                "that, so it cannot go on by itself. When that run stopped at its budget, raise "
+                "its limits: what it gives this one is raised with them. Otherwise start a new run"
+            )
         limit = LIMIT_BEHIND.get(finished.stop_reason)
         if limit is None:
             raise ValueError(
@@ -3459,56 +3798,77 @@ class _Run:
         of raised. An event the fold refuses raises ``LogError`` before it is written:
         stored, it would leave a log that no ``arun`` or ``aget`` could read again. After a
         write that failed, every later one raises at once: whether the journal holds that
-        record is unknown, so only a new ``arun`` goes on (CORE-7)."""
+        record is unknown, so only a new ``arun`` goes on (CORE-7).
+
+        The first event of an ``arun`` that goes on with open calls comes after a
+        ``run_resumed``. Not a recovery scan's pickup, which says the same, nor a pause that a
+        crash had kept out of the log: that ``arun`` does nothing else. Both are stored before an
+        observer's exception is raised: one that fails each time would else let every ``arun``
+        store no more than that it went on."""
         async with self._lock:  # concurrent tool calls append one at a time, in seq order
-            if self._failed_write is not None:
-                raise _RunUnusable(
-                    f"run {self.run_id!r}: an earlier write to the journal failed, so this "
-                    "arun writes nothing more. Call arun again: it reads the log back and "
-                    "carries on from what was stored."
-                ) from self._failed_write
-            try:
-                self.state._check(event)  # changes nothing; _commit applies it once stored
-            except LogError as refused:
-                raise LogError(
-                    f"run {self.run_id!r}: {event.type} cannot follow the log ({refused}), so "
-                    f"it was not stored at seq {self._seq}. The log is as it was, and can "
-                    "still be read and continued. This is a meshloop bug; please report it "
-                    "with the run's log."
-                ) from refused
-            record = Record(seq=self._seq, at=time.time(), event=event)
-            if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
-                self.costs.writing(record, event)
-            write = asyncio.ensure_future(self.agent.journal.append(self.run_id, record))
-            try:
-                await asyncio.shield(write)
-            except asyncio.CancelledError as cancelled:
-                # The write goes on in its thread and may land. Wait for it, so the state
-                # never falls behind the log (the next append would reuse its seq), and a
-                # record that landed still reaches the observers; then let the cancellation
-                # through (CHAOS-12, SURF-11). Until the write is known to have landed the
-                # run counts as failed, so a second cancel that cuts this wait short still
-                # leaves no later append to reuse the seq.
-                self._failed_write = cancelled
-                await asyncio.wait({write})
-                failure = None if write.cancelled() else write.exception()
-                if failure is not None:
-                    self._failed_write = failure
-                elif not write.cancelled():
-                    self._failed_write = None
-                    self._commit(record)
-                    await self._show_while_cancelled(record)
+            self._refuse_misfit(event)
+            resumes, self._resumes = self._resumes, False
+            if not resumes or isinstance(event, RunPickedUp | RunPaused):
+                await self._store(event, hook_errors)
+                return
+            kept: list[Exception] = [] if hook_errors is None else hook_errors
+            await self._store(RunResumed(attempt_id=uuid.uuid4().hex), kept)
+            await self._store(event, kept)
+        if hook_errors is None:
+            _raise_first(kept, self.run_id)
+
+    def _refuse_misfit(self, event: Event) -> None:
+        if self._failed_write is not None:
+            raise _RunUnusable(
+                f"run {self.run_id!r}: an earlier write to the journal failed, so this "
+                "arun writes nothing more. Call arun again: it reads the log back and "
+                "carries on from what was stored."
+            ) from self._failed_write
+        try:
+            self.state._check(event)  # changes nothing; _commit applies it once stored
+        except LogError as refused:
+            raise LogError(
+                f"run {self.run_id!r}: {event.type} cannot follow the log ({refused}), so "
+                f"it was not stored at seq {self._seq}. The log is as it was, and can "
+                "still be read and continued. This is a meshloop bug; please report it "
+                "with the run's log."
+            ) from refused
+
+    async def _store(self, event: Event, hook_errors: list[Exception] | None) -> None:
+        """``append`` for one event, with the lock held."""
+        record = Record(seq=self._seq, at=time.time(), event=event)
+        if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
+            self.costs.writing(record, event)
+        write = asyncio.ensure_future(self.agent.journal.append(self.run_id, record))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError as cancelled:
+            # The write goes on in its thread and may land. Wait for it, so the state
+            # never falls behind the log (the next append would reuse its seq), and a
+            # record that landed still reaches the observers; then let the cancellation
+            # through (CHAOS-12, SURF-11). Until the write is known to have landed the
+            # run counts as failed, so a second cancel that cuts this wait short still
+            # leaves no later append to reuse the seq.
+            self._failed_write = cancelled
+            await asyncio.wait({write})
+            failure = None if write.cancelled() else write.exception()
+            if failure is not None:
+                self._failed_write = failure
+            elif not write.cancelled():
+                self._failed_write = None
+                self._commit(record)
+                await self._show_while_cancelled(record)
+            raise
+        except BaseException as exc:
+            self._failed_write = exc
+            raise
+        self._commit(record)
+        try:
+            await self.agent._emit(self.run_id, record)
+        except Exception as exc:
+            if hook_errors is None:
                 raise
-            except BaseException as exc:
-                self._failed_write = exc
-                raise
-            self._commit(record)
-            try:
-                await self.agent._emit(self.run_id, record)
-            except Exception as exc:
-                if hook_errors is None:
-                    raise
-                hook_errors.append(exc)
+            hook_errors.append(exc)
 
     async def _show_while_cancelled(self, record: Record) -> None:
         try:
@@ -3576,6 +3936,31 @@ class _Run:
         if self.state.finished is not None:
             self.costs.end()
 
+    @contextlib.asynccontextmanager
+    async def storing_at_once(self) -> AsyncIterator[None]:
+        """While this holds, what a running call reports is written to the log at once."""
+        errors: list[Exception] = []
+        at_once = self.at_once = AtOnce(functools.partial(self._store_reported, errors))
+        try:
+            yield
+        except BaseException as exc:
+            # The writes that were refused after that one only follow it.
+            if at_once.failed is not None and _only_unusable(exc):
+                raise at_once.failed from at_once.failed.__cause__
+            raise
+        finally:
+            self.at_once = None
+            await at_once.close()
+        if at_once.failed is not None:
+            raise at_once.failed
+        _raise_first(errors, self.run_id)
+
+    async def _store_reported(self, errors: list[Exception]) -> None:
+        async with self.storing:
+            for amount in self.costs.take_unread():
+                cost = (amount.usd, amount.child_run_id)
+                await self.spend(amount.turn, amount.call_id, [cost], errors)
+
     def name_unstored_costs(self) -> None:
         """Log the amounts that this ``arun`` leaves in memory: a write failed or was cancelled,
         or they came in at the very end. If the process ends now, nothing else names them."""
@@ -3605,26 +3990,26 @@ class _Run:
         """The call's context. ``attempt`` counts the starts the log holds, plus the one
         about to happen: 1 for a call that never started, 2 for its first re-run. ``shares``:
         how many agents run side by side, and share what is left of the budget."""
-        left = self.budget_left()
+        state = self.state
+        left = left_for_agents(state, self.agent._limits(state), call.id, shares)
         gate = self.agent.guard or _NO_GATE
+        key = self.key_of(call, turn)
+        counted = state.child_costs.get(key) or 0.0
+        # Who has a share hands on no more than that, also to one agent alone.
+        together = shares > 1 or state.share_usd is not None
+        others = any(other.id != call.id for other in state.turns[turn - 1].pending)
         return ToolContext(
             run_id=self.run_id,
             call_id=call.id,
             turn=turn,
-            idempotency_key=self.key_of(call, turn),
+            idempotency_key=key,
             attempt=self.state.attempts[call.id] + 1,
-            budget_left_usd=left / shares if left is not None else None,
+            budget_left_usd=left,
             read_outside=gate.read_outside(self.state, call, self.agent.toolbox),
             _costs=self.costs.call(turn, call.id),
             _cancel=cancel,
+            _share=Share(counted, together, others, state.raised.budget_usd is not None),
         )
-
-    def budget_left(self) -> float | None:
-        """What is left of the run's budget: None without one, and 0.0 when nobody knows."""
-        budget = self.agent._limits(self.state).budget_usd
-        if budget is None:
-            return None
-        return max(0.0, budget - self.state.cost_usd) if self.state.cost_known else 0.0
 
     def key_of(self, call: ToolCall, turn: int) -> str:
         """The idempotency key ``call`` runs under. A copy of a call to an idempotent side
@@ -3660,6 +4045,18 @@ class _Run:
         return _run_result(self.agent, self.run_id, self.state)
 
 
+def _is_shared(parent: ToolContext | None) -> bool:
+    """Whether the call ``parent`` runs its agent beside others, which share a budget."""
+    return parent is not None and parent._share is not None and parent._share.together
+
+
+def _only_unusable(exc: BaseException) -> bool:
+    """Whether ``exc`` says only that an earlier write had failed."""
+    if isinstance(exc, BaseExceptionGroup):
+        return all(map(_only_unusable, exc.exceptions))
+    return isinstance(exc, _RunUnusable)
+
+
 def _fold(records: list[Record], run_id: str) -> RunState:
     """The state of a stored run, after checking that its records belong together. Checked
     here, not only in the JSONL reader, so a log from any journal written by a newer
@@ -3685,7 +4082,9 @@ def _run_result(agent: Agent, run_id: str, state: RunState) -> RunResult:
     may be running right now, so on its own it is no reason to call anyone. A run whose
     last model call failed in a way that may pass is ``provider_unavailable``."""
     finished, started = state.finished, state.started
-    waiting = tuple(state.child_waits.values()) if finished is None else ()
+    # A run that its budget ended names the agents that go on once that is raised (_stays_open).
+    open_calls = finished is None or finished.stop_reason is StopReason.BUDGET
+    waiting = tuple(state.child_waits.values()) if open_calls else ()
     unknown = tuple(c for c in state.cut_off_calls() if c.id not in state.child_waits)
     pending: tuple[ToolCall, ...] = ()
     reason: StopReason | None
@@ -3966,6 +4365,13 @@ def _fallbacks_of(provider: Provider) -> tuple[str, ...] | Literal["default"] | 
     return None
 
 
+def _attempts_of(provider: Provider) -> int:
+    """How often ``provider`` may send one call, by its optional ``max_retries``. One that does not
+    say so counts as one that sends it once (DESIGN.md, "Agents that call agents")."""
+    retries = getattr(provider, "max_retries", None)
+    return 1 + retries if type(retries) is int and retries > 0 else 1
+
+
 def _checked_count(name: str, value: int | None, least: int) -> int | None:
     """``value`` as a whole number of at least ``least``, or None (the setting is off)."""
     if value is None:
@@ -3996,7 +4402,7 @@ def _checked_seconds(name: str, value: float | None) -> float | None:
 def _stopping(step: _DecisionStep, stop: Finish) -> str:
     """What a person reads about a cut-off call that is not run again, since the run stops."""
     if step == "stop_run":
-        return f"not run again, because the run is stopping: {stop.error}"
+        return f"not run again, because the run was stopping: {stop.error}"
     return _STOPPING[stop.reason]
 
 
@@ -4048,6 +4454,63 @@ def _checked_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
     return checked
 
 
+def _warn_of_a_dear_call(state: RunState, call: ToolCall, outcome: ToolOutcome) -> None:
+    """Say so when a call cost more than its tool said it can (``max_cost_usd``): what counts
+    before the next call starts is then too little."""
+    most, spent = state.reported_by(call.id)
+    spent += sum(usd for usd in _own_costs(outcome) if usd is not None)
+    if most is not None and spent > most * (1 + 1e-9):
+        logger.warning(
+            "call %r of tool %r spent $%g, and its max_cost_usd is $%g: a budget can be passed by "
+            "the difference",
+            call.id,
+            call.name,
+            spent,
+            most,
+        )
+
+
+def _warn_of_a_lost_attempt(state: RunState, call: ToolCall, outcome: ToolOutcome) -> None:
+    """Say so when a call that was cut off has run again and turns out to be a paid one, whose tool
+    does not say what it can cost: the attempt before may have spent what no log has."""
+    most, _ = state.reported_by(call.id)
+    if state.attempts[call.id] < 2 or most is not None:
+        return
+    if all(usd == 0.0 for usd in _own_costs(outcome)) and not _reported_since_start(state, call):
+        return
+    logger.warning(
+        "call %r of paid tool %r was cut off and has run again. What the attempt before had spent "
+        "and not reported yet is in no log and no budget. Set max_cost_usd on the tool to count it",
+        call.id,
+        call.name,
+    )
+
+
+def _reported_since_start(state: RunState, call: ToolCall) -> bool:
+    """Whether the log holds a cost that the last attempt of ``call`` reported while it ran."""
+    for event in reversed(state.events):
+        if isinstance(event, ToolStarted) and event.call_id == call.id:
+            return False
+        if isinstance(event, ToolSpent) and event.call_id == call.id and not event.child_run_id:
+            return True
+    return False
+
+
+def _own_costs(outcome: ToolOutcome) -> list[float | None]:
+    """What the call itself spent, and not a run it started."""
+    costs = [*outcome.spent_before, (outcome.cost_usd, outcome.child_run_id)]
+    return [usd for usd, child in costs if child is None]
+
+
+def _ids(calls: Iterable[ToolCall]) -> set[str]:
+    return {call.id for call in calls}
+
+
+def _reads_results(hook: Hooks) -> bool:
+    """Whether ``hook`` has an ``on_tool_result`` of its own."""
+    return getattr(hook.on_tool_result, "__func__", None) is not Hooks.on_tool_result
+
+
 def _is_set(cancel: asyncio.Event | None) -> bool:
     return cancel is not None and cancel.is_set()
 
@@ -4093,9 +4556,10 @@ def _split_input(
 
 def _same_wait(now: WaitingChild, before: WaitingChild) -> bool:
     """Whether a poll found nothing new. Nobody knows why a child with no reason waits, and what
-    going on with it raised can differ each time (a lease's age), so its note does not count."""
+    going on with it raised can differ each time (a lease's age), so its note does not count. What
+    it holds does."""
     if now.stop_reason is None:
-        return (now.run_id, None) == (before.run_id, before.stop_reason)
+        now = now.model_copy(update={"note": before.note})
     return now == before
 
 

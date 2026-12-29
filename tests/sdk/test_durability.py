@@ -9,6 +9,7 @@ As in test_agent.py, every await sits under asyncio.timeout, so a bug fails inst
 """
 
 import asyncio
+import contextlib
 import errno
 import logging
 import os
@@ -65,6 +66,7 @@ from meshloop import (
 )
 from meshloop._controls import as_decisions
 from meshloop.agent import IDEMPOTENT_ATTEMPTS, MODEL_ATTEMPTS
+from meshloop.events import RunResumed
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
@@ -73,6 +75,10 @@ from meshloop.types import AssistantMessage, ModelResponse, SystemMessage, ToolM
 
 pytestmark = pytest.mark.asyncio
 
+OBSERVER_DOWN = (
+    "an on_event that raises each time keeps no cut-off run from going on: what the next process "
+    "did is stored before the exception reaches its caller"
+)
 TIMEOUT_S = 5.0  # every test takes well under a second; this only turns a hang into a failure
 
 
@@ -1504,7 +1510,7 @@ async def test_a_cut_off_call_is_reported_before_a_budget_ends_the_run(
     (asked,) = [e for e in paused.events if isinstance(e, OutcomeRequested)]
     assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN
     assert [c.id for c in paused.unknown_outcomes] == ["c1"]
-    assert "the run is stopping" in (asked.note or "")
+    assert "the run was stopping" in (asked.note or "")
     assert done.stop_reason is ends_as and says in (done.error or "")
     assert len(keys) == 1  # the charge never ran again
 
@@ -2796,3 +2802,144 @@ async def test_a_model_call_that_crashes_on_every_resume_ends_after_five_request
         result = await agent.arun(run_id="r")
     assert result.stop_reason is StopReason.ERROR and "sent 5 times" in (result.error or "")
     assert llm.calls_made == MODEL_ATTEMPTS
+
+
+# ---------------------------------------------------------------------------------------------
+# Another process goes on: run_resumed
+# ---------------------------------------------------------------------------------------------
+
+
+def _reads(journal, *steps, waits_for=None):
+    """An agent with two reads, one after the other. The second one hangs while told to."""
+
+    @tool
+    async def look_up(order: int) -> str:
+        """Look an order up."""
+        if order == 2 and waits_for is not None:
+            waits_for.set()
+            await asyncio.sleep(3600)
+        return f"order {order} is paid"
+
+    return Agent(
+        "fake", provider=FakeLLM(*steps), tools=[look_up], journal=journal, max_parallel_tools=1
+    )
+
+
+async def test_the_log_says_once_where_another_process_went_on():
+    """The process dies in the second of two reads. The next one writes run_resumed before the first thing it stores, and only then. One that dies as well before it stores anything leaves nothing."""
+    journal = MemoryJournal()
+    asks = calls(call("look_up", {"order": 1}, id="c1"), call("look_up", {"order": 2}, id="c2"))
+    for steps in ([asks], []):
+        hangs = asyncio.Event()
+        doomed = asyncio.create_task(
+            _reads(journal, *steps, waits_for=hangs).arun("Paid?", run_id="r")
+        )
+        async with asyncio.timeout(TIMEOUT_S):
+            await hangs.wait()
+        doomed.cancel()
+        await asyncio.gather(doomed, return_exceptions=True)
+        left = [record.event.type for record in await journal.load("r")]
+        assert left == ["run_started", "model_requested", "model_responded", "tool_finished"]
+    done = await _reads(journal, "Both are.").arun(run_id="r")
+    assert done.answer == "Both are."
+    assert [event.type for event in done.events[4:]] == [
+        "run_resumed",
+        "tool_finished",
+        "model_requested",
+        "model_responded",
+        "run_finished",
+    ]
+
+
+async def test_a_run_that_only_waits_is_not_filled_with_resumes():
+    """Whoever polls a run that waits for an agent stores nothing. A run that paused for a person says so itself, and one that was cut off between two replies has no open call: neither gets a run_resumed."""
+
+    @tool(requires_approval=True)
+    def pay() -> str:
+        """Pay."""
+        return "paid"
+
+    journal = MemoryJournal()
+    clerk = Agent("fake", provider=FakeLLM(calls(call("pay")), "ok"), tools=[pay], journal=journal)
+    asks = calls(call("clerk", {"input": "pay"}, id="c1"))
+    boss = Agent(
+        "fake",
+        provider=FakeLLM(asks, "done"),
+        tools=[clerk.as_tool("clerk", "Pays.")],
+        journal=journal,
+    )
+    waits = await boss.arun("go", run_id="r")
+    log = await journal.load("r")
+    for _ in range(3):
+        assert (await boss.arun(run_id="r")).stop_reason is StopReason.NEEDS_APPROVAL
+    assert await journal.load("r") == log
+    (child,) = waits.waiting_children
+    paused = await clerk.aget(child.run_id)
+    asked = {one.id: True for one in paused.pending_approvals}
+    done = await clerk.arun(run_id=child.run_id, approvals=asked)
+    assert "run_resumed" not in [event.type for event in done.events]  # after run_paused
+    ended = await boss.arun(run_id="r")
+    types = [event.type for event in ended.events]
+    assert ended.answer == "done" and types.count("run_resumed") == 1
+    assert types[len(log)] == "run_resumed"
+    for cut in (1, 2):  # no reply yet, so no call is open
+        left = MemoryJournal()
+        for record in log[:cut]:
+            await left.append("r", record)
+        alone = Agent(
+            "fake", provider=FakeLLM("hi"), tools=[clerk.as_tool("clerk", "Pays.")], journal=left
+        )
+        assert "run_resumed" not in [e.type for e in (await alone.arun(run_id="r")).events]
+
+
+@pytest.mark.proof(OBSERVER_DOWN)
+@pytest.mark.parametrize("broken", ["down", "knows no run_resumed"])
+async def test_an_observer_that_fails_does_not_keep_a_run_from_going_on(broken):
+    """A payment was cut off, and whoever watches the log is down, or does not know run_resumed. Each arun stored that it went on, raised, and stored nothing else: a person was never asked, and what one reported was lost."""
+    paid = asyncio.Event()
+
+    def agent(*steps, watched=False, hangs=False):
+        @tool(side_effect=True)
+        async def pay() -> str:
+            """Pay."""
+            if hangs:
+                paid.set()
+                await asyncio.sleep(3600)
+            return "paid"
+
+        def watch(run_id, record):
+            if broken == "down" or record.event.type == "run_resumed":
+                raise OSError("the exporter is down")
+
+        on_event = watch if watched else None
+        return Agent(
+            "fake", provider=FakeLLM(*steps), tools=[pay], journal=journal, on_event=on_event
+        )
+
+    journal = MemoryJournal()
+    doomed = asyncio.create_task(
+        agent(calls(call("pay", id="c1")), hangs=True).arun("Go.", run_id="r")
+    )
+    async with asyncio.timeout(TIMEOUT_S):
+        await paid.wait()
+    doomed.cancel()
+    await asyncio.gather(doomed, return_exceptions=True)
+    with pytest.raises(OSError, match="exporter"):
+        await agent(watched=True).arun(run_id="r")
+    kinds = [record.event.type for record in await journal.load("r")]
+    assert kinds[-2:] == ["run_resumed", "outcome_requested"]
+    with contextlib.suppress(OSError):
+        await agent(watched=True).arun(run_id="r")
+    with contextlib.suppress(OSError):
+        await agent("Done.", watched=True).arun(run_id="r", outcomes={"c1": "It was paid."})
+    done = await agent("Done.").arun(run_id="r")
+    assert done.answer == "Done."
+    kinds = [event.type for event in done.events]
+    assert kinds.count("run_resumed") == 1 and kinds.count("tool_finished") == 1
+
+
+async def test_a_resume_with_no_open_call_is_refused():
+    """No arun writes it there, so a log that holds one there is damaged."""
+    state = RunState.from_events([start("f")])
+    with pytest.raises(LogError, match="no call of the last reply is open"):
+        state.apply(RunResumed(attempt_id="x"))

@@ -23,8 +23,10 @@ from meshloop import (
     Usage,
     tool,
 )
+from meshloop.context import Compaction
 from meshloop.prompt import build_request, prefix_break_cause
 from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.tools import ToolResult
 from meshloop.types import AssistantMessage, ModelCost, ModelRequest, ModelUsage, UserMessage
 
 TIMEOUT_S = 5.0
@@ -442,6 +444,34 @@ async def test_an_attempt_lost_in_an_answered_call_is_in_the_cost_and_in_no_mode
     (reserved,) = [e.reserved_usd for e in result.events if isinstance(e, ModelRequested)]
     assert part.cost_usd == DEAR.cost(PART)
     assert result.cost_usd == pytest.approx(part.cost_usd + reserved)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usable", [True, False])
+async def test_a_summary_is_in_its_models_part_and_a_tool_in_none(usable: bool):
+    """Three summaries of $0.0222 were in the run's cost and in no model's part, while the docstring said that the parts add up. A summary call is a model call, also when its reply cannot be used; what a tool spent is no model's (COST-N5)."""
+
+    @tool
+    def look() -> ToolResult:
+        """Look."""
+        return ToolResult("found " * 2_000, cost_usd=0.5)
+
+    summary = reply("They looked." if usable else "", cost_usd=0.02, model="m")
+    result = await run(
+        FakeLLM(
+            calls(call("look"), cost_usd=0.01, model="m"),
+            summary,
+            reply("done", cost_usd=0.01, model="m"),
+        ),
+        tools=[look],
+        prices={"m": DEAR},
+        max_context_tokens=100_000,
+        compaction=Compaction(trigger=1e-6, keep_turns=0, max_summary_tokens=100),
+    )
+    assert result.ok and bool(result.compactions) is usable
+    (part,) = result.cost_by_model
+    assert part.cost_usd == pytest.approx(0.01 + 0.02 + 0.01)
+    assert result.cost_usd == pytest.approx(part.cost_usd + 0.5)
 
 
 @pytest.mark.asyncio

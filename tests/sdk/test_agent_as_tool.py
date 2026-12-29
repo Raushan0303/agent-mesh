@@ -10,6 +10,7 @@ or waits on a clock.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -404,6 +405,26 @@ async def test_a_copy_of_a_call_whose_run_is_gone_does_not_block_the_run():
     ended = {e.call_id: (e.error, e.output) for e in events_of(done, ToolFinished)}
     assert ended["ask1"] == (None, "The bill is paid.")
     assert ended["ask2"][0] == "blocked" and "copy of an earlier one" in ended["ask2"][1]
+
+
+@pytest.mark.proof(ONE_PAYMENT)
+async def test_two_calls_with_the_same_task_in_one_reply_share_one_run_and_its_answer():
+    """The second call went on with the run of the first, which "belongs to" the first: a ReplayError, in every later arun too."""
+
+    class Twice:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            if request.messages[-1].role == "tool":
+                return reply("done", cost_usd=0.0)
+            same = {"input": "Pay bill b1."}
+            asks = [call("billing", same, id=f"ask{n}") for n in (1, 2)]
+            return calls(*asks, cost_usd=0.0)
+
+    desk = Desk(reply("Bill b1 is paid."))
+    desk.model = Twice()  # type: ignore[assignment]
+    done = await desk.run()
+    assert done.ok and len(desk.payments) == 1 and len(desk.journal.run_ids()) == 2
+    first, second = events_of(done, ToolFinished)
+    assert first.error is None and first.output == second.output
 
 
 async def _nap(_seconds: float) -> None:
@@ -998,6 +1019,18 @@ async def test_the_childs_run_belongs_to_one_call():
     other = ToolContext(run_id="q", call_id="c", turn=1, idempotency_key="k")
     with pytest.raises(ReplayError, match="belongs to call 'c' of run 'p'"):
         await child.arun("go", parent=other)
+
+
+async def test_another_call_of_the_same_run_cannot_go_on_with_it_either():
+    """Only a copy of the call can: an identical one of the same reply, which has the same key. A tool that hands its own call and the id of that run to the child is refused, though both belong to one run."""
+    child = researcher(0.0)
+    ctx = ToolContext(run_id="p", call_id="c", turn=1, idempotency_key="k")
+    first = await bounded(child.arun("go", parent=ctx))
+    copy = dataclasses.replace(ctx, call_id="d")
+    assert await child.arun("go", parent=copy) == first
+    other = dataclasses.replace(ctx, call_id="d", idempotency_key="another")
+    with pytest.raises(ReplayError, match="belongs to call 'c' of run 'p'"):
+        await child.arun("go", run_id="k", parent=other)
 
 
 async def test_a_child_that_forgets_its_runs_is_refused_when_the_caller_keeps_its_own(

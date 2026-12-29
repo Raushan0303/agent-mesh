@@ -3,6 +3,7 @@
 * golden-v1-shapes-verified.jsonl: tool_finished.verdict, .verdict_note and .verified, and the
   error kind "did_not_happen".
 * golden-v1-shapes-picked-up.jsonl: run_picked_up, twice in a row and once by hand.
+* golden-v1-shapes-resumed.jsonl: run_resumed, between two calls of one reply.
 * golden-v1-shapes-stored-verdict.jsonl: tool_output_stored.verdict, .verdict_note and .verified.
 
 This script is how the logs were made; it never runs in the tests. A golden log is never
@@ -131,8 +132,47 @@ async def picked_up(target: Path) -> None:
         shutil.copyfile(journal.path(target.stem), target)
 
 
+async def resumed(target: Path) -> None:
+    """The worker dies in the second of two reads. Another one reads that one again."""
+    stuck = asyncio.Event()
+
+    def agent(journal: JsonlJournal, *steps: Any, hangs: bool) -> Agent:
+        @tool
+        async def look_up(order: int) -> str:
+            """Look an order up."""
+            if hangs and order == 2:
+                stuck.set()
+                await asyncio.sleep(3600)
+            return f"order {order} is paid"
+
+        return Agent(
+            "fake",
+            provider=FakeLLM(*steps),
+            tools=[look_up],
+            journal=journal,
+            max_parallel_tools=1,  # so the first result is stored when the second starts
+        )
+
+    asks = calls(call("look_up", {"order": 1}, id="c1"), call("look_up", {"order": 2}, id="c2"))
+    with tempfile.TemporaryDirectory() as scratch:
+        journal = JsonlJournal(scratch)
+        first = agent(journal, asks, hangs=True)
+        worker = asyncio.create_task(first.arun("Are they paid?", run_id=target.stem))
+        await stuck.wait()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        result = await agent(journal, reply("Both are."), hangs=False).arun(run_id=target.stem)
+        assert result.stop_reason is StopReason.ANSWER, result
+        shutil.copyfile(journal.path(target.stem), target)
+
+
 async def main(folder: Path) -> None:
-    logs = {"verified": verified, "picked-up": picked_up, "stored-verdict": stored_verdict}
+    logs = {
+        "verified": verified,
+        "picked-up": picked_up,
+        "stored-verdict": stored_verdict,
+        "resumed": resumed,
+    }
     for name, write in logs.items():
         target = folder / f"{PREFIX}{name}.jsonl"
         if not target.exists():

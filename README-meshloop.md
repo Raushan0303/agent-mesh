@@ -363,11 +363,17 @@ the work happens once, whatever goes wrong:
 | needs an approval, or a person must say what a cut-off call did | It pauses with the same stop reason. Continue the runs in `result.waiting_children` with their agent, then your run. |
 | was cut off, and your run asks a person what the call did | `result.error` names the run. Continue it (or `scan` does), then your run, which reads how it ended. While it is open, `outcomes=` for the call is refused. |
 | lost its provider | It ends with `provider_unavailable`. Call `run(run_id=...)` again later: that continues both. |
-| ended without an answer (its budget, an error, a refusal) | The model reads an error that says what was already done. If that changed the outside world, the next call of the same tool waits for a person. |
+| used up what your run gave it of its budget | It goes on, in the same run, when your run has more to give: once the agents beside it are done, or after you raise your run's budget. |
+| ended without an answer (a limit of its own, an error, a refusal) | The model reads an error that says what was already done. If that changed the outside world, the next call of the same tool waits for a person. |
 | is driven by someone else, or cannot be read | `run` raises (`RunBusyError`, `StorageError`). Call it again later. |
 
 What the other agent spends counts in your run's cost and budget, and its budget is the smaller of
-its own and what your run has left. A cancel of your run ends it too.
+its own and what your run has left. Agents that run side by side get an equal part each, and make no
+model call that could take them past it. An agent whose part is too small for its next call goes on
+when all the others of that reply are done, so it also waits while one of them waits for a person.
+Tools with a `max_cost_usd` in the same reply run before the agents, which share what is then left.
+Raise the budget of your own run, not of the other agent's: your raise reaches it, and one that has
+ended refuses a raise of its own. A cancel of your run ends it too.
 
 Do not write this tool by hand as `return (await billing.arun(task)).answer`. When billing pauses,
 or its provider is down, or its budget runs out, `answer` is `None`. The model reads `null` and asks
@@ -564,9 +570,23 @@ reply is lost in a crash still counts. To work out a reservation, the agent need
 for the model and `max_output_tokens`. Without them, it warns when it is made. With no
 price and a provider that reports no cost, it raises `ConfigError` instead.
 
-A new call is made only while the spend is under the budget. So a run goes over its budget
-by its last call at most: one reservation for each attempt the provider made for that call.
-[DESIGN.md](DESIGN.md) gives the exact rules and their limits.
+Nothing new starts once the spend has reached the budget. So a run goes over it by what was
+running at that moment, and no more:
+
+| What was running | Over the budget by, at most |
+|---|---|
+| a model call | that call's worst case: one reservation for each attempt the provider made |
+| tool calls that report what they spend | what those calls cost. Up to `max_parallel_tools` (16) run at once, or a whole reply's with `None` |
+| tool calls that say their most (`max_cost_usd=`) | one of them, however many run at once, also when the same reply asks for agents |
+| agents side by side (`as_tool`) | one model call with its attempts, as for one agent alone, also while some of them wait for a person, and after a crash. What tools without `max_cost_usd` cost, theirs or beside them, comes on top |
+
+Agents side by side need to know how often their provider may try again: `OpenAICompatProvider` and
+`AnthropicProvider` say so (`max_retries`). With a provider of your own that retries and does not say
+so, each agent can go over by its extra attempts.
+
+A sync tool that timed out can go on spending in its thread, and that comes on top. A model call
+with no known worst case has no bound. [DESIGN.md](DESIGN.md#budget-reservations-and-crashes) gives
+the exact rules and their limits.
 
 Some models charge more for a long prompt. Give such a price its steps, and the budget holds past
 them too:
@@ -594,6 +614,9 @@ haiku = Price(
 shows how the same question asked twice costs once. meshloop has no price table of its own and no
 semantic cache: [ADR 0001](adr/0001-usage-and-cost.md#non-goals) says why, and what to do instead.
 
+The budget also covers the agents that a run calls. The limits that count (`max_turns`,
+`max_tool_calls`, `loop_limit`) do not: each agent has its own, so set them on each one.
+
 `max_turns=` limits the model calls, `max_tool_calls=` the tool calls a run may ask for, and
 `max_context_tokens=` the size of a request. A run that one of these or the budget ended keeps its log. Resuming it
 gives the same end again, also from an agent with a higher limit. To let it go on, say so, and
@@ -612,15 +635,26 @@ print(result.answer)
 journal.close()
 ```
 
+That holds for an agent your run had called, too: the budget stopped it in the middle of its work,
+and the raise goes on with that same work.
+
 A run that ended `context_full` goes on the same way. Give its agent `compaction=Compaction()`
 ([Long runs](#long-runs)) and pass `raise_limits=RunLimits(max_context_tokens=...)` with the size of the model's
 window, also when the run had no such limit or already had this one.
 
-A tool that spends money says so, and its cost counts too. The agent learns of it after it is
-spent, so it can add the cost of the tools that were running to what the run goes over by. A sync
-tool that timed out goes on in its thread: what it spends counts from the run's next step, and after
-the run has ended it is only logged, as a WARNING. Give a paid tool a `timeout_s` that it can keep.
-If the log cannot be written, the cost is kept in memory: call `arun` again in the same process.
+A tool that spends money says so, and its cost counts too. Report each paid request as soon as it is
+paid: `ctx.report_cost(usd)` returns once the run's log holds the amount, so a crash a moment later
+does not lose it. In an async tool, write `await ctx.report_cost(usd)`. A cost given with the result
+(`ToolResult`) is in the log only when the call is over.
+
+Say the most one call can cost with `max_cost_usd=`, if you know it. The run counts that much as
+spent from before the call starts until it ends. So a call that a crash or a timeout cut off counts
+for its most, and calls that run together cannot each pass the budget.
+
+A sync tool that timed out goes on in its thread: what it spends counts from the run's next step,
+and after the run has ended it is only logged, as a WARNING. Give a paid tool a `timeout_s` that it
+can keep. If the log cannot be written, the cost is kept in memory: call `arun` again in the same
+process.
 
 ```python
 from meshloop import ToolContext, tool
@@ -633,9 +667,9 @@ def search(query: str) -> ToolResult:
     return ToolResult(f"results for {query}", cost_usd=0.005)
 
 
-@tool
+@tool(max_cost_usd=0.05)
 def research(topic: str, ctx: ToolContext) -> str:
-    """Several paid queries. Each is reported once it is paid, so it counts even if a later one fails."""
+    """Several paid queries. Each is in the log once it is paid, so it counts even after a crash."""
     if ctx.budget_left_usd is not None and ctx.budget_left_usd < 0.05:
         return "There is not enough budget left for this."
     for _ in range(10):

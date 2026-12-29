@@ -5,13 +5,15 @@ key. That key is the same whenever the call runs again (a crash, a pause, a poll
 goes on with the run it started and never starts a second one. What the other agent did is in
 that log, so nobody has to guess it.
 
-A call ends in one of three ways:
+A call ends in one of four ways:
 
 * the agent answered: the answer is the result;
 * it ended without an answer (its budget, an error, a refusal): the result is an error, which
   says why, and what had already been done (``ChildFailed``);
 * it is not over (it waits for a person, or for its provider): there is no result, and the run
-  that made the call pauses too (``ChildWaits``).
+  that made the call pauses too (``ChildWaits``);
+* it used up what the calling run gave it of its budget: that is no result either. It goes on from
+  where it stopped as soon as there is more to give (``_shares.py``).
 
 A cancel of the run that made the call reaches the agent's run too, and ends it.
 
@@ -26,6 +28,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any
 
+from ._shares import left_to_spend, stopped_by_its_caller
 from .events import ToolFinished, WaitingChild
 from .result import RunResult
 from .state import RunState
@@ -41,6 +44,7 @@ from .tools import (
     _of_child,
     _outcome,
     _with_costs,
+    idempotency_key,
 )
 from .types import StopReason
 
@@ -65,6 +69,8 @@ _PARAMETERS: dict[str, Any] = {
 }
 # Results that say the tool never ran.
 _NOT_RUN = ("unknown_tool", "bad_arguments", "denied", "blocked")
+# The note of a wait for a run that stopped without a word: only its process can tell more.
+CUT_OFF = "it is running, or cut off"
 _SHOWN_CALLS = 10  # how many finished side effects an error names
 _SHOWN_CHARS = 300  # how much of each one's arguments, and of its result
 
@@ -125,11 +131,67 @@ class AgentTool(Tool):
             # Another caller drives the run, its log cannot be written, its settings changed:
             # whatever it is, the run is still there, and an error here would make the model ask
             # for the same work again, in a new run.
-            await self._report_cost(ctx)
+            stands = await self._report_cost(ctx)
             note = f"going on with it raised {_exception_text(exc)}"
             started = await self._may_have_started(ctx)
-            raise ChildWaits(self._waiting(ctx, None, note), exc, started=started) from None
+            waits = self._waiting(ctx, stands, None, note)
+            raise ChildWaits(waits, exc, started=started) from None
+        if self._is_short(result) and self._may_get_more(result, ctx):
+            ctx.report_cost(result.cost_usd, child_run_id=result.run_id)
+            raise ChildWaits(self._waiting(ctx, result, StopReason.BUDGET, result.error))
         return self._answer(result, ctx)
+
+    def _is_short(self, result: RunResult) -> bool:
+        """Whether the run ended because it had used up what the calling run gave it."""
+        if result.stop_reason is not StopReason.BUDGET:
+            return False
+        return stopped_by_its_caller(RunState.from_events(list(result.events)), self.agent.limits)
+
+    def _may_get_more(self, result: RunResult, ctx: ToolContext) -> bool:
+        """Whether the calling run can go on with a run that used up what it was given. Not when
+        that run was alone, had all there is for it, and still did nothing: then it has ended for
+        good. One that waited for a person meanwhile ran under what it was given before, so it is
+        asked whether what there is now would let it go on."""
+        share, left = ctx._share, ctx.budget_left_usd
+        if share is None or left is None:
+            return False
+        did_something = result.cost_usd is None or result.cost_usd > share.counted_usd
+        if share.together or left == 0.0 or did_something:
+            return True
+        return self.agent._more_for(RunState.from_events(list(result.events)), ctx) is not None
+
+    async def short(self, ctx: ToolContext) -> tuple[float | None, WaitingChild] | None:
+        """For a call whose run used up what it was given: its cost, and the wait to store. None
+        for any other, and when its log cannot be read."""
+        try:
+            stands = await self.stands(ctx)
+        except Exception:
+            return None
+        if stands is None or stands[1] is None or stands[1].stop_reason is not StopReason.BUDGET:
+            return None
+        return stands[0], stands[1]
+
+    async def stands(
+        self, ctx: ToolContext, *, below: bool = False
+    ) -> tuple[float | None, WaitingChild | None] | None:
+        """What the call's run has cost by its log, and the wait to store when it is not over (one
+        that used up what it was given is not). None: there is no such run. Raises what the
+        journal raises. ``below``: by the logs of its own agents too."""
+        result = await self.agent.aget(ctx.idempotency_key)
+        if result is None:
+            return None
+        if self._is_short(result):
+            return result.cost_usd, self._waiting(ctx, result, StopReason.BUDGET, result.error)
+        if result.finished:
+            return result.cost_usd, None
+        waits = self._waiting(ctx, result, result.stop_reason, _why_open(result))
+        if not below:
+            return result.cost_usd, waits
+        cost = await _cost_with_agents(result, self.agent)
+        if waits.holds_usd is not None:  # what its agents have spent, it no longer holds
+            more = math.inf if cost is None else cost - (result.cost_usd or 0.0)
+            waits = waits.model_copy(update={"holds_usd": max(0.0, waits.holds_usd - more)})
+        return cost, waits
 
     async def look(self, ctx: ToolContext) -> ToolOutcome | None:
         """How the call's run stands, read from its log and without driving it: the outcome the
@@ -179,29 +241,82 @@ class AgentTool(Tool):
     def _answer(self, result: RunResult, ctx: ToolContext) -> str:
         ctx.report_cost(result.cost_usd, child_run_id=result.run_id)
         if not result.finished:
-            note = result.error if result.stop_reason is not None else "it is running, or cut off"
-            raise ChildWaits(self._waiting(ctx, result.stop_reason, note))
+            raise ChildWaits(self._waiting(ctx, result, result.stop_reason, _why_open(result)))
         if result.stop_reason is StopReason.ANSWER:
             return result.answer or ""
         text, acted = _failure(result, self.agent)
         raise ChildFailed(text, acted=acted)
 
     def _waiting(
-        self, ctx: ToolContext, reason: StopReason | None, note: str | None
+        self,
+        ctx: ToolContext,
+        result: RunResult | None,
+        reason: StopReason | None,
+        note: str | None,
     ) -> WaitingChild:
         return WaitingChild(
-            call_id=ctx.call_id, run_id=ctx.idempotency_key, stop_reason=reason, note=note
+            call_id=ctx.call_id,
+            run_id=ctx.idempotency_key,
+            stop_reason=reason,
+            note=note,
+            holds_usd=self._held(ctx, result),
         )
 
-    async def _report_cost(self, ctx: ToolContext) -> None:
+    def _held(self, ctx: ToolContext, result: RunResult | None) -> float | None:
+        """What the run may still spend, whoever goes on with it, so that no other call of the
+        reply is given it. None: there is no other, or the run used it up and ended. ``result``:
+        how it stands, or None when nobody can say."""
+        share = ctx._share
+        if share is None or ctx.budget_left_usd is None or not (share.together or share.others):
+            return None
+        if result is None:
+            return ctx.budget_left_usd
+        if result.finished:
+            return None
+        state = RunState.from_events(list(result.events))
+        return left_to_spend(state, self.agent._limits(state)) or 0.0
+
+    async def _report_cost(self, ctx: ToolContext) -> RunResult | None:
         """What the run has cost by its log, for a call that got no result out of it. A log that
         cannot be read now is read again when the call goes on."""
         try:
             result = await self.agent.aget(ctx.idempotency_key)
         except Exception:
-            return
+            return None
         if result is not None:
             ctx.report_cost(result.cost_usd, child_run_id=result.run_id)
+        return result
+
+
+async def _cost_with_agents(result: RunResult, agent: Agent) -> float | None:
+    """What a run has cost, with what its agents have spent and its own log does not say yet: a
+    process can die between the two writes, and a caller that ends before that run goes on would
+    report too little. None: nobody knows."""
+    state = RunState.from_events(list(result.events))
+    cost, last, started = result.cost_usd, state.last_turn, state.started
+    if cost is None or result.finished or last is None or started is None:
+        return cost
+    keys: set[str] = set()  # a copy of a call can share its run
+    for call in last.pending:
+        tool, begun = agent.toolbox.get(call.name), state.started_calls.get(call.id)
+        own = idempotency_key(started.run_id, call.id, started.nonce)
+        key = own if begun is None else begun.idempotency_key
+        if not isinstance(tool, AgentTool) or key in keys:
+            continue
+        keys.add(key)
+        child = await tool.agent.aget(key)
+        if child is None:
+            continue
+        spent = await _cost_with_agents(child, tool.agent)
+        if spent is None:
+            return None
+        cost += spent - (state.child_costs.get(key) or 0.0)
+    return max(0.0, cost)
+
+
+def _why_open(result: RunResult) -> str | None:
+    """Why a run that is not over goes no further by itself, for the note of its wait."""
+    return result.error if result.stop_reason is not None else CUT_OFF
 
 
 def _acts(agent: Agent) -> bool:

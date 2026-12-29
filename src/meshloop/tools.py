@@ -63,12 +63,13 @@ from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerati
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError, to_jsonable_python
 
-from ._costs import CallCosts, ToolCost, checked_cost, log_uncounted
+from ._costs import CallCosts, Stored, ToolCost, checked_cost, log_uncounted
 from ._first_checks import did_nothing_yet, first_checks
 from ._first_step import nothing_else_done
 from ._outcomes import did_nothing, may_have_acted
 from ._own_code import remember
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
+from ._shares import Share
 from .errors import ConfigError
 from .events import ToolErrorKind, WaitingChild
 from .types import StopReason, StopRun, ToolCall, ToolSchema, clean_text
@@ -132,13 +133,15 @@ class ToolResult:
 
 
 class _Tied:
-    """What ties a ``ToolContext`` to its run: where its costs go, and the run's cancel. Not
-    fields of it, so ``asdict``, ``==``, ``repr`` and a copy see the call's facts alone. They are
-    ``InitVar``s of it, which ``dataclasses.replace`` hands on to the context it makes."""
+    """What ties a ``ToolContext`` to its run: where its costs go, the run's cancel, and what an
+    agent that the call runs may spend. Not fields of it, so ``asdict``, ``==``, ``repr`` and a
+    copy see the call's facts alone. They are ``InitVar``s of it, which ``dataclasses.replace``
+    hands on to the context it makes."""
 
-    __slots__ = ("_cancel", "_costs")
+    __slots__ = ("_cancel", "_costs", "_share")
     _costs: CallCosts
     _cancel: asyncio.Event | None  # ``arun(cancel=)``: stopping a run stops its agents too
+    _share: Share | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,25 +191,32 @@ class ToolContext(_Tied):
     _: KW_ONLY
     _costs: InitVar[CallCosts | None] = None
     _cancel: InitVar[asyncio.Event | None] = None
+    _share: InitVar[Share | None] = None
 
-    def __post_init__(self, _costs: CallCosts | None, _cancel: asyncio.Event | None) -> None:
+    def __post_init__(
+        self, _costs: CallCosts | None, _cancel: asyncio.Event | None, _share: Share | None
+    ) -> None:
         object.__setattr__(self, "_costs", CallCosts() if _costs is None else _costs)
         object.__setattr__(self, "_cancel", _cancel)
+        object.__setattr__(self, "_share", _share)
 
     def __reduce__(self) -> tuple[Any, ...]:
         # A lock and an event cannot be pickled, and in another process they would mean nothing.
         facts = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         return _copied_context, (type(self), facts)
 
-    def report_cost(self, usd: float | None, *, child_run_id: str | None = None) -> None:
+    def report_cost(self, usd: float | None, *, child_run_id: str | None = None) -> Stored:
         """Say that the call has just spent ``usd``, on top of what it reported before. It
-        counts in the run's cost and its budget even if the call then fails or times out. What
-        a thread reports after its call timed out counts from the run's next step on, and a hook
-        may report as well.
+        counts in the run's cost and its budget even if the call then fails or times out, or its
+        process is killed: in a sync tool, the run's log holds the amount when this returns. In
+        async code write ``await ctx.report_cost(...)`` for the same; without the ``await`` it is
+        stored a moment later. Each report is one write to the log, so report what a request
+        cost, not each token. (A log that takes over 5 seconds to answer does not hold up a tool.)
 
-        Two amounts are not counted: one that comes after the run has ended, which is logged as
-        a WARNING, and one that is not in the log yet when the process dies, or when the run goes
-        on in another process. A write to the log that fails or is cancelled loses nothing.
+        What a thread reports after its call timed out counts from the run's next step on, and a
+        hook may report as well. Those two are in the log from that step on, not at once. An
+        amount that comes after the run has ended is not counted: a WARNING names it. A write to
+        the log that fails or is cancelled loses nothing, as long as the process lives.
 
         ``child_run_id``: a run the call started or continued; ``usd`` is then all that run has
         cost, and replaces an earlier report of it. None as ``usd``: an unknown amount."""
@@ -215,6 +225,24 @@ class ToolContext(_Tied):
         if not self._costs.add(cost, clean_text(named) if named else None):
             why = "its run has ended, or this is a copy of its context, as in a forked process"
             log_uncounted(cost, self.call_id, why)
+            return Stored()
+        at_once = self._costs.at_once
+        if at_once is None:
+            return Stored()
+        if _on_an_event_loop():
+            at_once.soon()
+            return Stored(at_once)
+        at_once.wait()
+        return Stored()
+
+
+def _on_an_event_loop() -> bool:
+    """Whether this thread runs one, which must not be held up."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 # ``dataclasses.replace`` reads an InitVar that has a default from the instance. The class would
@@ -383,6 +411,11 @@ class Tool:
     acts on them at every step, so a flag that changed later would make it act against the
     record. Assigning one raises ``AttributeError``.
 
+    ``max_cost_usd``: the most one call can cost, for a tool that spends money and says what
+    (``ToolContext.report_cost``). The run counts it as spent from before the call starts until the
+    call has ended, so a call whose process is killed is in the run's cost, and calls that run at
+    the same time cannot pass a budget by more than one of them. None: not known.
+
     ``key_valid_s``: for an ``idempotent`` tool, how many seconds the receiver remembers a key
     (24 hours unless you say otherwise; None: for ever). It is a fact about the receiver, not a
     rule of the run, so like ``timeout_s`` it is not in the fingerprint.
@@ -407,6 +440,7 @@ class Tool:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         verify: Verifier | None = None,
+        max_cost_usd: float | None = None,
     ) -> None:
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ConfigError(f"tool name {name!r} must be 1-64 letters, digits, '_' or '-'")
@@ -430,6 +464,7 @@ class Tool:
         self.timeout_s = _positive_seconds(name, timeout_s)
         self.max_output_chars = _positive_count(name, max_output_chars)
         self._verify = _checked_verifier(name, verify, self.side_effect)
+        self.max_cost_usd = _amount_or_none(name, max_cost_usd)
 
     @property
     def requires_approval(self) -> bool:
@@ -524,6 +559,21 @@ def _positive_seconds(name: str, value: object, setting: str = "timeout_s") -> f
     return seconds
 
 
+def _amount_or_none(name: str, value: object) -> float | None:
+    """``max_cost_usd`` as an amount of USD, or a ConfigError."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ConfigError(f"tool {name!r}: max_cost_usd must be an amount in USD, not {value!r}")
+    try:
+        amount = float(value)
+    except (OverflowError, ValueError):
+        amount = math.nan
+    if not (math.isfinite(amount) and amount >= 0):
+        raise ConfigError(f"tool {name!r}: max_cost_usd must be 0 or more, not {value!r}")
+    return amount
+
+
 def _positive_count(name: str, max_output_chars: object) -> int:
     """``max_output_chars`` as an int, or a ConfigError: ``cap`` slices text with it."""
     try:
@@ -601,6 +651,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         verify: Verifier | None = None,
+        max_cost_usd: float | None = None,
     ) -> None:
         target = _function_of(fn)
         # Copy the function's name, docstring and signature (through __wrapped__), never its
@@ -638,6 +689,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
             verify=verify,
+            max_cost_usd=max_cost_usd,
         )
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -712,6 +764,7 @@ def tool(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     verify: Verifier | None = None,
+    max_cost_usd: float | None = None,
 ) -> Callable[[Callable[_P, _R]], FunctionTool[_P, _R]]: ...
 
 
@@ -728,6 +781,7 @@ def tool(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     verify: Verifier | None = None,
+    max_cost_usd: float | None = None,
 ) -> FunctionTool[_P, _R] | Callable[[Callable[_P, _R]], FunctionTool[_P, _R]]:
     """Turn a function into a tool. Use as ``@tool`` or ``@tool(requires_approval=True)``.
 
@@ -765,6 +819,9 @@ def tool(
     * ``verify``: for a side effect, a function ``(arguments, ctx)`` that asks the outside
       system whether the call happened, and returns a verdict of ``meshloop.verify``. It is
       asked after the call, and before a person is asked about one that was cut off.
+    * ``max_cost_usd``: the most one call can cost, for a tool that reports what it spends
+      (``ToolContext.report_cost`` or ``ToolResult``). It counts as spent from before the call
+      starts until its real cost is known, so a crash in the middle of a call loses no money.
 
     The settings are fixed once the tool is made. Calling the tool still calls the
     function, and type checkers see the function's own signature.
@@ -782,6 +839,7 @@ def tool(
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
             verify=verify,
+            max_cost_usd=max_cost_usd,
         )
 
     return wrap(fn) if fn is not None else wrap
@@ -1075,7 +1133,12 @@ def _value_of(value: Any, ctx: ToolContext) -> Any:
     """What a ``ToolResult`` holds, once its cost is reported; any other value as it is."""
     while isinstance(value, ToolResult):
         if value.cost_usd != 0.0 or value.child_run_id is not None:
-            ctx.report_cost(value.cost_usd, child_run_id=value.child_run_id)
+            named = value.child_run_id
+            # Not ``report_cost``: the call is over, and its result, which holds this, comes next.
+            if not ctx._costs.add(
+                checked_cost(value.cost_usd), clean_text(named) if named else None
+            ):
+                log_uncounted(checked_cost(value.cost_usd), ctx.call_id, "its run has ended")
         value = value.output
     return value
 

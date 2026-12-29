@@ -313,6 +313,11 @@ async def test_a_crash_at_any_write_resumes_without_repeating_logged_work(
         expected = types_of(baseline.events)
         if dies_writing == "model_responded":  # the lost reply's request stays in the log
             expected.insert(crash_at, "model_requested")
+        if dies_writing in (
+            "tool_started",
+            "tool_finished",
+        ):  # a call was open: the log says who went on
+            expected.insert(crash_at, "run_resumed")
         assert types_of(resumed.events) == expected
     else:  # paused: the email may have gone out, and only a person can say
         assert missing_replies.calls_made == 0  # it stopped before asking the model anything

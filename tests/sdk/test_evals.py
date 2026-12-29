@@ -2765,6 +2765,7 @@ TOOL_KEY_SAMPLES: dict[str, Any] = {
     "max_output_chars": 100,
     "verify": lambda arguments, ctx: still_unknown(),
     "key_valid_s": 300.0,
+    "max_cost_usd": 0.5,
 }
 TOOL_LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], Tool]] = {
     "fn": lambda: meshloop.tools.FunctionTool(lookup_elsewhere, name=lookup.name),
@@ -3047,6 +3048,7 @@ async def test_the_key_format_is_frozen():
                 "max_output_chars": 20_000,
                 "verify": None,
                 "key_valid_s": 86_400.0,
+                "max_cost_usd": None,
             },
             "provider": {
                 OPENAI_COMPATIBLE: {"max_tokens_param": "max_tokens", "extra_body": {}},

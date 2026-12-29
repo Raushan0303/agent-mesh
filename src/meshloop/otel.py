@@ -120,10 +120,12 @@ from .events import (
     RunFinished,
     RunPaused,
     RunPickedUp,
+    RunResumed,
     RunStarted,
     StopRequested,
     ToolFinished,
     ToolOutputStored,
+    ToolReserved,
     ToolSpent,
     ToolStarted,
 )
@@ -1357,9 +1359,9 @@ class _Trace:
                 pass  # the run_finished that follows says it, on the segment
             case AnswerRejected() | LimitsRaised():
                 pass  # what follows shows it: another model call, or a new segment
-            case RunPickedUp():
+            case RunPickedUp() | RunResumed():
                 pass  # the segment it begins is what a trace shows of it
-            case ToolSpent():
+            case ToolSpent() | ToolReserved():
                 pass  # money only: on the segment, and on the call's next span (_spent_by)
             case ChildrenWaiting():
                 pass  # the segment ends here, with the reason (see _maybe_end)
