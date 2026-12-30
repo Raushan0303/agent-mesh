@@ -18,6 +18,7 @@ import io
 import logging
 import smtplib
 import threading
+import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -348,7 +349,8 @@ async def test_acting_last_makes_no_proof_of_a_bug_after_the_act() -> None:
 async def test_a_tool_written_as_a_class_says_it_too() -> None:
     class Till(Tool):
         async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> str:
-            return one_request(args["cents"])
+            refused("/declined")
+            return "ok"
 
     def till(**settings: bool) -> Till:
         cents = {"type": "object", "properties": {"cents": {"type": "integer"}}}
@@ -407,6 +409,10 @@ async def awaits_it_in_a_task(cents: int) -> str:
     return await asyncio.create_task(fee_async(cents))
 
 
+def calls_its_function(cents: int) -> str:
+    return fee.fn(cents)
+
+
 def reads_it(cents: int) -> str:
     return ", ".join(fees(cents))
 
@@ -422,7 +428,15 @@ async def invokes_a_class(cents: int, ctx: ToolContext) -> str:
 @pytest.mark.proof(ONLY_WHEN_SAID)
 @pytest.mark.parametrize(
     "takes_the_fee",
-    [calls_it, awaits_it, awaits_it_in_a_task, reads_it, invokes_it, invokes_a_class],
+    [
+        calls_it,
+        calls_its_function,
+        awaits_it,
+        awaits_it_in_a_task,
+        reads_it,
+        invokes_it,
+        invokes_a_class,
+    ],
 )
 @pytest.mark.parametrize("acts_last", [False, True], ids=["does not say", "acts last"])
 @pytest.mark.asyncio
@@ -461,6 +475,192 @@ async def test_a_tool_that_answers_for_another_one_is_believed() -> None:
     assert result.error is not None and not result.unknown
 
 
+@tool(side_effect=True)
+def in_two_steps(cents: int) -> str:
+    """Charge, and tell the CRM."""
+    refused("/charge")
+    refused()
+    return "ok"
+
+
+@tool(acts_last=True)
+def in_one_step(cents: int) -> str:
+    """Charge."""
+    refused("/declined")
+    return "ok"
+
+
+@tool
+def looks(cents: int) -> str:
+    """Look."""
+    refused()
+    return "ok"
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.parametrize(
+    ("other", "acted"), [(in_two_steps, True), (in_one_step, False), (looks, False)]
+)
+@pytest.mark.asyncio
+async def test_a_refusal_out_of_another_tool_says_what_that_tool_may_say(
+    other: Callable[[int], str], acted: bool
+) -> None:
+    """The one act of ``pay`` is a call of another tool. When that one charges and then gets a 404, the promise of ``pay`` does not make the 404 a proof."""
+
+    @tool(acts_last=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        return other(cents)
+
+    result = await outcome(pay)
+    assert result.error is not None and result.unknown is acted
+    assert bank.done == (["/charge"] if acted else [])
+
+
+@pytest.mark.asyncio
+async def test_a_function_that_is_two_tools_has_promised_what_both_say() -> None:
+    """A traceback has the function, not the tool that was meant."""
+
+    def charge(cents: int) -> str:
+        """Charge."""
+        refused("/declined")
+        return "ok"
+
+    @tool(acts_last=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        return charge(cents)
+
+    FunctionTool(charge, acts_last=True)
+    assert not (await outcome(pay)).unknown
+    FunctionTool(charge, side_effect=True)
+    assert (await outcome(pay)).unknown
+    FunctionTool(charge, acts_last=True)
+    assert (await outcome(pay)).unknown
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.asyncio
+async def test_a_tool_that_calls_itself_speaks_for_its_last_call_only() -> None:
+    def by_halves(cents: int) -> str:
+        """Pay 60, and call yourself for the rest."""
+        if cents < 60:
+            raise NothingDone("too little to pay")
+        refused("/charge")
+        return halves(cents - 60)
+
+    halves = FunctionTool(by_halves, side_effect=True)
+    assert (await outcome(halves)).unknown and bank.done == ["/charge"]
+    small = ToolCall(id="c1", name=halves.name, arguments='{"cents": 5}')
+    assert not (await Toolbox([halves]).run(small, ToolContext("run", "c1", 1, "key"))).unknown
+
+
+class Counter(Tool):
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        return self.closed()
+
+    def pay(self, cents: int) -> str:
+        """Pay."""
+        return self.closed()
+
+    def closed(self) -> str:
+        raise NothingDone("the counter is closed")
+
+
+class Audited(FunctionTool[..., Any]):
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> Any:
+        return await super().invoke(args, ctx)
+
+
+def says_no(cents: int) -> str:
+    """Pay."""
+    raise NothingDone("the shop is closed")
+
+
+def names_a_tool(cents: int) -> str:
+    """Pay."""
+
+    def refuse(which: Tool) -> None:
+        raise NothingDone(f"{which.name} is over its limit")
+
+    refuse(fee)
+    return "ok"
+
+
+def logged(function: Callable[..., str]) -> Callable[..., str]:
+    @functools.wraps(function)
+    def log(cents: int) -> str:
+        return function(cents)
+
+    return log
+
+
+def raises_it_again(cents: int) -> str:
+    """Pay."""
+    try:
+        raise NothingDone("the shop is closed")
+    except NothingDone as no:
+        raise no  # this puts the function in the traceback a second time
+
+
+COUNTER = Counter(
+    name="counter", description="Pay.", parameters={"type": "object"}, side_effect=True
+)
+ITS_OWN = {
+    "a tool as a class": COUNTER,
+    "a method of a tool": FunctionTool(COUNTER.pay, side_effect=True),
+    "a class around a function": Audited(says_no, side_effect=True),
+    "a tool of a partial of a tool": FunctionTool(
+        functools.partial(tool(side_effect=True)(says_no)), name="p", side_effect=True
+    ),
+    "a decorator": FunctionTool(logged(says_no), side_effect=True),
+    "a helper that is given a tool": FunctionTool(names_a_tool, side_effect=True),
+    "caught and raised again": FunctionTool(raises_it_again, side_effect=True),
+}
+
+
+@pytest.mark.parametrize("made", ITS_OWN.values(), ids=ITS_OWN.keys())
+@pytest.mark.asyncio
+async def test_a_tool_is_believed_in_whatever_way_it_was_made(made: Tool) -> None:
+    result = await outcome(made)
+    assert result.error is not None and not result.unknown
+
+
+@pytest.mark.asyncio
+async def test_an_agent_behind_a_tool_of_your_own_still_waits_for_its_person() -> None:
+    """``ChildWaits`` is no failure. Read as one, the run of the caller asked what had happened, and never went on when the person had answered."""
+    paid: list[int] = []
+
+    @tool(requires_approval=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        paid.append(cents)
+        return "paid"
+
+    journal = MemoryJournal()
+    model = FakeLLM(calls(call("pay", {"cents": 5})), reply("paid it"))
+    clerk = Agent("fake", provider=model, tools=[pay], journal=journal)
+    asked = clerk.as_tool(name="clerk", description="Pays.")
+
+    @tool(idempotent=True)
+    async def desk(task: str, ctx: ToolContext) -> Any:
+        """Ask the clerk."""
+        return await asked.invoke({"input": task}, ctx)
+
+    model = FakeLLM(calls(call("desk", {"task": "pay 5"})), reply("done"))
+    boss = Agent("fake", provider=model, tools=[desk], journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        paused = await boss.arun("go", run_id="boss")
+        assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+        (child,) = paused.waiting_children
+        waits = await clerk.aget(child.run_id)
+        assert waits is not None
+        (approval,) = waits.pending_approvals
+        await clerk.arun(run_id=child.run_id, approvals={approval.id: True})
+        ended = await boss.arun(run_id="boss")
+    assert ended.answer == "done" and paid == [5]
+
+
 @pytest.mark.asyncio
 async def test_two_tools_may_raise_one_failure_object() -> None:
     """``raise DECLINED``: Python keeps the way it came through the first tool in it."""
@@ -491,6 +691,11 @@ async def test_a_tool_is_still_a_function_with_its_own_results() -> None:
         yield got
         return count  # type: ignore[return-value]
 
+    begun = look("a")
+    assert begun.cr_code is look.fn.__code__  # type: ignore[attr-defined]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        begun.close()  # with no "was never awaited" about a coroutine that nobody knows
     assert await look("a") == "a"
     listed = items(3)
     assert next(listed) == 0 and listed.send(7) == 7  # type: ignore[attr-defined]
@@ -621,3 +826,12 @@ async def test_the_log_names_the_declaration_when_it_would_have_helped(
     assert ("acts_last=True" in said) is (path == "/crm")
     another = "another step of the same call may have happened"
     assert (another in result.output) is (path == "/crm")
+
+
+@pytest.mark.asyncio
+async def test_the_log_says_when_it_was_another_tool(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, "meshloop.tools")
+    assert (await outcome(FunctionTool(calls_it, description="Pay.", side_effect=True))).unknown
+    [record] = [each for each in caplog.records if each.name == "meshloop.tools"]
+    said = record.getMessage()
+    assert "another tool" in said and "Catch it" in said and "acts_last" not in said

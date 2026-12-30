@@ -241,13 +241,14 @@ The same holds for a call that failed without proof that nothing was done: an HT
 connection, a timeout, or a bug in the tool. The model never reads such a failure as an ordinary
 error, because it would answer by doing the action again. That includes a `ValueError` from a check of
 your own: it looks the same as one that came after the action. Put a limit in the signature
-(`cents: Annotated[int, Field(gt=0, le=50_000)]`) and the function is not called at all, or raise
-`NothingDone` (below): the model reads either and goes on.
+(`cents: Annotated[int, Field(gt=0, le=50_000)]`, with `Annotated` from `typing` and `Field` from
+`pydantic`) and the function is not called at all, or raise `NothingDone` (below): the model reads
+either and goes on.
 
-A refused connection, an HTTP 4xx or a file that cannot be opened speaks only for the step that failed. If your tool charges a card
-and then gets a 404 from the CRM, the card is charged, so the run asks a person and does not tell the
-model "404". If the one thing your tool does is its last step, say so, and the model reads the
-refusal and goes on:
+A refused connection, an HTTP 4xx or a file that cannot be opened speaks only for the step that
+failed. If your tool charges a card and then gets a 404 from the CRM, the card is charged, so the run
+asks a person and does not tell the model "404". If the one thing your tool does is its last step, say
+so, and the model reads the refusal and goes on:
 
 ```python
 import httpx
@@ -267,30 +268,43 @@ def refund(charge_id: str) -> str:
     return answer.json()["id"]
 ```
 
-`acts_last=True` is a promise, and meshloop cannot check it. Do not give it to a tool that does two
-things, that asks or saves something after its act, or that sends again by itself, in a loop or through
-a client that retries. Some clients retry unless told not to: for OpenAI's and Anthropic's, pass
-`max_retries=0`. A 408, 409, 423, 425 or 499 is no refusal (the server may be busy with your request),
-and neither is a 5xx. An exception of your own counts as the refusal when you raise it `from` that one.
+`acts_last=True` is a promise, and meshloop cannot check it. Do not give it to a tool that:
+
+- does two things;
+- asks, saves or cleans up something after its act: when the temporary file is gone already, the
+  `FileNotFoundError` of a `finally: os.unlink(path)` reads as a file that was never written;
+- sends again by itself, in a loop or through a client that retries. Some clients retry unless told not
+  to: for OpenAI's and Anthropic's, pass `max_retries=0`.
+
+A 408, 409, 423, 425 or 499 is no refusal (the server may be busy with your request), and neither is a
+5xx. An exception of your own counts as the refusal when you raise it `from` that one; behind a file
+error it does not.
 
 A tool that does more has two ways out. One is a check, `verify=` (below): the run asks the
 outside system by itself, and goes on. The other is to say what happened, when your tool knows
 better than the exception does:
 
 ```python
-from meshloop import OutcomeUnknown
+from meshloop import OutcomeUnknown, tool
 from meshloop.tools import NothingDone
 
 
+@tool(side_effect=True)
 def charge(card: str, cents: int) -> str:
-    receipt = bank.charge(card, cents)
-    if receipt.declined:
+    """Charge a card, and keep the receipt."""
+    answer = bank.post("/charges", json={"card": card, "cents": cents})
+    if answer.status_code == 402:
         raise NothingDone("The card was declined.")  # the model reads this and goes on
+    answer.raise_for_status()  # anything else: a person looks
     try:
-        return save(receipt)
+        return save(answer.json())
     except Exception as exc:
         raise OutcomeUnknown("Charged, but the receipt was not saved.") from exc  # a person looks
 ```
+
+A tool that calls another tool, or an agent, speaks for itself only: that one's `NothingDone` or 404 does
+not say what yours had done before. Catch it and raise your own, or, if the call is all that your tool
+does, give yours `acts_last=True`.
 
 A tool marked `idempotent=True` says that the outside system drops a repeat of the same
 key, and it is a side effect too. Such a call is started again with the same key instead,

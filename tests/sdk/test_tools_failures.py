@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import http.server
 import json
 import os
@@ -950,10 +951,49 @@ def makes_folders(path: str, text: str) -> str:
     return "made"
 
 
+def opens_and_raises_again(path: str, text: str) -> str:
+    try:
+        open(path, "w").close()
+    except OSError as exc:
+        raise exc  # this puts the function in the traceback a second time
+    return "saved"
+
+
+def renames(path: str, text: str) -> str:
+    os.renames(path, text)  # it makes folders before, and removes some after
+    return "renamed"
+
+
+@functools.wraps(opens)
+def decorated(path: str, text: str) -> str:
+    return opens(path, text)
+
+
+def opens_the_next_one(path: str, text: str) -> str:
+    """It sends, and calls itself for the file."""
+    if text:
+        send(1)
+        return opens_the_next_one(path, "")
+    open(path).close()
+    return "read"
+
+
+class Saves(Tool):
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        open(args["path"], "w").close()  # noqa: ASYNC230
+        return "saved"
+
+
 @pytest.mark.parametrize(
     ("fn", "proof"),
     [
         (opens, True),
+        (opens_and_raises_again, True),
+        (decorated, True),
+        (functools.partial(opens), True),
+        (Saves, True),
+        (renames, False),
+        (opens_the_next_one, False),
         (writes_text, True),
         (deletes, True),
         (runs_a_program, True),
@@ -973,7 +1013,13 @@ async def test_a_file_error_is_a_proof_for_one_operation_of_the_tools_own(
     """A tool that acts last and saves a note in a folder that is not there did nothing, and the model should read so and fix the path. A client that keeps its answers in a file raises the same error after its request, and shutil's functions stop in the middle."""
     there = tmp_path / "there"
     there.write_text("x")
-    t = FunctionTool(fn, name="save", description="Save.", side_effect=True, acts_last=acts_last)
+    settings: dict[str, Any] = {
+        "name": "save",
+        "description": "Save.",
+        "side_effect": True,
+        "acts_last": acts_last,
+    }
+    t = Saves(parameters={}, **settings) if fn is Saves else FunctionTool(fn, **settings)
     arguments = json.dumps({"path": str(tmp_path / "missing" / "a"), "text": str(there)})
     ctx = ToolContext("r", "c1", 1, "key")
     outcome = await Toolbox([t]).run(ToolCall(id="c1", name="save", arguments=arguments), ctx)
@@ -1013,6 +1059,20 @@ def test_folders_made_one_by_one_are_no_single_operation(tmp_path: Path):
     finally:
         tmp_path.chmod(0o700)
     assert not file_refused(caught.value, makes_folders.__code__)
+
+
+@pytest.mark.proof(ACTED_BEFORE)
+def test_a_write_that_failed_in_the_middle_proves_nothing(tmp_path: Path):
+    """A full disk (ENOSPC) is an error of the tool's own write, and half of the text may be there. A closed file gives the same kind of error."""
+
+    def writes(file: int) -> None:
+        os.write(file, b"half")
+
+    descriptor = os.open(tmp_path / "note", os.O_WRONLY | os.O_CREAT)
+    os.close(descriptor)
+    with pytest.raises(OSError) as caught:
+        writes(descriptor)
+    assert not file_refused(caught.value, writes.__code__)
 
 
 def test_a_file_error_behind_a_lost_answer_proves_nothing(tmp_path: Path):

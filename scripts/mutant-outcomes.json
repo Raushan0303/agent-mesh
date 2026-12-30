@@ -13,7 +13,11 @@
   },
   "acted-before-any-file-error-is-a-refusal": {
     "result": "killed",
-    "fingerprint": "8778675d354cb17c"
+    "fingerprint": "113fca616f542607"
+  },
+  "acted-before-any-system-error-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "f5fc39ec4081dad0"
   },
   "acted-before-redirects-are-not-seen": {
     "result": "killed",
@@ -21,19 +25,23 @@
   },
   "acts-last-another-tool-speaks-for-it": {
     "result": "killed",
-    "fingerprint": "499466b00f316edd"
+    "fingerprint": "d92fcfc89e1b6555"
   },
   "acts-last-is-not-believed": {
     "result": "killed",
-    "fingerprint": "2146c90bf60ff12f"
+    "fingerprint": "60588d4ba7ed9286"
   },
   "acts-last-makes-every-error-a-proof": {
     "result": "killed",
-    "fingerprint": "0912fb36834730f6"
+    "fingerprint": "ccb29e1661af1bc7"
   },
   "acts-last-nobody-asks-the-tool": {
     "result": "killed",
-    "fingerprint": "44a70bb52ad5a4e2"
+    "fingerprint": "ef3f18ed974f9f38"
+  },
+  "acts-last-only-the-outer-promise-counts": {
+    "result": "killed",
+    "fingerprint": "91318dc7eaa43257"
   },
   "again-a-validators-message-is-sent": {
     "result": "killed",
@@ -2029,7 +2037,7 @@
   },
   "unclear-any-error-is-ordinary": {
     "result": "killed",
-    "fingerprint": "d4dc1387ab46f0d1"
+    "fingerprint": "dbaf4791df0f0e64"
   },
   "unclear-later-attempt-settles-the-first": {
     "result": "killed",
