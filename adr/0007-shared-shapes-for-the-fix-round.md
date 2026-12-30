@@ -349,7 +349,10 @@ kept (up to 1,024) until the agent asks for them.
 >   act before the `raise`. A check raises `NothingDone`, or stands in the signature. So no source is
 >   read at all.
 > - *What another tool says is about that tool.* `NothingDone` out of a tool that this one had called was taken
->   for the word of this one, which may have charged before. Now it counts as a refusal does.
+>   for the word of this one, which may have charged before. Now it counts as a refusal does. Which tools a
+>   failure came through is read from its traceback, by the code of their functions. A first version put
+>   a mark around every coroutine that a tool returned: a coroutine that was never awaited then went by
+>   another name, a call that was cancelled early gave a warning, and `other.fn(...)` was missed.
 > - *Cost.* A tool with one request pauses at a 404 until its author has added the flag, and a tool that raises
 >   `ValueError` for a bad argument pauses until it raises `NothingDone`. The log line of the pause says so.
 

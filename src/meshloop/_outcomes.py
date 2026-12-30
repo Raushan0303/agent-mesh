@@ -65,6 +65,7 @@ HTTP and mail errors are matched by class name and module, so no client is ever 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import socket
 import ssl
 from collections.abc import Iterator
@@ -161,12 +162,14 @@ def file_refused(exc: BaseException, code: CodeType | None) -> bool:
     """Whether the system refused one file operation that the function of ``code`` asked for itself:
     ``open``, ``os.remove``, ``Path.write_text``, ``subprocess.run``. An error out of any other
     code, a helper's or a library's, proves nothing: ``shutil.copytree``, ``os.makedirs`` and
-    ``Path.mkdir(parents=True)`` stop in the middle."""
+    ``Path.mkdir(parents=True)`` stop in the middle. Neither does the function when it calls itself."""
     if not isinstance(exc, _FILE_ERRORS) or exc.errno is None:  # None: made by hand
         return False
-    frames = list(frames_of(exc))
-    own = [index for index, frame in enumerate(frames) if frame.f_code is code]
-    return bool(own) and _is_one_operation(frames[own[-1] + 1 :]) and not may_have_acted(exc)
+    frames = itertools.dropwhile(lambda frame: frame.f_code is not code, frames_of(exc))
+    own = next(frames, None)
+    # It may be there twice, when it caught the error and raised it again.
+    below = [frame for frame in frames if frame is not own]
+    return own is not None and _is_one_operation(below) and not may_have_acted(exc)
 
 
 def _is_one_operation(below: list[FrameType]) -> bool:

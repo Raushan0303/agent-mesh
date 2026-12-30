@@ -40,8 +40,9 @@ change is listed under "Unreleased".
   action was read from the source as well, with the same gaps. Raise `NothingDone` in a check, or put
   the limit in the signature: `cents: Annotated[int, Field(gt=0)]`. A file error is an ordinary error only
   of a tool that is `acts_last`.
-- A tool that calls another tool no longer passes on that tool's `NothingDone` as its own: it may have acted
-  before the call. It counts as a refusal does, so `acts_last=True` makes it an ordinary error.
+- A tool that calls another tool, or an agent, no longer passes on that one's `NothingDone` as its own: it may
+  have acted before the call. It counts as a refusal does, so `acts_last=True` makes it an ordinary error.
+  A refusal out of a tool that does not act last stays unknown, whatever the outer one says of itself.
 - A refusal of a request that the SDK of OpenAI or Anthropic had sent before (they retry twice unless told not to)
   is no proof: the first one may have been done.
 - THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's fingerprint leaves

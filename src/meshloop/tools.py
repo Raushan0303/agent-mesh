@@ -50,7 +50,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
-    Coroutine,
     Generator,
     Iterable,
     Iterator,
@@ -287,10 +286,11 @@ class ToolFailure(Exception):
     ``exception``, because the log stores only those kinds.
 
     From a tool with a side effect it says that the action was not done, so the model may try
-    again. It speaks for the tool that raises it, not for another one that had called that tool. It
-    is not taken at its word when something unclear lies behind it (it was raised
-    from, or while handling, a timeout or an HTTP 504), nor when an earlier attempt of the call
-    was cut off (``ctx.attempt`` > 1): what is known then is only how this attempt ended.
+    again. It speaks for the tool that raises it, not for another one that had called that tool:
+    that one catches it and raises its own, or it is ``acts_last``. It is not taken at its word when
+    something unclear lies behind it (it was raised from, or while handling, a timeout or an HTTP
+    504), nor when an earlier attempt of the call was cut off (``ctx.attempt`` > 1): what is known
+    then is only how this attempt ended.
     ``final=True`` lifts both: the outcome of the *call* is known, every attempt included, and
     this is it. ``NothingDone`` lifts the first.
     """
@@ -713,15 +713,11 @@ class FunctionTool(Tool, Generic[_P, _R]):
             verify=verify,
             max_cost_usd=max_cost_usd,
         )
+        if (code := _code_of(target)) is not None:
+            _TOOL_FUNCTIONS[code] = _TOOL_FUNCTIONS.get(code, True) and _does_one_thing(self)
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
-        result: Any = self.fn(*args, **kwargs)
-        # A failure that comes later, out of what was returned, is this tool's too (_is_its_own).
-        if inspect.iscoroutine(result):
-            result = _awaited(self, result)
-        elif inspect.isgenerator(result):
-            result = _drawn(self, result)
-        return cast("_R", result)
+        return self.fn(*args, **kwargs)
 
     def parse(self, arguments: str) -> dict[str, Any]:
         validated = self._validated(arguments)
@@ -755,14 +751,20 @@ class FunctionTool(Tool, Generic[_P, _R]):
         return await _in_tool_thread(functools.partial(_sync_result, fn, kwargs, ctx))
 
 
-async def _awaited(t: Tool, coroutine: Coroutine[Any, Any, Any]) -> Any:
-    """``coroutine``, with the tool it belongs to in the traceback of its failure."""
-    return await coroutine
+# The functions that are tools, by their code, which is all that a traceback has of them, and what
+# ``_does_one_thing`` says of each: False when it is False for one of the tools made of a function.
+_TOOL_FUNCTIONS: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
 
 
-def _drawn(t: Tool, generator: Generator[Any, Any, Any]) -> Generator[Any, Any, Any]:
-    """The same for a generator."""
-    return (yield from generator)
+def _code_of(fn: Callable[..., Any]) -> types.CodeType | None:
+    """The code of the function itself, inside decorators, partials and objects. None: it has none
+    (it is written in C)."""
+    return getattr(inspect.unwrap(_hint_source(fn)), "__code__", None)
+
+
+def _does_one_thing(t: Tool) -> bool:
+    """Whether a refusal that a call of ``t`` ends with says that the call did nothing."""
+    return t.acts_last or not t.side_effect
 
 
 def _function_of(fn: object) -> Callable[..., Any]:
@@ -851,8 +853,8 @@ def tool(
       (``meshloop._outcomes`` has the list), means that the call did nothing, and the model reads it
       as an ordinary error. Without it such a call waits for a person: a tool that charges a
       card and then gets a 404 from the CRM fails with the same error. Implies ``side_effect``. Not
-      for a tool that does two things, that asks or saves something after its act, or that sends
-      again by itself, in a loop or through its client. (The SDKs of OpenAI and Anthropic do,
+      for a tool that does two things, that asks, saves or cleans up something after its act, or that
+      sends again by itself, in a loop or through its client. (The SDKs of OpenAI and Anthropic do,
       unless told not to: ``max_retries=0``.)
     * ``idempotent``: the outside system drops a repeat of ``ctx.idempotency_key``, so a cut
       off call is simply run again with the same key. Implies ``side_effect``.
@@ -1408,20 +1410,30 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     """How an exception from a call that ended within its deadline is reported: as it is, for
     a read-only tool or a failure that proves that nothing was done. Any other failure of a
     side effect is OutcomeUnknown (ADR 0007 J)."""
-    if not t.side_effect or isinstance(exc, OutcomeUnknown) or _nothing_was_done(t, exc):
-        return exc
+    if not t.side_effect or isinstance(exc, OutcomeUnknown | ChildWaits):
+        return exc  # ChildWaits is no failure: the call goes on once the agent it started does
     refused = _the_step_did_nothing(t, exc)
-    _log_failure(
-        logging.WARNING,
-        "tool %r raised %s, so the outcome of its side effect is unknown"
-        + (
+    *callers, innermost = _tools_it_came_through(t, exc)
+    # What a failure says is about the tool that failed. So a tool that had called that one must
+    # have done nothing before, and only its author knows. The one that failed may say so itself.
+    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):
+        return exc
+    why = ""
+    if refused and callers:
+        why = (
+            ": it came out of another tool that this one had called, and says nothing about the rest "
+            "of the call. Catch it there, and raise your own"
+        )
+    elif refused:
+        why = (
             ": an earlier step of the same call may have acted. If its one act is its last step, "
             "make it with acts_last=True, and a refusal is an ordinary error"
-            if refused
-            else ""
         )
-        + ". A tool that knows that nothing was done raises meshloop.tools.NothingDone, and "
-        "verify= asks the outside system",
+    _log_failure(
+        logging.WARNING,
+        "tool %r raised %s, so the outcome of its side effect is unknown" + why + ". A tool that "
+        "knows that nothing was done raises meshloop.tools.NothingDone, a limit on an argument can "
+        "stand in the signature, and verify= asks the outside system",
         t.name,
         exc=exc,
     )
@@ -1431,31 +1443,41 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {said}")
 
 
-def _nothing_was_done(t: Tool, exc: Exception) -> bool:
-    """Whether a failure of a side effect may reach the model as an ordinary error: the step that
-    failed did nothing, and no other step did, because the tool itself says so or it acts last."""
-    return (t.acts_last or _is_its_own(t, exc)) and _the_step_did_nothing(t, exc)
-
-
 def _the_step_did_nothing(t: Tool, exc: Exception) -> bool:
     """What a failure says about the step that failed, whatever the call had done before it."""
     if isinstance(exc, ToolFailure):
         return isinstance(exc, NothingDone) or exc.final or not may_have_acted(exc)
-    code = getattr(t.fn, "__code__", None) if isinstance(t, FunctionTool) else None
-    return did_nothing(exc) or file_refused(exc, code)
+    body = t.fn if isinstance(t, FunctionTool) else type(t).invoke
+    return did_nothing(exc) or file_refused(exc, _code_of(body))
 
 
-def _is_its_own(t: Tool, exc: Exception) -> bool:
-    """Whether ``exc`` is the word of the tool itself: a ``ToolFailure`` that it raised. One that
-    came out of another tool, which this one had called, says what that other tool did."""
-    if not isinstance(exc, ToolFailure):
-        return False
+def _tools_it_came_through(t: Tool, exc: Exception) -> list[bool]:
+    """What ``_does_one_thing`` says of each tool that ``exc`` came through: ``t`` first, then the
+    one that ``t`` had called, and so on. A tool that called itself is there twice.
+
+    Two are missed: one that had returned something which failed later (an async generator, a task),
+    and all of them when the exception was raised again without its traceback."""
+    tools = [_does_one_thing(t)]
+    body = {_code_of(type(t).invoke)}  # the functions of the last one that are still to come
+    if isinstance(t, FunctionTool):
+        body.add(_code_of(t.fn))
+    seen: set[int] = set()
     for depth, frame in enumerate(frames_of(exc)):
-        if depth and frame.f_code is _invoke.__code__:
+        code = frame.f_code
+        if depth and code is _invoke.__code__:
             break  # an exception object that is raised again: from here on, it is an older call
-        if isinstance(tool := _first_argument(frame), Tool) and tool is not t:
-            return False
-    return True
+        if id(frame) in seen:
+            continue  # it caught the exception and raised it again
+        seen.add(id(frame))
+        caller = _first_argument(frame)
+        if code in body:
+            body.remove(code)
+        elif isinstance(caller, Tool) and code is _code_of(type(caller).invoke):
+            tools.append(_does_one_thing(caller))
+            body = {_code_of(caller.fn)} if isinstance(caller, FunctionTool) else set()
+        elif code in _TOOL_FUNCTIONS:
+            tools.append(_TOOL_FUNCTIONS[code])
+    return tools
 
 
 def _first_argument(frame: types.FrameType) -> object:

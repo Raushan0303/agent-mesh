@@ -1416,7 +1416,7 @@ server says is a proof only for a tool that says that its one act is its last st
 | Proof that nothing was done | Unknown |
 |---|---|
 | the tool says so: `NothingDone`, or a plain `ToolFailure` with nothing unclear behind it | the tool says so: `OutcomeUnknown` |
-| | another tool says so, which this one had called: it speaks for itself only |
+| | another tool says so, or was refused, which this one had called: it speaks for itself only |
 | the request never left: refused, no such host, a connect or pool timeout of a sync client, a proxy or certificate error, `EgressDenied` | a timeout or a dropped connection after it may have left (httpx, urllib, requests, aiohttp, smtplib, sockets) |
 | | a connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp): it looks the same when the tool had sent a request before, by hand, that got no answer |
 | an HTTP 4xx, other than those on the right | an HTTP 5xx, a 3xx, and 408, 409, 423, 425 and 499 |
@@ -1452,8 +1452,14 @@ server says is a proof only for a tool that says that its one act is its last st
   - It implies `side_effect`. It makes no proof of an error that is none: a read timeout or a 502 of a
     tool that acts last is still unknown.
   - It is a promise, as `idempotent=True` is, and nobody checks it. It is wrong for a tool that does two
-    things, that asks or saves something after its act, or that sends again by itself: in a loop, with a
-    retry library, or through a client that retries.
+    things, that asks, saves or cleans up something after its act, or that sends again by itself: in a
+    loop, with a retry library, or through a client that retries.
+  - Tools that call tools: a failure is the word of the innermost one it came through. That one may say
+    `NothingDone` for itself, or be refused when it acts last or only reads. Every tool further out must
+    have promised to act last. The traceback says which tools these were: meshloop knows the functions that
+    are tools by their code. It misses a tool that had returned something which failed later (an
+    async generator, a task), and an exception that was raised again without its traceback. An agent that
+    waits for a person is no failure: its caller waits too, however many tools are between them.
   - An MCP tool needs no flag: it knows by itself whether the server refused the call, and then it raises
     `NothingDone`. A call is one request; only when the server no longer knows the session, and so did
     not read the call, is it sent again.
