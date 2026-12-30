@@ -25,23 +25,23 @@
   },
   "acts-last-another-tool-speaks-for-it": {
     "result": "killed",
-    "fingerprint": "d92fcfc89e1b6555"
+    "fingerprint": "d845c68f34ae9678"
   },
   "acts-last-is-not-believed": {
     "result": "killed",
-    "fingerprint": "60588d4ba7ed9286"
+    "fingerprint": "f695a439108e2e4c"
   },
   "acts-last-makes-every-error-a-proof": {
     "result": "killed",
-    "fingerprint": "ccb29e1661af1bc7"
+    "fingerprint": "3f1da0f39b86e582"
   },
   "acts-last-nobody-asks-the-tool": {
     "result": "killed",
-    "fingerprint": "ef3f18ed974f9f38"
+    "fingerprint": "e6e4c5dd0ba163ee"
   },
   "acts-last-only-the-outer-promise-counts": {
     "result": "killed",
-    "fingerprint": "91318dc7eaa43257"
+    "fingerprint": "e201c5914f907a8f"
   },
   "again-a-validators-message-is-sent": {
     "result": "killed",
@@ -1587,6 +1587,10 @@
     "result": "killed",
     "fingerprint": "2befaa935d5ac3e0"
   },
+  "replay-counts-an-amount-too-late": {
+    "result": "killed",
+    "fingerprint": "e6f44e2333659f28"
+  },
   "replay-does-not-ask-who-writes-the-cancel": {
     "result": "killed",
     "fingerprint": "2f774528af919d11"
@@ -1615,9 +1619,17 @@
     "result": "killed",
     "fingerprint": "ce491cd88f445b66"
   },
+  "replay-misses-an-agent-that-kept-a-run-going": {
+    "result": "killed",
+    "fingerprint": "acb83a4c5cac9a00"
+  },
   "replay-runs-the-tools": {
     "result": "killed",
     "fingerprint": "36da98d49ebe9ddf"
+  },
+  "replay-starts-a-call-that-found-no-money": {
+    "result": "killed",
+    "fingerprint": "b526a6520ec44212"
   },
   "replay-takes-the-second-try-for-the-first": {
     "result": "killed",
@@ -2037,7 +2049,7 @@
   },
   "unclear-any-error-is-ordinary": {
     "result": "killed",
-    "fingerprint": "dbaf4791df0f0e64"
+    "fingerprint": "aea23d635fcad6be"
   },
   "unclear-later-attempt-settles-the-first": {
     "result": "killed",
@@ -2098,6 +2110,14 @@
   "verifier-secret-the-error-is-not-redacted": {
     "result": "killed",
     "fingerprint": "2cf452ace24573e6"
+  },
+  "waits-by-the-word-of-the-first-tool": {
+    "result": "killed",
+    "fingerprint": "079d223060f80421"
+  },
+  "waits-whatever-the-tool-had-done": {
+    "result": "killed",
+    "fingerprint": "1dedc1e88f220618"
   },
   "worked-out-a-repeat-explains": {
     "result": "killed",

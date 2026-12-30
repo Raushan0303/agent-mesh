@@ -374,6 +374,16 @@ def _attribute(owner: object, name: str) -> object:
     return None
 
 
+def causes_of(error: BaseException) -> Iterator[BaseException]:
+    """``error`` and what it was raised from, as far back as a proof is looked for."""
+    cause: BaseException | None = error
+    for _ in range(_CAUSE_DEPTH + 1):
+        if cause is None:
+            return
+        yield cause
+        cause = cause.__cause__
+
+
 def frames_of(error: BaseException) -> Iterator[FrameType]:
     """The frames that ``error`` came through, the innermost last."""
     step = error.__traceback__

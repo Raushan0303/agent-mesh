@@ -54,6 +54,9 @@ change is listed under "Unreleased".
 - A tool that calls another tool, or an agent, no longer passes on that one's `NothingDone` as its own: it may
   have acted before the call. It counts as a refusal does, so `acts_last=True` makes it an ordinary error.
   A refusal out of a tool that does not act last stays unknown, whatever the outer one says of itself.
+- **A tool that acts and then asks an agent is not started again when that agent waits for a person**, unless
+  it is `idempotent` or `acts_last`: the outcome is unknown, and the run asks. Before, each look at the
+  waiting run started it from the top, and a card was charged four times for one approval.
 - A refusal of a request that the SDK of OpenAI or Anthropic had sent before (they retry twice unless told not to)
   is no proof: the first one may have been done.
 - THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's fingerprint leaves

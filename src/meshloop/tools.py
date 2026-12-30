@@ -57,7 +57,7 @@ from collections.abc import (
 )
 from concurrent.futures import Future
 from dataclasses import KW_ONLY, InitVar, dataclass, fields, is_dataclass
-from typing import Annotated, Any, Generic, ParamSpec, TypeVar, cast, overload
+from typing import Annotated, Any, Generic, NamedTuple, ParamSpec, TypeVar, cast, overload
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, create_model
 from pydantic.errors import PydanticInvalidForJsonSchema, PydanticSchemaGenerationError
@@ -65,7 +65,7 @@ from pydantic.fields import FieldInfo
 from pydantic_core import PydanticCustomError, to_jsonable_python
 
 from ._costs import CallCosts, Stored, ToolCost, checked_cost, log_uncounted
-from ._outcomes import did_nothing, file_refused, frames_of, may_have_acted
+from ._outcomes import causes_of, did_nothing, file_refused, frames_of, may_have_acted
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from ._shares import Share
 from .errors import ConfigError
@@ -314,6 +314,8 @@ class NothingDone(ToolFailure):
         except db.Error as exc:
             raise NothingDone(f"rolled back: {exc}") from exc
 
+    Make a new one each time: an exception object remembers the tools it came through.
+
     Without it, an exception that does not prove as much (``meshloop._outcomes``) leaves the
     outcome unknown, because the model would answer an ordinary error by doing the action again.
 
@@ -482,6 +484,7 @@ class Tool:
         self.max_output_chars = _positive_count(name, max_output_chars)
         self._verify = _checked_verifier(name, verify, self.side_effect)
         self.max_cost_usd = _amount_or_none(name, max_cost_usd)
+        _remember(type(self).invoke, None)
 
     @property
     def requires_approval(self) -> bool:
@@ -713,8 +716,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
             verify=verify,
             max_cost_usd=max_cost_usd,
         )
-        if (code := _code_of(target)) is not None:
-            _TOOL_FUNCTIONS[code] = _TOOL_FUNCTIONS.get(code, True) and _does_one_thing(self)
+        _remember(target, _Promise.of(self))
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         return self.fn(*args, **kwargs)
@@ -751,20 +753,43 @@ class FunctionTool(Tool, Generic[_P, _R]):
         return await _in_tool_thread(functools.partial(_sync_result, fn, kwargs, ctx))
 
 
-# The functions that are tools, by their code, which is all that a traceback has of them, and what
-# ``_does_one_thing`` says of each: False when it is False for one of the tools made of a function.
-_TOOL_FUNCTIONS: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
+class _Promise(NamedTuple):
+    """What the author of a tool says of a call that ends with a failure."""
+
+    did_nothing: bool  # a refusal at its end says so of the whole call: it acts last, or only reads
+    runs_again: bool  # and it may be started again from the top
+
+    @classmethod
+    def of(cls, t: Tool) -> _Promise:
+        did_nothing = t.acts_last or not t.side_effect
+        return cls(did_nothing, did_nothing or t.idempotent)
+
+
+# The functions that are tools, by the id of their code, which is all that a traceback has of them. (Two
+# code objects can be equal: after a reload, or when a cell of a notebook runs again.) The promise is
+# what all tools made of the code say, also those that are gone: a tool can be made for one call, and be
+# gone when its failure is read. None: the function is a Tool's ``invoke``, which has it.
+_TOOL_CODE: dict[int, _Promise | None] = {}
+_adding = threading.Lock()
+
+
+def _remember(fn: Callable[..., Any], promise: _Promise | None) -> None:
+    code = _code_of(fn)
+    if code is None:
+        return
+    key = id(code)
+    with _adding:
+        if key not in _TOOL_CODE:
+            weakref.finalize(code, _TOOL_CODE.pop, key, None).atexit = False
+        elif promise is not None and (before := _TOOL_CODE[key]) is not None:
+            promise = _Promise(*map(min, before, promise))
+        _TOOL_CODE[key] = promise
 
 
 def _code_of(fn: Callable[..., Any]) -> types.CodeType | None:
     """The code of the function itself, inside decorators, partials and objects. None: it has none
     (it is written in C)."""
     return getattr(inspect.unwrap(_hint_source(fn)), "__code__", None)
-
-
-def _does_one_thing(t: Tool) -> bool:
-    """Whether a refusal that a call of ``t`` ends with says that the call did nothing."""
-    return t.acts_last or not t.side_effect
 
 
 def _function_of(fn: object) -> Callable[..., Any]:
@@ -1410,23 +1435,32 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     """How an exception from a call that ended within its deadline is reported: as it is, for
     a read-only tool or a failure that proves that nothing was done. Any other failure of a
     side effect is OutcomeUnknown (ADR 0007 J)."""
-    if not t.side_effect or isinstance(exc, OutcomeUnknown | ChildWaits):
-        return exc  # ChildWaits is no failure: the call goes on once the agent it started does
-    refused = _the_step_did_nothing(t, exc)
-    *callers, innermost = _tools_it_came_through(t, exc)
-    # What a failure says is about the tool that failed. So a tool that had called that one must
-    # have done nothing before, and only its author knows. The one that failed may say so itself.
-    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):
+    if not t.side_effect or isinstance(exc, OutcomeUnknown):
         return exc
+    tools, code = _tools_it_came_through(t, exc)
+    refused = _the_step_did_nothing(exc, code)
     why = ""
-    if refused and callers:
+    if isinstance(exc, ChildWaits):  # no failure, but each of these starts again when it goes on
+        if all(tool.runs_again for tool in tools[:-1]):
+            return exc
+        why = (
+            ": it runs again, from the top, when the agent that it had asked is done. If that is safe, "
+            "make it with idempotent=True, or with acts_last=True when asking is its one act"
+        )
+    elif refused:
+        # What a failure says is about the tool that failed. So a tool that had called that one must
+        # have done nothing before, and only its author knows.
+        if isinstance(exc, ToolFailure):
+            callers = tools[:-1]  # the one that failed says it of itself
+        else:  # it may say only what it was raised from
+            callers = [each for c in causes_of(exc) for each in _tools_it_came_through(t, c)[0]]
+        if all(tool.did_nothing for tool in callers):
+            return exc
         why = (
             ": it came out of another tool that this one had called, and says nothing about the rest "
             "of the call. Catch it there, and raise your own"
-        )
-    elif refused:
-        why = (
-            ": an earlier step of the same call may have acted. If its one act is its last step, "
+            if len(tools) > 1
+            else ": an earlier step of the same call may have acted. If its one act is its last step, "
             "make it with acts_last=True, and a refusal is an ordinary error"
         )
     _log_failure(
@@ -1443,41 +1477,48 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {said}")
 
 
-def _the_step_did_nothing(t: Tool, exc: Exception) -> bool:
-    """What a failure says about the step that failed, whatever the call had done before it."""
+def _the_step_did_nothing(exc: Exception, code: types.CodeType | None) -> bool:
+    """What a failure says about the step that failed, whatever the call had done before it.
+    ``code``: of the function that did that step."""
     if isinstance(exc, ToolFailure):
         return isinstance(exc, NothingDone) or exc.final or not may_have_acted(exc)
-    body = t.fn if isinstance(t, FunctionTool) else type(t).invoke
-    return did_nothing(exc) or file_refused(exc, _code_of(body))
+    return did_nothing(exc) or file_refused(exc, code)
 
 
-def _tools_it_came_through(t: Tool, exc: Exception) -> list[bool]:
-    """What ``_does_one_thing`` says of each tool that ``exc`` came through: ``t`` first, then the
-    one that ``t`` had called, and so on. A tool that called itself is there twice.
+def _tools_it_came_through(
+    t: Tool, exc: BaseException
+) -> tuple[list[_Promise], types.CodeType | None]:
+    """The tools that ``exc`` came through: ``t`` first, then the one that ``t`` had called, and so
+    on, and the code of the last one's function. A tool that called itself is there twice.
 
-    Two are missed: one that had returned something which failed later (an async generator, a task),
-    and all of them when the exception was raised again without its traceback."""
-    tools = [_does_one_thing(t)]
-    body = {_code_of(type(t).invoke)}  # the functions of the last one that are still to come
-    if isinstance(t, FunctionTool):
-        body.add(_code_of(t.fn))
-    seen: set[int] = set()
+    A helper is part of the tool that calls it, and so is a method of another Tool. Two tools are
+    missed: one that had returned something which failed later (an async generator, a task), and one
+    whose exception was raised again without its traceback."""
+    promises, last = [_Promise.of(t)], None
+    current: Tool | None = t
+    used: set[int] = set()  # the functions of ``current`` that were there already
+    frames: set[int] = set()
     for depth, frame in enumerate(frames_of(exc)):
         code = frame.f_code
         if depth and code is _invoke.__code__:
             break  # an exception object that is raised again: from here on, it is an older call
-        if id(frame) in seen:
-            continue  # it caught the exception and raised it again
-        seen.add(id(frame))
-        caller = _first_argument(frame)
-        if code in body:
-            body.remove(code)
-        elif isinstance(caller, Tool) and code is _code_of(type(caller).invoke):
-            tools.append(_does_one_thing(caller))
-            body = {_code_of(caller.fn)} if isinstance(caller, FunctionTool) else set()
-        elif code in _TOOL_FUNCTIONS:
-            tools.append(_TOOL_FUNCTIONS[code])
-    return tools
+        if id(code) not in _TOOL_CODE or id(frame) in frames:
+            continue  # the second: it caught the exception and raised it again
+        frames.add(id(frame))
+        promise = _TOOL_CODE[id(code)]
+        if promise is None:
+            tool = _first_argument(frame)
+            if not isinstance(tool, Tool):
+                continue
+        else:
+            own = isinstance(current, FunctionTool) and _code_of(current.fn) is code
+            tool = current if own else None
+        if tool is None or tool is not current or id(code) in used:
+            promises.append(promise if promise is not None else _Promise.of(cast(Tool, tool)))
+            current, used = tool, set()
+        used.add(id(code))
+        last = code
+    return promises, last
 
 
 def _first_argument(frame: types.FrameType) -> object:
