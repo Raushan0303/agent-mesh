@@ -9,6 +9,7 @@ start is in the log now, and from then on the call is like any other that was cu
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -34,7 +35,7 @@ from meshloop.events import (
 from meshloop.journal import Journal, MemoryJournal
 from meshloop.state import RunState
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.tools import ChildFailed, FunctionTool, NothingDone, idempotency_key
+from meshloop.tools import ChildFailed, FunctionTool, NothingDone, Toolbox, idempotency_key
 
 AFTER_A_WAIT = (
     "a tool of your own that had waited for an agent goes on with a new start in the log, so what it "
@@ -57,6 +58,7 @@ class Office:
         turns: int = 5,
         in_its_own_words: bool = False,
         clerk_costs: float = 0.0,
+        in_a_group: bool = False,
         **flags: Any,
     ) -> None:
         self.starts: list[int] = []
@@ -77,7 +79,8 @@ class Office:
             """Look up the amount, and pay it."""
             self.starts.append(ctx.attempt)
             try:
-                amount = await asked.invoke({"input": name}, ctx)
+                asks = asked.invoke({"input": name}, ctx)
+                amount = await (grouped(asks) if in_a_group else asks)
             except ChildFailed as exc:
                 if not in_its_own_words:
                     raise
@@ -109,6 +112,12 @@ class Office:
 
     async def log(self) -> list[Record]:
         return list(await self.journal.load("boss"))
+
+
+async def grouped(*asks: Awaitable[Any]) -> str:
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(each) for each in asks]  # type: ignore[arg-type]
+    return " and ".join(task.result() for task in tasks)
 
 
 async def nothing_more(ctx: ToolContext) -> str:
@@ -422,6 +431,137 @@ async def test_an_agent_that_a_person_is_asked_about_waits_too() -> None:
             "the run of the agent that the call runs", run_id=key
         )
         assert not await office.boss._still_waits(wait)
+
+
+@pytest.mark.parametrize(
+    "flags", [{"acts_last": True}, {"idempotent": True}, {}, {"side_effect": True}]
+)
+@pytest.mark.asyncio
+async def test_a_wait_comes_out_of_a_task_group_as_a_wait(flags: dict[str, bool]) -> None:
+    """A group of tasks fails with a group of what they raised. The model read "unhandled errors in a TaskGroup" while a person was being asked."""
+    async with asyncio.timeout(TIMEOUT_S):
+        office = Office(nothing_more, in_a_group=True, **flags)
+        if "side_effect" in flags:  # it may have acted before it asked
+            paused = await office.boss.arun("go", run_id="boss")
+            assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN
+            return
+        await office.says_yes(await office.starts_and_waits())
+        assert (await office.looks()).answer == "done"
+    assert len(office.starts) == 2
+
+
+@pytest.mark.parametrize("beside", ["a tool that acts", "a failure"])
+@pytest.mark.asyncio
+async def test_a_task_beside_the_one_that_waits_counts_too(beside: str) -> None:
+    clerk = Office(nothing_more).clerk.as_tool(name="clerk", description="Knows amounts.")
+
+    @tool(side_effect=True)
+    async def desk(name: str, ctx: ToolContext) -> str:
+        """Book it, and ask the clerk."""
+        return str(await clerk.invoke({"input": name}, ctx))
+
+    async def fails() -> str:
+        try:
+            return str(await asyncio.sleep(TIMEOUT_S, "never"))
+        except asyncio.CancelledError:  # the clerk waits, so the group ends
+            raise OSError("the disk is full") from None
+
+    @tool(acts_last=True)
+    async def pay(name: str, ctx: ToolContext) -> str:
+        """Pay."""
+        if beside == "a failure":
+            return await grouped(clerk.invoke({"input": name}, ctx), fails())
+        return await grouped(desk(name, ctx))
+
+    async with asyncio.timeout(TIMEOUT_S):
+        given = ToolContext("run", "c", 1, "key")
+        ended = await Toolbox([pay]).run(call("pay", {"name": "a"}), given)
+    assert ended.unknown and ended.waiting is None
+
+
+@pytest.mark.parametrize("in_a_group", [False, True])
+@pytest.mark.parametrize("flags", [{"acts_last": True}, {}])
+@pytest.mark.asyncio
+async def test_a_tool_waits_for_two_agents_one_after_the_other(
+    flags: dict[str, bool], in_a_group: bool
+) -> None:
+    """And its replay does the same: there the second wait looked like the first one, for a tool whose starts are not in the log."""
+    journal = MemoryJournal()
+    clerks = [Office(nothing_more, journal=journal).clerk for _ in range(2)]
+    starts = []
+
+    async def order(name: str, ctx: ToolContext) -> str:
+        """Ask both."""
+        starts.append(ctx.attempt)
+        other = dataclasses.replace(ctx, idempotency_key=ctx.idempotency_key + "-b")
+        first, second = [clerk.as_tool(name="clerk", description="Knows.") for clerk in clerks]
+        if in_a_group:
+            return await grouped(
+                first.invoke({"input": name}, ctx), second.invoke({"input": name}, other)
+            )
+        await first.invoke({"input": name}, ctx)
+        return str(await second.invoke({"input": name}, other))
+
+    says = FakeLLM(calls(call("order", {"name": "a"})), reply("done"))
+    boss = Agent("fake", provider=says, tools=[FunctionTool(order, **flags)], journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await boss.arun("go", run_id="boss")
+        for clerk in clerks:
+            (child,) = result.waiting_children
+            waits = await clerk.aget(child.run_id)
+            assert waits is not None
+            yes = {approval.id: True for approval in waits.pending_approvals}
+            await clerk.arun(run_id=child.run_id, approvals=yes)
+            result = await boss.arun(run_id="boss")
+    assert result.answer == "done" and len(starts) == 3
+    played = await areplay(boss, await journal.load("boss"))
+    assert played.ok, played.text()
+
+
+@pytest.mark.asyncio
+async def test_a_look_starts_nothing_while_the_agents_further_down_wait() -> None:
+    """The tool had asked an agent that asked two others, and those wait for a person. Once one of them can go on, so can the tool."""
+    async with asyncio.timeout(TIMEOUT_S):
+        office = Office(nothing_more)
+        other = Office(nothing_more, journal=office.journal)
+        low = [
+            each.clerk.as_tool(name=name, description="Knows amounts.")
+            for name, each in (("low", office), ("lower", other))
+        ]
+        says = FakeLLM(
+            calls(call("low", {"input": "a"}), call("lower", {"input": "b"})), reply("5")
+        )
+        middle = Agent(
+            "fake",
+            provider=says,
+            tools=low,
+            journal=office.journal,
+            sequential_side_effects=False,  # so it asks both at once
+        )
+        asked, starts = middle.as_tool(name="middle", description="Asks."), []
+
+        @tool(acts_last=True)
+        async def pay(name: str, ctx: ToolContext) -> str:
+            """Pay."""
+            starts.append(ctx.attempt)
+            return str(await asked.invoke({"input": name}, ctx))
+
+        model = FakeLLM(calls(call("pay", {"name": "a"})), reply("done"))
+        boss = Agent("fake", provider=model, tools=[pay], journal=office.journal)
+        await boss.arun("go", run_id="boss")
+        before = await office.log()
+        for _ in range(3):
+            looked = await boss.arun(run_id="boss")
+            assert looked.stop_reason is StopReason.NEEDS_APPROVAL
+        assert await office.log() == before and starts == [1]
+        (child,) = looked.waiting_children
+        log = await office.journal.load(child.run_id)
+        waits = next(r.event for r in log if isinstance(r.event, ChildrenWaiting))
+        for number, (each, child) in enumerate(zip([office, other], waits.children, strict=True)):
+            await each.says_yes(child.run_id)
+            looked = await boss.arun(run_id="boss")
+            assert looked.answer == (None if number == 0 else "done")
+    assert starts == [1, 2, 3]
 
 
 @pytest.mark.parametrize("ends", ["paid", "answer lost", "declined", "key too old", "still waits"])

@@ -878,7 +878,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "waits-by-the-word-of-the-first-tool",
         NOT_AGAIN,
         TOOLS,
-        "        held_by = _may_not_start_again(tools[:-1])\n",
+        "        held_by = _may_not_start_again(tools if waits else tools[:-1])\n",
         "        held_by = _may_not_start_again(tools[:1] if len(tools) > 1 else [])\n",
         "a tool that may run twice calls one that may not, and that one charges again",
     ),

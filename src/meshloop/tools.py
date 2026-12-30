@@ -1475,16 +1475,21 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     """How an exception from a call that ended within its deadline is reported: as it is, for
     a read-only tool or a failure that proves that nothing was done. Any other failure of a
     side effect is OutcomeUnknown (ADR 0007 J)."""
+    waits = _waits_in(exc)
     if not t.side_effect:
-        return exc
+        return waits[0] if waits else exc
     tools, code = _tools_it_came_through(t, exc)
+    if waits:
+        for each in waits:  # the last one is the agent: it is only asked again
+            tools += _tools_it_came_through(t, each)[0][1:-1]
+        exc = waits[0]
     if isinstance(exc, OutcomeUnknown):
         exc._asks = _holds_back(t, exc)
         return exc
     refused = _the_step_did_nothing(exc, code)
     why = ""
     if isinstance(exc, ChildWaits):  # no failure, but each of these starts again when it goes on
-        held_by = _may_not_start_again(tools[:-1])
+        held_by = _may_not_start_again(tools if waits else tools[:-1])
         if held_by is None:
             return exc
         why = (
@@ -1523,6 +1528,22 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
         unknown = OutcomeUnknown(f"{_sentence(_exception_text(exc))} {said}")
     unknown._asks = _holds_back(t, exc)
     return unknown
+
+
+def _waits_in(exc: Exception) -> list[ChildWaits]:
+    """The waits that ``exc`` is a group of: the tool had asked its agents in an
+    ``asyncio.TaskGroup``. Empty when it is no group, or one that something else is in too."""
+    found: list[ChildWaits] = []
+    left: list[Exception] = [exc] if isinstance(exc, ExceptionGroup) else []
+    while left:
+        each = left.pop(0)
+        if isinstance(each, ExceptionGroup):
+            left[:0] = each.exceptions
+        elif isinstance(each, ChildWaits):
+            found.append(each)
+        else:
+            return []
+    return found
 
 
 def _holds_back(t: Tool, exc: Exception) -> bool:
@@ -1599,14 +1620,29 @@ def _tool_in(frame: types.FrameType) -> tuple[set[int], _Promise] | None:
         return (_keys_of(tool), _Promise.of(tool)) if isinstance(tool, Tool) else None
     if id(code) not in _AROUND_TOOLS:
         return None
-    # Which function it is around, only its own variables say.
-    held = [frame.f_locals.get(name) for name in code.co_freevars]
-    inside = [of for f in held if isinstance(f, types.FunctionType) and (of := _code_of(f))]
+    # Which function it is around, only its own variables say, and those of the functions in them.
+    inside = _functions_in([frame.f_locals.get(name) for name in code.co_freevars])
     for of in inside:
         if (promise := _TOOL_CODE.get(id(of))) is not None:
             return {id(of)}, promise
     around = _AROUND_TOOLS[id(code)]  # None: around a Tool's ``invoke``
     return None if inside or around is None else ({id(code)}, around)
+
+
+def _functions_in(held: list[object]) -> list[types.CodeType]:
+    """The code of each function among ``held``, and among what those functions hold themselves."""
+    codes: dict[int, types.CodeType] = {}
+    while held:
+        value = held.pop(0)
+        f = value.__func__ if isinstance(value, types.MethodType) else value
+        code = _code_of(f) if isinstance(f, types.FunctionType) else None
+        if not isinstance(f, types.FunctionType) or code is None or id(code) in codes:
+            continue
+        codes[id(code)] = code
+        for cell in f.__closure__ or ():
+            with contextlib.suppress(ValueError):  # nothing is in it yet
+                held.append(cell.cell_contents)
+    return list(codes.values())
 
 
 def _keys_of(t: Tool) -> set[int]:

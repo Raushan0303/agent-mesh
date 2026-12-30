@@ -61,11 +61,17 @@ change is listed under "Unreleased".
   and `ToolContext.attempt` counts it). Before, a crash or a lost answer after the person's yes was read as "it
   still waits", so the next `arun` charged the card again; and a run whose agent had ended without an
   answer could wait for it for good. The age of the key counts too. A look at a run whose agent still waits
-  for a person starts nothing any more.
+  for a person starts nothing any more, however deep that agent is. A run of an older version in which a charge
+  after the yes was already lost still reads "it waits", so its next `arun` starts the tool once more: look at
+  such runs before you upgrade.
+- A tool that asks its agents in an `asyncio.TaskGroup` waits as any other. Before, the model read "unhandled
+  errors in a TaskGroup" while a person was being asked.
+- A replay of a read-only tool that had waited for two agents, one after the other, no longer says `CHANGED`.
   In a trace the start before the wait has a span of its own, with `meshloop.tool.waited` and no error.
 - An `idempotent` tool is not started again by itself when it failed in another tool that it had called, and
   that one may not run twice: a person is asked.
-- A decorator that fails by itself speaks for the tool that it is around.
+- A decorator that fails by itself speaks for the tool that it is around, also when it calls that tool in a
+  function of its own.
 - A refusal of a request that the SDK of OpenAI or Anthropic had sent before (they retry twice unless told not to)
   is no proof: the first one may have been done.
 - THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's fingerprint leaves

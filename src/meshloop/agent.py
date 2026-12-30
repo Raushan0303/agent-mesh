@@ -3111,11 +3111,14 @@ class Agent:
 
     async def _still_waits(self, wait: WaitingChild) -> bool:
         """Whether the agent that a tool of the application's own had asked still waits for a person,
-        by its log. The tool is then not started: it would do its first steps once more, each time
-        somebody looks, and come to the same wait. False when it can go on, when the log says no such
-        thing, and for an agent with a journal of its own: only the tool can ask that one."""
+        by its log, or each agent that it waits for does. The tool is then not started: it would do
+        its first steps once more, each time somebody looks, and come to the same wait. False when it
+        can go on, when the log says no such thing, and for an agent with a journal of its own: only
+        the tool can ask that one."""
         state = RunState.from_records(await self.journal.load(wait.run_id))
         paused = state.events[-1] if state.events else None
+        if isinstance(paused, ChildrenWaiting):
+            return all([await self._still_waits(below) for below in paused.children])
         if not isinstance(paused, RunPaused) or state.child_waits:
             return False
         if paused.kind == "approval":

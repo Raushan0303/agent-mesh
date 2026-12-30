@@ -447,8 +447,10 @@ The bound has limits, and they are stated here:
   cost is counted before the next one starts (`tool_reserved`, or `tool_started` for a side effect),
   and they pass the budget by one call at most. An attempt whose end nobody saw (a crash, a timeout)
   stays counted at its most, or at what it reported when that is more. This is careful: the attempt
-  may have cost less. One that ended because its agent waits for somebody has reported all it spent,
-  so nothing more stays counted when the call starts again. Proof: "a call whose tool says the most it can cost counts for that until it
+  may have cost less. One that ended because its agent waits for somebody stays counted for its most
+  while the call waits, and when the call starts again, for what it had reported (`ctx.report_cost`).
+  An amount that a tool gives with its result only (`ToolResult(cost_usd=...)`) is lost at a wait:
+  report what was spent before the tool asks. Proof: "a call whose tool says the most it can cost counts for that until it
   has ended, so a crash in it, or calls beside it, pass the budget by at most one such call". A tool
   that spends more than it said is logged as a WARNING, and the bound is off by the difference.
 - A paid tool that says no such amount leaves nothing behind for what it had not yet reported when
@@ -1506,7 +1508,7 @@ server says is a proof only for a tool that says that its one act is its last st
     returned something which failed later (an async generator, a task), and an exception that was
     raised again without its traceback, or by two threads at once: make a new one each time.
   - A decorator is part of the tool that it is around. meshloop finds that tool in the decorator's own
-    variables. One that does not use the function it is around at all is taken for a tool as soon as it
+    variables, and in those of the functions it finds there. One that does not use the function it is around at all is taken for a tool as soon as it
     is around one.
   - An agent that waits for a person is no failure, and its caller waits too, with a tool of your own
     between them as well. But such a tool starts again from the top when the run goes on. So every tool
@@ -1520,13 +1522,22 @@ server says is a proof only for a tool that says that its one act is its last st
     to a person, the age of the key counts, and an idempotent tool has three tries. Before, the log had
     no such start, and whatever happened after the wait was read as the wait: a tool that charged after
     a person's yes charged once more at each `arun`. While the agent's log says that it still waits for a
-    person, the tool is not started at all. Only an agent with a journal of its own has to be asked by
-    the tool each time. Proof: "a tool of your own that had waited for an agent goes on with a new
+    person, or that each agent it waits for does, the tool is not started at all. Only an agent with a
+    journal of its own, or one that waits for a person and for an agent at once, has to be asked by the
+    tool each time. Proof: "a tool of your own that had waited for an agent goes on with a new
     start in the log, so what it does after the wait is done once: a crash or a lost answer there is a
     question to a person".
   - An idempotent tool is not started again when the failure came out of a tool that it had called, and
-    that one may not run twice: a person is asked at once. After a crash or a timeout nobody knows which
-    tool was at work, so there the word of the first one counts.
+    that one may not run twice: a person is asked at once. The failure has to show it. When the other
+    tool had ended well and a later step failed, or the error was raised without its cause (`from
+    None`), or after a crash or a timeout, the word of the first one counts: it said that all it does
+    may be done twice.
+  - A tool can ask several agents, one after the other or in an `asyncio.TaskGroup`: a group that
+    holds nothing but such waits is a wait. The call then waits for the first of them, and asks the
+    others when it goes on. One context (`ctx`) is for one agent. Give each other one a key of its own:
+    `dataclasses.replace(ctx, idempotency_key=ctx.idempotency_key + "-b")`.
+  - A cancel that comes between a person's yes and that new start is a question to a person too, also
+    when the tool acts last and so had done nothing yet.
   - An MCP tool needs no flag: it knows by itself whether the server refused the call, and then it raises
     `NothingDone`. A call is one request; only when the server no longer knows the session, and so did
     not read the call, is it sent again.

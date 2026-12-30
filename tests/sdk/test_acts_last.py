@@ -521,6 +521,68 @@ async def test_a_decorator_speaks_for_the_tool_that_it_is_around(
     assert result.unknown is (what == "another tool")
 
 
+def audited(fn: Callable[..., Any]) -> Callable[..., Any]:
+    def runs(*args: Any) -> Any:
+        done = fn(*args)
+        refused()
+        return done
+
+    @functools.wraps(fn)
+    def audits(*args: Any) -> Any:
+        return runs(*args)
+
+    return audits
+
+
+def tells(whom: Callable[[], None]) -> Callable[..., Any]:
+    def around(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def told(*args: Any) -> Any:
+            done = fn(*args)
+            whom()
+            return done
+
+        return told
+
+    return around
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.parametrize("decorator", [audited, tells(refused)], ids=["inside", "beside"])
+@pytest.mark.parametrize("what", ["function", "method", "helper"])
+@pytest.mark.asyncio
+async def test_a_decorator_that_does_not_call_the_tool_itself_speaks_for_it_too(
+    decorator: Callable[..., Any], what: str
+) -> None:
+    """It calls it in a function of its own, or has another function beside it. So a tool that acts last, and had called this one, was believed that nothing was done, and the card was charged twice."""
+
+    class Shop:
+        def charge(self, cents: int) -> str:
+            """Charge."""
+            return str(charge(cents))
+
+    def charge(cents: int) -> str:
+        """Charge."""
+        refused("/charge")
+        return "ok"
+
+    def looks(cents: int) -> str:
+        return "ok"
+
+    charges = FunctionTool(
+        decorator(Shop().charge if what == "method" else charge), name="charges", side_effect=True
+    )
+    called = decorator(looks) if what == "helper" else charges
+
+    @tool(acts_last=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        return str(called(cents))
+
+    assert (await outcome(pay)).unknown is (what != "helper")
+    assert bank.done == ([] if what == "helper" else ["/charge"])
+
+
 @pytest.mark.asyncio
 async def test_a_tool_made_of_the_invoke_of_another_one_says_nothing_for_that_one() -> None:
     class Desk(Tool):

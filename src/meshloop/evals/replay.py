@@ -1140,6 +1140,7 @@ class _Player(Hooks):
         self._unspent = self._not_stored()
         self._set_aside: set[str] = set()  # the paid reads that started in this drive
         self._came_back: dict[str, WaitingChild] = {}  # the agents that ran in it and wait
+        self._asked: dict[str, str] = {}  # the first agent that a call waited for, by the log
         self._asked_hooks = False  # since costs were last stored
         if agent._can_count:  # only then is the replay a provider that can count, too
             self.count_tokens = self._fits_as_then
@@ -1519,7 +1520,10 @@ class _Player(Hooks):
         if event is None:  # it still waits as it did
             waits = self._state().child_waits.get(call.id)
         if waits is not None:
-            ours = waits.model_copy(update={"run_id": ctx.idempotency_key})
+            # Under its key's name. A tool that asks two agents waits for the second one after that.
+            again = self._asked.setdefault(call.id, waits.run_id) != waits.run_id
+            run_id = waits.run_id if again else ctx.idempotency_key
+            ours = waits.model_copy(update={"run_id": run_id})
             spent = self._spent_before_the_result(call)
             return dataclasses.replace(_CUT_OFF, waiting=ChildWaits(ours), spent_before=spent)
         if self._cut_off(call):

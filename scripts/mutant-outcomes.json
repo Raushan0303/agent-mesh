@@ -2133,7 +2133,7 @@
   },
   "waits-by-the-word-of-the-first-tool": {
     "result": "killed",
-    "fingerprint": "94e04a7f4a0ef6c5"
+    "fingerprint": "f06351666947d876"
   },
   "waits-for-one-that-had-acted-behind-one-that-acts-last": {
     "result": "killed",
