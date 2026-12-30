@@ -304,7 +304,9 @@ def charge(card: str, cents: int) -> str:
 
 A tool that calls another tool, or an agent, speaks for itself only: that one's `NothingDone` or 404 does
 not say what yours had done before. Catch it and raise your own, or, if the call is all that your tool
-does, give yours `acts_last=True`.
+does, give yours `acts_last=True`. And when that agent waits for a person, your tool starts again from the
+top each time the run goes on. So it has to be `acts_last=True` or `idempotent=True` for that. If it is
+neither, the run pauses with `outcome_unknown` and does not act twice.
 
 A tool marked `idempotent=True` says that the outside system drops a repeat of the same
 key, and it is a side effect too. Such a call is started again with the same key instead,

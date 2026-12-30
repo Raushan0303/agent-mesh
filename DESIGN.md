@@ -1456,10 +1456,21 @@ server says is a proof only for a tool that says that its one act is its last st
     loop, with a retry library, or through a client that retries.
   - Tools that call tools: a failure is the word of the innermost one it came through. That one may say
     `NothingDone` for itself, or be refused when it acts last or only reads. Every tool further out must
-    have promised to act last. The traceback says which tools these were: meshloop knows the functions that
-    are tools by their code. It misses a tool that had returned something which failed later (an
-    async generator, a task), and an exception that was raised again without its traceback. An agent that
-    waits for a person is no failure: its caller waits too, however many tools are between them.
+    have promised to act last. The same goes for the error that an error of the tool's own was raised
+    `from`. The traceback says which tools these were: meshloop knows the functions that are tools by
+    their code. One function that is two tools has promised only what both say, and so have the tools that
+    a factory makes of one inner function, also those that are gone. That can only make a run ask when it
+    need not have. A helper, or a method of another `Tool` that is not its `invoke`, speaks for the tool
+    that calls it. Missed are a tool that had
+    returned something which failed later (an async generator, a task), and an exception that was
+    raised again without its traceback, or by two threads at once: make a new one each time.
+  - An agent that waits for a person is no failure, and its caller waits too, with a tool of your own
+    between them as well. But a call that waits starts again from the top when the run goes on. So every
+    tool on the way must say that it may (`idempotent`, `acts_last`, or no side effect); if one does not,
+    the outcome is unknown. Before, a tool that charged a card and then asked an agent charged it again each
+    time somebody looked at the run. Proof: "a tool that had acted before the agent it asked waits for
+    a person is not started again: the run asks what happened, unless every tool on the way may run
+    twice".
   - An MCP tool needs no flag: it knows by itself whether the server refused the call, and then it raises
     `NothingDone`. A call is one request; only when the server no longer knows the session, and so did
     not read the call, is it sent again.
@@ -2963,6 +2974,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A failed side effect is an ordinary error only with proof that nothing was done ([Side effects](#side-effects-and-crashes)) | a side effect that fails without proof that nothing was done is never handed to the model as an ordinary error |
 | What only looks like such a proof is none ([Side effects](#side-effects-and-crashes)) | a request that failed after a redirect or that its SDK had sent before, a group of failed tasks, and a file error that is not about one operation of the tool's own are not read as proof that nothing was done |
 | A proof is about one step, and the call may have done another ([Side effects](#side-effects-and-crashes)) | a refusal or a failed connection is an ordinary error of a side effect only when the tool says that its one act is its last step (acts_last=True); of any other tool it leaves the outcome unknown, however the tool is written |
+| A call that waits for its agent starts again, and only if it may ([Side effects](#side-effects-and-crashes)) | a tool that had acted before the agent it asked waits for a person is not started again: the run asks what happened, unless every tool on the way may run twice |
 | A cut-off call runs again only while its receiver remembers its key ([Side effects](#side-effects-and-crashes)) | a cut-off call is not run again once its receiver may have forgotten the call's idempotency key: the run asks a person instead |
 | A decision belongs to one run, and never changes ([Approvals](#approvals)) | a decision belongs to one run's log and can be repeated but never changed |
 | A tool's failure becomes a result and does not stop the run, apart from the known limit in [Tools](#tools) | a tool's failure becomes an error result the model can read |

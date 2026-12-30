@@ -586,6 +586,10 @@ ONLY_WHEN_SAID = (
     "that its one act is its last step (acts_last=True); of any other tool it leaves the outcome "
     "unknown, however the tool is written"
 )
+NOT_AGAIN = (
+    "a tool that had acted before the agent it asked waits for a person is not started again: the run "
+    "asks what happened, unless every tool on the way may run twice"
+)
 CHANGED = (
     "the description that a waiting run started with stays outside text for the taint gate when "
     "its MCP server changes or removes that tool"
@@ -746,7 +750,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "unclear-any-error-is-ordinary",
         UNCLEAR,
         TOOLS,
-        "    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):\n",
+        "    if not t.side_effect or isinstance(exc, OutcomeUnknown):\n",
         "    if True:\n",
         "an error that proves nothing is handed to the model, which does the side effect again",
     ),
@@ -803,41 +807,58 @@ MUTANTS: tuple[Mutant, ...] = (
         "acts-last-nobody-asks-the-tool",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):\n",
-        "    if refused:\n",
+        "        if all(tool.did_nothing for tool in callers):\n",
+        "        if True:\n",
         "charge, then a 404 from the CRM: the model reads the 404 and charges again",
     ),
     Mutant(
         "acts-last-is-not-believed",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):\n",
-        "    if refused and all(callers) and isinstance(exc, ToolFailure):\n",
+        "        did_nothing = t.acts_last or not t.side_effect\n",
+        "        did_nothing = not t.side_effect\n",
         "a tool with one request that says so stops the run at a declined card",
     ),
     Mutant(
         "acts-last-makes-every-error-a-proof",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):\n",
-        "    if all(callers) and (innermost or (refused and isinstance(exc, ToolFailure))):\n",
+        "    refused = _the_step_did_nothing(exc, code)\n",
+        "    refused = t.acts_last or _the_step_did_nothing(exc, code)\n",
         "a charge whose answer was lost reads as one that was never made",
     ),
     Mutant(
         "acts-last-another-tool-speaks-for-it",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):\n",
-        "    if refused and (innermost or isinstance(exc, ToolFailure)):\n",
+        "            callers = tools[:-1]  # the one that failed says it of itself\n",
+        "            callers = []\n",
         "charge, then call a tool that says it did nothing: the model charges again",
     ),
     Mutant(
         "acts-last-only-the-outer-promise-counts",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if refused and all(callers) and (innermost or isinstance(exc, ToolFailure)):\n",
-        "    if refused and (t.acts_last or (all(callers) and isinstance(exc, ToolFailure))):\n",
+        "        if all(tool.did_nothing for tool in callers):\n",
+        "        if t.acts_last or all(tool.did_nothing for tool in callers):\n",
         "the last step is a tool that charges and then gets a 404: the model charges again",
+    ),
+    # Layer 1: a call that waits for its agent starts again when the run goes on.
+    Mutant(
+        "waits-whatever-the-tool-had-done",
+        NOT_AGAIN,
+        TOOLS,
+        "        if all(tool.runs_again for tool in tools[:-1]):\n",
+        "        if True:\n",
+        "charge, then ask an agent that waits: each look at the run charges again",
+    ),
+    Mutant(
+        "waits-by-the-word-of-the-first-tool",
+        NOT_AGAIN,
+        TOOLS,
+        "        if all(tool.runs_again for tool in tools[:-1]):\n",
+        "        if len(tools) == 1 or tools[0].runs_again:\n",
+        "a tool that may run twice calls one that may not, and that one charges again",
     ),
     Mutant(
         "acted-before-redirects-are-not-seen",

@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import csv
 import functools
+import gc
 import io
 import logging
 import smtplib
@@ -29,13 +30,17 @@ from meshloop import Agent, RunResult, StopReason, Tool, Toolbox, ToolCall, Tool
 from meshloop.errors import ConfigError
 from meshloop.journal import MemoryJournal
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.tools import FunctionTool, NothingDone, ToolOutcome
+from meshloop.tools import _TOOL_CODE, FunctionTool, NothingDone, ToolOutcome
 from meshloop.verify import Verdict, happened, still_unknown
 
 ONLY_WHEN_SAID = (
     "a refusal or a failed connection is an ordinary error of a side effect only when the tool says "
     "that its one act is its last step (acts_last=True); of any other tool it leaves the outcome "
     "unknown, however the tool is written"
+)
+NOT_AGAIN = (
+    "a tool that had acted before the agent it asked waits for a person is not started again: the run "
+    "asks what happened, unless every tool on the way may run twice"
 )
 TIMEOUT_S = 10
 
@@ -497,18 +502,55 @@ def looks(cents: int) -> str:
     return "ok"
 
 
+@tool(acts_last=True)
+def saves(cents: int) -> str:
+    """Save a note in a folder that is not there."""
+    open("/nonexistent/folder/note", "w").close()
+    return "ok"
+
+
+@tool(side_effect=True)
+def then_another(cents: int) -> str:
+    """Charge, and call a tool that acts last."""
+    refused("/charge")
+    return in_one_step(cents)
+
+
+@tool(acts_last=True)
+def in_words_of_its_own(cents: int) -> str:
+    """Pay."""
+    try:
+        return in_two_steps(cents)
+    except httpx.HTTPStatusError as exc:
+        raise PaymentError("no such customer") from exc
+
+
+async def invoked(cents: int) -> str:
+    """The other way to call a tool."""
+    return str(await in_two_steps.invoke({"cents": cents}, ToolContext("run", "c2", 1, "key")))
+
+
 @pytest.mark.proof(ONLY_WHEN_SAID)
 @pytest.mark.parametrize(
-    ("other", "acted"), [(in_two_steps, True), (in_one_step, False), (looks, False)]
+    ("other", "acted"),
+    [
+        (in_two_steps, True),
+        (invoked, True),
+        (then_another, True),
+        (in_words_of_its_own, True),
+        (in_one_step, False),
+        (saves, False),
+        (looks, False),
+    ],
 )
 @pytest.mark.asyncio
 async def test_a_refusal_out_of_another_tool_says_what_that_tool_may_say(
-    other: Callable[[int], str], acted: bool
+    other: Callable[[int], Any], acted: bool
 ) -> None:
     """The one act of ``pay`` is a call of another tool. When that one charges and then gets a 404, the promise of ``pay`` does not make the 404 a proof."""
 
     @tool(acts_last=True)
-    def pay(cents: int) -> str:
+    def pay(cents: int) -> Any:
         """Pay."""
         return other(cents)
 
@@ -626,9 +668,8 @@ async def test_a_tool_is_believed_in_whatever_way_it_was_made(made: Tool) -> Non
     assert result.error is not None and not result.unknown
 
 
-@pytest.mark.asyncio
-async def test_an_agent_behind_a_tool_of_your_own_still_waits_for_its_person() -> None:
-    """``ChildWaits`` is no failure. Read as one, the run of the caller asked what had happened, and never went on when the person had answered."""
+async def asks_a_clerk(outer: dict[str, bool], inner: dict[str, bool]) -> tuple[RunResult, Any]:
+    """A run whose tool charges, and then calls a tool that asks an agent, which needs a yes. Returns how it stood first, and a function that gives the yes and goes on."""
     paid: list[int] = []
 
     @tool(requires_approval=True)
@@ -642,23 +683,112 @@ async def test_an_agent_behind_a_tool_of_your_own_still_waits_for_its_person() -
     clerk = Agent("fake", provider=model, tools=[pay], journal=journal)
     asked = clerk.as_tool(name="clerk", description="Pays.")
 
-    @tool(idempotent=True)
-    async def desk(task: str, ctx: ToolContext) -> Any:
+    async def ask(task: str, ctx: ToolContext) -> Any:
         """Ask the clerk."""
         return await asked.invoke({"input": task}, ctx)
 
+    # The tools that a factory makes share their code, and so they promise only what all of them say.
+    ask.__code__ = ask.__code__.replace()
+    between = FunctionTool(ask, **inner)
+
+    async def desk(task: str, ctx: ToolContext) -> Any:
+        """Charge, and ask the clerk."""
+        refused("/charge")
+        return await between(task, ctx)
+
     model = FakeLLM(calls(call("desk", {"task": "pay 5"})), reply("done"))
-    boss = Agent("fake", provider=model, tools=[desk], journal=journal)
-    async with asyncio.timeout(TIMEOUT_S):
-        paused = await boss.arun("go", run_id="boss")
-        assert paused.stop_reason is StopReason.NEEDS_APPROVAL
-        (child,) = paused.waiting_children
-        waits = await clerk.aget(child.run_id)
+    boss = Agent("fake", provider=model, tools=[FunctionTool(desk, **outer)], journal=journal)
+
+    async def goes_on(run_id: str) -> RunResult:
+        waits = await clerk.aget(run_id)
         assert waits is not None
         (approval,) = waits.pending_approvals
-        await clerk.arun(run_id=child.run_id, approvals={approval.id: True})
+        await clerk.arun(run_id=run_id, approvals={approval.id: True})
         ended = await boss.arun(run_id="boss")
-    assert ended.answer == "done" and paid == [5]
+        assert paid == [5]
+        return ended
+
+    return await boss.arun("go", run_id="boss"), goes_on
+
+
+@pytest.mark.proof(NOT_AGAIN)
+@pytest.mark.parametrize("outer", [{"idempotent": True}, {"acts_last": True}])
+@pytest.mark.parametrize("inner", [{"idempotent": True}, {"acts_last": True}, {}])
+@pytest.mark.asyncio
+async def test_an_agent_behind_tools_of_your_own_still_waits_for_its_person(
+    outer: dict[str, bool], inner: dict[str, bool]
+) -> None:
+    """``ChildWaits`` is no failure. Read as one, the run of the caller asked what had happened, and never went on when the person had answered."""
+    async with asyncio.timeout(TIMEOUT_S):
+        paused, goes_on = await asks_a_clerk(outer, inner)
+        assert paused.stop_reason is StopReason.NEEDS_APPROVAL
+        (child,) = paused.waiting_children
+        assert (await goes_on(child.run_id)).answer == "done"
+
+
+@pytest.mark.proof(NOT_AGAIN)
+@pytest.mark.parametrize(
+    ("outer", "inner"),
+    [({"side_effect": True}, {}), ({"idempotent": True}, {"side_effect": True})],
+    ids=["the first tool", "the one between"],
+)
+@pytest.mark.asyncio
+async def test_a_tool_that_acted_before_its_agent_waits_is_not_started_again(
+    outer: dict[str, bool], inner: dict[str, bool], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run that goes on starts the tool from the top, once for each time that somebody looks. So the card was charged with each of them."""
+    caplog.set_level(logging.WARNING, "meshloop.tools")
+    async with asyncio.timeout(TIMEOUT_S):
+        paused, _ = await asks_a_clerk(outer, inner)
+    assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN
+    if "side_effect" in outer:
+        assert bank.done == ["/charge"]
+    assert "runs again" in caplog.text and "idempotent=True" in caplog.text
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.parametrize("setting", ["side_effect", "idempotent", "acts_last"])
+@pytest.mark.asyncio
+async def test_an_agent_that_failed_says_so_of_itself(setting: str) -> None:
+    acts_last = setting == "acts_last"
+    clerk = Agent("fake", provider=FakeLLM(calls(call("nothing", {}))), max_turns=1)
+    asked = clerk.as_tool(name="clerk", description="Pays.")
+
+    async def pay(cents: int, ctx: ToolContext) -> Any:
+        """Pay, and ask the clerk."""
+        if not acts_last:
+            refused("/charge")
+        return await asked.invoke({"input": "book it"}, ctx)
+
+    result = await outcome(FunctionTool(pay, **{setting: True}))
+    assert result.error is not None and result.unknown is not acts_last
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.asyncio
+async def test_a_tool_of_the_same_source_is_a_tool_of_its_own() -> None:
+    """Two code objects from one source are equal: a module that was loaded again, or a cell of a notebook that ran twice. When the first was dropped, the second was forgotten with it."""
+    source = "def take(cents: int):\n    declines()\n"
+
+    def load() -> FunctionTool[..., Any]:
+        names: dict[str, Any] = {"declines": declines}
+        exec(compile(source, "cell", "exec"), names)
+        return FunctionTool(names["take"], description="Take a fee.", side_effect=True)
+
+    old, new = load(), load()
+    assert old.fn.__code__ == new.fn.__code__  # type: ignore[attr-defined]
+    known = len(_TOOL_CODE)
+    del old
+    gc.collect()
+    assert len(_TOOL_CODE) < known  # and what is gone takes no room
+
+    @tool(side_effect=True)
+    def pay(cents: int) -> Any:
+        """Pay."""
+        refused("/charge")
+        return new(cents)
+
+    assert (await outcome(pay)).unknown
 
 
 @pytest.mark.asyncio
@@ -830,8 +960,13 @@ async def test_the_log_names_the_declaration_when_it_would_have_helped(
 
 @pytest.mark.asyncio
 async def test_the_log_says_when_it_was_another_tool(caplog: pytest.LogCaptureFixture) -> None:
+    @tool(side_effect=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        return fee(cents)
+
     caplog.set_level(logging.WARNING, "meshloop.tools")
-    assert (await outcome(FunctionTool(calls_it, description="Pay.", side_effect=True))).unknown
+    assert (await outcome(pay)).unknown
     [record] = [each for each in caplog.records if each.name == "meshloop.tools"]
     said = record.getMessage()
     assert "another tool" in said and "Catch it" in said and "acts_last" not in said

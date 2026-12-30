@@ -25,23 +25,23 @@
   },
   "acts-last-another-tool-speaks-for-it": {
     "result": "killed",
-    "fingerprint": "d92fcfc89e1b6555"
+    "fingerprint": "d845c68f34ae9678"
   },
   "acts-last-is-not-believed": {
     "result": "killed",
-    "fingerprint": "60588d4ba7ed9286"
+    "fingerprint": "f695a439108e2e4c"
   },
   "acts-last-makes-every-error-a-proof": {
     "result": "killed",
-    "fingerprint": "ccb29e1661af1bc7"
+    "fingerprint": "3f1da0f39b86e582"
   },
   "acts-last-nobody-asks-the-tool": {
     "result": "killed",
-    "fingerprint": "ef3f18ed974f9f38"
+    "fingerprint": "e6e4c5dd0ba163ee"
   },
   "acts-last-only-the-outer-promise-counts": {
     "result": "killed",
-    "fingerprint": "91318dc7eaa43257"
+    "fingerprint": "e201c5914f907a8f"
   },
   "again-a-validators-message-is-sent": {
     "result": "killed",
@@ -1977,7 +1977,7 @@
   },
   "unclear-any-error-is-ordinary": {
     "result": "killed",
-    "fingerprint": "dbaf4791df0f0e64"
+    "fingerprint": "aea23d635fcad6be"
   },
   "unclear-later-attempt-settles-the-first": {
     "result": "killed",
@@ -2038,6 +2038,14 @@
   "verifier-secret-the-error-is-not-redacted": {
     "result": "killed",
     "fingerprint": "2cf452ace24573e6"
+  },
+  "waits-by-the-word-of-the-first-tool": {
+    "result": "killed",
+    "fingerprint": "079d223060f80421"
+  },
+  "waits-whatever-the-tool-had-done": {
+    "result": "killed",
+    "fingerprint": "1dedc1e88f220618"
   },
   "worked-out-a-repeat-explains": {
     "result": "killed",
