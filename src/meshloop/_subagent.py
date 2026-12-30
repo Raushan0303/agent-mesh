@@ -27,13 +27,14 @@ import dataclasses
 import logging
 import math
 import time
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ._shares import NOTHING, Share, left_to_spend, stopped_by_its_caller
 from .errors import StorageError
 from .events import ToolFinished, WaitingChild
 from .result import RunResult
-from .state import RunState
+from .state import RunState, is_progress
 from .tools import (
     ChildFailed,
     ChildWaits,
@@ -281,6 +282,24 @@ class AgentTool(Tool):
             task, run_id=ctx.idempotency_key, parent=nothing, cancel=nothing._cancel
         )
 
+    async def in_vain(self, run_id: str, starts: Sequence[float | None]) -> int:
+        """How many of a call's ``starts`` (their times), the last ones in a row, came to nothing:
+        after them the agent got nothing done, nor did one that it runs, by their logs
+        (``is_progress``). All of them when nobody can say: a log cannot be read, or holds a time that
+        is still to come."""
+        try:
+            done = await _last_done(self.agent, run_id)
+        except Exception:
+            return len(starts)
+        if done is None or done > time.time():
+            return len(starts)
+        count = 0
+        for at in reversed(starts):
+            if at is not None and at < done:
+                break
+            count += 1
+        return count
+
     async def started(self, ctx: ToolContext) -> bool:
         """Whether the call's run is in the agent's journal."""
         return bool(await self.agent.journal.load(ctx.idempotency_key))
@@ -347,25 +366,44 @@ async def _cost_with_agents(result: RunResult, agent: Agent) -> float | None:
     process can die between the two writes, and a caller that ends before that run goes on would
     report too little. None: nobody knows."""
     state = RunState.from_events(list(result.events))
-    cost, last, started = result.cost_usd, state.last_turn, state.started
-    if cost is None or result.finished or last is None or started is None:
-        return cost
+    cost = result.cost_usd
+    if cost is None:
+        return None
+    for key, below in _open_agents(state, agent):
+        child = await below.aget(key)
+        if child is None:
+            continue
+        spent = await _cost_with_agents(child, below)
+        if spent is None:
+            return None
+        cost += spent - (state.child_costs.get(key) or 0.0)
+    return max(0.0, cost)
+
+
+async def _last_done(agent: Agent, run_id: str) -> float | None:
+    """When a run of ``agent``, or a run below it that is not over for it, last got something done.
+    None: it has not, or its log gives no time."""
+    records = await agent.journal.load(run_id)
+    times = [record.at for record in records if is_progress(record.event)]
+    for key, below in _open_agents(RunState.from_records(records), agent):
+        times.append(await _last_done(below, key))
+    return max((at for at in times if at is not None), default=None)
+
+
+def _open_agents(state: RunState, agent: Agent) -> Iterator[tuple[str, Agent]]:
+    """The runs that the calls without a result of an open run of ``agent`` may have started, each
+    with its agent."""
+    last, started = state.last_turn, state.started
+    if state.finished is not None or last is None or started is None:
+        return
     keys: set[str] = set()  # a copy of a call can share its run
     for call in last.pending:
         tool, begun = agent.toolbox.get(call.name), state.started_calls.get(call.id)
         own = idempotency_key(started.run_id, call.id, started.nonce)
         key = own if begun is None else begun.idempotency_key
-        if not isinstance(tool, AgentTool) or key in keys:
-            continue
-        keys.add(key)
-        child = await tool.agent.aget(key)
-        if child is None:
-            continue
-        spent = await _cost_with_agents(child, tool.agent)
-        if spent is None:
-            return None
-        cost += spent - (state.child_costs.get(key) or 0.0)
-    return max(0.0, cost)
+        if isinstance(tool, AgentTool) and key not in keys:
+            keys.add(key)
+            yield key, tool.agent
 
 
 def _cancelled() -> asyncio.Event:

@@ -278,9 +278,10 @@ class CompactionFailed(Frozen):
 
 
 class CancelRequested(Frozen):
-    """The caller asked the run to stop (``cancel``) when it could not stop at once: a side
-    effect was cut off and its outcome is unknown. The run finishes with ``cancelled`` as
-    soon as every such call has a result, without the caller asking again."""
+    """The caller asked the run to stop (``cancel``) when it could not stop at once: a step was
+    at work, or a side effect was cut off and its outcome is unknown. Nothing new starts, and the
+    run finishes with ``cancelled`` as soon as no such call is left, without the caller asking
+    again."""
 
     type: Literal["cancel_requested"] = "cancel_requested"
 

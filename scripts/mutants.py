@@ -337,6 +337,23 @@ BELOW = (
 RAISED = (
     "a run that a limit ended goes on only when the caller raises that limit, and repeats nothing"
 )
+CANCEL_IN_THE_LOG = (
+    "a cancel is in a run's log while the step that it found at work still runs, and before an agent "
+    "of the run ends for it: when the process dies then, the next one ends the run as cancelled and "
+    "starts nothing new"
+)
+CANCEL_KEEPS_RESULTS = (
+    "a cancel that cannot be written to the log takes no result with it: what the step at work gave "
+    "is stored, the cancel is written once at most, and the run ends as cancelled"
+)
+GETS_FURTHER = (
+    "an agent run as a tool that gets something done between two deaths of its process is started "
+    "again however often they come, and a person is asked once 3 starts in a row got nothing done"
+)
+ENDED_SINCE = (
+    "a run that asks a person only what agents of it did goes on with a later scan once the runs of "
+    "those agents have ended, and one that asks about any other call too waits for the answer"
+)
 KEPT_BACK = (
     "a bug in on_tool_result never turns a known side effect into an unknown outcome, "
     "and no later call starts"
@@ -711,15 +728,15 @@ MUTANTS: tuple[Mutant, ...] = (
         "cut-off-every-call-reruns",
         CUT_OFF,
         AGENT,
-        "            or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
-        "            or not (state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "            or not (self._idempotent(c) and state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
+        "            or not (state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
         "a cut-off side effect that is not idempotent runs again as if it were",
     ),
     Mutant(
         "cut-off-idempotent-reruns-forever",
         CUT_OFF,
         AGENT,
-        "            or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "            or not (self._idempotent(c) and state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
         "            or not self._idempotent(c)",
         "an idempotent call that keeps being cut off never waits for a person",
     ),
@@ -3113,16 +3130,16 @@ MUTANTS: tuple[Mutant, ...] = (
         "observer-down-the-event-is-not-stored",
         OBSERVER_DOWN,
         AGENT,
-        "            await self._store(event, kept)\n",
-        "            if not kept:\n                await self._store(event, kept)\n",
+        "        await self._store(event, kept)\n",
+        "        if not kept:\n            await self._store(event, kept)\n",
         "each arun stores that it went on, raises, and stores nothing else",
     ),
     Mutant(
         "observer-down-raises-between-the-two",
         OBSERVER_DOWN,
         AGENT,
-        "            await self._store(RunResumed(attempt_id=uuid.uuid4().hex), kept)\n",
-        "            await self._store(RunResumed(attempt_id=uuid.uuid4().hex), None)\n",
+        "        await self._store(RunResumed(attempt_id=uuid.uuid4().hex), kept)\n",
+        "        await self._store(RunResumed(attempt_id=uuid.uuid4().hex), None)\n",
         "an observer that does not know run_resumed blocks each run that a crash cut off",
     ),
     Mutant(
@@ -3631,8 +3648,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "replay-is-not-told-of-another-process",
         REPLAYS,
         AGENT,
-        "            if not resumes or isinstance(event, RunPickedUp | RunPaused):\n",
-        "            if True:\n",
+        "        if not resumes or isinstance(event, RunPickedUp | RunPaused):\n",
+        "        if True:\n",
         "the log does not say where another process went on, and a run it cut off replays as changed",
     ),
     Mutant(
@@ -3797,8 +3814,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "killed-email-is-sent-again",
         KILLED,
         AGENT,
-        "            or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
-        "            or not (state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+        "            or not (self._idempotent(c) and state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
+        "            or not (state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
         "an email that a kill cut off is sent again, as if a repeat were harmless",
     ),
     Mutant(
@@ -4113,8 +4130,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "changed-agent-holds-up-the-one-beside-it",
         AGENT_CHANGED,
         RECOVERY,
-        "outage_wait):\n                        return None\n",
-        "outage_wait):\n                        pass\n",
+        "outage_wait, own):\n                        return None\n",
+        "outage_wait, own):\n                        pass\n",
         "an agent that no deploy has changed is never gone on with, since its caller has a changed one",
     ),
     Mutant(
@@ -4847,7 +4864,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "spent-below-one-level-only",
         BELOW,
         SUBAGENT,
-        "        spent = await _cost_with_agents(child, tool.agent)\n",
+        "        spent = await _cost_with_agents(child, below)\n",
         "        spent = child.cost_usd\n",
         "what an agent two levels further down spent is in no result",
     ),
@@ -4867,6 +4884,81 @@ MUTANTS: tuple[Mutant, ...] = (
         "            elif seen is not None:  # another caller drives it\n",
         "            elif False:\n",
         "what an agent has spent that another process drives is in no total",
+    ),
+    # Layer 1: a cancel is in the log at once, and takes no result with it.
+    Mutant(
+        "cancel-is-read-after-the-step",
+        CANCEL_IN_THE_LOG,
+        AGENT,
+        "        if self.cancel is None or self.state.cancel_requested:\n            yield\n",
+        "        if True:\n            yield\n",
+        "a cancel that comes while a tool works dies with the process, and the next one goes on",
+    ),
+    Mutant(
+        "cancel-ends-the-agent-before-its-caller-says-so",
+        CANCEL_IN_THE_LOG,
+        AGENT,
+        "        if self.note_above is not None:\n            await self.note_above()\n"
+        "        return True\n",
+        "        return True\n",
+        "after a crash the caller reads that its agent gave no answer, and asks for the work again",
+    ),
+    Mutant(
+        "cancel-waits-for-an-approval",
+        CANCEL_IN_THE_LOG,
+        RECOVERY,
+        "        cancelled or state.cancel_requested\n    ):\n        return True\n",
+        "        state.cancel_requested\n    ):\n        return True\n",
+        "a cancelled run stays open until a person has decided about a call that will never run",
+    ),
+    Mutant(
+        "cancel-that-cannot-be-written-ends-the-arun",
+        CANCEL_KEEPS_RESULTS,
+        AGENT,
+        "                    self._unsure, self._failed_write = self._writing, None\n",
+        "                    pass\n",
+        "a full disk at the moment of the cancel loses the result of the payment that was at work",
+    ),
+    Mutant(
+        "cancel-that-landed-is-not-looked-for",
+        CANCEL_KEEPS_RESULTS,
+        AGENT,
+        "        if [record.event for record in landed] == [unsure.event]:\n",
+        "        if False:\n",
+        "the next record goes to the place that the cancel has taken, and the journal refuses it",
+    ),
+    # Layer 1: an agent whose process dies again and again.
+    Mutant(
+        "gets-further-and-is-given-up-on",
+        GETS_FURTHER,
+        SUBAGENT,
+        "            if at is not None and at < done:\n                break\n",
+        "",
+        "three deploys during a long task, and a person is asked what a healthy agent did",
+    ),
+    Mutant(
+        "gets-nowhere-and-is-started-for-ever",
+        GETS_FURTHER,
+        SUBAGENT,
+        "        if done is None or done > time.time():\n            return len(starts)\n",
+        "        if done is None or done > time.time():\n            return 0\n",
+        "an agent that kills its process before its first reply is started again without an end",
+    ),
+    Mutant(
+        "ended-since-and-nobody-reads-it",
+        ENDED_SINCE,
+        RECOVERY,
+        "                    if not await _needs_a_person(log.state, agents, own):\n",
+        "                    if False:\n",
+        "a scan finishes the agent, and its caller waits for good for what a log says",
+    ),
+    Mutant(
+        "ended-since-beside-a-call-that-nobody-can-tell-of",
+        ENDED_SINCE,
+        RECOVERY,
+        "        if own is None or not isinstance(tool, AgentTool):\n            return True\n",
+        "        if own is None or not isinstance(tool, AgentTool):\n            continue\n",
+        "each scan goes on with a run that has to wait for a person all the same",
     ),
     # Layer 1: A bug in on_tool_result.
     Mutant(

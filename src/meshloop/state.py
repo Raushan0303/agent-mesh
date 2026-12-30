@@ -242,6 +242,13 @@ class RunState:
     # When each idempotency key was first used (``Record.at``; None: the log does not say).
     # Only a state made from records has it: it is about time, which the events do not hold.
     key_first_used: dict[str, float | None] = field(default_factory=dict, repr=False, compare=False)
+    # When each start of a call was written, by call id, and from the same records.
+    start_times: dict[str, list[float | None]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    # For a cut-off call that runs an agent: how many of its starts, the last ones in a row, came to
+    # nothing. That is in the agent's log, so whoever drives the run looks it up and keeps it here.
+    in_vain: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
     decided: dict[str, ApprovalDecided] = field(default_factory=dict)  # with note, retry, by
@@ -320,6 +327,7 @@ class RunState:
         self.apply(record.event)
         if isinstance(record.event, ToolStarted):
             self.key_first_used.setdefault(record.event.idempotency_key, record.at)
+            self.start_times.setdefault(record.event.call_id, []).append(record.at)
 
     @property
     def cost_usd(self) -> float:
@@ -455,6 +463,7 @@ class RunState:
             case ToolStarted():
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
+                self.in_vain.pop(event.call_id, None)  # it was counted without this one
                 self.child_waits.pop(event.call_id, None)
                 self.child_holds.pop(event.call_id, None)
                 self._hold(event.call_id, event.reserved_usd)
@@ -927,6 +936,11 @@ class RunState:
         return any(
             c.id in self.started_calls and call_signature(c) == signature for c in turn.calls
         )
+
+    def starts_in_vain(self, call_id: str) -> int:
+        """How many starts of a cut-off call count toward the limit: every one, but for an agent
+        only those since it last got something done (``in_vain``)."""
+        return self.in_vain.get(call_id, self.attempts[call_id])
 
     def cut_off_calls(self) -> tuple[ToolCall, ...]:
         """Calls that were started but have no result: a crash or a timeout cut them off,

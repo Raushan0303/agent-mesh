@@ -195,8 +195,8 @@ and that segment goes on to `run_finished`, as the agent does. The rule is the a
 (`agent._outage`), and a test runs the OpenAI-compatible provider's retry table through it:
 a 429 that outlasts the retries is retryable with no lost attempt.
 
-A cancel that cannot stop at once (a side effect was cut off, so its outcome is unknown)
-leaves a `cancel_requested` record. It is the event `meshloop.cancel.requested` on the
+A cancel that cannot stop at once (a step is at work, or a side effect was cut off, so its outcome
+is unknown) leaves a `cancel_requested` record. It is the event `meshloop.cancel.requested` on the
 segment, at its time.
 
 ### Money: read from the fold

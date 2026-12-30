@@ -1407,12 +1407,8 @@ def test_a_cancel_after_a_waiting_agent_has_ended_comes_there_in_the_replay_too(
     result = asyncio.run(agent.arun(run_id="r", cancel=cancel))
     assert result.stop_reason is StopReason.CANCELLED
     log = asyncio.run(journal.load("r"))
-    assert [r.event.type for r in log][-4:] == [
-        "children_waiting",
-        "run_resumed",
-        "tool_finished",
-        "run_finished",
-    ]
+    kinds = [r.event.type for r in log if r.event.type != "cancel_requested"]  # it comes any time
+    assert kinds[-4:] == ["children_waiting", "run_resumed", "tool_finished", "run_finished"]
     found = replay(agent, "r")
     assert found.ok, found.text()
 

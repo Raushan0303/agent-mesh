@@ -67,6 +67,7 @@ from ..agent import (
     CANCELLED_INSIDE,
     CUT_BY_LIMIT,
     CUT_BY_WINDOW,
+    IDEMPOTENT_ATTEMPTS,
     Agent,
     Hooks,
     SendBack,
@@ -209,7 +210,6 @@ COMPARED: frozenset[str] = frozenset(
         "approval_requested",
         "approval_decided",
         "outcome_requested",
-        "cancel_requested",
         "stop_requested",
         "answer_rejected",
         "limits_raised",
@@ -224,9 +224,17 @@ COMPARED: frozenset[str] = frozenset(
 # from before one existed still replays.
 # (What a call spent beside its result is given back all the same: a budget counts it.
 # ``tool_reserved`` follows from the tool's own ``max_cost_usd``, so today's loop writes its own,
-# and ``Played._notes`` says when that is another amount.)
+# and ``Played._notes`` says when that is another amount. ``cancel_requested`` is written the moment
+# the cancel comes, whatever is at work then. What the run did because of it is compared.)
 NOT_COMPARED: frozenset[str] = frozenset(
-    {"run_paused", "run_picked_up", "run_resumed", "tool_reserved", "tool_spent"}
+    {
+        "cancel_requested",
+        "run_paused",
+        "run_picked_up",
+        "run_resumed",
+        "tool_reserved",
+        "tool_spent",
+    }
 )
 
 # What is never compared: times, random ids, what follows from today's prices, and texts of
@@ -677,11 +685,31 @@ class _Recording:
         # Where each read-only call set aside what it can cost, once each time it started.
         self.reserved: dict[str, list[_Place]] = {}
         self.drives: list[_Drive] = []
+        self.cancelled_from: set[int] = set()  # see look_for_cancels
+        # Where the log holds a cancel, and where what was decided on after it begins at the latest:
+        # the step that was at work when it came goes on to its end.
+        self._cancel: tuple[int, int] | None = None
+        cancelled_at: int | None = None
+        # The calls that an earlier drive had started, and that no run of an agent waits for.
+        started, cut_off = set[str](), set[str]()
         self._next_start = _Place(0, 0)
         for at, event in enumerate(events):
             place = _Place(at, len(self.events))
-            if _begins_a_drive(event, events[at - 1] if at else None):
+            begins = _begins_a_drive(event, events[at - 1] if at else None)
+            if begins:
                 self._end_drive(place, died=not isinstance(events[at - 1], RunPaused | RunFinished))
+                cut_off |= started
+            if isinstance(event, ToolStarted):
+                started.add(event.call_id)
+                cut_off.discard(event.call_id)
+            elif isinstance(event, ChildrenWaiting):  # it goes on with these without a new start
+                started -= (waits := {child.call_id for child in event.children})
+                cut_off -= waits
+            elif isinstance(event, CancelRequested):
+                cancelled_at = place.compared
+            new = begins or _is_a_new_step(event, cut_off)
+            if new and cancelled_at is not None and self._cancel is None:
+                self._cancel = cancelled_at, place.compared
             if isinstance(event, ToolReserved):
                 self.reserved.setdefault(event.call_id, []).append(place)
             if self.compares(event):
@@ -700,7 +728,6 @@ class _Recording:
         }
         self.started_calls = self.state.started_calls
         self.blocked = _blocked_by_a_hook(events)
-        self.cancelled_from: set[int] = set()  # see look_for_cancels
 
     def _end_drive(self, end: _Place, *, died: bool) -> None:
         """A drive ends at ``end``. One that did nothing which a replay has to do is left out."""
@@ -721,18 +748,39 @@ class _Recording:
         return {call_id for call_id in self.reserved if self.reserved_in(drive, call_id)}
 
     def look_for_cancels(self, agent: Agent) -> None:
-        """Find where each cancel reached the run: before the ends of agents that only read, when
-        those come right before it. It ended them, or found them over (``Agent._end_agents``). So
-        until then the calls that run them have no end."""
+        """Find the steps before which the run was told to stop. One is where a cancel ended it: before
+        the ends of agents that only read, when those come right before that. It ended them, or found
+        them over (``Agent._end_agents``). So until then the calls that run them have no end.
+
+        A cancel in the log is read by the first step after the one at work, which first looks how
+        agents that act have ended, in the order of their calls (``Agent._await_outcome``). They can
+        also have ended just before: the log does not say, and the replay is then the same."""
+        if self._cancel is not None:
+            came, at = self._cancel
+            while at > came and self._looks_there(agent, self.events[at - 1 : at + 1]):
+                at -= 1
+            self.cancelled_from.add(at)
         ends = 0
         for place, event in enumerate(self.events):
             tool = agent.toolbox.get(event.name) if isinstance(event, ToolFinished) else None
             if isinstance(tool, AgentTool) and not tool.side_effect:
                 ends += 1
                 continue
-            if _is_a_cancel(event):
+            if isinstance(event, RunFinished) and event.stop_reason is StopReason.CANCELLED:
                 self.cancelled_from.add(place - ends)
             ends = 0
+
+    def _looks_there(self, agent: Agent, events: Sequence[Event]) -> bool:
+        """Whether the first of ``events`` can be a look at an agent that acts, before the second."""
+        ended, then = events[0], events[1] if len(events) > 1 else None
+        if not isinstance(ended, ToolFinished):
+            return False
+        tool = agent.toolbox.get(ended.name)
+        if not isinstance(tool, AgentTool) or not tool.side_effect:
+            return False
+        calls = [call.id for call in self.state.turns[ended.turn - 1].calls]
+        after = _call_of(then) if isinstance(then, ToolFinished | OutcomeRequested) else None
+        return after not in calls or calls.index(ended.call_id) < calls.index(after)
 
     def result(self, call: ToolCall) -> ToolFinished | None:
         """How the call ended. A crash can fall between a stored output and its result: the
@@ -813,7 +861,9 @@ class _Recording:
     @property
     def cancelled(self) -> bool:
         ended = self.state.finished
-        return ended is not None and ended.stop_reason is StopReason.CANCELLED
+        return self.state.cancel_requested or (
+            ended is not None and ended.stop_reason is StopReason.CANCELLED
+        )
 
     def prefix_hashes(self) -> list[str | None]:
         """For each model call, the hash its reply holds; None for a call without a reply, and
@@ -850,6 +900,15 @@ def _begins_a_drive(event: Event, before: Event | None) -> bool:
     if isinstance(event, RunResumed | RunPickedUp | LimitsRaised):
         return True
     return isinstance(before, RunPaused)
+
+
+def _is_a_new_step(event: Event, cut_off: set[str]) -> bool:
+    """Whether what ``event`` says was decided on, after a cancel, and is not how the step ended that
+    was at work when it came. ``cut_off``: the calls that an earlier ``arun`` had started, and that
+    would have started again."""
+    if isinstance(event, ToolFinished | ToolOutputStored):  # looked up, or the check said it
+        return event.call_id in cut_off or _is_settled(event)
+    return isinstance(event, OutcomeRequested | RunFinished) and not _is_disputed(event)
 
 
 def _is_about(event: Event, call_id: str) -> bool:
@@ -1085,6 +1144,7 @@ class _Player(Hooks):
             "_leave_agent": _no_wait,  # what it counted is in the log
             "_put_off_again": _no_wait,  # it writes to the agent's own log
             "_key_too_old": self._key_too_old,
+            "_count_starts": self._count_starts,
             "_send_back": self._send_back,
             "_store_late_costs": self._store_late_costs,
             "_announce": self._announce,
@@ -1294,6 +1354,15 @@ class _Player(Hooks):
         # Only the check of a call that may not simply run again is asked before it does.
         found = isinstance(event, ToolFinished | ToolOutputStored) and event.verified
         return found and self._tools.verifier(call.name) is not None
+
+    async def _count_starts(self, state: RunState) -> None:
+        """In the place of ``Agent._count_starts``, which reads the logs of agents: whether the run
+        asked a person about one that was started so often says what it had found there."""
+        for call in state.cut_off_calls():
+            often = state.attempts[call.id] >= IDEMPOTENT_ATTEMPTS
+            if often and isinstance(self._tools.get(call.name), AgentTool):
+                asked = isinstance(self.tape.next_of(call.id), OutcomeRequested)
+                state.in_vain[call.id] = IDEMPOTENT_ATTEMPTS if asked else 0
 
     # ---- the tools
 
@@ -1824,12 +1893,6 @@ _LOST = (
 
 def _lost_its_place(event: Event) -> bool:
     return isinstance(event, RunFinished) and (event.error or "").startswith(_LEADS_NOWHERE)
-
-
-def _is_a_cancel(event: Event) -> bool:
-    return isinstance(event, CancelRequested) or (
-        isinstance(event, RunFinished) and event.stop_reason is StopReason.CANCELLED
-    )
 
 
 def _shape(event: Event, events: Sequence[Event]) -> dict[str, Any]:

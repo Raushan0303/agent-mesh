@@ -187,6 +187,14 @@
     "result": "killed",
     "fingerprint": "5ac41bb18a5b680c"
   },
+  "cancel-ends-the-agent-before-its-caller-says-so": {
+    "result": "killed",
+    "fingerprint": "81cd4b934ef1308a"
+  },
+  "cancel-is-read-after-the-step": {
+    "result": "killed",
+    "fingerprint": "d65ac01c681f6907"
+  },
   "cancel-of-the-caller-is-lost-in-a-copy": {
     "result": "killed",
     "fingerprint": "72c38af22ebe88ea"
@@ -203,6 +211,18 @@
     "result": "killed",
     "fingerprint": "26204382611f7fc5"
   },
+  "cancel-that-cannot-be-written-ends-the-arun": {
+    "result": "killed",
+    "fingerprint": "0b3102ece39b2b46"
+  },
+  "cancel-that-landed-is-not-looked-for": {
+    "result": "killed",
+    "fingerprint": "adf86f67f2cd0bc6"
+  },
+  "cancel-waits-for-an-approval": {
+    "result": "killed",
+    "fingerprint": "dda9ccd757723769"
+  },
   "cancelled-one-that-another-drives-is-free": {
     "result": "killed",
     "fingerprint": "3d4f2ffeab5722cc"
@@ -213,7 +233,7 @@
   },
   "changed-agent-holds-up-the-one-beside-it": {
     "result": "killed",
-    "fingerprint": "1da3ef3a30af4ee6"
+    "fingerprint": "1bc81272d26f7236"
   },
   "changed-agent-is-no-news-for-a-deploy": {
     "result": "killed",
@@ -545,11 +565,11 @@
   },
   "cut-off-every-call-reruns": {
     "result": "killed",
-    "fingerprint": "c5d558f190b8b1f7"
+    "fingerprint": "aa251bd4acfe9e7b"
   },
   "cut-off-idempotent-reruns-forever": {
     "result": "killed",
-    "fingerprint": "5dcdd70d385a9465"
+    "fingerprint": "fe1f8a3daaf53c03"
   },
   "cut-off-ignores-a-waiting-stop": {
     "result": "killed",
@@ -610,6 +630,14 @@
   "egress-userinfo-allowed": {
     "result": "killed",
     "fingerprint": "64e9e4844780fd02"
+  },
+  "ended-since-and-nobody-reads-it": {
+    "result": "killed",
+    "fingerprint": "6b48d1e279c1a69f"
+  },
+  "ended-since-beside-a-call-that-nobody-can-tell-of": {
+    "result": "killed",
+    "fingerprint": "09c7ae8ed70d7d6e"
   },
   "eval-budget-a-caller-asks-once-more": {
     "result": "killed",
@@ -810,6 +838,14 @@
   "gated-the-agent-does-not-ask": {
     "result": "killed",
     "fingerprint": "cc2b67ba6e4438bc"
+  },
+  "gets-further-and-is-given-up-on": {
+    "result": "killed",
+    "fingerprint": "0ad149e0d3975ec5"
+  },
+  "gets-nowhere-and-is-started-for-ever": {
+    "result": "killed",
+    "fingerprint": "54d8bb1f5ddd4652"
   },
   "golden-a-reply-needs-a-request": {
     "result": "killed",
@@ -1021,7 +1057,7 @@
   },
   "killed-email-is-sent-again": {
     "result": "killed",
-    "fingerprint": "c4a692c727c1e72c"
+    "fingerprint": "dc97b4e058c895bd"
   },
   "killed-key-changes-with-the-attempt": {
     "result": "killed",
@@ -1273,11 +1309,11 @@
   },
   "observer-down-raises-between-the-two": {
     "result": "killed",
-    "fingerprint": "7eac0b4422478a73"
+    "fingerprint": "f321805f08e94887"
   },
   "observer-down-the-event-is-not-stored": {
     "result": "killed",
-    "fingerprint": "3bb3098495f0b589"
+    "fingerprint": "ec7835e81ca7633d"
   },
   "on-event-shown-twice": {
     "result": "killed",
@@ -1533,7 +1569,7 @@
   },
   "replay-is-not-told-of-another-process": {
     "result": "killed",
-    "fingerprint": "b293749711129ed5"
+    "fingerprint": "ed00e01d07e798e8"
   },
   "replay-loses-a-stored-output": {
     "result": "killed",
@@ -1753,7 +1789,7 @@
   },
   "spent-below-one-level-only": {
     "result": "killed",
-    "fingerprint": "2cdfcc4966b700e1"
+    "fingerprint": "b34a74af2d4d21d9"
   },
   "stop-a-tools-stop-is-only-text": {
     "result": "killed",

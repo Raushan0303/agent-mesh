@@ -38,6 +38,7 @@ this scan; who calls it, when, and on how many machines is the application's cho
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import math
@@ -51,7 +52,7 @@ from typing import Protocol, cast
 from ._copies import first_copies
 from ._shares import left_for_agents, stopped_by_its_caller
 from ._subagent import NOT_STARTED, AgentTool
-from .agent import MODEL_ATTEMPTS, Agent, AwaitOutcome, Finish, _Run, _run_result
+from .agent import MODEL_ATTEMPTS, Action, Agent, AwaitOutcome, Finish, _Run
 from .context import COMPACTION_ATTEMPTS
 from .errors import ConfigError, LogError, RunBusyError, StorageError
 from .events import (
@@ -203,8 +204,11 @@ async def scan(
     the results in the order of the run ids.
 
     A run that waits for a person is not one of them, whatever its last record is: only an
-    answer (``approvals=``, ``outcomes=``) moves it on. A run left open by an outage
-    (``provider_unavailable``) is: calling the model again is how it goes on.
+    answer (``approvals=``, ``outcomes=``) moves it on. But one that only asks what agents of it did
+    (``Agent.as_tool``) goes on once the runs of all of them have ended: it reads there what they
+    did. A run left open by an outage (``provider_unavailable``) is continued: calling the model
+    again is how it goes on. A run whose log says that it was cancelled (``cancel_requested``) ends
+    as cancelled, and starts nothing new.
 
     But a run ends with ``error`` after ``MODEL_ATTEMPTS`` (5) requests for one turn without a
     reply, so scans that asked again every minute would end every open run within minutes of
@@ -322,6 +326,7 @@ async def scan(
     waiting = set(await _unfinished(journal)(paused=True)) - set(run_ids)
     slots = asyncio.Semaphore(at_once)
     suspects: dict[str, int] = {}  # the runs whose last pickup came to nothing, and their counts
+    answered: set[str] = set()  # those of ``waiting`` that nobody needs to answer any more
     short: set[str] = set()  # the runs that go on before all others (_few_requests_left)
     late: list[str] = []  # those of them that could not
     own = _OwnJournals(journal)
@@ -330,7 +335,10 @@ async def scan(
         async with slots:
             try:
                 log = await _read(journal, run_id)
-                if run_id not in waiting and await _is_short_of_requests(journal, agents, log, own):
+                if run_id in waiting:
+                    if not await _needs_a_person(log.state, agents, own):
+                        answered.add(run_id)
+                elif await _is_short_of_requests(journal, agents, log, own):
                     short.add(run_id)
                 return _cut_off_calls(log, agents)
             except Exception as exc:
@@ -364,7 +372,7 @@ async def scan(
                 run_id,
                 parents[run_id],
             )
-    mine = [run_id for run_id in calls if run_id not in parents and run_id not in waiting]
+    mine = sorted(calls.keys() - parents.keys() - (waiting - answered))
     tasks: dict[str, asyncio.Task[RunResult | None]] = {}
 
     def beside(run_id: str) -> list[asyncio.Task[RunResult | None]]:
@@ -373,7 +381,7 @@ async def scan(
 
     def pickup_of(run_id: str, *, suspect: bool) -> _Pickup:
         at_work = functools.partial(beside, run_id)
-        return _Pickup(pickup_limit, suspect=suspect, beside=at_work, own=own)
+        return _Pickup(pickup_limit, suspect=suspect, beside=at_work, own=own, agents=agents)
 
     async def behind(run_id: str, pickup: _Pickup, until: float | None) -> None:
         """Wait until the run has got something done, or until the time is over, if there is one."""
@@ -582,21 +590,66 @@ def _cut_off(log: _Log, agents: Sequence[Agent]) -> dict[str, ToolCall]:
     return keys
 
 
-def _calls_to_repeat(log: _Log, agents: Sequence[Agent]) -> set[str]:
+async def _calls_to_repeat(log: _Log, agents: Sequence[Agent]) -> set[str]:
     """The keys of the cut-off calls whose tools run again when this run goes on: none when
     its agent would first ask a person what a call did, or end the run. A run that none of
-    ``agents`` can continue may be one that a tool continues, so all of its calls count."""
-    keys = _cut_off_calls(log, agents)
+    ``agents`` can continue may be one that a tool continues, so all of its calls count. A run that
+    was cancelled goes on with those of its agents, to end them."""
+    calls = _cut_off(log, agents)
+    keys = set(calls)
     agent = _agent_for(log.started, agents)
     if not keys or agent is None:
         return keys
+    if log.state.cancel_requested:
+        toolbox = agent.toolbox
+        return {key for key in keys if isinstance(toolbox.get(calls[key].name), AgentTool)}
     # The agent's own decision, so that this can never disagree with what arun does.
-    action = agent._decide(log.state, cancelled=False, now=time.time())
+    action = await _next_step(agent, log.state)
     if isinstance(action, AwaitOutcome) and any(
         agent.toolbox.verifier(c.name) for c in action.calls
     ):
         return keys  # a tool's check may settle those calls, and then the others run
     return set() if isinstance(action, AwaitOutcome | Finish) else keys
+
+
+async def _next_step(agent: Agent, state: RunState) -> Action:
+    """What ``arun`` would do next with a run in this state."""
+    with contextlib.suppress(TimeoutError):  # then every start of an agent counts
+        async with asyncio.timeout(_OWN_JOURNAL_S):
+            await agent._count_starts(state)
+    return agent._decide(state, cancelled=False, now=time.time())
+
+
+async def _needs_a_person(
+    state: RunState,
+    agents: Sequence[Agent],
+    own: _OwnJournals | None,
+    *,
+    cancelled: bool = False,
+) -> bool:
+    """Whether only a person can say something that the run itself waits for. A run that was
+    cancelled waits for no approval any more: it ends. What an agent of it did
+    (``Agent.as_tool``) needs no person once that agent's run has ended: its log says it, and the run
+    reads it there when it goes on."""
+    if any(call_id not in state.decisions for call_id in state.requested) and not (
+        cancelled or state.cancel_requested
+    ):
+        return True
+    asked = [call for call in state.cut_off_calls() if call.id in state.outcome_requests]
+    if not asked:
+        return False
+    agent = _agent_for(state.started, _with_their_agents(agents))
+    for call in asked:
+        tool = agent.toolbox.get(call.name) if agent is not None else None
+        if own is None or not isinstance(tool, AgentTool):
+            return True
+        try:
+            its = await own.read(tool.agent.journal, state.started_calls[call.id].idempotency_key)
+            if its.state.finished is None:
+                return True
+        except LogError:
+            return True  # nobody can say
+    return False
 
 
 def _agent_for(started: RunStarted | None, agents: Sequence[Agent]) -> Agent | None:
@@ -675,7 +728,7 @@ async def _held_by(
             if not found and not (ended and left_for_agents(log.state, limits, call.id, 1) == 0):
                 wait = waits.get(key)
                 async with asyncio.timeout(own.limit(journal)):
-                    if not wait or not await _child_left(journal, agents, wait, outage_wait):
+                    if not wait or not await _child_left(journal, agents, wait, outage_wait, own):
                         return None
         held_by = held_by or found
     return held_by
@@ -694,8 +747,7 @@ async def _held_for_good(
     has to be told so again (``Agent._put_off_again``), and a changed one refuses."""
     if log.state.cancel_requested or await agent._caller_stopped(log.state):
         return None
-    action = agent._decide(log.state, cancelled=False, now=time.time())
-    if isinstance(action, Finish):
+    if isinstance(await _next_step(agent, log.state), Finish):
         kept = {w.run_id for w in log.state.child_waits.values() if w.note == NOT_STARTED}
         for key, call in _cut_off(log, [agent]).items():
             tool = agent.toolbox.get(call.name)
@@ -722,8 +774,13 @@ async def _check_free(journal: LeasingJournal, agents: Sequence[Agent], run_id: 
     find its child busy because of this check. A call that started no run is checked like one
     that did. A worker that died before the child's first record left a lease and no log."""
     async with journal.lease(run_id):
-        for key in sorted(_calls_to_repeat(await _read(journal, run_id), agents)):
-            await _check_free(journal, agents, key)
+        log = await _read(journal, run_id)
+        for key in sorted(await _calls_to_repeat(log, agents)):
+            try:
+                await _check_free(journal, agents, key)
+            except LogError:  # a cancelled run ends all the same: it asks a person about that call
+                if not log.state.cancel_requested:
+                    raise
 
 
 async def _is_driven(journal: Journal, run_id: str) -> bool:
@@ -764,8 +821,10 @@ class _Pickup:
         suspect: bool,
         own: _OwnJournals | None = None,
         beside: Callable[[], Sequence[object]] = tuple,
+        agents: Sequence[Agent] = (),
     ) -> None:
         self.limit, self.suspect, self.own, self.beside = limit, suspect, own, beside
+        self.agents = agents
         self.child_records = 0  # see _below
         self.child_tries = 0
         self.before = 0  # how many pickups in a row had come to nothing before this one
@@ -782,8 +841,9 @@ class _Pickup:
         last, the run does not go on beside others at all: a later scan begins with it."""
         if run.state.finished is not None:
             return  # another worker drove it that far since this scan read it: nothing goes on
-        if run.result().paused and not run.state.child_waits:
-            return  # the same. (A run that waits for its agents goes on: it asks them again.)
+        # (A run that waits for its agents goes on: it asks them again.)
+        if not run.state.child_waits and await _needs_a_person(run.state, self.agents, self.own):
+            return  # the same
         last = last_pickup(run.state.events)
         self.before = before = _in_a_row(last, self.child_records)
         tries = max(run.state.unanswered_requests, self.child_tries)
@@ -1017,38 +1077,56 @@ async def _asks_left(
     """``_outage_left`` of the run, or of a run that a call it will repeat had started, if that
     has to wait longer: it asks its model again as soon as its parent goes on. The agents that the
     run waits for are not looked at: ``_children_left`` has."""
+    if log.state.cancel_requested:
+        return 0.0  # it asks no model again
     left = _outage_left(log, outage_wait)
     waits = {child.run_id for child in log.state.child_waits.values()}
-    for key in sorted(_calls_to_repeat(log, agents) - waits):
+    for key in sorted(await _calls_to_repeat(log, agents) - waits):
         child = await _read(journal, key)
         left = max(left, await _asks_left(journal, agents, child, outage_wait))
     return left
 
 
 async def _children_left(
-    journal: Journal, agents: Sequence[Agent], state: RunState, outage_wait: float
+    journal: Journal,
+    agents: Sequence[Agent],
+    state: RunState,
+    outage_wait: float,
+    own: _OwnJournals,
+    *,
+    cancelled: bool = False,
 ) -> float:
     """How many seconds a run that waits for its agents must still be left alone: until the
-    first of them may go on, by its own log. 0: go on now. Infinite: they all wait for a person."""
-    waits = state.child_waits.values()
-    return min([await _child_left(journal, agents, w, outage_wait) for w in waits], default=0.0)
+    first of them may go on, by its own log. 0: go on now. Infinite: they all wait for a person.
+    ``cancelled``: a run above was cancelled, so its agents end as soon as they can."""
+    ends = cancelled or state.cancel_requested
+    left = [
+        await _child_left(journal, agents, wait, outage_wait, own, cancelled=ends)
+        for wait in state.child_waits.values()
+    ]
+    return min(left, default=0.0)
 
 
 async def _child_left(
-    journal: Journal, agents: Sequence[Agent], child: WaitingChild, outage_wait: float
+    journal: Journal,
+    agents: Sequence[Agent],
+    child: WaitingChild,
+    outage_wait: float,
+    own: _OwnJournals,
+    *,
+    cancelled: bool = False,
 ) -> float:
     log = await _read(journal, child.run_id)
     if not log.records:  # in a journal of its own: only what the parent last heard is known here
-        return math.inf if child.stop_reason in _FOR_A_PERSON else 0.0
+        ends = cancelled and child.stop_reason is StopReason.NEEDS_APPROVAL
+        return math.inf if child.stop_reason in _FOR_A_PERSON and not ends else 0.0
     state = log.state
     if state.finished is not None:
         return 0.0
-    left = await _children_left(journal, agents, state, outage_wait)
-    if not state.child_waits:
-        undecided = any(call_id not in state.decisions for call_id in state.requested)
-        if undecided or any(c.id in state.outcome_requests for c in state.cut_off_calls()):
-            left = math.inf
-    if left == math.inf:
+    left = await _children_left(journal, agents, state, outage_wait, own, cancelled=cancelled)
+    if not state.child_waits and await _needs_a_person(state, agents, own, cancelled=cancelled):
+        left = math.inf
+    if left == math.inf or cancelled:
         return left  # it waits for a person, whatever its other agents do
     return max(left, await _asks_left(journal, agents, log, outage_wait))
 
@@ -1102,7 +1180,8 @@ async def _continue(
                 len(agents),
             )
             return None
-        left = await _children_left(journal, agents, log.state, outage_wait)
+        own = pickup.own or _OwnJournals(journal)
+        left = await _children_left(journal, agents, log.state, outage_wait, own)
         if left == math.inf:
             return None  # an agent it runs waits for a person
         if log.pickups:  # a run that is set aside is named now, not after its wait
@@ -1112,10 +1191,10 @@ async def _continue(
             return None
         # Its last record need not be the pause: another call of the turn may have ended after
         # it, or a person may have decided only some of the calls.
-        found = _run_result(agent, run_id, log.state)
-        if found.finished or (found.paused and not log.state.child_waits):
-            return None  # finished: by another worker, since this scan listed it
-        own = pickup.own or _OwnJournals(journal)
+        if log.state.finished is not None:
+            return None  # by another worker, since this scan listed it
+        if not log.state.child_waits and await _needs_a_person(log.state, agents, own):
+            return None
         if isinstance(log.records[-1].event, RunPickedUp) and (
             held_by := await _held_for_good(journal, agents, agent, log, outage_wait, own)
         ):
@@ -1130,7 +1209,7 @@ async def _continue(
             )
             return None
         pickup.child_records, pickup.child_tries = await _below(journal, log, agents, pickup.own)
-        if _calls_to_repeat(log, agents):
+        if await _calls_to_repeat(log, agents):
             await _check_free(journal, agents, run_id)
         try:
             result = await agent._drive(run_id, opened=pickup.count)

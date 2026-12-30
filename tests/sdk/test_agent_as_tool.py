@@ -2129,9 +2129,9 @@ async def test_deploy_check_knows_the_agents_behind_the_tools():
 
 
 async def test_a_person_asked_by_hand_is_told_which_run_to_look_at():
-    """A caller cut off three times asks a person, as for any idempotent side effect. The question names the child's run, and once that has ended nobody has to answer it."""
+    """A caller cut off three times, with nothing done by the agent in between, asks a person, as for any idempotent side effect. (Before the first of the four deaths here it had paid.) The question names the child's run, and once that has ended nobody has to answer it."""
 
-    hangs = [Hangs() for _ in range(3)]
+    hangs = [Hangs() for _ in range(4)]
     desk = Desk(*hangs, reply("The bill is paid."))
 
     async def quick(_seconds: float) -> None:
@@ -2148,3 +2148,301 @@ async def test_a_person_asked_by_hand_is_told_which_run_to_look_at():
     assert f"as run {started.idempotency_key}" in (asked.note or "")
     assert (await bounded(desk.billing().arun(run_id=started.idempotency_key))).ok
     assert (await desk.again()).ok and len(desk.payments) == 1
+
+
+# ---- An agent whose process dies again and again -----------------------------------------------
+
+GETS_FURTHER = (
+    "an agent run as a tool that gets something done between two deaths of its process is started "
+    "again however often they come, and a person is asked once 3 starts in a row got nothing done"
+)
+ENDED_SINCE = (
+    "a run that asks a person only what agents of it did goes on with a later scan once the runs of "
+    "those agents have ended, and one that asks about any other call too waits for the answer"
+)
+
+
+class ManyBills:
+    """The model of a billing agent with ``bills`` bills to pay, one after another. ``hangs`` is asked
+    in the place of the reply after each payment that ``stops`` names."""
+
+    def __init__(self, bills: int, *stops: int) -> None:
+        self.bills, self.stops, self.hangs = bills, list(stops), Hangs()
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        paid = sum(message.role == "tool" for message in request.messages)
+        if paid in self.stops:
+            self.stops.remove(paid)
+            return await self.hangs(request)
+        if paid < self.bills:
+            return calls(call("pay", {"bill": f"b{paid}"}, id=f"p{paid}"), cost_usd=0.0)
+        return reply("The bill is paid.", cost_usd=0.0)
+
+
+async def die_in(desk: Desk, drive: Callable[[], Awaitable[Any]]) -> None:
+    """Drive the runs of ``desk`` until its billing model hangs, and let the process die there."""
+    desk.llm.hangs = Hangs()
+    await killed(drive(), desk.llm.hangs)
+
+
+def driver(desk: Desk, by: str) -> Callable[[], Awaitable[Any]]:
+    if by == "an arun":
+        return lambda: desk.boss().arun(run_id="boss")
+    agents = [desk.boss()] if desk.own_journal is not desk.journal else workers(desk)
+    return lambda: scan(desk.journal, agents, outage_wait=0)
+
+
+@pytest.mark.proof(GETS_FURTHER)
+@pytest.mark.parametrize("own", [False, True], ids=["one journal", "a journal of its own"])
+@pytest.mark.parametrize("by", ["an arun", "a scan"])
+async def test_an_agent_that_gets_further_each_time_is_never_given_up_on(by, own):
+    """Seven deploys, each once the agent had paid one more bill. After the third the run asked a
+    person what the agent had done, though nothing was wrong with it."""
+    desk = Desk(own_journal=MemoryJournal() if own else None)
+    desk.llm = ManyBills(7, *range(1, 8))
+    await die_in(desk, desk.run)
+    for _ in range(6):
+        await die_in(desk, driver(desk, by))
+    await bounded(driver(desk, by)())
+    done = await desk.boss().aget("boss")
+    assert done.ok and not events_of(done, OutcomeRequested)
+    assert len(events_of(done, ToolStarted)) == 8 and len(desk.payments) == 7
+    assert (await areplay(desk.boss(), list(desk.journal._runs["boss"]))).ok
+
+
+@pytest.mark.proof(GETS_FURTHER)
+@pytest.mark.parametrize("paid", [0, 1, 2])
+async def test_an_agent_that_gets_no_further_is_a_question_after_three_starts(paid):
+    """The agent paid ``paid`` bills, one between each two deaths, and then its process died three
+    times at the same place. Those three starts count, and no other does."""
+    desk = Desk()
+    desk.llm = ManyBills(3, *range(1, paid + 1), paid, paid, paid)
+    await die_in(desk, desk.run)
+    for _ in range(paid + 2):
+        await die_in(desk, driver(desk, "an arun"))
+    asks = await desk.again()
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN and len(desk.payments) == paid
+    starts = len(events_of(asks, ToolStarted))
+    assert starts == paid + 3
+    assert f"started {starts} times and cut off each time" in str(asks.error)
+    assert "got nothing done in the last 3" in str(asks.error)
+    assert "another try will not help" not in str(asks.error)
+    assert (await areplay(desk.boss(), list(desk.journal._runs["boss"]))).ok
+
+
+@pytest.mark.proof(GETS_FURTHER)
+async def test_what_an_agent_two_levels_down_gets_done_counts_too():
+    """The agent in the middle only waits for its own agent, so its log does not grow."""
+    desk = Desk()
+    desk.llm = ManyBills(5, *range(1, 6))
+
+    def top() -> Agent:
+        ask = calls(call("middle", {"input": "Pay all."}, id="m1"), cost_usd=0.0)
+        own = calls(call("billing", {"input": "Pay all."}, id="b1"), cost_usd=0.0)
+        script = asked.setdefault("middle", FakeLLM(own, reply("All paid.", cost_usd=0.0)))
+        middle = Agent(
+            "middle",
+            provider=script,
+            tools=[desk.billing().as_tool("billing", "Pays bills.")],
+            journal=desk.journal,
+        )
+        model = asked.setdefault("top", FakeLLM(ask, reply("done", cost_usd=0.0)))
+        tools = [middle.as_tool("middle", "Has bills paid.")]
+        return Agent("top", provider=model, tools=tools, journal=desk.journal)
+
+    asked: dict[str, FakeLLM] = {}
+    await die_in(desk, lambda: top().arun("Pay.", run_id="top"))
+    for _ in range(4):
+        await die_in(desk, lambda: scan(desk.journal, [top()], outage_wait=0))
+    (done,) = await bounded(scan(desk.journal, [top()], outage_wait=0))
+    assert done.ok and len(desk.payments) == 5
+    for run_id in desk.journal._runs:
+        assert not [r for r in desk.journal._runs[run_id] if r.event.type == "outcome_requested"]
+
+
+@pytest.mark.proof(GETS_FURTHER)
+@pytest.mark.parametrize("why", ["no times", "a clock that was ahead", "a log nobody can read"])
+async def test_every_start_counts_when_nobody_can_say_what_came_of_it(why):
+    desk = Desk()
+    desk.llm = ManyBills(1, 1)
+    await die_in(desk, desk.run)
+    (child,) = [run_id for run_id in desk.journal._runs if run_id != "boss"]
+    records = desk.journal._runs[child]
+    started = next(r.at for r in desk.journal._runs["boss"] if r.event.type == "tool_started")
+    billing = desk.boss().toolbox.get("billing")
+    assert await billing.in_vain(child, [started - 9, started]) == 0
+    assert await billing.in_vain(child, [started - 9, started, time.time(), None]) == 2
+    if why == "a log nobody can read":
+        billing = Desk(own_journal=Unreadable()).boss().toolbox.get("billing")
+    else:
+        at = None if why == "no times" else time.time() + 3600
+        desk.journal._runs[child] = [r.model_copy(update={"at": at}) for r in records]
+    assert await billing.in_vain(child, [started - 9, started]) == 2
+
+
+class Unreadable(MemoryJournal):
+    async def load(self, run_id: str) -> list[Record]:
+        raise StorageError("the disk does not answer")
+
+
+async def asked_about_the_agent(desk: Desk) -> str:
+    """Three processes die in the same call to the billing model, so the caller asks a person about
+    the agent. Returns the id of the agent's run."""
+    await die_in(desk, desk.run)
+    for _ in range(2):
+        await die_in(desk, driver(desk, "an arun"))
+    asks = await desk.again()
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN
+    return events_of(asks, ToolStarted)[0].idempotency_key
+
+
+@pytest.mark.proof(ENDED_SINCE)
+@pytest.mark.parametrize("own", [False, True], ids=["one journal", "a journal of its own"])
+async def test_a_scan_goes_on_with_a_caller_that_only_asked_about_an_agent_that_has_ended(own):
+    """Scans finished the agent and never its caller, though a plain ``arun`` of the caller read the
+    agent's result and ended with an answer. Until the agent has ended the caller is left alone."""
+    desk = Desk(own_journal=MemoryJournal() if own else None)
+    desk.llm = ManyBills(1, 0, 0, 0)
+    child = await asked_about_the_agent(desk)
+    before = list(desk.journal._runs["boss"])
+    if own:  # its runs are found by a scan of that journal
+        assert await bounded(scan(desk.journal, [desk.boss()], outage_wait=0)) == []
+        (went_on,) = await bounded(scan(desk.own_journal, [desk.billing()], outage_wait=0))
+    else:
+        (went_on,) = await bounded(scan(desk.journal, workers(desk), outage_wait=0))
+    assert went_on.run_id == child and went_on.ok
+    assert desk.journal._runs["boss"] == before
+    agents = [desk.boss()] if own else workers(desk)
+    (done,) = await bounded(scan(desk.journal, agents, outage_wait=0))
+    assert done.run_id == "boss" and done.ok and len(desk.payments) == 1
+    assert await bounded(scan(desk.journal, agents, outage_wait=0)) == []
+
+
+@pytest.mark.proof(ENDED_SINCE)
+async def test_a_caller_that_asks_about_another_call_too_still_waits_for_a_person():
+    """The agent and a letter were at work side by side when the process died. Then the run was
+    cancelled while another process held the agent's run, so a person is asked about both. The agent's
+    log says what it did. Nobody knows whether the letter left, so no scan goes on, however often."""
+    desk, sent = Desk(), list[str]()
+    desk.llm = ManyBills(1, 0)
+    letter_to_ada = call("letter", {"to": "ada"}, id="l1")
+    both = calls(letter_to_ada, call("billing", {"input": "Pay."}, id="ask1"))
+
+    @tool(side_effect=True)
+    async def letter(to: str) -> str:
+        """Send a letter."""
+        sent.append(to)
+        await asyncio.sleep(3600)
+        return "sent"
+
+    def boss() -> Agent:
+        tools = [letter, desk.billing().as_tool("billing", "Pays bills.")]
+        settings = {"sequential_side_effects": False, "journal": desk.journal}
+        return Agent("boss", provider=FakeLLM(both), tools=tools, **settings)
+
+    await die_in(desk, lambda: boss().arun("Go.", run_id="boss"))
+    child = next(run_id for run_id in desk.journal._runs if run_id != "boss")
+    async with desk.journal.lease(child):
+        asks = await bounded(boss().arun(run_id="boss", cancel=cancelled()))
+    assert [c.id for c in asks.unknown_outcomes] == ["l1", "ask1"]
+    before = list(desk.journal._runs["boss"])
+    for _ in range(3):
+        await bounded(scan(desk.journal, [boss(), desk.billing()], outage_wait=0))
+    assert (await desk.billing().aget(child)).stop_reason is StopReason.CANCELLED
+    assert desk.journal._runs["boss"] == before
+    ended = await bounded(boss().arun(run_id="boss", outcomes={"l1": "It was sent."}))
+    assert ended.stop_reason is StopReason.CANCELLED and sent == ["ada"] and not desk.payments
+
+
+@pytest.mark.proof(ENDED_SINCE)
+async def test_a_caller_goes_on_when_its_agent_only_asked_about_an_agent_of_its_own():
+    """Three levels. The one in the middle asks a person about the lowest, which has ended since. The
+    top one waits for the middle one, and a scan took that for a wait for a person."""
+    desk = Desk()
+    desk.llm = ManyBills(1, 0, 0, 0)
+    model = FakeLLM(calls(call("boss", {"input": "Pay."}, id="t1")), reply("done"))
+
+    def top() -> Agent:
+        tools = [desk.boss().as_tool("boss", "Has a bill paid.")]
+        return Agent("top", provider=model, tools=tools, journal=desk.journal)
+
+    def drive() -> Awaitable[Any]:
+        return top().arun(run_id="top")
+
+    await die_in(desk, lambda: top().arun("Go.", run_id="top"))
+    for _ in range(2):
+        await die_in(desk, drive)
+    asks = await bounded(drive())
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN and child_of(asks)
+    for _ in range(2):  # the first one ends the lowest agent
+        await bounded(scan(desk.journal, [top(), *workers(desk)], outage_wait=0))
+    assert (await top().aget("top")).ok and len(desk.payments) == 1
+
+
+@pytest.mark.proof(ENDED_SINCE)
+async def test_a_caller_whose_agent_has_ended_is_set_aside_when_it_kills_its_scans():
+    """Reading the agent's result kills the process, each time. The pickups count, as for any other
+    run, so the scans stop with it."""
+    desk = Desk()
+    desk.llm = ManyBills(1, 0, 0, 0)
+    await asked_about_the_agent(desk)
+    await bounded(scan(desk.journal, workers(desk), outage_wait=0))
+    tries = 0
+
+    class Kills(Hooks):
+        async def on_tool_result(self, call: Any, output: str, ctx: ToolContext) -> str:
+            nonlocal tries
+            tries += 1
+            reached.set()
+            await asyncio.sleep(3600)
+            return output
+
+    for _ in range(5):
+        reached = asyncio.Event()
+        agents = [desk.boss(hooks=[Kills()]), desk.billing()]
+        scanning = asyncio.create_task(scan(desk.journal, agents, outage_wait=0))
+        dying = asyncio.create_task(reached.wait())
+        await bounded(asyncio.wait({scanning, dying}, return_when=asyncio.FIRST_COMPLETED))
+        dying.cancel()
+        if scanning.done():
+            break
+        kept = {run_id: list(log) for run_id, log in desk.journal._runs.items()}
+        scanning.cancel()
+        await asyncio.gather(scanning, return_exceptions=True)
+        desk.journal._runs = kept  # a dead process takes no pickup back
+        _costs._runs.clear()
+        _costs._waiting.clear()
+    assert tries == 3
+    assert [run.run_id for run in await set_aside(desk.journal)] == ["boss"]
+
+
+DEPLOYS = """
+import asyncio, os, signal, sys
+from pathlib import Path
+from tests.sdk.test_agent_as_tool import *
+
+def dies(run_id, record):
+    if run_id != "boss" and record.event.type == "tool_finished":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+desk = desk_in(Path(sys.argv[1]), "", None)
+desk.llm = ManyBills(5)
+desk.settings["on_event"] = dies
+start = desk.boss().arun("Pay my bills.", run_id="boss")
+asyncio.run(start if sys.argv[2] == "start" else scan(desk.journal, workers(desk), outage_wait=0))
+"""
+
+
+@pytest.mark.proof(GETS_FURTHER)
+@pytest.mark.skipif(sys.platform == "win32", reason="no SIGKILL there")
+async def test_a_worker_that_is_killed_after_each_payment_leaves_a_run_that_scans_finish(tmp_path):
+    """Five processes, each killed (SIGKILL) right after the agent's log holds one more payment. The
+    fourth start asked a person, and from then on no scan went on with the run."""
+    for n in range(5):
+        worker = process(DEPLOYS, str(tmp_path), "scan" if n else "start")
+        assert await asyncio.to_thread(worker.wait, 60) == -signal.SIGKILL
+    desk = desk_in(tmp_path, "", None)
+    desk.llm = ManyBills(5)
+    (done,) = await bounded(scan(desk.journal, workers(desk), outage_wait=0), 60)
+    assert done.run_id == "boss" and done.ok and not events_of(done, OutcomeRequested)
+    assert (tmp_path / "payments").read_text() == "b0\nb1\nb2\nb3\nb4\n"

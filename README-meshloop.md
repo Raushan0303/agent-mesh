@@ -373,7 +373,7 @@ the work happens once, whatever goes wrong:
 | The other agent's run | What your run does |
 |---|---|
 | needs an approval, or a person must say what a cut-off call did | It pauses with the same stop reason. Continue the runs in `result.waiting_children` with their agent, then your run. |
-| was cut off, and your run asks a person what the call did | `result.error` names the run. Continue it (or `scan` does), then your run, which reads how it ended. While it is open, `outcomes=` for the call is refused. |
+| was cut off, and your run asks a person what the call did | `result.error` names the run. Continue it, then your run, which reads how it ended. `scan` does both by itself, unless your run asks about another call too. While the other run is open, `outcomes=` for the call is refused. |
 | lost its provider | It ends with `provider_unavailable`. Call `run(run_id=...)` again later: that continues both. |
 | used up what your run gave it of its budget | It goes on, in the same run, when your run has more to give: once the agents beside it are done, or after you raise your run's budget. |
 | ended without an answer (a limit of its own, an error, a refusal) | The model reads an error that says what was already done. If that changed the outside world, the next call of the same tool waits for a person. |
@@ -386,6 +386,10 @@ when all the others of that reply are done, so it also waits while one of them w
 Tools with a `max_cost_usd` in the same reply run before the agents, which share what is then left.
 Raise the budget of your own run, not of the other agent's: your raise reaches it, and one that has
 ended refuses a raise of its own. A cancel of your run ends it too.
+
+A process that dies while the other agent works does not end that work: the next `arun` or `scan` of
+your run goes on with it, however often that happens, as long as the agent gets something done in
+between. After 3 starts in a row with nothing done, your run pauses with `outcome_unknown`.
 
 Do not write this tool by hand as `return (await billing.arun(task)).answer`. When billing pauses,
 or its provider is down, or its budget runs out, `answer` is `None`. The model reads `null` and asks
@@ -1080,6 +1084,15 @@ tools: see [Tools in DESIGN.md](DESIGN.md#tools). The stop reasons are:
 
 The last three leave the run open: `result.finished` is false, and the same run id goes on
 from where it stopped. When `result.waiting_children` is not empty, it is another agent that waits.
+
+To stop a run yourself, give `arun` an `asyncio.Event` as `cancel=` and set it. What is running ends
+and keeps its result, nothing new starts, and the run ends with `cancelled`, and its agents
+(`as_tool`) too. The cancel counts from the moment the log holds it, as `cancel_requested`: at once
+while a step is at work, or within a second when another thread sets the event. After a crash, `scan`
+or `arun` then ends the run and starts nothing. If the process died before that, nobody knows of the
+cancel, and `scan` goes on with the run. When that matters, store the wish yourself before you set the
+event. After a restart, and before the first `scan`, call `arun(run_id=..., cancel=event)` with an
+event that is already set. `RunBusyError` then means that another worker drives the run: try again.
 
 Apart from that limit, exceptions are only for misuse, bugs and storage that fails.
 Examples are `ConfigError` for settings that cannot work, `ReplayError` for a run continued
