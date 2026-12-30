@@ -66,9 +66,7 @@ from pydantic_core import PydanticCustomError, to_jsonable_python
 
 from ._costs import CallCosts, Stored, ToolCost, checked_cost, log_uncounted
 from ._first_checks import did_nothing_yet, first_checks
-from ._first_step import nothing_else_done
 from ._outcomes import did_nothing, may_have_acted
-from ._own_code import remember
 from ._redact import LONGEST_SECRET, mask_known, redact, redact_start
 from ._shares import Share
 from .errors import ConfigError
@@ -107,8 +105,9 @@ _EARLIER_ATTEMPT = (
 )
 # The result's text when even it could not be built (a str subclass that cannot be encoded).
 _UNRECORDABLE = "the tool's result could not be recorded"
-# The settings an agent records in each run's fingerprint: fixed once a tool is made.
-_FLAGS = ("requires_approval", "side_effect", "idempotent")
+# The settings that a run relies on: fixed once a tool is made. All but the last are in its
+# fingerprint.
+_FLAGS = ("requires_approval", "side_effect", "idempotent", "acts_last")
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -421,10 +420,10 @@ class Tool:
     """Something the model can call. ``FunctionTool`` (from ``@tool``) is the usual kind;
     subclass this for tools defined by a schema, such as tools from an MCP server.
 
-    ``requires_approval``, ``side_effect``, ``idempotent`` and ``verify`` are fixed when the tool is
-    made: pass them to ``__init__``. An agent records them in each run's fingerprint and
-    acts on them at every step, so a flag that changed later would make it act against the
-    record. Assigning one raises ``AttributeError``.
+    ``requires_approval``, ``side_effect``, ``idempotent``, ``acts_last`` and ``verify`` are fixed
+    when the tool is made: pass them to ``__init__``. An agent records the first three in each run's
+    fingerprint and acts on them at every step, so a flag that changed later would make it act
+    against the record. Assigning one raises ``AttributeError``.
 
     ``max_cost_usd``: the most one call can cost, for a tool that spends money and says what
     (``ToolContext.report_cost``). The run counts it as spent from before the call starts until the
@@ -451,6 +450,7 @@ class Tool:
         requires_approval: bool = False,
         side_effect: bool = False,
         idempotent: bool = False,
+        acts_last: bool = False,
         key_valid_s: float | None = DEFAULT_KEY_VALID_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
@@ -473,6 +473,7 @@ class Tool:
         self._requires_approval = bool(requires_approval)
         self._side_effect = bool(side_effect)
         self._idempotent = bool(idempotent)
+        self._acts_last = bool(acts_last)
         self.key_valid_s = (
             None if key_valid_s is None else _positive_seconds(name, key_valid_s, "key_valid_s")
         )
@@ -488,15 +489,23 @@ class Tool:
 
     @property
     def side_effect(self) -> bool:
-        """The call changes the outside world. Implied by ``requires_approval`` and by
-        ``idempotent``."""
-        return self._side_effect or self._requires_approval or self._idempotent
+        """The call changes the outside world. Implied by ``requires_approval``, by
+        ``idempotent`` and by ``acts_last``."""
+        return self._side_effect or self._requires_approval or self._idempotent or self._acts_last
 
     @property
     def idempotent(self) -> bool:
         """The outside system drops a repeat of the same ``ctx.idempotency_key`` (as Stripe
         and Resend do), so a call that was cut off can safely run again."""
         return self._idempotent
+
+    @property
+    def acts_last(self) -> bool:
+        """The one thing a call does to the outside world is its last step, and it is tried once.
+        So when that step, or a look before it, is refused, the call did nothing, and the model
+        reads the refusal as an ordinary error. Only the author can know this. Not part of a run's
+        fingerprint: it only says how a failure is read."""
+        return self._acts_last
 
     @property
     def verify(self) -> Verifier | None:
@@ -509,7 +518,7 @@ class Tool:
         if name in _FLAGS:
             raise AttributeError(
                 f"cannot set {name!r} on tool {getattr(self, 'name', '?')!r}: a tool's flags "
-                "are fixed when it is made, because every run records them. Pass the flag "
+                "are fixed when it is made, because a run relies on them. Pass the flag "
                 f"when you make the tool: @tool({name}=...), FunctionTool(fn, {name}=...) "
                 f"or Tool.__init__(..., {name}=...)."
             )
@@ -662,6 +671,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
         requires_approval: bool = False,
         side_effect: bool = False,
         idempotent: bool = False,
+        acts_last: bool = False,
         key_valid_s: float | None = DEFAULT_KEY_VALID_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
@@ -689,10 +699,8 @@ class FunctionTool(Tool, Generic[_P, _R]):
             _hint_source(target)
         )
         # Read now, while the source is the one that was loaded: a deploy may replace the file.
-        acts = side_effect or requires_approval or idempotent
+        acts = side_effect or requires_approval or idempotent or acts_last
         self._first_checks = first_checks(target) if acts else None
-        if acts:
-            remember(target)
         super().__init__(
             name=tool_name,
             description=description if description is not None else doc_description,
@@ -700,6 +708,7 @@ class FunctionTool(Tool, Generic[_P, _R]):
             requires_approval=requires_approval,
             side_effect=side_effect,
             idempotent=idempotent,
+            acts_last=acts_last,
             key_valid_s=key_valid_s,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
@@ -775,6 +784,7 @@ def tool(
     requires_approval: bool = False,
     side_effect: bool = False,
     idempotent: bool = False,
+    acts_last: bool = False,
     key_valid_s: float | None = DEFAULT_KEY_VALID_S,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
@@ -792,6 +802,7 @@ def tool(
     requires_approval: bool = False,
     side_effect: bool = False,
     idempotent: bool = False,
+    acts_last: bool = False,
     key_valid_s: float | None = DEFAULT_KEY_VALID_S,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
@@ -817,9 +828,15 @@ def tool(
     * ``side_effect``: the call changes the outside world (sends, pays, writes). Implied by
       ``requires_approval``. A side-effecting call cut off by a crash or a timeout is never
       run again blindly: the run pauses with ``stop_reason="outcome_unknown"``. So does
-      one that raises, unless the error proves that nothing was done: a refused connection or
-      an HTTP 4xx when no other step of the call can have acted, a check at the top of the
-      function (``meshloop._outcomes`` has the list), or ``NothingDone``, which says so.
+      one that raises, unless it is known that nothing was done: a check at the top of the
+      function failed, the tool raised ``NothingDone``, or it is ``acts_last`` and was refused.
+    * ``acts_last``: the one thing the function does to the outside world is its last step, and
+      it tries that once. Then a refusal, such as a connection that was refused or an HTTP 4xx
+      (``meshloop._outcomes`` has the list), means that the call did nothing, and the model reads it
+      as an ordinary error. Without it such a call waits for a person: a tool that charges a
+      card and then gets a 404 from the CRM fails with the same error. Implies ``side_effect``. Not
+      for a tool that does two things, that asks or saves something after its act, or that sends
+      again by itself, in a loop or through its client.
     * ``idempotent``: the outside system drops a repeat of ``ctx.idempotency_key``, so a cut
       off call is simply run again with the same key. Implies ``side_effect``.
     * ``key_valid_s``: how long the outside system remembers a key, 24 hours by default (None:
@@ -850,6 +867,7 @@ def tool(
             requires_approval=requires_approval,
             side_effect=side_effect,
             idempotent=idempotent,
+            acts_last=acts_last,
             key_valid_s=key_valid_s,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,
@@ -1375,11 +1393,16 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     side effect is OutcomeUnknown (ADR 0007 J)."""
     if not t.side_effect or isinstance(exc, OutcomeUnknown) or _nothing_was_done(t, exc):
         return exc
-    another_step = did_nothing(exc)
+    refused = did_nothing(exc)
     _log_failure(
         logging.WARNING,
         "tool %r raised %s, so the outcome of its side effect is unknown"
-        + (": another step of the same call may have acted" if another_step else "")
+        + (
+            ": an earlier step of the same call may have acted. If its one act is its last step, "
+            "make it with acts_last=True, and a refusal is an ordinary error"
+            if refused
+            else ""
+        )
         + ". A tool that knows that nothing was done raises meshloop.tools.NothingDone, and "
         "verify= asks the outside system",
         t.name,
@@ -1387,7 +1410,7 @@ def _on_time(t: Tool, exc: Exception) -> Exception:
     )
     if isinstance(exc, ToolFailure):
         return OutcomeUnknown(f"{_sentence(_safe_str(exc))} {_MAY_HAVE_HAPPENED}", kind=exc.kind)
-    said = _AN_EARLIER_STEP if another_step else _MAY_HAVE_HAPPENED
+    said = _AN_EARLIER_STEP if refused else _MAY_HAVE_HAPPENED
     return OutcomeUnknown(f"{_sentence(_exception_text(exc))} {said}")
 
 
@@ -1400,21 +1423,9 @@ def _nothing_was_done(t: Tool, exc: Exception) -> bool:
         return False
     if isinstance(exc, ToolFailure):
         return True
-    if did_nothing(exc) and nothing_else_done(exc, _home_of(t)):
+    if t.acts_last and did_nothing(exc):
         return True
     return isinstance(t, FunctionTool) and did_nothing_yet(t._first_checks, exc)
-
-
-def _home_of(t: Tool) -> str:
-    """The package that a tool's code is in, or "" for a tool of meshloop's own: each makes one
-    request."""
-    code: Any = type(t)
-    if isinstance(t, FunctionTool):
-        code = t.fn
-        while isinstance(code, functools.partial):
-            code = code.func
-    package = str(getattr(code, "__module__", "")).partition(".")[0]
-    return "" if package == "meshloop" else package
 
 
 def cut_off(t: Tool, kind: ToolErrorKind, message: str) -> ToolFailure:

@@ -35,6 +35,7 @@ class ToolLimits(Frozen):
     key_valid_s: float | None
     max_output_chars: int
     max_cost_usd: float | None = None  # a golden file from before it has none
+    acts_last: bool = False  # the same
 
 
 class Settings(Frozen):
@@ -71,6 +72,7 @@ class Settings(Frozen):
                     key_valid_s=tool.key_valid_s,
                     max_output_chars=tool.max_output_chars,
                     max_cost_usd=tool.max_cost_usd,
+                    acts_last=tool.acts_last,
                 )
                 for schema in agent.toolbox.schemas()
                 if (tool := agent.toolbox.get(schema.name)) is not None

@@ -1410,8 +1410,8 @@ side effect cut off by a crash is never run again blindly".
 **When a failed side effect is an ordinary error.** The model answers an ordinary error by calling
 again, under a new key. So a side effect's failure is one only when it is known to mean "nothing was
 done", and everything else is unknown (RT-1, T-17; default taken 2026-12-27, owner to confirm). The
-proofs are listed, and argued one by one, in `meshloop/_outcomes.py`. What a client or a server says is
-a proof only when no other step of the call can have acted (below):
+proofs are listed, and argued one by one, in `meshloop/_outcomes.py`. What a client, a server or an MCP
+server says is a proof only for a tool that says that its one act is its last step (below):
 
 | Proof that nothing was done | Unknown |
 |---|---|
@@ -1444,67 +1444,29 @@ a proof only when no other step of the call can have acted (below):
 - *A later attempt settles nothing.* The second try of an idempotent call can fail to connect while
   the first had gone through. So from the second start on, only a result or a failure with
   `final=True`, which speaks for every attempt, ends the call.
-- *A proof is about one step* (T-22; default taken 2026-12-27, owner to confirm). A tool that charges
+- *A proof is about one step* (T-22, T-26; default taken 2026-12-30, owner to confirm). A tool that charges
   a card and then gets a 404 from the CRM raises an error that proves that the CRM did nothing, and
-  the card is charged. So a refusal or a failed connection is an ordinary error only when no other
-  step of the call can have acted. The rule is a count. `_first_step.py` takes each function of the
-  tool's own that the error came through, and counts what can have acted in it: what ran before the
-  failing statement, that statement, and the `except` and `finally` around it. A loop counts twice;
-  of an `if`, the branch that does the most. Nothing acted: an ordinary error. One act, and the error
-  is about it (it carries a request that is no GET, or the act stands in the statement that failed):
-  an ordinary error. Anything else: unknown.
-  - What acts is in `_call_effects.py`, which lists what is **harmless** (computing, logging, a clock,
-    reading a file, making a client, a GET, HEAD or OPTIONS of a known client, reading an answer).
-    Your own functions are read. Whatever is not known to be harmless acts.
-  - Writing to a file acts, whoever writes: the file can be a pipe to another program, such as a label
-    printer. So `print(..., file=)`, `json.dump`, a writer of `csv`, `redirect_stdout` and a generator
-    of `email` are harmless only on the screen (`sys.stdout`, `sys.stderr`) or in a `StringIO`.
-  - Adding to a list or a `deque` that was there before the call acts, since another thread may send
-    what is in it. A list that the call made, also in a function that it calls, is its own.
-  - A read of a database before the one request is a look only when it is plainly one: `execute` on an
-    open `sqlite3` connection or cursor with one SELECT that is written in the call and has no
-    parenthesis (it could call a function of yours), and a fetch from it. Everything else a tool does
-    with a database acts, `connect()` and `cursor()` too, so a refusal of the request after it is
-    unknown.
-  - It does not guess what a name stood for. A name with two values, or one given in a loop, is not
-    known, and neither is your own function or object that sits in a list, a table or another object,
-    or your own object that a class or a module holds (`settings.gateway`, but not an enum's member):
-    `for step in (charge, note): step(cents)` holds the harmless step when the 404 comes. None, an
-    empty list or a word where an object was used (`self.gateway = None`) says nothing of that object
-    either. An object of your own whose special method acts (`__exit__`, `__iter__`, `__await__`)
-    counts wherever it is named, and so does one handed to a library (`print(..., file=printer)`), or
-    a function that acts and is handed on (`map(charge, cards)`), or one handed on that is looked up
-    there (`map(STEPS.get("charge"), cards)`). A generator that began before the call goes on with its
-    code. A method's name says nothing: `text` reads an answer, and sends an SMS.
-  - Ordinary: one request, wherever it stands, also after a lookup, in one of two branches, inside
-    helpers and methods, `wait_for` or `to_thread`; `answer.raise_for_status()`;
-    `raise PaymentError(...) from exc`.
-  - It costs pauses. A person is asked, though nothing was done, about a retry loop of your own whose
-    last try was refused, a refused request after a lookup made with POST or in a database (above), or
-    after a method of your own object that another object, a class or a module holds
-    (`deps.customers.find()`), and an error of your own that carries a 404 (`raise NotFound()`) after a
-    request was refused: use `raise_for_status()`.
-    `verify=` settles most of them without a person, and `NothingDone` says what the tool knows.
-  - What it takes at its word, or does not see: a call into an installed package is one act, so one
-    that charges and then fails inside itself reads as refused (a payment SDK makes one request per
-    call; a package of your own with several steps raises `OutcomeUnknown`). Telemetry (`logging`,
-    OpenTelemetry, Sentry) counts as harmless. A GET that changes something counts as looking. What
-    goes into a dictionary, a set or an attribute is a note or a cache, though another thread could
-    send that too: counting it would hold up every tool that keeps a token or a counter. An
-    argument annotated `str` is a text. A library's function, or a `functools.partial`, that took the
-    place of another one as an attribute of a module, during the call (`settings.send = client.get`),
-    is taken for the one that ran. Not seen: what an operator, a loop or an attribute does on an object
-    whose class is not known; a pydantic validator of your own, a model inside another one, the
-    `factory=` of an attrs field; an event hook of a client, and the methods that your own subclass of
-    a client puts in the place of its own (`request()` behind `.get()`); a generator that a table
-    holds; what you attached to a `sqlite3` connection (a row factory, a collation); and what importing
-    a module does. And aiohttp
-    sends a PUT or DELETE again by itself when a connection it had kept open breaks, and leaves no
-    record of it.
+  the card is charged. A tool whose one request got the 404 raises the same error. Nothing in it tells
+  the two apart; the author can. So `@tool(acts_last=True)` says: the one thing this function does to
+  the outside world is its last step, and it tries that once. Of such a tool a refusal, a failed
+  connection and an error raised `from` one are ordinary errors, also when a look before the act was
+  refused. Of any other they leave the outcome unknown, and the log line names `acts_last=True`.
+  - It implies `side_effect`. It makes no proof of an error that is none: a read timeout or a 502 of a
+    tool that acts last is still unknown.
+  - It is a promise, as `idempotent=True` is, and nobody checks it. It is wrong for a tool that does two
+    things, that asks or saves something after its act, or that sends again by itself: in a loop, with a
+    retry library, or through a client set to retry.
+  - An MCP tool with side effects has it: a call is one request, sent once.
+  - It is not in a run's fingerprint: it says how a failure is read, so a run goes on after a deploy
+    that adds it.
+  - *meshloop used to work this out by reading the tool's source.* Three rounds made that 3,000 lines,
+    and a review still found 70 of 182 tools that had acted and were read as refused, and 67 of 173
+    harmless ones held up. Python's code does not say what it does: a property, an operator, a
+    subclass or a list that another thread empties can each send a request. ADR 0007, J has the numbers.
 
-  Proof: "a refusal or a failed connection counts as proof that nothing was done only when no other
-  step of the same tool call can have acted, and a tool that makes one request keeps its ordinary
-  error".
+  Proof: "a refusal or a failed connection is an ordinary error of a side effect only when the tool says
+  that its one act is its last step (acts_last=True); of any other tool it leaves the outcome unknown,
+  however the tool is written".
 - `memory_add` is the one tool of meshloop's own that ends its call though the fact may have been
   saved: a fact stored twice costs less than a run that stops (ADR 0006, section 6).
 

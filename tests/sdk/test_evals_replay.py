@@ -1149,6 +1149,7 @@ ANOTHER_TOOL: dict[str, Tool] = {
     "timeout_s": look_up(timeout_s=1.0),
     "max_output_chars": look_up(max_output_chars=300),
     "max_cost_usd": look_up(max_cost_usd=0.5),
+    "acts_last": look_up(side_effect=True, acts_last=True),
 }
 
 
@@ -1170,6 +1171,8 @@ def test_no_kept_setting_changes_without_a_word(setting, changed):
     was = {name: value for name, value in changed.items() if name in _NEEDED.get(setting, ())}
     if _only_idempotent(changed):
         was = {"tools": [look_up(side_effect=True, idempotent=setting != "idempotent"), pay()]}
+    if setting == "acts_last":
+        was = {"tools": [look_up(side_effect=True), pay()]}
     case = golden(**was)
     assert case.replay(today(**was)).text().endswith("OK (model calls replayed: 3)")
     found = case.replay(today(**changed))

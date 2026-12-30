@@ -51,9 +51,11 @@ An error that says nothing itself (a tool's own ``PaymentError``) is what it was
 
 **Not here.** A proof is about the operation that failed, not about another one in the same tool:
 one that charges a card and then cannot connect to the mail server fails with
-``ConnectionRefusedError``, and the card is charged. ``_first_step`` looks at what the tool did
-before. Neither sees a client that sends again by itself and keeps no record of it: aiohttp does
-so with a PUT or a DELETE when a connection it had kept open breaks.
+``ConnectionRefusedError``, and the card is charged. Nothing in the error tells the two apart, and
+reading the tool's code cannot either (ADR 0007, J). So a proof counts for the whole call only when
+the tool says that its one act is its last step (``acts_last=True``). A client that sends again by
+itself and keeps no record of it is not seen here: aiohttp does so with a PUT or a DELETE when a
+connection it had kept open breaks.
 
 HTTP and mail errors are matched by class name and module, so no client is ever imported.
 """
@@ -141,16 +143,6 @@ def did_nothing(exc: BaseException) -> bool:
     """Whether ``exc`` proves that the side effect that raised it was not done (see the module
     docstring for the list)."""
     return _proves_it(exc, 0) and not may_have_acted(exc)
-
-
-def says_so_itself(error: BaseException) -> bool:
-    """Whether the kind of ``error`` tells what was done; if not, what it was raised from may."""
-    return _verdict(error) is not None
-
-
-def proves_it(error: BaseException) -> bool:
-    """Whether ``error``, or what it was raised from, is on the list of proofs."""
-    return _proves_it(error, 0)
 
 
 def refused(status: int) -> bool:

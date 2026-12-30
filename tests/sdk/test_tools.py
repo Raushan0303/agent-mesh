@@ -2471,7 +2471,7 @@ async def test_a_side_effect_that_fails_after_its_request_may_have_left_has_an_u
         """Charge a card."""
         raise error
 
-    outcome = await run_tool(FunctionTool(charge, side_effect=True), '{"cents": 100}')
+    outcome = await run_tool(FunctionTool(charge, acts_last=True), '{"cents": 100}')
     assert (outcome.error, outcome.unknown) == ("exception", unknown)
     assert outcome.output.endswith(MAY_HAVE_HAPPENED) is unknown
     read_only = await run_tool(FunctionTool(charge, name="quote"), '{"cents": 100}')

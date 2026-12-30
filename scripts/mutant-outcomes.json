@@ -23,6 +23,18 @@
     "result": "killed",
     "fingerprint": "0a2ac076c45ed3f3"
   },
+  "acts-last-is-not-believed": {
+    "result": "killed",
+    "fingerprint": "2da85dd03a36aada"
+  },
+  "acts-last-makes-every-error-a-proof": {
+    "result": "killed",
+    "fingerprint": "e03ed2c956fdaae1"
+  },
+  "acts-last-nobody-asks-the-tool": {
+    "result": "killed",
+    "fingerprint": "b1fc22c104d9eb70"
+  },
   "again-a-validators-message-is-sent": {
     "result": "killed",
     "fingerprint": "2e391a46a8d2031f"
@@ -1334,42 +1346,6 @@
   "once-tool-starts-alike": {
     "result": "killed",
     "fingerprint": "b68388fe366403e9"
-  },
-  "only-step-a-list-of-jobs-is-a-note": {
-    "result": "killed",
-    "fingerprint": "e174517345908a8d"
-  },
-  "only-step-a-name-meant-what-it-holds-now": {
-    "result": "killed",
-    "fingerprint": "519e05c7912376e8"
-  },
-  "only-step-a-row-in-a-file-is-in-memory": {
-    "result": "killed",
-    "fingerprint": "93b587d7a60969fd"
-  },
-  "only-step-every-list-is-somebody-elses": {
-    "result": "killed",
-    "fingerprint": "e87d7a0381b97f9d"
-  },
-  "only-step-every-refusal-asks-a-person": {
-    "result": "killed",
-    "fingerprint": "eb8908a207d8d0e1"
-  },
-  "only-step-nobody-looks": {
-    "result": "killed",
-    "fingerprint": "2974f0bf497cf265"
-  },
-  "only-step-print-writes-to-no-other-program": {
-    "result": "killed",
-    "fingerprint": "9f556365071edc7b"
-  },
-  "only-step-what-came-before-is-forgotten": {
-    "result": "killed",
-    "fingerprint": "b3cd41877f06ecda"
-  },
-  "only-step-what-is-not-known-is-harmless": {
-    "result": "killed",
-    "fingerprint": "0f15c5d4f2a65954"
   },
   "order-breaker-before-max-turns": {
     "result": "killed",

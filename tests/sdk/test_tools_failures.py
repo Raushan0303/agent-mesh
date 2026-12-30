@@ -168,7 +168,7 @@ async def run_twice(t: Tool, **arguments: Any) -> tuple[RunResult, FakeLLM]:
 
 
 def with_httpx(url: str) -> Tool:
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     async def charge(cents: int) -> str:
         """Charge a card."""
         async with httpx.AsyncClient() as client:
@@ -179,7 +179,7 @@ def with_httpx(url: str) -> Tool:
 
 
 def with_urllib(url: str) -> Tool:
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     def charge(cents: int) -> str:
         """Charge a card."""
         with urllib.request.urlopen(url, data=str(cents).encode()) as answer:
@@ -189,7 +189,7 @@ def with_urllib(url: str) -> Tool:
 
 
 def with_smtplib(port: int) -> Tool:
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     def charge(cents: int) -> str:
         """Ask accounting for the money by mail."""
         with smtplib.SMTP("127.0.0.1", port, "shop.test", TIMEOUT_S) as server:
@@ -270,7 +270,7 @@ async def test_a_mail_the_server_refused_is_an_error_the_model_reads():
 def keyed(url: Callable[[int], str], **raised: Any) -> Tool:
     """A charge under the call's key, at the address ``url`` gives for each attempt."""
 
-    @tool(idempotent=True)
+    @tool(idempotent=True, acts_last=True)
     async def charge(cents: int, ctx: ToolContext) -> str:
         """Charge a card."""
         headers = {"Idempotency-Key": ctx.idempotency_key}
@@ -497,7 +497,7 @@ async def test_a_charge_answered_with_a_redirect_that_fails_is_made_once(bank, g
         allow_private=True,
     )
 
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     async def charge(cents: int) -> str:
         """Charge a card."""
         client = guarded_client(policy, follow_redirects=True) if guarded else None
@@ -515,7 +515,7 @@ async def test_a_charge_answered_with_a_redirect_that_fails_is_made_once(bank, g
 async def test_a_first_request_that_the_guard_refuses_is_an_error_the_model_reads(bank):
     """follow_redirects=True alone is no reason to doubt: nothing was redirected."""
 
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     async def charge(cents: int) -> str:
         """Charge a card."""
         policy = EgressPolicy(allow=["api.test"])
@@ -756,7 +756,7 @@ async def test_a_charge_next_to_a_task_that_failed_is_made_once(bank):
     """TaskGroup cancels the charge, whose request has left, when the other task cannot connect, and raises a group with that one error in it. Each error in the group is a proof; the group is none."""
     bank.status, dead = 200, nobody_listens()
 
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     async def charge(cents: int) -> str:
         """Charge a card and tell accounting, at once."""
         charged = asyncio.Event()
@@ -1310,7 +1310,7 @@ async def test_an_author_can_say_that_nothing_was_done():
 async def test_an_author_can_say_that_an_earlier_step_was_done():
     """A proof is about the operation that failed. A tool that charges and then cannot reach the mail server raises OutcomeUnknown, and is believed."""
 
-    @tool(side_effect=True)
+    @tool(acts_last=True)
     def charge(cents: int) -> str:
         """Charge a card, then mail the receipt."""
         try:

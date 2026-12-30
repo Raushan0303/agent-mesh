@@ -330,6 +330,23 @@ kept (up to 1,024) until the agent asks for them.
 > unless something unclear lies behind it, and a later attempt settles nothing about the first
 > unless its failure says `final=True`.
 
+> **Changed on 2026-12-30** (default taken, owner to confirm; T-22, T-26). A proof is about one request, and the
+> same call may have done something before it: charge, then a 404 from the CRM.
+>
+> - *First answer: read the tool's source* and count what can have acted. It was built, reviewed and
+>   repaired three times. The last version was 3,000 lines. An independent check then ran 355 tools: 70 of
+>   the 182 that had acted were still read as refused, and 67 of the 173 harmless ones were held up. It could
+>   also run the user's code while it judged (a `cached_property` sent a request). Each repair closed the
+>   shapes that were found, and none could close the rest: what a line of Python does depends on
+>   objects that the line does not show.
+> - *Other answer: watch the call* with audit hooks. They show a connection being opened, not what is sent
+>   on one that is open already, and nothing of a list that another thread empties.
+> - *Choice: the author says it*, with `acts_last=True`, as with `idempotent=True`. Silence means unknown, so a
+>   forgotten flag costs a pause and never a second charge. A wrong one can: the README says for which tools
+>   it is wrong.
+> - *Cost.* A tool with one request pauses at a 404 until its author has added the flag. The log line of the
+>   pause says so.
+
 **Problem.** A tool called a payment API and got a read timeout. Its `TimeoutError` was
 stored as an ordinary failure, the model tried again under a new call id and a new
 idempotency key, and the customer paid twice (TOOLS-1).

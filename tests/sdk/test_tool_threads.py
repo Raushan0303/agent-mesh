@@ -430,7 +430,7 @@ async def test_a_side_effect_left_running_settles_with_its_failure(
         raise error
 
     try:
-        await run(FunctionTool(wire_money, side_effect=True, timeout_s=0.05), {"cents": 1}, "c1")
+        await run(FunctionTool(wire_money, acts_last=True, timeout_s=0.05), {"cents": 1}, "c1")
         entry = in_flight(context("c1").idempotency_key)
         assert entry is not None
     finally:

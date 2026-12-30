@@ -190,6 +190,7 @@ TOOL_KEPT: tuple[str, ...] = (
     "requires_approval",
     "side_effect",
     "idempotent",
+    "acts_last",
     "key_valid_s",
     "timeout_s",
     "max_output_chars",
@@ -644,8 +645,9 @@ _ENDS_A_CALL = (ToolFinished, ToolOutputStored, OutcomeRequested)
 _BARE = (
     "temperature, max_output_tokens, prices, metadata, sequential_side_effects, "
     "max_parallel_tools, offload_over_chars, reset_tool_choice, output_retries, compaction, a "
-    "tool's timeout_s, key_valid_s and max_output_chars, the max_cost_usd of a tool that this run "
-    "never called, and the bytes of the messages: this log does not hold them (a golden case does)",
+    "tool's timeout_s, key_valid_s, max_output_chars and acts_last, the max_cost_usd of a tool "
+    "that this run never called, and the bytes of the messages: this log does not hold them (a "
+    "golden case does)",
 )
 
 

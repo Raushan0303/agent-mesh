@@ -580,15 +580,10 @@ ACTED_BEFORE = (
     "a request that failed after a redirect, a group of failed tasks, and a file error or a "
     "ValueError from a line after a tool's first action are not read as proof that nothing was done"
 )
-ONLY_STEP = (
-    "a refusal or a failed connection counts as proof that nothing was done only when no other "
-    "step of the same tool call can have acted, and a tool that makes one request keeps its "
-    "ordinary error"
-)
-WRITES_ACT = (
-    "a tool call that wrote to a file, whoever wrote it, or added to a list that it did not make has "
-    "acted, so no later error proves that nothing was done; what it writes to the screen, to memory "
-    "or to a list of its own does nothing"
+ONLY_WHEN_SAID = (
+    "a refusal or a failed connection is an ordinary error of a side effect only when the tool says "
+    "that its one act is its last step (acts_last=True); of any other tool it leaves the outcome "
+    "unknown, however the tool is written"
 )
 CHANGED = (
     "the description that a waiting run started with stays outside text for the taint gate when "
@@ -619,8 +614,6 @@ VERDICTS = "src/meshloop/_verdicts.py"
 PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
 OUTCOMES = "src/meshloop/_outcomes.py"
-FIRST_STEP = "src/meshloop/_first_step.py"
-CALL_EFFECTS = "src/meshloop/_call_effects.py"
 OUTSIDE = "src/meshloop/_outside.py"
 FIRST_CHECKS = "src/meshloop/_first_checks.py"
 MCP_TOOL = "src/meshloop/mcp/_tools.py"
@@ -807,76 +800,28 @@ MUTANTS: tuple[Mutant, ...] = (
     ),
     # Layer 1: a proof is about one step, and the call may have done another (T-22).
     Mutant(
-        "only-step-nobody-looks",
-        ONLY_STEP,
+        "acts-last-nobody-asks-the-tool",
+        ONLY_WHEN_SAID,
         TOOLS,
-        "    if did_nothing(exc) and nothing_else_done(exc, _home_of(t)):",
+        "    if t.acts_last and did_nothing(exc):",
         "    if did_nothing(exc):",
         "charge, then a 404 from the CRM: the model reads the 404 and charges again",
     ),
     Mutant(
-        "only-step-what-came-before-is-forgotten",
-        ONLY_STEP,
-        FIRST_STEP,
-        "                return found.after(before) if found is not None else None",
-        "                return found",
-        "the statements before the one that failed do not count",
+        "acts-last-is-not-believed",
+        ONLY_WHEN_SAID,
+        TOOLS,
+        "    if t.acts_last and did_nothing(exc):",
+        "    if False:",
+        "a tool with one request that says so stops the run at a declined card",
     ),
     Mutant(
-        "only-step-a-name-meant-what-it-holds-now",
-        ONLY_STEP,
-        CALL_EFFECTS,
-        "return self.values.get(name, UNKNOWN) if len(places) == 1 else UNKNOWN",
-        "return self.values.get(name, UNKNOWN)",
-        "for step in (charge, note): the 404 comes when step is the harmless one",
-    ),
-    Mutant(
-        "only-step-what-is-not-known-is-harmless",
-        ONLY_STEP,
-        CALL_EFFECTS,
-        "return ONE if owner is LIBRARY or self._is_installed(owner) else MANY",
-        "return NOTHING",
-        "sms.text(...) of a client that nobody knows sends a second SMS",
-    ),
-    Mutant(
-        "only-step-print-writes-to-no-other-program",
-        WRITES_ACT,
-        CALL_EFFECTS,
-        "        if not _is_csv(called) and self._leads_out(called, node):\n            return ONE\n",
-        "",
-        "print(label, file=printer) and then a 404: the label is printed again",
-    ),
-    Mutant(
-        "only-step-a-row-in-a-file-is-in-memory",
-        WRITES_ACT,
-        CALL_EFFECTS,
-        "return NOTHING if self._is_kept_writer(node) else ONE",
-        "return NOTHING",
-        "a row in the books, written with csv, and then a 404: the row is written twice",
-    ),
-    Mutant(
-        "only-step-a-list-of-jobs-is-a-note",
-        WRITES_ACT,
-        CALL_EFFECTS,
-        "return ONE if a_list and not self._is_made(method.value) else NOTHING",
-        "return NOTHING",
-        "JOBS.append(order), which a thread sends, and then a 404: the order is sent twice",
-    ),
-    Mutant(
-        "only-step-every-list-is-somebody-elses",
-        WRITES_ACT,
-        CALL_EFFECTS,
-        "return ONE if a_list and not self._is_made(method.value) else NOTHING",
-        "return ONE if a_list else NOTHING",
-        "a tool that fills a list of its own before its one request stops the run at a refusal",
-    ),
-    Mutant(
-        "only-step-every-refusal-asks-a-person",
-        ONLY_STEP,
-        FIRST_STEP,
-        "return acts if acts == 0 or _is_about_the_act(error, places[-1]) else None",
-        "return acts if _is_about_the_act(error, places[-1]) else None",
-        "a lookup that finds nobody stops the run, though nothing was sent",
+        "acts-last-makes-every-error-a-proof",
+        ONLY_WHEN_SAID,
+        TOOLS,
+        "    if t.acts_last and did_nothing(exc):",
+        "    if t.acts_last:",
+        "a charge whose answer was lost reads as one that was never made",
     ),
     Mutant(
         "acted-before-redirects-are-not-seen",

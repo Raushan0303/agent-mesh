@@ -25,22 +25,20 @@ change is listed under "Unreleased".
   their logs say it. Before, it finished the agents and left their caller waiting for good. A run that also asks about
   any other call, or for an approval, waits for the answer as before.
 
-### Changed: more ways to write count as acting
+### Changed: a tool says whether it acts last
 
-(Defaults taken 2026-12-30, owner to confirm.)
+(Default taken 2026-12-30, owner to confirm.)
 
-- A tool that sends something with `print(..., file=)`, `json.dump`, a writer of `csv`, `redirect_stdout` or a
-  generator of `email`, or that adds to a list or a `deque` from outside the call, has acted. When a request in the
-  same call is then refused or cannot connect, the outcome is unknown and a person is asked. Before, meshloop saw no
-  act there, took the refusal for proof that nothing was done, and the model could try again: a label printer got
-  its label twice (T-26). The screen, a `StringIO` and a list that the call made itself stay harmless.
-  **This can hold up tools that ran on before**; `verify=` or `NothingDone` says that nothing was done.
-- The same reading no longer takes an object of a class built into Python, such as an open file, for a class of
-  yours, and knows a method whose first argument has another name than `self`.
-- The README and DESIGN.md name what it still does not see: a dictionary, a set or an attribute that another part of
-  the program empties and sends. THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's
-  fingerprint leaves out the agents that it calls. ADR 0011 says when a run can end `context_full` although a
-  summary could have helped.
+- `@tool(acts_last=True)`: the one thing the tool does to the outside world is its last step, and it tries
+  that once. Only of such a tool is a refused connection or an HTTP 4xx an ordinary error. Of any other
+  side effect it leaves the outcome unknown: an idempotent call runs again under its key, and any
+  other waits for a person. Before, meshloop read the tool's source to find out whether something else had
+  acted, and a review kept finding tools that had: a label printer got its label twice (T-26). That code,
+  1,800 lines, is gone. **Tools with one request pause at a 4xx where they went on before, until they
+  say `acts_last=True`**; the log line of such a pause names it.
+- THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's fingerprint leaves
+  out the agents that it calls. ADR 0011 says when a run can end `context_full` although a summary could
+  have helped.
 - Tests: runs made at random whose summaries are cut off, filtered, declined or empty replay as recorded, and three
   more bugs are planted in the replay.
 
@@ -384,16 +382,8 @@ Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
   on an argument that is no plain data, or after a property or an index of a global was read. Each
   led to a second charge. A host that refuses the connection at each of its addresses is still a
   proof.
-- **A refusal counts only for the step it came from** (T-22; default taken 2026-12-27, owner to
-  confirm). A tool that charged a card and then got a 404 from another service failed with an ordinary
-  error, and the model charged again. Now such a failure is an ordinary error only when no other step
-  of the call can have acted: charge then mail, a loop, `gather`, a retry library or a second act in
-  an `except`, a step that a loop picks, are unknown, and so is what meshloop cannot follow in the
-  code. A tool with one request keeps its ordinary errors. One that reads a database before it keeps
-  them only when the read is one plain `SELECT` written in the call on an open `sqlite3` connection; after
-  any other use of a database a refused request is unknown. **Tools that retry in a loop of their own, or
-  raise an error of their own with a 404 in it, may pause where they went on before**: give them
-  `verify=`, call `raise_for_status()`, or raise `NothingDone`.
+- **A refusal counts only for the step it came from** (T-22). A tool that charged a card and then got a 404
+  from another service failed with an ordinary error, and the model charged again. See `acts_last` above.
 - A connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp) is unknown: a tool
   that posts again in its `except TimeoutError` may raise an error that no longer shows the first
   request. With a sync client it is still a proof that nothing was sent.

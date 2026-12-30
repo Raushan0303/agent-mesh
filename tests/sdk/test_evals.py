@@ -2766,6 +2766,7 @@ TOOL_KEY_SAMPLES: dict[str, Any] = {
     "verify": lambda arguments, ctx: still_unknown(),
     "key_valid_s": 300.0,
     "max_cost_usd": 0.5,
+    "acts_last": True,
 }
 TOOL_LEFT_OUT_SAMPLES: dict[str, typing.Callable[[], Tool]] = {
     "fn": lambda: meshloop.tools.FunctionTool(lookup_elsewhere, name=lookup.name),
@@ -2806,7 +2807,8 @@ async def test_each_tool_setting_in_the_fingerprint_or_the_key_changes_it_and_on
         other = agent_with(tools=[Tool(**{**LOOKUP_SCHEMA, name: value})])
         assert other.fingerprint != base.fingerprint and agent_key(other) != key, name
     for name, value in TOOL_KEY_SAMPLES.items():
-        rules = {**LOOKUP_SCHEMA, "side_effect": name == "verify"}  # only those can have a check
+        # Only a side effect can have a check, and acting last makes a tool one.
+        rules = {**LOOKUP_SCHEMA, "side_effect": name in ("verify", "acts_last")}
         plain, other = (
             agent_with(tools=[Tool(**rules)]),
             agent_with(tools=[Tool(**rules, **{name: value})]),
@@ -3049,6 +3051,7 @@ async def test_the_key_format_is_frozen():
                 "verify": None,
                 "key_valid_s": 86_400.0,
                 "max_cost_usd": None,
+                "acts_last": False,
             },
             "provider": {
                 OPENAI_COMPATIBLE: {"max_tokens_param": "max_tokens", "extra_body": {}},

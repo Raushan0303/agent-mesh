@@ -239,25 +239,38 @@ If a crash cuts the call off, nobody knows whether it took effect. So the run pa
 
 The same holds for a call that failed without proof that nothing was done: an HTTP 500, a lost
 connection, a timeout, or a bug in the tool. The model never reads such a failure as an ordinary
-error, because it would answer by doing the action again. A refused connection, an HTTP 4xx, or an
-error raised by the checks at the top of your function is an ordinary error. So is a file error,
-when the file operation is the first thing your tool does, in a statement of its own.
+error, because it would answer by doing the action again. An error raised by the checks at the top of
+your function is an ordinary error. So is a file error, when the file operation is the first thing
+your tool does, in a statement of its own.
 
-An error speaks only for the step that failed. If your tool charges a card and then gets a 404 from
-the CRM, the card is charged, so the run asks a person and does not tell the model "404". meshloop
-reads your tool's code to see this: a tool that makes one request keeps its ordinary errors, and
-looking something up first (a GET) changes nothing. If a GET of your service, or a hook on your
-client, does change something, raise `OutcomeUnknown` when the call fails after it, or give the tool
-`verify=`: meshloop does not see that they act. The same goes for a dictionary, a set or an attribute
-that another part of your program empties and sends: what goes in there is taken for a note. Adding to
-a list or a `deque` from outside the call, putting something in a queue, and writing to a file (with
-`print(..., file=)`, `json.dump` and `csv` too) count as doing something. A tool that reads a database before its one
-request keeps them only if the read is one plain `SELECT` written in the call, on a `sqlite3` connection
-that is already open; after any other use of a database, a refused request waits for a person. A tool
-that did something before, that sends in a loop or in `gather`, that sends again by itself (a retry
-library too), or whose code meshloop cannot follow, waits for a person. So does one that raises an
-error of its own for a 404: let `answer.raise_for_status()` raise it. The best way out is a check,
-`verify=` (below): the run asks the outside system by itself, and goes on. When your tool knows better than the exception does, it says so:
+A refused connection or an HTTP 4xx speaks only for the step that failed. If your tool charges a card
+and then gets a 404 from the CRM, the card is charged, so the run asks a person and does not tell the
+model "404". If the one thing your tool does is its last step, say so, and the model reads the
+refusal and goes on:
+
+```python
+import httpx
+
+from meshloop import tool
+
+shop = httpx.Client(base_url="https://shop.example")
+
+
+@tool(acts_last=True)
+def refund(charge_id: str) -> str:
+    """Refund a charge."""
+    charge = shop.get(f"/charges/{charge_id}")  # a look first is fine
+    charge.raise_for_status()
+    answer = shop.post("/refunds", json={"charge": charge_id})
+    answer.raise_for_status()  # a 4xx here: nothing was refunded
+    return answer.json()["id"]
+```
+
+`acts_last=True` is a promise, and meshloop cannot check it. Do not give it to a tool that does two
+things, that asks or saves something after its act, or that sends again by itself, in a loop or through
+a client that retries. Such a tool has two ways out. One is a check, `verify=` (below): the run asks the
+outside system by itself, and goes on. The other is to say what happened, when your tool knows
+better than the exception does:
 
 ```python
 from meshloop import OutcomeUnknown
