@@ -5,6 +5,26 @@ change is listed under "Unreleased".
 
 ## Unreleased
 
+### Changed: a cancel outlives its process, and a healthy agent is not given up on
+
+- A cancel (`arun(cancel=)`) that comes while a model call, a tool or an agent works is written to the log at once, as
+  `cancel_requested`, or within a second when another thread sets the event. Before, only the process knew of it until
+  the step ended: when it was killed first, a scan went on with the run, which could pay again. Now whoever goes on
+  with the run ends it as `cancelled` and starts nothing new. The log of a run that calls an agent says it before that
+  agent ends. A write that fails takes no result with it: a WARNING says so, and it is tried again. If the process died
+  before the write, the cancel is lost: `arun`'s docstring says what to do then (HL-13).
+- A scan ends a run whose log says that it was cancelled also when the run, or an agent of it, waits for an approval or
+  for the provider: nobody has to answer first.
+- A replay no longer compares `cancel_requested`, since the moment it is written depends on the clock. What the run did
+  after it is compared as before.
+- A run whose agent (`as_tool`) was cut off 3 times paused with `outcome_unknown`, although the agent got further each
+  time: 3 deploys during a long task were enough. Now a start after which the agent, or an agent of its own, got
+  something done (a reply, a result, a person's part) does not count. After 3 starts in a row with nothing done a
+  person is asked, as before, and the note says so. A tool that is not an agent keeps its limit (RT-13).
+- `scan` goes on with a run that asks a person only what agents of it did, once the runs of those agents have ended:
+  their logs say it. Before, it finished the agents and left their caller waiting for good. A run that also asks about
+  any other call, or for an approval, waits for the answer as before.
+
 ### Changed: agents that hand work on, and small gaps in what is asked
 
 (Defaults taken 2026-12-29, owner to confirm.)

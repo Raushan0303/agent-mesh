@@ -33,7 +33,7 @@ Twenty-three event types (`src/meshloop/events.py`), stored as numbered records
 | `approval_requested` | a call needs a person's decision | the question, once per call |
 | `approval_decided` | a person (or the `approve` callback) decided | lives in this run's log only; `note` and `retry` say why not, `by` says who |
 | `outcome_requested` | a cut-off side effect needs a person to say what it did | the question, once per call; its `note` says why, when the pause alone does not |
-| `cancel_requested` | a cancel arrives while a cut-off call waits for a person | the run ends `cancelled` once those calls have results, whoever continues it |
+| `cancel_requested` | a cancel arrives while a step works, or while a cut-off call waits for a person ([A cancel](#a-cancel)) | the run starts nothing new, and ends `cancelled` once no call is cut off, whoever continues it |
 | `run_paused` | last, each time the run stops to wait for a person | the calls it waits for, and whether for a decision or for an outcome |
 | `stop_requested` | a `before_tool` hook returned `StopRun` | the run ends with this reason, whoever continues it |
 | `answer_rejected` | an answer did not match `output_type` and may be tried again (`output_retries`) | the message the model reads next, so a resume sends the same one |
@@ -124,12 +124,13 @@ it.
      [Agents that call agents](#agents-that-call-agents)).
    - An idempotent call pauses too once its receiver may have forgotten its key (`key_valid_s`, see
      [Side effects and crashes](#side-effects-and-crashes)).
-   - A waiting cancel is written first, as `cancel_requested`. Once every cut-off call has a
-     result, the run ends `cancelled`, whoever continues it, without being cancelled again.
+   - A waiting cancel is written first, as `cancel_requested`, unless the log holds it already. Once
+     every cut-off call has a result, the run ends `cancelled`, whoever continues it, without being
+     cancelled again.
 5. A budget is set but a call's cost is unknown: stop with `error`.
 6. The cancel event is set, or the log holds `cancel_requested`: stop with `cancelled`. For the run of
    an agent that goes on by itself, and of those below it, the same when a run above was cancelled, by
-   that run's log (see [Agents that call agents](#agents-that-call-agents)).
+   that run's log (see [Agents that call agents](#agents-that-call-agents) and [A cancel](#a-cancel)).
 7. The budget is spent, or the run is that of an agent that may not act (a share of $0, see
    [Agents that call agents](#agents-that-call-agents)): stop with `budget`.
    - Then `stop_run` (7b): a hook or a tool stopped the run (`StopRun`): stop with its reason.
@@ -248,6 +249,42 @@ A model call that fails in a way that may pass (`retryable`: an outage, a rate l
 that was the turn's fifth request (step 12). The next `arun(run_id=...)` goes through the list
 again and calls the model again; step 12 counts that request too. Proof: "a provider outage
 leaves the run open; 5 requests for one turn with no reply end it".
+
+### A cancel
+
+`arun(cancel=event)` stops a run before its next step. The step that is at work goes on to its end,
+which can take long, and the process can die meanwhile. The next one has no event, only the log. So
+a cancel counts from the moment the log holds it, as `cancel_requested`:
+
+- While a model call (or the count of its tokens), a summary, the tools of a reply, an agent or an
+  `approve` callback is at work, a task beside it waits for the event and writes the record as soon as
+  it is set. An event that another thread sets wakes nobody, so it is also looked at once a second. A
+  cancel that comes between two steps is read before the next one, which is then the end of the run.
+- The event reaches the agents of the run too. Before one of them ends for it, the log of the run
+  that called it says `cancel_requested`, and so on up to the first run. Without that a crash
+  between the two ends would leave a caller whose agent "gave no answer", and its model would ask
+  for the same work again.
+- From then on it holds whoever goes on with the run, a scan or an `arun` without the event: nothing
+  new starts, no model is asked, and the run ends `cancelled`. A side effect that was cut off still
+  needs a result first (step 4), and a final reply that was being written is kept (step 1). A scan
+  does not wait for an approval or for the end of an outage then, in the run or in an agent it runs.
+- The record is written once, and takes no result with it. When that write fails, the `arun` does
+  not end, as it does for any other write: a WARNING says so, the write is tried again while the
+  step works, and the next record is written only after the log was read back, since the failed one
+  may have landed. The run ends `cancelled` in this process all the same.
+
+When the process dies before the record is stored, nothing says that somebody wanted to stop the
+run, and the next scan goes on with it. A caller for whom that matters stores the wish itself before
+it sets the event. After a restart, and before the first scan, it calls `arun(run_id=...,
+cancel=event)` with the event already set for each such run: one that has ended is answered from its
+log, and any other ends.
+
+A replay does not compare `cancel_requested`, since the moment it was written depends on the clock.
+It gives the cancel to the first step that was decided after it, and compares what the run did then.
+Proof: "a cancel is in a run's log while the step that it found at work still runs, and before an
+agent of the run ends for it: when the process dies then, the next one ends the run as cancelled and
+starts nothing new", and "a cancel that cannot be written to the log takes no result with it: what
+the step at work gave is stored, the cancel is written once at most, and the run ends as cancelled".
 
 ### Replay and resume
 
@@ -478,8 +515,9 @@ that somebody, once per call:
   that call has a result or a person is asked what the call did, also when no scan can continue the
   parent; an INFO line names both. A call that a person was asked about never runs again, so from
   then on a scan continues its child as a run of its own, unless a copy of that call still has to
-  run: the copy goes on with that child. A run that waits for a person is not continued, but each
-  scan reads its log too, so that the children of its other calls are left to it.
+  run: the copy goes on with that child. A run that waits for a person is not continued (but for one
+  that only asks what agents of it did, see below), but each scan reads its log too, so that the
+  children of its other calls are left to it.
 - The lease of a killed worker can outlive it: always in Postgres, and in SQLite when the dead
   process cannot be seen (Windows, another container). Its two leases were renewed at different
   moments, so the one on the parent can run out first, and the parent's tool would then find the
@@ -598,8 +636,9 @@ that somebody, once per call:
   crash and a deploy that kills the process (SIGKILL): three of those in the middle of one slow
   read-only tool, or of one model call, set a healthy run aside. It is only delayed: nothing in it is
   lost or ended. An idempotent side effect that kills its process has a limit of its own as well:
-  after 3 starts a person is asked. A paid tool that kills its process is paid for once by the `arun`
-  that started it and at most 3 times more by scans. When the disk is too full to take a pickup back,
+  after 3 starts a person is asked (an agent run as a tool: after 3 in a row with nothing done).
+  A paid tool that kills its process is paid for once by the `arun` that started it and at most 3
+  times more by scans. When the disk is too full to take a pickup back,
   it counts, and a WARNING says so. The count covers what a scan does. A program that calls `arun` in a
   loop of its own must count for itself, or leave every run that has a log to the scan, as
   `examples/worker.py` does. A log too large to load into memory kills the scan before the pickup is
@@ -611,6 +650,12 @@ that somebody, once per call:
   [Agents that call agents](#agents-that-call-agents)). A scan reads that child's log, and continues
   the parent once the child no longer waits for a person: it ended, or its `outage_wait` is over. It
   does not continue a child that a person still has to decide on, nor its parent.
+- A run that asks a person only what agents of it did (`outcome_unknown` for calls of
+  `Agent.as_tool`) needs no answer once the runs of those agents have ended: their logs say it. So a
+  scan continues it then, and it reads there what they did. While one of them is open, or when the run
+  also asks about any other call or for an approval, it waits. Proof: "a run that asks a person only
+  what agents of it did goes on with a later scan once the runs of those agents have ended, and one
+  that asks about any other call too waits for the answer".
 - A run whose log could not be read is not continued by that scan, even if a second read would
   work, because the scan does not know which of the other runs are its children.
 - `deploy_check(journal, agents)` lists the open runs that none of the new release's agents could
@@ -1467,7 +1512,8 @@ What happens to a cut-off call:
 - A tool marked `idempotent=True` says the outside system drops a repeat of the same key. A cut-off
   call is run again, with the same key, up to `IDEMPOTENT_ATTEMPTS` (3) starts. Each start is a
   `tool_started` event, so the count survives the crashes it counts. After that, something is wrong
-  that a retry will not fix, and the run pauses.
+  that a retry will not fix, and the run pauses. For a call that runs an agent only the starts since
+  the agent last got something done count (see [Agents that call agents](#agents-that-call-agents)).
   - Its key has a lifetime (RT-2). A receiver forgets keys: Stripe after 24 hours at the earliest,
     and a repeat after that is a second charge. `key_valid_s=` says how long this one remembers. A
     call is run again only if its first start, plus the tool's timeout, lies inside that time;
@@ -1661,7 +1707,7 @@ again, also one whose own journal was lost after it had paid: give both agents o
 
 A person is also asked when the journal cannot be read, when another process holds the lease of the
 child's run at that moment (the next `arun` settles it, without an answer), when a hook blocks the
-call, and after three starts that all died there, since something is wrong then. An agent that only
+call, and after three starts in a row that got nothing done (see below). An agent that only
 reads leaves no `tool_started`: a frozen process can still start one after a stop, and that costs
 money but does nothing. A process can also be frozen just before it lets a child go on that was kept
 from acting: it had raised the budget, or has none. Another one ends the parent at its budget
@@ -1684,6 +1730,17 @@ runs has begun, a crash or a refused write at any point of the stop leaves no ag
 neither a scan nor an arun of that agent makes it act, and nobody is asked", and "a stop counts only
 once a log says so: when a worker with a spent budget dies while it stops a run, a worker without a
 budget goes on with that run and its agent, and once the end is stored none does".
+
+An agent can be cut off many times and be healthy: a worker is stopped at each deploy, say. So a start
+after which the child got something done does not count toward the three. The child's log tells, and
+the logs of its own agents: a reply, a result or a person's part, what also starts the count of a
+scan's pickups again. Those logs and the parent's are compared by the times of their records. When that
+says nothing (a log cannot be read, or holds a time that is still to come), every start counts. An
+agent that kills its process each time and gets nowhere is stopped after three starts, as any other
+tool. Even then nobody has to answer: scans go on with the child as a run of its own, and once it has
+ended, with the parent, which reads the result there. Proof: "an agent run as a tool that gets
+something done between two deaths of its process is started again however often they come, and a
+person is asked once 3 starts in a row got nothing done".
 
 A cancel can die before it reaches the child, or find that somebody else drives it. The parent's log
 says `cancel_requested` then, and the child's says nothing. When a person had been asked about the
@@ -2972,6 +3029,10 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A frozen process that wakes up after a stop starts no agent ([Agents that call agents](#agents-that-call-agents)) | a cancel, a hook that stops the calling run, or its spent budget keeps an agent run as a tool, one that acts and shares the journal, from beginning later: a process that was only frozen, and wakes up to start it, finds a run that is over and does nothing |
 | A stop that is cut off half way leaves no agent that acts ([Agents that call agents](#agents-that-call-agents)) | when a run stops before an agent it runs has begun, a crash or a refused write at any point of the stop leaves no agent that may act: neither a scan nor an arun of that agent makes it act, and nobody is asked |
 | No new step begins below a cancelled run ([Agents that call agents](#agents-that-call-agents)) | once a cancel is in a run's log, an agent below it that goes on by itself, by a scan or by an arun of its own, and every agent that this one runs, end before their next step, also when the cancel died before it reached them |
+| A cancel outlives the process that got it ([A cancel](#a-cancel)) | a cancel is in a run's log while the step that it found at work still runs, and before an agent of the run ends for it: when the process dies then, the next one ends the run as cancelled and starts nothing new |
+| A cancel loses no result ([A cancel](#a-cancel)) | a cancel that cannot be written to the log takes no result with it: what the step at work gave is stored, the cancel is written once at most, and the run ends as cancelled |
+| A healthy agent is not given up on ([Agents that call agents](#agents-that-call-agents)) | an agent run as a tool that gets something done between two deaths of its process is started again however often they come, and a person is asked once 3 starts in a row got nothing done |
+| A question that a log answers needs no person ([Recovery after a crash](#recovery-after-a-crash)) | a run that asks a person only what agents of it did goes on with a later scan once the runs of those agents have ended, and one that asks about any other call too waits for the answer |
 | A stop that only one worker knew of stops nothing ([Agents that call agents](#agents-that-call-agents)) | a stop counts only once a log says so: when a worker with a spent budget dies while it stops a run, a worker without a budget goes on with that run and its agent, and once the end is stored none does |
 | A side effect can be checked against the outside system ([A check for a side effect](#a-check-for-a-side-effect)) | a side effect whose tool has a check is checked after it ran and before a person is asked, and a call whose verdict is in the log is never checked or run again |
 | A check cannot cause a second side effect by being asked too early here, nor be overruled in silence ([A check for a side effect](#a-check-for-a-side-effect)) | a check is never asked while an attempt of its call still runs in this process, and where a tool and its check disagree a person decides |
@@ -3048,7 +3109,8 @@ What the loop does not do, why, and what to do instead. The ways round that lean
 timer and no UI either: see [Recovery after a crash](#recovery-after-a-crash).)
 
 - **Interrupting a running model call or tool.** `cancel=` stops a run before its next step and lets
-  what is running end: a side effect that is cut off is one nobody can vouch for. To stop waiting now,
+  what is running end: a side effect that is cut off is one nobody can vouch for. (The log says at
+  once that the run was cancelled: [A cancel](#a-cancel).) To stop waiting now,
   put `asyncio.timeout` (or a task you cancel) around `arun`. That leaves the log as a crash does: the
   lease is free, the lost request stays counted at its reservation, and a side effect that was
   running is put to a person. `arun(run_id=...)` goes on from there, and with `cancel` already set

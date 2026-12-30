@@ -130,8 +130,8 @@ PROTECTIONS = (
         (
             Edit(
                 AGENT,
-                "or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
-                "or not (state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)",
+                "or not (self._idempotent(c) and state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
+                "or not (state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)",
             ),
         ),
     ),

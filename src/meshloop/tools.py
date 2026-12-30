@@ -139,9 +139,11 @@ class _Tied:
     ``asdict``, ``==``, ``repr`` and a copy see the call's facts alone. They are ``InitVar``s of it,
     which ``dataclasses.replace`` hands on to the context it makes."""
 
-    __slots__ = ("_cancel", "_costs", "_share", "_stopped")
+    __slots__ = ("_cancel", "_costs", "_note_cancel", "_share", "_stopped")
     _costs: CallCosts
     _cancel: asyncio.Event | None  # ``arun(cancel=)``: stopping a run stops its agents too
+    # Writes to the calling run's log that this cancel came. An agent waits for it before it ends.
+    _note_cancel: Callable[[], Awaitable[object]] | None
     _share: Share | None
     # Reads whether a run above was cancelled, by its log. None when that one drives this run: its
     # ``_cancel`` says it then.
@@ -195,6 +197,7 @@ class ToolContext(_Tied):
     _: KW_ONLY
     _costs: InitVar[CallCosts | None] = None
     _cancel: InitVar[asyncio.Event | None] = None
+    _note_cancel: InitVar[Callable[[], Awaitable[object]] | None] = None
     _share: InitVar[Share | None] = None
     _stopped: InitVar[Callable[[], Awaitable[bool]] | None] = None
 
@@ -202,11 +205,13 @@ class ToolContext(_Tied):
         self,
         _costs: CallCosts | None,
         _cancel: asyncio.Event | None,
+        _note_cancel: Callable[[], Awaitable[object]] | None,
         _share: Share | None,
         _stopped: Callable[[], Awaitable[bool]] | None,
     ) -> None:
         object.__setattr__(self, "_costs", CallCosts() if _costs is None else _costs)
         object.__setattr__(self, "_cancel", _cancel)
+        object.__setattr__(self, "_note_cancel", _note_cancel)
         object.__setattr__(self, "_share", _share)
         object.__setattr__(self, "_stopped", _stopped)
 

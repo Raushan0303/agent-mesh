@@ -381,7 +381,9 @@ raises `ToolFailure`.
 - `tool_started.attempt_id`: random for each start. Two drivers that reach the same call
   write different records, so the second write conflicts before its tool runs (CHAOS-1).
 - `cancel_requested`: written when a cancel meets a call whose outcome is unknown. The run
-  finishes with `cancelled` once every such call has a result (CORE-5, CORE-M1).
+  finishes with `cancelled` once every such call has a result (CORE-5, CORE-M1). Since 2026-12-30
+  also when a cancel comes while a step is at work, so a crash does not lose it (HL-13; DESIGN.md,
+  "A cancel"). The event itself did not change.
 - `outcome_requested.note`: what the person should know before checking.
 - `ToolContext.attempt`: 1 for a call's first start, counting up on each re-run, so a hook
   can tell a re-run from a first run (CORE-1).

@@ -223,7 +223,8 @@ CUT_BY_WINDOW = (
     "written, so its arguments may be incomplete, and it did not run."
 )
 # How many times an idempotent call that keeps being cut off is started before a person has
-# to look at it. Each start is a ToolStarted event, so the count survives crashes.
+# to look at it. Each start is a ToolStarted event, so the count survives crashes. For a call
+# that runs an agent only the starts since that agent last got something done count.
 IDEMPOTENT_ATTEMPTS = 3
 # How many times one turn's model call is sent with no reply reaching the log (a provider
 # that stays down, or a crash on every attempt) before the run ends with ``error``. Each
@@ -276,6 +277,8 @@ _CACHE_MINIMUM_UNTOLD = 4096
 _RETRY_FIRST_S = 0.5
 _RETRY_MAX_S = 30.0
 _sleep = asyncio.sleep  # how the agent waits between attempts; tests replace it
+# How often a step that is at work looks whether ``cancel`` is set, beside waiting for it.
+_LOOK_FOR_CANCEL_S = 1.0
 # The generous defaults of two limits that used not to exist: long enough for a hook that asks a
 # slow service or a person at their desk, and as many calls as most APIs take from one client.
 HOOK_TIMEOUT_S = 600.0
@@ -1136,6 +1139,12 @@ class Agent:
           left to stop. A call cut off with an unknown outcome comes first:
           the run writes that a cancel is waiting, pauses for a person, and once every such
           call has a result it ends with ``cancelled`` without being cancelled again.
+          A cancel counts from the moment the log holds it (``cancel_requested``), whoever goes
+          on with the run after a crash. While a step works that is at once, or within a second
+          when another thread sets the event; a WARNING says when the write failed. If the
+          process died before that, nobody knows of the cancel, and a recovery scan goes on with
+          the run. So keep the wish in a store of your own, and after a restart, before the
+          first scan, call ``arun(run_id=..., cancel=event)`` with the event already set.
           Cancelling the task instead (``task.cancel()``) stops at the next await and
           leaves the log open, like a crash: the run can be continued. A journal write in
           flight is let finish first, however slow the disk, so the log and the run agree.
@@ -1215,6 +1224,8 @@ class Agent:
         async with self._lease(run_id), contextlib.AsyncExitStack() as on_leaving:
             run = await _Run.open(self, run_id)
             on_leaving.callback(run.name_unstored_costs)
+            run.cancel = cancel
+            run.note_above = parent._note_cancel if parent is not None else None
             await run.begin(input, approvals, outcomes, raise_limits, parent)
             if opened is not None:
                 await opened(run)
@@ -1226,13 +1237,15 @@ class Agent:
             while run.state.finished is None:
                 await self._store_late_costs(run)  # first: the decision counts them
                 before = len(run.state.events)
-                cancelled = _is_set(cancel)
+                cancelled = await run.is_cancelled()
                 if run.stopped is not None and not cancelled:
                     cancelled = await run.stopped()
+                await self._count_starts(run.state)
                 action = self._decide(run.state, cancelled=cancelled, now=time.time())
                 if isinstance(action, CallModel) and action.count:
-                    counted = await self._count(run.state)
-                    cancelled = cancelled or _is_set(cancel)  # it may have come since
+                    async with run.noting_cancel():
+                        counted = await self._count(run.state)
+                    cancelled = cancelled or await run.is_cancelled()  # it may have come since
                     action = self._decide(
                         run.state, cancelled=cancelled, counted=counted, now=time.time()
                     )
@@ -1257,12 +1270,19 @@ class Agent:
                 match action:
                     case Finish():
                         await run.finish(action)
+                    # The steps from here on can take long, so a cancel is written down while they
+                    # work, as while the provider counts tokens (above). None of them then pauses
+                    # the run: the next decision reads the cancel.
                     case AskApproval():
-                        if not await self._ask_approval(run, action):
+                        async with run.noting_cancel():
+                            decided = await self._ask_approval(run, action)
+                        if not decided and not _is_set(cancel):
                             await run.pause("approval", action.turn, action.calls)
                             return run.result()
                     case AwaitOutcome():
-                        if await self._await_outcome(run, action):
+                        async with run.noting_cancel():
+                            waiting = await self._await_outcome(run, action)
+                        if waiting and (cancelled or not _is_set(cancel)):
                             # Not for an agent that only ran short: nobody was asked about it.
                             short = run.state.short_children
                             asked = [c for c in action.calls if c.id not in short]
@@ -1273,7 +1293,7 @@ class Agent:
                     case FinishStored():
                         await self._finish_stored(run, action)
                     case RunTools():
-                        async with run.storing_at_once():
+                        async with run.noting_cancel(), run.storing_at_once():
                             await self._run_tools(run, action, cancel)
                         # Its agents wait: so does it, once a person was asked about any other
                         # call that was cut off. A cancel or a stop that came meanwhile is read
@@ -1285,14 +1305,16 @@ class Agent:
                             return run.result()
                     case Compact():
                         run.warn_of(action)
-                        await self._compact(run, action)
-                        if _outage(run.state):
+                        async with run.noting_cancel():
+                            await self._compact(run, action)
+                        if _outage(run.state) and not _is_set(cancel):
                             return run.result()
                     case CallModel():
                         run.warn_of(action)
-                        await self._call_model(run)
-                        if _outage(run.state):  # stays open: a later arun asks again
-                            return run.result()
+                        async with run.noting_cancel():
+                            await self._call_model(run)
+                        if _outage(run.state) and not _is_set(cancel):
+                            return run.result()  # stays open: a later arun asks again
                 # Every step must add to the log, except one that a cancel stopped before
                 # anything started: that cancel is new, and the next decision reads it.
                 if len(run.state.events) == before and (cancelled or not _is_set(cancel)):
@@ -1388,7 +1410,8 @@ class Agent:
           result, which says what the run had already done. When that changed the outside world,
           another call of this tool in the same run needs a person's decision, since the model
           may ask for the same work again.
-        * **A cancel** (``arun(cancel=)``) reaches this agent's run, and ends both.
+        * **A cancel** (``arun(cancel=)``) reaches this agent's run, and ends both. The other
+          run's log holds it first.
         * **An exception from the run** (``RunBusyError`` while somebody else drives it,
           ``StorageError``, ``ReplayError`` after a deploy that changed this agent) is raised
           by the other agent's ``arun``. Both runs stay open, and go on once its cause is gone.
@@ -1814,10 +1837,24 @@ class Agent:
             if c.id not in state.child_waits  # its agent's log says what it did
             and (
                 c.id in state.outcome_requests
-                or not (self._idempotent(c) and state.attempts[c.id] < IDEMPOTENT_ATTEMPTS)
+                or not (self._idempotent(c) and state.starts_in_vain(c.id) < IDEMPOTENT_ATTEMPTS)
                 or self._key_too_old(state, c, state.started_calls[c.id].idempotency_key, now)
             )
         )
+
+    async def _count_starts(self, state: RunState) -> None:
+        """Before a decision about ``state``: look up how many starts of a call that runs an agent came
+        to nothing. The process can end while a healthy agent works, at each deploy, say, and such a
+        start is no reason to give up on it."""
+        for call in state.cut_off_calls():
+            tool = self.toolbox.get(call.name)
+            if not isinstance(tool, AgentTool) or state.attempts[call.id] < IDEMPOTENT_ATTEMPTS:
+                continue
+            if call.id in state.in_vain or call.id in state.outcome_requests:
+                continue
+            key = state.started_calls[call.id].idempotency_key
+            starts = state.start_times.get(call.id, [None] * state.attempts[call.id])
+            state.in_vain[call.id] = await tool.in_vain(key, starts)
 
     def _waits_for_others(self, state: RunState) -> bool:
         """Whether an agent that a call runs waits for somebody: a person, its provider, another
@@ -2754,10 +2791,13 @@ class Agent:
         last attempt failed, when it was made by this drive."""
         if not self._idempotent(call):
             return said  # None is the usual case, which the pause itself explains
-        starts = state.attempts[call.id]
+        starts, in_vain = state.attempts[call.id], state.starts_in_vain(call.id)
         key = state.started_calls[call.id].idempotency_key
-        if starts >= IDEMPOTENT_ATTEMPTS:
+        if in_vain >= IDEMPOTENT_ATTEMPTS:
             why = f"started {starts} times and cut off each time; another try will not help"
+            if isinstance(self.toolbox.get(call.name), AgentTool):
+                why = f"started {starts} times and cut off each time"
+                why += f", and it got nothing done in the last {in_vain}"
         elif self._key_too_old(state, call, key, time.time()):
             why = self._forgotten_key(state, call, key)
         else:
@@ -3275,6 +3315,8 @@ class Agent:
             child, ctx = self.toolbox.get(call.name), run.context(call, turn)
             if not isinstance(child, AgentTool) or child.side_effect:
                 continue
+            if _is_set(run.cancel) and await child._may_have_started(ctx):
+                await run.append(CancelRequested())  # before the agent's own log says it
             await child.stop(ctx)
             seen = await self._look(call, ctx)
             if seen is not None and seen.waiting is None:
@@ -3635,6 +3677,13 @@ class _Run:
         self.put_off = {wait.call_id for wait in waits if wait.note == NOT_STARTED}
         # Asks the logs of the runs above whether one was cancelled. None: nobody has to.
         self.stopped: Callable[[], Awaitable[bool]] | None = None
+        self.cancel: asyncio.Event | None = None  # ``arun(cancel=)``
+        # Writes that cancel to the log of the run that called this one (note_cancel, there).
+        self.note_above: Callable[[], Awaitable[object]] | None = None
+        self._writing: Record | None = None  # the last record that was handed to the journal
+        self._unsure: Record | None = None  # one whose write failed for a cancel: see note_cancel
+        self._cancel_failed = False  # and a WARNING said so
+        self._cancel_errors: list[Exception] = []  # of the observers that were shown the cancel
         # Whether the log has to say that another arun went on with that turn (RunResumed). It
         # says so already after a pause.
         paused = bool(records) and isinstance(records[-1].event, RunPaused)
@@ -3953,16 +4002,126 @@ class _Run:
         observer's exception is raised: one that fails each time would else let every ``arun``
         store no more than that it went on."""
         async with self._lock:  # concurrent tool calls append one at a time, in seq order
-            self._refuse_misfit(event)
-            resumes, self._resumes = self._resumes, False
-            if not resumes or isinstance(event, RunPickedUp | RunPaused):
-                await self._store(event, hook_errors)
-                return
-            kept: list[Exception] = [] if hook_errors is None else hook_errors
-            await self._store(RunResumed(attempt_id=uuid.uuid4().hex), kept)
-            await self._store(event, kept)
+            await self._append(event, hook_errors)
+
+    async def _append(self, event: Event, hook_errors: list[Exception] | None) -> None:
+        """``append``, with the lock held."""
+        if self._unsure is not None:
+            await self._look_for_the_cancel(self._unsure)
+        if isinstance(event, CancelRequested) and self.state.cancel_requested:
+            return  # whoever was first has written it
+        self._refuse_misfit(event)
+        resumes, self._resumes = self._resumes, False
+        if not resumes or isinstance(event, RunPickedUp | RunPaused):
+            await self._store(event, hook_errors)
+            return
+        kept: list[Exception] = [] if hook_errors is None else hook_errors
+        await self._store(RunResumed(attempt_id=uuid.uuid4().hex), kept)
+        await self._store(event, kept)
         if hook_errors is None:
             _raise_first(kept, self.run_id)
+
+    # ---- a cancel
+
+    async def is_cancelled(self) -> bool:
+        """Whether the caller's cancel came. The run that called this one writes it down first: this
+        run may end now, and if the process then died, the caller's log would only say that its agent
+        gave no answer. The model reads that as "try again"."""
+        if not _is_set(self.cancel):
+            return False
+        if self.note_above is not None:
+            await self.note_above()
+        return True
+
+    @contextlib.asynccontextmanager
+    async def noting_cancel(self) -> AsyncIterator[None]:
+        """While a step works, write a cancel down as soon as it comes. The step ends by itself, which
+        can take long, and whoever goes on with the run after a crash has nothing but the log."""
+        if self.cancel is None or self.state.cancel_requested:
+            yield
+            return
+        watcher = asyncio.create_task(self._note_when_it_comes(self.cancel))
+
+        async def stop() -> BaseException | None:
+            watcher.cancel()  # what it is writing is written to its end (_store)
+            await asyncio.wait({watcher})
+            return None if watcher.cancelled() else watcher.exception()
+
+        try:
+            yield
+        except BaseException as exc:
+            failed = await stop()
+            if failed is not None and _only_unusable(exc):  # it only follows that failure
+                raise failed from failed.__cause__
+            raise
+        failed = await stop()
+        if failed is not None:
+            raise failed
+        _raise_first(self._cancel_errors, self.run_id)
+
+    async def _note_when_it_comes(self, cancel: asyncio.Event) -> None:
+        while not cancel.is_set():
+            # Looked at as well as waited for: a thread that sets it wakes nobody here, and an event
+            # of another event loop cannot be waited for.
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_LOOK_FOR_CANCEL_S):
+                    try:
+                        await cancel.wait()
+                    except RuntimeError:
+                        await asyncio.sleep(_LOOK_FOR_CANCEL_S)
+        delay = _RETRY_FIRST_S
+        while not await self.note_cancel():
+            await asyncio.sleep(delay)
+            delay = min(_RETRY_MAX_S, 2 * delay)
+
+    async def note_cancel(self) -> bool:
+        """Write down that the caller's cancel came, if the log does not say so yet, and first in the
+        log of the run that called this one. False: the write failed, so try again.
+
+        The step that is at work must not lose its result to that. So here a write that failed does
+        not end the ``arun``, as any other does (``append``): the next write first reads back whether
+        the record landed."""
+        if not _is_set(self.cancel):
+            return True  # a tool of your own stopped the agent it runs, and not this run
+        if self.note_above is not None:
+            await self.note_above()
+        async with self._lock:
+            if self._failed_write is not None or self.state.finished is not None:
+                return True  # this arun writes nothing more
+            try:
+                await self._append(CancelRequested(), self._cancel_errors)
+            except (Exception, asyncio.CancelledError) as exc:
+                if self._failed_write is not None:
+                    self._unsure, self._failed_write = self._writing, None
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if not self._cancel_failed:
+                    self._cancel_failed = True
+                    _log_failure(
+                        logging.WARNING,
+                        "the cancel of run %r could not be written to its log. The run stops all the "
+                        "same, but if this process dies first, the next one goes on with it. The "
+                        "write is tried again: %s",
+                        self.run_id,
+                        exc=exc,
+                        log=logger,
+                    )
+                return False
+        return True
+
+    async def _look_for_the_cancel(self, unsure: Record) -> None:
+        """Whether a record whose write failed is in the log all the same: then the state moves on,
+        and else its place is free. (With another writer's record there, the journal refuses the next
+        one.) Raises what the journal raises, and the next write asks again."""
+        landed = (await self.agent.journal.load(self.run_id))[self._seq :]
+        self._unsure = None
+        if [record.event for record in landed] == [unsure.event]:
+            self._commit(landed[0])
+            await self._show_while_cancelled(landed[0])
+        elif not landed and isinstance(unsure.event, RunResumed):
+            self._resumes = True
+
+    # ---- writing
 
     def _refuse_misfit(self, event: Event) -> None:
         if self._failed_write is not None:
@@ -3983,7 +4142,7 @@ class _Run:
 
     async def _store(self, event: Event, hook_errors: list[Exception] | None) -> None:
         """``append`` for one event, with the lock held."""
-        record = Record(seq=self._seq, at=time.time(), event=event)
+        record = self._writing = Record(seq=self._seq, at=time.time(), event=event)
         if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
             self.costs.writing(record, event)
         elif isinstance(event, LimitsRaised):
@@ -4162,6 +4321,7 @@ class _Run:
             read_outside=gate.read_outside(self.state, call, self.agent.toolbox),
             _costs=self.costs.call(turn, call.id),
             _cancel=cancel,
+            _note_cancel=self.note_cancel if cancel is not None else None,
             _share=Share(counted, together, others, state.raised.budget_usd is not None, known),
             _stopped=self.stopped,
         )
