@@ -257,34 +257,73 @@ which can take long, and the process can die meanwhile. The next one has no even
 a cancel counts from the moment the log holds it, as `cancel_requested`:
 
 - While a model call (or the count of its tokens), a summary, the tools of a reply, an agent or an
-  `approve` callback is at work, a task beside it waits for the event and writes the record as soon as
-  it is set. An event that another thread sets wakes nobody, so it is also looked at once a second. A
-  cancel that comes between two steps is read before the next one, which is then the end of the run.
+  `approve` callback is at work, a task beside it looks at the event 20 times a second and writes the
+  record once it is set. A cancel that comes between two steps is read before the next one, which is
+  then the end of the run.
+- Nobody waits for the event itself. A thread that set it would then have to wake the event loop of the
+  run, which `set()` may not do: asyncio's debug mode raises, in every
+  `unittest.IsolatedAsyncioTestCase` too, and that wait never ends. And an `asyncio.Event` belongs to
+  the first loop that waits for it. So any thread may set it, and the caller may wait for it in a loop
+  of its own. (That loop is woken only by its own thread: `loop.call_soon_threadsafe(event.set)`.) The
+  price is one look every 0.05 s for each step at work, of a run that was given an event: 0.1% of a
+  processor core for one run, and 6% for 1,000 at the same time.
+- An event that a look has seen set counts for good, for the run and its agents, also when the app
+  clears it to use it again. One that is cleared within 0.05 s may be seen by nobody. So leave it set
+  until `arun` returns.
 - The event reaches the agents of the run too. Before one of them ends for it, the log of the run
   that called it says `cancel_requested`, and so on up to the first run. Without that a crash
   between the two ends would leave a caller whose agent "gave no answer", and its model would ask
   for the same work again.
 - From then on it holds whoever goes on with the run, a scan or an `arun` without the event: nothing
-  new starts, no model is asked, and the run ends `cancelled`. A side effect that was cut off still
+  new starts, no model is asked, and the run ends `cancelled`. `approve` is asked about no other call
+  of the reply. A side effect that was cut off still
   needs a result first (step 4), and a final reply that was being written is kept (step 1). A scan
   does not wait for an approval or for the end of an outage then, in the run or in an agent it runs.
 - The record is written once, and takes no result with it. When that write fails, the `arun` does
   not end, as it does for any other write: a WARNING says so, the write is tried again while the
   step works, and the next record is written only after the log was read back, since the failed one
-  may have landed. The run ends `cancelled` in this process all the same.
+  may have landed. A log that cannot be read just then is asked for 5 times, over 7.5 seconds: the
+  next record can be the result of a payment. After that the `arun` raises. Otherwise the run ends
+  `cancelled` in this process all the same.
+- `arun` lets go of the run once that record is written, or known to have failed. When the step ends
+  meanwhile, the run waits for the write, and for an `on_event` observer that is shown the record, as
+  with any other one. `task.cancel()` cuts off the observer and not the write: it would land in what the
+  next `arun` writes. A second one waits too, for 5 more seconds at most. A program that sets the
+  event and cancels its tasks at once finds the record as well: the step that is cut off looks at the
+  event once more.
 
-When the process dies before the record is stored, nothing says that somebody wanted to stop the
+When the process dies before the record is stored (within about 0.05 s of the cancel, and the time of
+the write), nothing says that somebody wanted to stop the
 run, and the next scan goes on with it. A caller for whom that matters stores the wish itself before
 it sets the event. After a restart, and before the first scan, it calls `arun(run_id=...,
 cancel=event)` with the event already set for each such run: one that has ended is answered from its
 log, and any other ends.
 
-A replay does not compare `cancel_requested`, since the moment it was written depends on the clock.
-It gives the cancel to the first step that was decided after it, and compares what the run did then.
+A replay does not compare where the log says `cancel_requested`, since that depends on the clock. It
+gives the cancel to today's loop while the same step is at work, before the last answer that the step
+waits for: a call whose own result, and the record of the agents that wait after it, are all that the
+log still holds of that step. So every call that the log shows has started by then, and these are
+differences: the loop
+does not write the cancel down before it goes on, it starts another call, it pauses for an approval,
+or it goes on after a restart, where it is given only its log. Two things a replay cannot tell. When the
+step at work waited for nothing that the log shows (a `before_tool` hook of a run that was just taken
+up again), or for agents that only read and that may have ended because of the cancel, the cancel
+comes before the next step, and whether today's loop would have written it
+is only seen when a person is asked next. And calls that act side by side
+(`sequential_side_effects=False`) may have started together, so another one that starts is no difference.
 Proof: "a cancel is in a run's log while the step that it found at work still runs, and before an
 agent of the run ends for it: when the process dies then, the next one ends the run as cancelled and
 starts nothing new", and "a cancel that cannot be written to the log takes no result with it: what
-the step at work gave is stored, the cancel is written once at most, and the run ends as cancelled".
+the step at work gave is stored, the cancel is written once at most, and the run ends as cancelled",
+and "once a run was told to stop, no other call of that reply starts and nobody is asked about one:
+also when another thread sets the event, in asyncio's debug mode too, and when it is cleared again
+while the step works", and "arun lets go of a run only once its cancel is written: the end of a step
+cuts off neither that write nor an observer that is shown it, and task.cancel(), once or again, only
+the observer, so the next arun finds a whole log", and "a replay says so when today's loop no longer
+writes down that a run was told to stop, forgets it after a restart, pauses all the same, or starts
+another call of that reply", and "a replay finds a cancelled run of today's loop unchanged, wherever
+its log says that it was told to stop: as agents wait, as a call runs again, and when the process died
+then too".
 
 ### Replay and resume
 
@@ -624,7 +663,8 @@ that somebody, once per call:
     and the time of the last pickup, `try_again(journal, run_id)` puts one back, and
     `arun(run_id=...)` drives one at any time. A worker that drives a run for the third time has
     written that pickup already, so both take the run's lease for a moment first: a run that
-    somebody drives is not set aside. `scan(..., pickup_limit=)` changes the limit, and None
+    somebody drives is not set aside. One pickup more is allowed to a run that only has to ask a
+    person, for the first time, what agents of it did that got nothing done in 3 starts in a row. `scan(..., pickup_limit=)` changes the limit, and None
     switches it off (default taken 2026-12-27, owner to confirm).
 
   Only a pickup that nobody came back from counts. When the run raises (a bug in a hook, a service
@@ -1708,7 +1748,10 @@ the logs of its own agents: a reply, a result or a person's part, what also star
 scan's pickups again. Those logs and the parent's are compared by the times of their records. When that
 says nothing (a log cannot be read, or holds a time that is still to come), every start counts. An
 agent that kills its process each time and gets nowhere is stopped after three starts, as any other
-tool. Even then nobody has to answer: scans go on with the child as a run of its own, and once it has
+tool. That holds when only scans go on with the run too: before one sets it aside, it lets it ask the
+person. An agent that only reads leaves no start in the log, so nobody can be asked about it: a scan
+sets such a run aside, with a WARNING, and it stays open with `stop_reason` None.
+`recovery.set_aside(journal)` lists it. Even then nobody has to answer: scans go on with the child as a run of its own, and once it has
 ended, with the parent, which reads the result there. Proof: "an agent run as a tool that gets
 something done between two deaths of its process is started again however often they come, and a
 person is asked once 3 starts in a row got nothing done".
@@ -3002,6 +3045,10 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | No new step begins below a cancelled run ([Agents that call agents](#agents-that-call-agents)) | once a cancel is in a run's log, an agent below it that goes on by itself, by a scan or by an arun of its own, and every agent that this one runs, end before their next step, also when the cancel died before it reached them |
 | A cancel outlives the process that got it ([A cancel](#a-cancel)) | a cancel is in a run's log while the step that it found at work still runs, and before an agent of the run ends for it: when the process dies then, the next one ends the run as cancelled and starts nothing new |
 | A cancel loses no result ([A cancel](#a-cancel)) | a cancel that cannot be written to the log takes no result with it: what the step at work gave is stored, the cancel is written once at most, and the run ends as cancelled |
+| A cancel stops the reply it comes in, whoever sets the event and however ([A cancel](#a-cancel)) | once a run was told to stop, no other call of that reply starts and nobody is asked about one: also when another thread sets the event, in asyncio's debug mode too, and when it is cleared again while the step works |
+| A run is let go once its cancel is written ([A cancel](#a-cancel)) | arun lets go of a run only once its cancel is written: the end of a step cuts off neither that write nor an observer that is shown it, and task.cancel(), once or again, only the observer, so the next arun finds a whole log |
+| A replay notices a loop that forgets a cancel ([A cancel](#a-cancel)) | a replay says so when today's loop no longer writes down that a run was told to stop, forgets it after a restart, pauses all the same, or starts another call of that reply |
+| A replay does not blame a healthy run that was cancelled ([A cancel](#a-cancel)) | a replay finds a cancelled run of today's loop unchanged, wherever its log says that it was told to stop: as agents wait, as a call runs again, and when the process died then too |
 | A healthy agent is not given up on ([Agents that call agents](#agents-that-call-agents)) | an agent run as a tool that gets something done between two deaths of its process is started again however often they come, and a person is asked once 3 starts in a row got nothing done |
 | A question that a log answers needs no person ([Recovery after a crash](#recovery-after-a-crash)) | a run that asks a person only what agents of it did goes on with a later scan once the runs of those agents have ended, and one that asks about any other call too waits for the answer |
 | A stop that only one worker knew of stops nothing ([Agents that call agents](#agents-that-call-agents)) | a stop counts only once a log says so: when a worker with a spent budget dies while it stops a run, a worker without a budget goes on with that run and its agent, and once the end is stored none does |

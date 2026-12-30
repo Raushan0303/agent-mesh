@@ -620,6 +620,17 @@ async def _next_step(agent: Agent, state: RunState) -> Action:
     return agent._decide(state, cancelled=False, now=time.time())
 
 
+async def _only_asks(agent: Agent, state: RunState) -> bool:
+    """Whether all that the run does next is to ask a person, for the first time, about agents that got
+    nothing done in their last starts. Nothing that may have killed the process runs again then."""
+    action = await _next_step(agent, state)
+    return isinstance(action, AwaitOutcome) and all(
+        isinstance(agent.toolbox.get(call.name), AgentTool)
+        and call.id not in state.outcome_requests
+        for call in action.calls
+    )
+
+
 async def _needs_a_person(
     state: RunState,
     agents: Sequence[Agent],
@@ -828,6 +839,7 @@ class _Pickup:
         self.child_records = 0  # see _below
         self.child_tries = 0
         self.before = 0  # how many pickups in a row had come to nothing before this one
+        self.only_asks = False  # see _only_asks
         self.written: RunPickedUp | None = None
         self.seen = asyncio.Event()  # the scan has gone on with the run by now, or left it
 
@@ -869,8 +881,10 @@ class _Pickup:
         ``last`` was the last one. Raises ``_IsSetAside`` or ``_IsSuspect`` when not. (A child of the
         run may have got something done since ``last``: then ``before`` is 0.) ``tries``: how many
         requests in a row its model, or that of a child run, has not answered. ``counted``:
-        whether ``last`` was."""
-        if self.limit is not None:
+        whether ``last`` was.
+
+        A run that only asks a person now (``only_asks``) goes on once more than the limit says."""
+        if self.limit is not None and not (self.only_asks and before <= self.limit):
             left = ""
             if tries >= MODEL_ATTEMPTS:
                 left = (
@@ -1185,6 +1199,7 @@ async def _continue(
         if left == math.inf:
             return None  # an agent it runs waits for a person
         if log.pickups:  # a run that is set aside is named now, not after its wait
+            pickup.only_asks = await _only_asks(agent, log.state)
             await _check_pickups(journal, agents, run_id, pickup, log)
         if (left := max(left, await _asks_left(journal, agents, log, outage_wait))) > 0:
             logger.info("run %r waits %.0f s more before its model is asked again", run_id, left)

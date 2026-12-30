@@ -976,7 +976,7 @@ async def test_a_context_with_one_fact_replaced_still_belongs_to_the_call(
     async def look(ctx: ToolContext) -> str:
         """Look."""
         capped = dataclasses.replace(ctx, budget_left_usd=0.5)
-        assert capped.budget_left_usd == 0.5 and capped._cancel is ctx._cancel is cancel
+        assert capped.budget_left_usd == 0.5 and capped._cancel is ctx._cancel is not None
         assert dataclasses.asdict(capped) == {**dataclasses.asdict(ctx), "budget_left_usd": 0.5}
         assert dataclasses.replace(ctx) == ctx and repr(dataclasses.replace(ctx)) == repr(ctx)
         capped.report_cost(5.0)

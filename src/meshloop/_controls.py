@@ -22,6 +22,11 @@ from .types import Approve, Deny, RunLimits, StopReason, clean_text
 
 T = TypeVar("T")
 
+# How often a step that is at work looks whether ``cancel`` is set. Nobody waits for that event: a
+# thread that set it would then have to wake this event loop, which it may not (asyncio's debug mode
+# raises), and the caller could not wait for it in another loop. A look costs a few microseconds.
+LOOK_FOR_CANCEL_S = 0.05
+
 # What a person may answer when a call needs approval.
 Decision = bool | Approve | Deny
 
@@ -71,6 +76,12 @@ _MAX_FEEDBACK_CHARS = 2_000
 
 class HookTimeout(TimeoutError):
     """A hook or ``approve()`` that did not answer within ``hook_timeout_s``."""
+
+
+async def until_set(cancel: asyncio.Event) -> None:
+    """Until the caller's ``cancel`` comes, or whoever waits here is stopped."""
+    while not cancel.is_set():  # noqa: ASYNC110 (why it only looks: LOOK_FOR_CANCEL_S)
+        await asyncio.sleep(LOOK_FOR_CANCEL_S)
 
 
 async def within(value: T | Awaitable[T], limit_s: float | None, what: str) -> T:

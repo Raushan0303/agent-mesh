@@ -82,10 +82,11 @@ from ._controls import (
     explained_by_a_person,
     feedback,
     raised_limits,
+    until_set,
     within,
 )
 from ._copies import first_copies
-from ._costs import AtOnce, RunCosts, ToolCost, costs_of, log_unstored
+from ._costs import _STORE_WAIT_S, AtOnce, RunCosts, ToolCost, costs_of, log_unstored
 from ._offload import OFFLOAD_LEAST, ReadResult
 from ._outside import as_started, gone_quiet, outside_tools
 from ._redact import mask_known
@@ -116,7 +117,14 @@ from .context import (
     handle_for,
     preview,
 )
-from .errors import ConfigError, LogError, ProviderError, ReplayError, RunBusyError
+from .errors import (
+    ConfigError,
+    LogError,
+    ProviderError,
+    ReplayError,
+    RunBusyError,
+    StorageError,
+)
 from .events import (
     SCHEMA_VERSION,
     AnswerRejected,
@@ -277,8 +285,8 @@ _CACHE_MINIMUM_UNTOLD = 4096
 _RETRY_FIRST_S = 0.5
 _RETRY_MAX_S = 30.0
 _sleep = asyncio.sleep  # how the agent waits between attempts; tests replace it
-# How often a step that is at work looks whether ``cancel`` is set, beside waiting for it.
-_LOOK_FOR_CANCEL_S = 1.0
+# How often, at most, a run reads back whether a record landed that its cancel could not wait for.
+_READS_BACK = 5
 # The generous defaults of two limits that used not to exist: long enough for a hook that asks a
 # slow service or a person at their desk, and as many calls as most APIs take from one client.
 HOOK_TIMEOUT_S = 600.0
@@ -1139,12 +1147,15 @@ class Agent:
           left to stop. A call cut off with an unknown outcome comes first:
           the run writes that a cancel is waiting, pauses for a person, and once every such
           call has a result it ends with ``cancelled`` without being cancelled again.
+          Nobody is asked about the other calls of a reply either (``approve``).
+          Any thread may set the event: the run only looks at it, and never waits for it. Leave
+          it set until ``arun`` returns. Once a look has seen it set, clearing it changes nothing.
           A cancel counts from the moment the log holds it (``cancel_requested``), whoever goes
-          on with the run after a crash. While a step works that is at once, or within a second
-          when another thread sets the event; a WARNING says when the write failed. If the
-          process died before that, nobody knows of the cancel, and a recovery scan goes on with
-          the run. So keep the wish in a store of your own, and after a restart, before the
-          first scan, call ``arun(run_id=..., cancel=event)`` with the event already set.
+          on with the run after a crash. While a step works that is within about 0.05 seconds; a
+          WARNING says when the write failed. If the process died before that, nobody knows of
+          the cancel, and a recovery scan goes on with the run. So keep the wish in a store of
+          your own, and after a restart, before the first scan, call
+          ``arun(run_id=..., cancel=event)`` with the event already set.
           Cancelling the task instead (``task.cancel()``) stops at the next await and
           leaves the log open, like a crash: the run can be continued. A journal write in
           flight is let finish first, however slow the disk, so the log and the run agree.
@@ -1224,6 +1235,8 @@ class Agent:
         async with self._lease(run_id), contextlib.AsyncExitStack() as on_leaving:
             run = await _Run.open(self, run_id)
             on_leaving.callback(run.name_unstored_costs)
+            if cancel is not None and not isinstance(cancel, _Cancel):
+                cancel = _Cancel(cancel)
             run.cancel = cancel
             run.note_above = parent._note_cancel if parent is not None else None
             await run.begin(input, approvals, outcomes, raise_limits, parent)
@@ -1434,6 +1447,10 @@ class Agent:
             requires_approval=requires_approval,
             max_output_chars=max_output_chars,
         )
+
+    async def _until_set(self, cancel: asyncio.Event) -> None:
+        """``until_set``, as a method: a replay has a cancel of its own."""
+        await until_set(cancel)
 
     def _lease(self, run_id: str) -> AbstractAsyncContextManager[None]:
         if isinstance(self.journal, LeasingJournal):
@@ -2534,11 +2551,14 @@ class Agent:
     async def _ask_approval(self, run: _Run, action: AskApproval) -> bool:
         """Decide every call in ``action``. False means the run pauses for a person: nobody was
         given to ask, or ``approve()`` did not answer in time. No answer is not a no, and a pause
-        lets go of the lease and keeps the question."""
+        lets go of the lease and keeps the question. Also False: a cancel came, and nobody is asked
+        about the other calls."""
         if self.approve is None:
             await self._request_approvals(run, action.turn, action.calls)
             return False
         for index, call in enumerate(action.calls):
+            if index and _is_set(run.cancel):
+                return False  # no pause either: the next decision reads the cancel
             asked = self.approve(call, run.context(call, action.turn))
             try:
                 answer = await within(asked, self.hook_timeout_s, "approve()")
@@ -3684,6 +3704,8 @@ class _Run:
         self._unsure: Record | None = None  # one whose write failed for a cancel: see note_cancel
         self._cancel_failed = False  # and a WARNING said so
         self._cancel_errors: list[Exception] = []  # of the observers that were shown the cancel
+        self._only_waits = True  # the task of noting_cancel does: it can be stopped at once
+        self._step_is_over = False  # so that task tries no failed write again
         # Whether the log has to say that another arun went on with that turn (RunResumed). It
         # says so already after a pause.
         paused = bool(records) and isinstance(records[-1].event, RunPaused)
@@ -4007,7 +4029,9 @@ class _Run:
     async def _append(self, event: Event, hook_errors: list[Exception] | None) -> None:
         """``append``, with the lock held."""
         if self._unsure is not None:
-            await self._look_for_the_cancel(self._unsure)
+            await self._look_for_the_cancel(
+                self._unsure, patient=not isinstance(event, CancelRequested)
+            )
         if isinstance(event, CancelRequested) and self.state.cancel_requested:
             return  # whoever was first has written it
         self._refuse_misfit(event)
@@ -4040,37 +4064,68 @@ class _Run:
         if self.cancel is None or self.state.cancel_requested:
             yield
             return
+        self._only_waits, self._step_is_over = True, False
         watcher = asyncio.create_task(self._note_when_it_comes(self.cancel))
-
-        async def stop() -> BaseException | None:
-            watcher.cancel()  # what it is writing is written to its end (_store)
-            await asyncio.wait({watcher})
-            return None if watcher.cancelled() else watcher.exception()
-
         try:
             yield
         except BaseException as exc:
-            failed = await stop()
+            failed = await self._stop_noting(watcher, self.cancel, exc)
             if failed is not None and _only_unusable(exc):  # it only follows that failure
                 raise failed from failed.__cause__
             raise
-        failed = await stop()
+        failed = await self._stop_noting(watcher, self.cancel)
         if failed is not None:
             raise failed
         _raise_first(self._cancel_errors, self.run_id)
 
+    async def _stop_noting(
+        self,
+        watcher: asyncio.Task[None],
+        cancel: asyncio.Event,
+        raised: BaseException | None = None,
+    ) -> BaseException | None:
+        """The step is over. What its watcher is writing just now is let finish, and an observer that
+        is shown it (``on_event``) too, as with any other record. When the step ``raised``, the run
+        decides nothing more, so a cancel that came since the last look is written now.
+
+        Cancelling the task (``task.cancel()``) cuts off an observer, and never the write: it would
+        land once the lease is free, in the middle of what the next ``arun`` writes. A second such
+        cancel does not end that wait either, as it does for other writes (``_store``), but then it
+        takes no longer than a thread waits for one."""
+        self._step_is_over = True
+        cut = isinstance(raised, asyncio.CancelledError)
+        if self._only_waits and raised is not None and _is_set(cancel):
+            watcher.cancel()
+            watcher = asyncio.create_task(self._note_when_it_comes(cancel))
+        elif cut or self._only_waits:
+            watcher.cancel()
+        cancelled: asyncio.CancelledError | None = None
+        until: float | None = None
+        while not watcher.done():
+            left = None if until is None else until - time.monotonic()
+            if left is not None and left <= 0:
+                watcher.cancel()  # so it lets go of the write
+                break
+            try:
+                await asyncio.wait({watcher}, timeout=left)
+            except asyncio.CancelledError as exc:
+                if cut and not self.state.cancel_requested:
+                    until = until or time.monotonic() + _STORE_WAIT_S
+                else:
+                    watcher.cancel()
+                cancelled, cut = exc, True
+        if cancelled is not None:
+            raise cancelled
+        return None if watcher.cancelled() else watcher.exception()
+
     async def _note_when_it_comes(self, cancel: asyncio.Event) -> None:
-        while not cancel.is_set():
-            # Looked at as well as waited for: a thread that sets it wakes nobody here, and an event
-            # of another event loop cannot be waited for.
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(_LOOK_FOR_CANCEL_S):
-                    try:
-                        await cancel.wait()
-                    except RuntimeError:
-                        await asyncio.sleep(_LOOK_FOR_CANCEL_S)
+        await self.agent._until_set(cancel)
         delay = _RETRY_FIRST_S
-        while not await self.note_cancel():
+        while True:
+            self._only_waits = False
+            if await self.note_cancel() or self._step_is_over:
+                return
+            self._only_waits = True
             await asyncio.sleep(delay)
             delay = min(_RETRY_MAX_S, 2 * delay)
 
@@ -4109,11 +4164,22 @@ class _Run:
                 return False
         return True
 
-    async def _look_for_the_cancel(self, unsure: Record) -> None:
+    async def _look_for_the_cancel(self, unsure: Record, *, patient: bool) -> None:
         """Whether a record whose write failed is in the log all the same: then the state moves on,
         and else its place is free. (With another writer's record there, the journal refuses the next
-        one.) Raises what the journal raises, and the next write asks again."""
-        landed = (await self.agent.journal.load(self.run_id))[self._seq :]
+        one.) ``patient``: the next record says what a tool did, say, so a journal that cannot be
+        read just now is asked again. Raises what it raised last, and the next write asks again."""
+        delay, tries = _RETRY_FIRST_S, _READS_BACK if patient else 1
+        while True:
+            tries -= 1
+            try:
+                landed = (await self.agent.journal.load(self.run_id))[self._seq :]
+                break
+            except StorageError:
+                if not tries:
+                    raise
+            await _sleep(delay)
+            delay *= 2
         self._unsure = None
         if [record.event for record in landed] == [unsure.event]:
             self._commit(landed[0])
@@ -4829,6 +4895,21 @@ def _ids(calls: Iterable[ToolCall]) -> set[str]:
 def _reads_results(hook: Hooks) -> bool:
     """Whether ``hook`` has an ``on_tool_result`` of its own."""
     return getattr(hook.on_tool_result, "__func__", None) is not Hooks.on_tool_result
+
+
+class _Cancel(asyncio.Event):
+    """The caller's event as a run sees it, and the agents that run calls. Once one of them saw it set
+    it stays set for all: an app that uses one event again may clear it while they still work, and the
+    log says by then that the run was told to stop."""
+
+    def __init__(self, event: asyncio.Event) -> None:
+        super().__init__()
+        self._event = event
+
+    def is_set(self) -> bool:
+        if not super().is_set() and self._event.is_set():
+            self.set()
+        return super().is_set()
 
 
 def _is_set(cancel: asyncio.Event | None) -> bool:

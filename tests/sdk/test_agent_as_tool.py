@@ -49,6 +49,7 @@ from meshloop import (
     _costs,
     tool,
 )
+from meshloop._subagent import AgentTool
 from meshloop.errors import LogError
 from meshloop.evals.replay import areplay
 from meshloop.events import (
@@ -2185,6 +2186,21 @@ async def die_in(desk: Desk, drive: Callable[[], Awaitable[Any]]) -> None:
     await killed(drive(), desk.llm.hangs)
 
 
+async def killed_in(desk: Desk, drive: Awaitable[Any], hangs: Hangs) -> None:
+    """``killed``, and what the scan still wrote as it was stopped is gone: a process that is killed
+    takes no pickup back."""
+    task = asyncio.ensure_future(drive)
+    await bounded(hangs.reached.wait())
+    journals = [j for j in (desk.journal, desk.own_journal) if isinstance(j, MemoryJournal)]
+    kept = [{run_id: list(log) for run_id, log in journal._runs.items()} for journal in journals]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    for journal, logs in zip(journals, kept, strict=True):
+        journal._runs = logs
+    _costs._runs.clear()
+    _costs._waiting.clear()
+
+
 def driver(desk: Desk, by: str) -> Callable[[], Awaitable[Any]]:
     if by == "an arun":
         return lambda: desk.boss().arun(run_id="boss")
@@ -2228,6 +2244,49 @@ async def test_an_agent_that_gets_no_further_is_a_question_after_three_starts(pa
     assert "got nothing done in the last 3" in str(asks.error)
     assert "another try will not help" not in str(asks.error)
     assert (await areplay(desk.boss(), list(desk.journal._runs["boss"]))).ok
+
+
+@pytest.mark.proof(GETS_FURTHER)
+@pytest.mark.parametrize("own", [False, True], ids=["one journal", "a journal of its own"])
+@pytest.mark.parametrize("paid", [0, 1, 2])
+async def test_a_scan_asks_a_person_too_before_it_sets_the_run_aside(paid, own):
+    """Nobody but scans goes on with the run. Once its agent had got something done, the three starts
+    that came to nothing were three pickups too: the run was set aside, open and with no stop reason,
+    and nobody was asked."""
+    desk = Desk(own_journal=MemoryJournal() if own else None)
+    desk.llm = ManyBills(3, *range(1, paid + 1), paid, paid, paid)
+    await die_in(desk, desk.run)
+    for _ in range(paid + 2):
+        desk.llm.hangs = Hangs()
+        await killed_in(desk, driver(desk, "a scan")(), desk.llm.hangs)
+    boss = [desk.boss()]  # so the agent's own run waits here
+    await bounded(scan(desk.journal, boss, outage_wait=0))
+    asks = await desk.boss().aget("boss")
+    assert asks.stop_reason is StopReason.OUTCOME_UNKNOWN and len(desk.payments) == paid
+    assert "got nothing done in the last 3" in str(asks.error)
+    assert "boss" not in [run.run_id for run in await set_aside(desk.journal)]
+    assert await scan(desk.journal, boss, outage_wait=0) == []  # it asks once
+
+
+@pytest.mark.proof(GETS_FURTHER)
+async def test_a_run_that_kills_its_process_as_it_asks_is_set_aside_after_one_more_pickup():
+    """What it reads to ask can be what kills the process. So it may try that once."""
+    desk = Desk()
+    desk.llm = ManyBills(3, 1, 1, 1, 1)
+    await die_in(desk, desk.run)
+    for _ in range(3):
+        desk.llm.hangs = Hangs()
+        await killed_in(desk, driver(desk, "a scan")(), desk.llm.hangs)
+    looks = Hangs()
+
+    async def look(self: AgentTool, ctx: ToolContext) -> None:
+        await looks(ModelRequest(model="m", messages=()))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(AgentTool, "look", look)
+        await killed_in(desk, scan(desk.journal, [desk.boss()], outage_wait=0), looks)
+    assert await scan(desk.journal, [desk.boss()], outage_wait=0) == []
+    assert "boss" in [run.run_id for run in await set_aside(desk.journal)]
 
 
 @pytest.mark.proof(GETS_FURTHER)
