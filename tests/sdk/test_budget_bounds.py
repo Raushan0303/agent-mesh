@@ -366,7 +366,7 @@ async def test_a_report_that_is_being_written_is_not_written_again():
 
     class Slow(MemoryJournal):
         async def append(self, run_id: str, record: Record, *args: Any, **kwargs: Any) -> None:
-            if isinstance(record.event, ToolSpent) and not ended.is_set():
+            if isinstance(record.event, ToolSpent):  # each of them, or the second is over too soon
                 await ended.wait()
                 for _ in range(20):  # the results of both calls ask for the log meanwhile
                     await asyncio.sleep(0)
