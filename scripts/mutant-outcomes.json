@@ -3,37 +3,37 @@
     "result": "killed",
     "fingerprint": "418b466500533cae"
   },
-  "acted-before-a-global-that-is-none-is-data": {
-    "result": "killed",
-    "fingerprint": "916da89d4eff8d62"
-  },
   "acted-before-a-group-is-its-members": {
     "result": "killed",
-    "fingerprint": "257eca8f2297f0fb"
+    "fingerprint": "e8595446be988512"
   },
-  "acted-before-any-replace-is-a-check": {
+  "acted-before-an-sdk-sent-it-again": {
     "result": "killed",
-    "fingerprint": "276d14bf5216c049"
+    "fingerprint": "9754f99f56ed2a4e"
   },
-  "acted-before-in-the-line-that-opens-a-file": {
+  "acted-before-any-file-error-is-a-refusal": {
     "result": "killed",
-    "fingerprint": "723ed1f5bf6728d5"
+    "fingerprint": "8778675d354cb17c"
   },
   "acted-before-redirects-are-not-seen": {
     "result": "killed",
-    "fingerprint": "0a2ac076c45ed3f3"
+    "fingerprint": "6e8322d9c5d5ce38"
+  },
+  "acts-last-another-tool-speaks-for-it": {
+    "result": "killed",
+    "fingerprint": "499466b00f316edd"
   },
   "acts-last-is-not-believed": {
     "result": "killed",
-    "fingerprint": "2da85dd03a36aada"
+    "fingerprint": "2146c90bf60ff12f"
   },
   "acts-last-makes-every-error-a-proof": {
     "result": "killed",
-    "fingerprint": "e03ed2c956fdaae1"
+    "fingerprint": "0912fb36834730f6"
   },
   "acts-last-nobody-asks-the-tool": {
     "result": "killed",
-    "fingerprint": "b1fc22c104d9eb70"
+    "fingerprint": "44a70bb52ad5a4e2"
   },
   "again-a-validators-message-is-sent": {
     "result": "killed",
@@ -1969,7 +1969,7 @@
   },
   "unclear-any-error-is-ordinary": {
     "result": "killed",
-    "fingerprint": "b1600c1e4a18aa66"
+    "fingerprint": "d4dc1387ab46f0d1"
   },
   "unclear-later-attempt-settles-the-first": {
     "result": "killed",

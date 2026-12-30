@@ -4,7 +4,8 @@ Once a side effect has started, only a failure that is known to mean "nothing wa
 reach the model as an ordinary error: the model answers an error by trying again, as a new call
 under a new idempotency key. Every other failure leaves the outcome unknown, and then a person,
 or a retry under the same key, decides. So the list here is a list of proofs, and an error that
-is not on it proves nothing.
+is not on it proves nothing. The other side is taken at its word: a server that acts and then
+answers 400 is believed.
 
 **Nothing was done** (``did_nothing``), because the request never left:
 
@@ -37,7 +38,8 @@ An error that says nothing itself (a tool's own ``PaymentError``) is what it was
 
 * a request that failed after a redirect, whatever the error (``_answered_before``): the first
   server answered, so it may have done the work. The same goes for one that urllib3 (also under
-  requests) sent again by itself, as it does with a PUT or a DELETE whose answer was lost;
+  requests) sent again by itself, as it does with a PUT or a DELETE whose answer was lost, and for
+  one that the SDK of OpenAI or Anthropic did, which send twice more unless told not to;
 * a connect or pool timeout of an async client (``httpx.AsyncClient``, aiohttp). It ends the wait
   by cancelling it, and Python does not always link an exception that is thrown into a coroutine
   to the one that was being handled there. So when a tool posts again by hand in its
@@ -45,9 +47,9 @@ An error that says nothing itself (a tool's own ``PaymentError``) is what it was
   that there was a first one. A sync client's timeout keeps the link, and is a proof;
 * an exception group, whatever is in it: ``asyncio.TaskGroup`` cancels the other tasks when one
   fails and leaves them out of the group, so a task that had just paid is not named;
-* a file error (``FileNotFoundError``, ``PermissionError``): most come from the bookkeeping after
-  an effect. ``_first_checks`` takes one as a proof where it can see that the file operation was
-  the first thing the tool did.
+* a file error (``FileNotFoundError``, ``PermissionError``), but for the one that the system gives
+  the tool's own function for one file operation (``file_refused``). A library may write a file
+  after it has sent something.
 
 **Not here.** A proof is about the operation that failed, not about another one in the same tool:
 one that charges a card and then cannot connect to the mail server fails with
@@ -55,7 +57,7 @@ one that charges a card and then cannot connect to the mail server fails with
 reading the tool's code cannot either (ADR 0007, J). So a proof counts for the whole call only when
 the tool says that its one act is its last step (``acts_last=True``). A client that sends again by
 itself and keeps no record of it is not seen here: aiohttp does so with a PUT or a DELETE when a
-connection it had kept open breaks.
+connection it had kept open breaks, and a retry library such as tenacity does so with any call.
 
 HTTP and mail errors are matched by class name and module, so no client is ever imported.
 """
@@ -66,7 +68,7 @@ import contextlib
 import socket
 import ssl
 from collections.abc import Iterator
-from types import FrameType
+from types import CodeType, FrameType
 
 from .errors import ConfigError, EgressDenied, MCPConnectionError, MCPError, MCPRemoteError
 
@@ -130,6 +132,16 @@ _UNCLEAR_REFUSALS = frozenset({408, 409, 423, 425, 499})
 _REDIRECTS = frozenset({"resolve_redirects", "http_error_302"})
 # Functions that make a connection, by package: nothing is sent before they return.
 _CONNECTS = {"anyio": "connect_tcp", "asyncio": "create_connection", "socket": "create_connection"}
+# How many times the SDKs of OpenAI and Anthropic had sent the request before.
+_SENT_BEFORE = "x-stainless-retry-count"
+# The errors with which the system refuses a file operation.
+_FILE_ERRORS = (
+    FileNotFoundError,
+    PermissionError,
+    FileExistsError,
+    NotADirectoryError,
+    IsADirectoryError,
+)
 # Clients that send it from the function that holds the answers so far, and its names for them.
 _ANSWERS = {
     "httpx": ("history", "response"),
@@ -143,6 +155,28 @@ def did_nothing(exc: BaseException) -> bool:
     """Whether ``exc`` proves that the side effect that raised it was not done (see the module
     docstring for the list)."""
     return _proves_it(exc, 0) and not may_have_acted(exc)
+
+
+def file_refused(exc: BaseException, code: CodeType | None) -> bool:
+    """Whether the system refused one file operation that the function of ``code`` asked for itself:
+    ``open``, ``os.remove``, ``Path.write_text``, ``subprocess.run``. An error out of any other
+    code, a helper's or a library's, proves nothing: ``shutil.copytree``, ``os.makedirs`` and
+    ``Path.mkdir(parents=True)`` stop in the middle."""
+    if not isinstance(exc, _FILE_ERRORS) or exc.errno is None:  # None: made by hand
+        return False
+    frames = list(frames_of(exc))
+    own = [index for index, frame in enumerate(frames) if frame.f_code is code]
+    return bool(own) and _is_one_operation(frames[own[-1] + 1 :]) and not may_have_acted(exc)
+
+
+def _is_one_operation(below: list[FrameType]) -> bool:
+    """Whether an error with these frames below the tool's own came straight from the system, or
+    through one function of pathlib or subprocess. One that comes twice is
+    ``Path.mkdir(parents=True)``, which had perhaps made some of the parents. (Two functions of
+    one name are not: Python 3.13 has a ``write_text`` that calls its base class's.)"""
+    functions = [frame.f_code for frame in below]
+    packages = {_package(frame) for frame in below}
+    return packages <= {"pathlib", "subprocess"} and len(set(functions)) == len(functions)
 
 
 def refused(status: int) -> bool:
@@ -232,7 +266,7 @@ def _never_left(error: BaseException) -> bool:
 
 def _while_connecting(error: BaseException) -> bool:
     return isinstance(error, OSError) and any(
-        _CONNECTS.get(_package(frame)) == frame.f_code.co_name for frame in _frames(error)
+        _CONNECTS.get(_package(frame)) == frame.f_code.co_name for frame in frames_of(error)
     )
 
 
@@ -269,8 +303,10 @@ def _answered_before(error: BaseException) -> bool:
     """Whether the request that failed was the one a redirect asked for, or came after another
     answer of the same call: the first request was answered, so it may have been processed. Not
     when that answer was a refusal, such as the 401 that asks for a digest."""
+    if _sent_again(error):
+        return True
     answers = [_attribute(_attribute(error, "response"), "history"), _attribute(error, "history")]
-    for frame in _frames(error):
+    for frame in frames_of(error):
         if frame.f_code.co_name in _REDIRECTS:
             return True
         package = _package(frame)
@@ -278,6 +314,17 @@ def _answered_before(error: BaseException) -> bool:
         if package == "urllib3" and _sent_before(frame.f_locals.get("retries")):
             return True
     return _sent_before(_urllib3_retries(error)) or any(map(_may_have_processed, answers))
+
+
+def _sent_again(error: BaseException) -> bool:
+    """Whether the SDK that made the request had sent it before, as its header says. Whatever the
+    first answer was: the header does not say."""
+    for owner in (error, _attribute(error, "response")):
+        headers = _attribute(_attribute(owner, "request"), "headers")
+        with contextlib.suppress(Exception):
+            if headers is not None and int(headers.get(_SENT_BEFORE, 0)) > 0:  # type: ignore[attr-defined]
+                return True
+    return False
 
 
 def _urllib3_retries(error: BaseException) -> object:
@@ -324,8 +371,8 @@ def _attribute(owner: object, name: str) -> object:
     return None
 
 
-def _frames(error: BaseException) -> Iterator[FrameType]:
-    """The frames that ``error`` came through."""
+def frames_of(error: BaseException) -> Iterator[FrameType]:
+    """The frames that ``error`` came through, the innermost last."""
     step = error.__traceback__
     while step is not None:
         yield step.tb_frame

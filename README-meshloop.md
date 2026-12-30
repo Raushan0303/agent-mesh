@@ -239,11 +239,12 @@ If a crash cuts the call off, nobody knows whether it took effect. So the run pa
 
 The same holds for a call that failed without proof that nothing was done: an HTTP 500, a lost
 connection, a timeout, or a bug in the tool. The model never reads such a failure as an ordinary
-error, because it would answer by doing the action again. An error raised by the checks at the top of
-your function is an ordinary error. So is a file error, when the file operation is the first thing
-your tool does, in a statement of its own.
+error, because it would answer by doing the action again. That includes a `ValueError` from a check of
+your own: it looks the same as one that came after the action. Put a limit in the signature
+(`cents: Annotated[int, Field(gt=0, le=50_000)]`) and the function is not called at all, or raise
+`NothingDone` (below): the model reads either and goes on.
 
-A refused connection or an HTTP 4xx speaks only for the step that failed. If your tool charges a card
+A refused connection, an HTTP 4xx or a file that cannot be opened speaks only for the step that failed. If your tool charges a card
 and then gets a 404 from the CRM, the card is charged, so the run asks a person and does not tell the
 model "404". If the one thing your tool does is its last step, say so, and the model reads the
 refusal and goes on:
@@ -268,7 +269,11 @@ def refund(charge_id: str) -> str:
 
 `acts_last=True` is a promise, and meshloop cannot check it. Do not give it to a tool that does two
 things, that asks or saves something after its act, or that sends again by itself, in a loop or through
-a client that retries. Such a tool has two ways out. One is a check, `verify=` (below): the run asks the
+a client that retries. Some clients retry unless told not to: for OpenAI's and Anthropic's, pass
+`max_retries=0`. A 408, 409, 423, 425 or 499 is no refusal (the server may be busy with your request),
+and neither is a 5xx. An exception of your own counts as the refusal when you raise it `from` that one.
+
+A tool that does more has two ways out. One is a check, `verify=` (below): the run asks the
 outside system by itself, and goes on. The other is to say what happened, when your tool knows
 better than the exception does:
 
@@ -289,7 +294,9 @@ def charge(card: str, cents: int) -> str:
 
 A tool marked `idempotent=True` says that the outside system drops a repeat of the same
 key, and it is a side effect too. Such a call is started again with the same key instead,
-up to 3 starts in all. After that, the run pauses for a person too.
+up to 3 starts in all. After that, the run pauses for a person too. A refusal is no exception: a declined
+card is tried 3 times, and then a person is asked. If the refusal should go to the model, say
+`acts_last=True` as well.
 
 Services forget keys. `key_valid_s=` says for how many seconds this one remembers them (24 hours
 if you say nothing). A call that was cut off longer ago is not run again: the run asks a person.

@@ -344,8 +344,14 @@ kept (up to 1,024) until the agent asks for them.
 > - *Choice: the author says it*, with `acts_last=True`, as with `idempotent=True`. Silence means unknown, so a
 >   forgotten flag costs a pause and never a second charge. A wrong one can: the README says for which tools
 >   it is wrong.
-> - *Cost.* A tool with one request pauses at a 404 until its author has added the flag. The log line of the
->   pause says so.
+> - *The checks at the top of a tool are no longer a proof either.* They were found by reading the source too
+>   (549 lines), and leaked in the same ways: a property, an index, `max(x, key=self.fee)` or a validator can
+>   act before the `raise`. A check raises `NothingDone`, or stands in the signature. So no source is
+>   read at all.
+> - *What another tool says is about that tool.* `NothingDone` out of a tool that this one had called was taken
+>   for the word of this one, which may have charged before. Now it counts as a refusal does.
+> - *Cost.* A tool with one request pauses at a 404 until its author has added the flag, and a tool that raises
+>   `ValueError` for a bad argument pauses until it raises `NothingDone`. The log line of the pause says so.
 
 **Problem.** A tool called a payment API and got a read timeout. Its `TimeoutError` was
 stored as an ordinary failure, the model tried again under a new call id and a new

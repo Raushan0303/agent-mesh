@@ -508,6 +508,26 @@ async def test_a_call_whose_thread_finished_before_the_deadline_was_handled_keep
     assert registry == {}
 
 
+@pytest.mark.asyncio
+async def test_a_failure_from_before_the_deadline_was_handled_is_judged_like_any_other(pool):
+    """The same, for a call that failed: its KeyError came after the email had gone."""
+    pool()
+
+    def send_email(to: str) -> str:
+        """Send an email."""
+        raise KeyError("id")
+
+    box = Toolbox([FunctionTool(send_email, side_effect=True, timeout_s=0.05)])
+    call_1 = ToolCall(id="c1", name="send_email", arguments='{"to": "a@example.com"}')
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(box.run(call_1, context("c1")))
+        await asyncio.sleep(0)
+        time.sleep(0.3)  # noqa: ASYNC251  as above
+        outcome = await task
+    assert outcome.output.startswith("Error (exception): KeyError: 'id'")
+    assert outcome.unknown
+
+
 # ---------------------------------------------------------------------------------------
 # 4. Fork: a forked child gets threads of its own
 # ---------------------------------------------------------------------------------------

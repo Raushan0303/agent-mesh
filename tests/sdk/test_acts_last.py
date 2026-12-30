@@ -51,10 +51,11 @@ class Bank:
             raise httpx.ConnectError("refused", request=request)
         if path == "/slow":
             raise httpx.ReadTimeout("no answer", request=request)
-        status = {"/crm": 404, "/declined": 402, "/broken": 500}.get(path, 200)
-        if status == 200 and request.method == "POST":
+        status = {"/crm": 404, "/declined": 402, "/broken": 500, "/moved": 303}.get(path, 200)
+        if status < 400 and request.method == "POST":
             self.done.append(path)
-        return httpx.Response(status, json={"id": "c_1"}, request=request)
+        to = {"location": "/crm"} if status == 303 else {}
+        return httpx.Response(status, json={"id": "c_1"}, headers=to, request=request)
 
 
 bank = Bank()
@@ -294,6 +295,28 @@ async def test_a_tool_that_says_it_acts_last_keeps_its_ordinary_errors(
 
 
 @pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.parametrize("setting", ["side_effect", "requires_approval", "idempotent"])
+@pytest.mark.asyncio
+async def test_no_other_setting_says_it(setting: str) -> None:
+    """An idempotent call is run again under its key instead, and an approved one waits."""
+    made = FunctionTool(one_request, description="Pay.", **{setting: True})
+    assert made.side_effect and (await outcome(made)).unknown
+
+
+@pytest.mark.asyncio
+async def test_acting_last_makes_no_proof_of_a_404_after_a_redirect() -> None:
+    """The charge was made and answered with 303, and the page of the receipt is not there."""
+
+    @tool(acts_last=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        shared.post("/moved", follow_redirects=True).raise_for_status()
+        return "ok"
+
+    assert (await outcome(pay)).unknown and bank.done == ["/moved"]
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
 @pytest.mark.parametrize("path", ["/slow", "/broken"])
 @pytest.mark.asyncio
 async def test_acting_last_makes_no_proof_of_an_error_that_is_none(path: str) -> None:
@@ -333,6 +356,147 @@ async def test_a_tool_written_as_a_class_says_it_too() -> None:
 
     assert (await outcome(till(side_effect=True))).unknown
     assert not (await outcome(till(acts_last=True))).unknown
+
+
+# ---- A tool that calls another tool ---------------------------------------------------------------
+
+
+def declines() -> None:
+    raise NothingDone("the fee was not taken", kind="denied")
+
+
+@tool(side_effect=True)
+def fee(cents: int) -> str:
+    """Take a fee."""
+    declines()
+    return "ok"
+
+
+@tool(side_effect=True)
+async def fee_async(cents: int) -> str:
+    """Take a fee."""
+    declines()
+    return "ok"
+
+
+@tool(side_effect=True)
+def fees(cents: int) -> Iterator[str]:
+    """Take fees."""
+    yield "the first"
+    declines()
+
+
+class FeeDesk(Tool):
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> str:
+        declines()
+        return "ok"
+
+
+DESK = FeeDesk(name="desk", description="Take a fee.", parameters={"type": "object"})
+
+
+def calls_it(cents: int) -> str:
+    return fee(cents)
+
+
+async def awaits_it(cents: int) -> str:
+    return await fee_async(cents)
+
+
+async def awaits_it_in_a_task(cents: int) -> str:
+    return await asyncio.create_task(fee_async(cents))
+
+
+def reads_it(cents: int) -> str:
+    return ", ".join(fees(cents))
+
+
+async def invokes_it(cents: int, ctx: ToolContext) -> str:
+    return str(await fee.invoke({"cents": cents}, ctx))
+
+
+async def invokes_a_class(cents: int, ctx: ToolContext) -> str:
+    return str(await DESK.invoke({}, ctx))
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.parametrize(
+    "takes_the_fee",
+    [calls_it, awaits_it, awaits_it_in_a_task, reads_it, invokes_it, invokes_a_class],
+)
+@pytest.mark.parametrize("acts_last", [False, True], ids=["does not say", "acts last"])
+@pytest.mark.asyncio
+async def test_what_another_tool_says_is_about_that_tool(
+    takes_the_fee: Callable[..., Any], acts_last: bool
+) -> None:
+    """The card is charged, and then the tool for the fee says that it did nothing. That is a refusal like a 404: only a tool that acts last did nothing either."""
+
+    async def pay(cents: int, ctx: ToolContext) -> str:
+        """Pay, and take a fee."""
+        if not acts_last:
+            refused("/charge")
+        given = [cents, ctx] if takes_the_fee in (invokes_it, invokes_a_class) else [cents]
+        done = takes_the_fee(*given)
+        return str(await done if asyncio.iscoroutine(done) else done)
+
+    result = await outcome(FunctionTool(pay, side_effect=True, acts_last=acts_last))
+    assert "the fee was not taken" in result.output and result.error == "denied"
+    assert result.unknown is not acts_last
+    assert bank.done == ([] if acts_last else ["/charge"])
+
+
+@pytest.mark.asyncio
+async def test_a_tool_that_answers_for_another_one_is_believed() -> None:
+    """It caught the other tool's failure, and says itself that nothing was done."""
+
+    @tool(side_effect=True)
+    def pay(cents: int) -> str:
+        """Pay."""
+        try:
+            return fee(cents)
+        except NothingDone as no:
+            raise NothingDone("no fee, so nothing was charged") from no
+
+    result = await outcome(pay)
+    assert result.error is not None and not result.unknown
+
+
+@pytest.mark.asyncio
+async def test_two_tools_may_raise_one_failure_object() -> None:
+    """``raise DECLINED``: Python keeps the way it came through the first tool in it."""
+    declined = NothingDone("the card was declined")
+
+    def pay(cents: int) -> str:
+        """Pay."""
+        raise declined
+
+    for name in ("pay", "pay_again", "pay"):
+        result = await outcome(FunctionTool(pay, name=name, side_effect=True))
+        assert result.error is not None and not result.unknown
+
+
+@pytest.mark.asyncio
+async def test_a_tool_is_still_a_function_with_its_own_results() -> None:
+    """What a call returns is what the function returned: a coroutine, a generator, a value."""
+
+    @tool
+    async def look(name: str) -> str:
+        """Look."""
+        return name
+
+    @tool
+    def items(count: int) -> Iterator[int]:
+        """List."""
+        got = yield 0
+        yield got
+        return count  # type: ignore[return-value]
+
+    assert await look("a") == "a"
+    listed = items(3)
+    assert next(listed) == 0 and listed.send(7) == 7  # type: ignore[attr-defined]
+    with pytest.raises(StopIteration) as end:
+        next(listed)
+    assert end.value.value == 3
 
 
 # ---- The declaration -----------------------------------------------------------------------------

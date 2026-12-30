@@ -5,7 +5,7 @@
     secrets = SecretRegistry()
     secrets.add("stripe", os.environ["STRIPE_KEY"])
 
-    @tool(side_effect=True, idempotent=True)
+    @tool(idempotent=True)
     async def charge(cents: int, ctx: ToolContext) -> str:
         \"\"\"Charge the customer's card.\"\"\"
         key = secrets.get("stripe").reveal()   # only here, where it is sent

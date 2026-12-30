@@ -34,8 +34,16 @@ change is listed under "Unreleased".
   side effect it leaves the outcome unknown: an idempotent call runs again under its key, and any
   other waits for a person. Before, meshloop read the tool's source to find out whether something else had
   acted, and a review kept finding tools that had: a label printer got its label twice (T-26). That code,
-  1,800 lines, is gone. **Tools with one request pause at a 4xx where they went on before, until they
+  2,400 lines, is gone. **Tools with one request pause at a 4xx where they went on before, until they
   say `acts_last=True`**; the log line of such a pause names it.
+- **A `ValueError` from a check at the top of a tool pauses the run too.** Which checks come before the first
+  action was read from the source as well, with the same gaps. Raise `NothingDone` in a check, or put
+  the limit in the signature: `cents: Annotated[int, Field(gt=0)]`. A file error is an ordinary error only
+  of a tool that is `acts_last`.
+- A tool that calls another tool no longer passes on that tool's `NothingDone` as its own: it may have acted
+  before the call. It counts as a refusal does, so `acts_last=True` makes it an ordinary error.
+- A refusal of a request that the SDK of OpenAI or Anthropic had sent before (they retry twice unless told not to)
+  is no proof: the first one may have been done.
 - THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's fingerprint leaves
   out the agents that it calls. ADR 0011 says when a run can end `context_full` although a summary could
   have helped.
@@ -366,8 +374,7 @@ Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
   exception of the tool's own that proves nothing. Before, each was handed to the model, which did
   the action again under a new key: a 502 from a payment API was a second charge (RT-1; default
   taken 2026-12-27, owner to confirm). **Runs may pause where they went on before.** A tool that
-  knows that nothing was done raises the new `meshloop.tools.NothingDone`; an error raised by the
-  checks at the top of a tool needs nothing.
+  knows that nothing was done raises the new `meshloop.tools.NothingDone`.
 - A second attempt that fails no longer settles the call: it may not have connected, while the first
   one went through. `ToolFailure(..., final=True)` speaks for every attempt.
 - MCP: an `isError` result, an internal error, or any error that does not say that the request was
@@ -376,12 +383,9 @@ Each choice here is a default taken 2026-12-27, owner to confirm (ADR 0001).
   asks for more input (`input_required`) may have done a first step, so that is unknown too.
 - Five things that look like proof that nothing was done are not read as one: any failure after a
   redirect, by httpx, urllib3 and `guarded_client` too; a failure of a request that urllib3 had
-  already sent once by itself, as it does with a PUT or DELETE; an exception group; a file error,
-  unless the file operation is the first thing the tool does and the only thing in its statement
-  (`with session, open(...)` does two); and an error raised after a method was called on a global or
-  on an argument that is no plain data, or after a property or an index of a global was read. Each
-  led to a second charge. A host that refuses the connection at each of its addresses is still a
-  proof.
+  already sent once by itself, as it does with a PUT or DELETE; an exception group; and a file error
+  out of a helper or a library. Each led to a second charge. A host that refuses the connection at each
+  of its addresses is still a proof.
 - **A refusal counts only for the step it came from** (T-22). A tool that charged a card and then got a 404
   from another service failed with an ordinary error, and the model charged again. See `acts_last` above.
 - A connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp) is unknown: a tool

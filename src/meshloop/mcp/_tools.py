@@ -622,7 +622,6 @@ class MCPTool(Tool):
             requires_approval=requires_approval,
             side_effect=side_effect,
             idempotent=idempotent,
-            acts_last=side_effect,  # a call is one request, sent once
             key_valid_s=key_valid_s,
             timeout_s=timeout_s,
             max_output_chars=max_output_chars,

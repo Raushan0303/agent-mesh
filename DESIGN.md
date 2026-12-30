@@ -1416,27 +1416,25 @@ server says is a proof only for a tool that says that its one act is its last st
 | Proof that nothing was done | Unknown |
 |---|---|
 | the tool says so: `NothingDone`, or a plain `ToolFailure` with nothing unclear behind it | the tool says so: `OutcomeUnknown` |
+| | another tool says so, which this one had called: it speaks for itself only |
 | the request never left: refused, no such host, a connect or pool timeout of a sync client, a proxy or certificate error, `EgressDenied` | a timeout or a dropped connection after it may have left (httpx, urllib, requests, aiohttp, smtplib, sockets) |
 | | a connect or pool timeout of an async client (`httpx.AsyncClient`, aiohttp): it looks the same when the tool had sent a request before, by hand, that got no answer |
 | an HTTP 4xx, other than those on the right | an HTTP 5xx, a 3xx, and 408, 409, 423, 425 and 499 |
 | an SMTP reply that refuses the message | `SMTPServerDisconnected` |
-| the system refused the one file operation that a tool starts with (`FileNotFoundError`, `PermissionError`...) | a file error from anywhere else: a receipt that could not be saved after a charge, a line that does more than open the file (`with session, open(...)`), or `shutil` and `mkdir(parents=True)`, which do many operations |
+| the system refused one file operation that the tool's own function asked for (`FileNotFoundError`, `PermissionError`...) | a file error out of a helper or a library, which may have sent something and then failed to save the answer, or out of `shutil` and `mkdir(parents=True)`, which do many operations |
 | | a request that failed after a redirect, whatever the error: the first server had answered (httpx, requests, aiohttp, urllib, urllib3) |
-| | a request that urllib3, or requests through it, had sent before by itself, as urllib3 does with a PUT or DELETE whose answer was lost |
+| | a request that urllib3, or requests through it, had sent before by itself, as urllib3 does with a PUT or DELETE whose answer was lost; and one that the SDK of OpenAI or Anthropic had, as their header says |
 | | an exception group: `asyncio.TaskGroup` leaves out the tasks it cancelled, and one of them may have acted |
 | an MCP server refused the request before it called the tool | an MCP `isError` result, an internal error, a request for more input, or no readable answer |
-| an exception from the checks a tool starts with (`if amount <= 0: raise ValueError(...)`) | every other exception, a bug in the tool included |
+| | every other exception: a `ValueError` from a check, a bug in the tool |
 
-- *The tool's own exceptions.* A bug after the charge looks just like a bug before it, so the
-  default has to be the safe one. Two things keep that from pausing a run for every mistake. What a
-  function raises itself in its opening checks, before it has called anything that could act, is an
-  ordinary error (`_first_checks.py` reads the function's source once, when the tool is made; with
-  no source, it proves nothing). A method counts as a check only on JSON data, an argument or
-  something made from one: `replace` on a `str` makes a string, and on a `Path` it moves a file. On
-  a global it never counts, since a client that `connect()` sets later is `None` when the tool is
-  made. Reading can act too (a property, an index, `str()`), so a check may use a global or an
-  attribute of a module only when it is plain data or a path. And an exception raised `from` a proof
-  is that proof.
+- *The tool's own exceptions.* A bug after the charge looks just like a bug before it, and a
+  `ValueError` from a check just like one from a reply that cannot be read. So each leaves the outcome
+  unknown, wherever it was raised. A check that is meant for the model raises `NothingDone`, or stands in
+  the signature (`cents: Annotated[int, Field(gt=0)]`): then the function is not called at all.
+- *What the other side says is believed.* A server that acts and then answers 400, or an MCP server that
+  acts and then answers "invalid params", is taken at its word. An author who does not trust a server that
+  far leaves `acts_last` off, and a person looks.
 - *What an author writes.* `raise NothingDone("the card was declined")` when nothing was done, and
   `raise OutcomeUnknown("charged, but the receipt failed")` when something may have been. The log
   line of an unknown outcome names `NothingDone` and `verify=`, and the pause's note says how the
@@ -1455,14 +1453,18 @@ server says is a proof only for a tool that says that its one act is its last st
     tool that acts last is still unknown.
   - It is a promise, as `idempotent=True` is, and nobody checks it. It is wrong for a tool that does two
     things, that asks or saves something after its act, or that sends again by itself: in a loop, with a
-    retry library, or through a client set to retry.
-  - An MCP tool with side effects has it: a call is one request, sent once.
+    retry library, or through a client that retries.
+  - An MCP tool needs no flag: it knows by itself whether the server refused the call, and then it raises
+    `NothingDone`. A call is one request; only when the server no longer knows the session, and so did
+    not read the call, is it sent again.
   - It is not in a run's fingerprint: it says how a failure is read, so a run goes on after a deploy
     that adds it.
-  - *meshloop used to work this out by reading the tool's source.* Three rounds made that 3,000 lines,
-    and a review still found 70 of 182 tools that had acted and were read as refused, and 67 of 173
-    harmless ones held up. Python's code does not say what it does: a property, an operator, a
-    subclass or a list that another thread empties can each send a request. ADR 0007, J has the numbers.
+- *No source is read.* meshloop used to work out from a tool's code whether an earlier step can have acted,
+  and which exceptions come from checks at the top of the function. Three rounds made the first 3,000
+  lines, and a review still found 70 of 182 tools that had acted and were read as refused, and 67 of 173
+  harmless ones held up. The second leaked in the same ways. Python's code does not say what it does: a
+  property, an operator, a subclass or a list that another thread empties can each send a request.
+  ADR 0007, J has the numbers.
 
   Proof: "a refusal or a failed connection is an ordinary error of a side effect only when the tool says
   that its one act is its last step (acts_last=True); of any other tool it leaves the outcome unknown,
@@ -1472,9 +1474,9 @@ server says is a proof only for a tool that says that its one act is its last st
 
 Read-only tools are not affected: any failure of theirs is an ordinary error. Proof: "a side effect
 that fails without proof that nothing was done is never handed to the model as an ordinary error".
-What only looks like a proof has a claim of its own. Proof: "a request that failed after a redirect,
-a group of failed tasks, and a file error or a ValueError from a line after a tool's first action
-are not read as proof that nothing was done".
+What only looks like a proof has a claim of its own. Proof: "a request that failed after a redirect
+or that its SDK had sent before, a group of failed tasks, and a file error that is not about one
+operation of the tool's own are not read as proof that nothing was done".
 
 What happens to a cut-off call:
 
@@ -2953,8 +2955,8 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | A log no run could have written is refused, and the agent never writes one ([The log](#the-log)) | a log no run could have written is refused, and the agent never writes one |
 | A cut-off side effect is never run again blindly ([Side effects](#side-effects-and-crashes)) | a side effect cut off by a crash is never run again blindly |
 | A failed side effect is an ordinary error only with proof that nothing was done ([Side effects](#side-effects-and-crashes)) | a side effect that fails without proof that nothing was done is never handed to the model as an ordinary error |
-| What only looks like such a proof is none ([Side effects](#side-effects-and-crashes)) | a request that failed after a redirect, a group of failed tasks, and a file error or a ValueError from a line after a tool's first action are not read as proof that nothing was done |
-| A proof is about one step, and the call may have done another ([Side effects](#side-effects-and-crashes)) | a refusal or a failed connection counts as proof that nothing was done only when no other step of the same tool call can have acted, and a tool that makes one request keeps its ordinary error |
+| What only looks like such a proof is none ([Side effects](#side-effects-and-crashes)) | a request that failed after a redirect or that its SDK had sent before, a group of failed tasks, and a file error that is not about one operation of the tool's own are not read as proof that nothing was done |
+| A proof is about one step, and the call may have done another ([Side effects](#side-effects-and-crashes)) | a refusal or a failed connection is an ordinary error of a side effect only when the tool says that its one act is its last step (acts_last=True); of any other tool it leaves the outcome unknown, however the tool is written |
 | A cut-off call runs again only while its receiver remembers its key ([Side effects](#side-effects-and-crashes)) | a cut-off call is not run again once its receiver may have forgotten the call's idempotency key: the run asks a person instead |
 | A decision belongs to one run, and never changes ([Approvals](#approvals)) | a decision belongs to one run's log and can be repeated but never changed |
 | A tool's failure becomes a result and does not stop the run, apart from the known limit in [Tools](#tools) | a tool's failure becomes an error result the model can read |

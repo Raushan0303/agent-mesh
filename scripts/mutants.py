@@ -577,8 +577,9 @@ REDIRECTED = (
     "redirect is not followed"
 )
 ACTED_BEFORE = (
-    "a request that failed after a redirect, a group of failed tasks, and a file error or a "
-    "ValueError from a line after a tool's first action are not read as proof that nothing was done"
+    "a request that failed after a redirect or that its SDK had sent before, a group of failed "
+    "tasks, and a file error that is not about one operation of the tool's own are not read as "
+    "proof that nothing was done"
 )
 ONLY_WHEN_SAID = (
     "a refusal or a failed connection is an ordinary error of a side effect only when the tool says "
@@ -615,7 +616,6 @@ PROMPT = "src/meshloop/prompt.py"
 TOOLS = "src/meshloop/tools.py"
 OUTCOMES = "src/meshloop/_outcomes.py"
 OUTSIDE = "src/meshloop/_outside.py"
-FIRST_CHECKS = "src/meshloop/_first_checks.py"
 MCP_TOOL = "src/meshloop/mcp/_tools.py"
 REDACT = "src/meshloop/_redact.py"
 VERIFY = "src/meshloop/verify.py"
@@ -746,7 +746,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "unclear-any-error-is-ordinary",
         UNCLEAR,
         TOOLS,
-        "    return isinstance(t, FunctionTool) and did_nothing_yet(t._first_checks, exc)",
+        "    return (t.acts_last or _is_its_own(t, exc)) and _the_step_did_nothing(t, exc)",
         "    return True",
         "an error that proves nothing is handed to the model, which does the side effect again",
     ),
@@ -803,25 +803,33 @@ MUTANTS: tuple[Mutant, ...] = (
         "acts-last-nobody-asks-the-tool",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if t.acts_last and did_nothing(exc):",
-        "    if did_nothing(exc):",
+        "    return (t.acts_last or _is_its_own(t, exc)) and _the_step_did_nothing(t, exc)",
+        "    return _the_step_did_nothing(t, exc)",
         "charge, then a 404 from the CRM: the model reads the 404 and charges again",
     ),
     Mutant(
         "acts-last-is-not-believed",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if t.acts_last and did_nothing(exc):",
-        "    if False:",
+        "    return (t.acts_last or _is_its_own(t, exc)) and _the_step_did_nothing(t, exc)",
+        "    return _is_its_own(t, exc) and _the_step_did_nothing(t, exc)",
         "a tool with one request that says so stops the run at a declined card",
     ),
     Mutant(
         "acts-last-makes-every-error-a-proof",
         ONLY_WHEN_SAID,
         TOOLS,
-        "    if t.acts_last and did_nothing(exc):",
-        "    if t.acts_last:",
+        "    return (t.acts_last or _is_its_own(t, exc)) and _the_step_did_nothing(t, exc)",
+        "    return t.acts_last or (_is_its_own(t, exc) and _the_step_did_nothing(t, exc))",
         "a charge whose answer was lost reads as one that was never made",
+    ),
+    Mutant(
+        "acts-last-another-tool-speaks-for-it",
+        ONLY_WHEN_SAID,
+        TOOLS,
+        "    for depth, frame in enumerate(frames_of(exc)):\n",
+        "    for depth, frame in ():\n",
+        "charge, then call a tool that says it did nothing: the model charges again",
     ),
     Mutant(
         "acted-before-redirects-are-not-seen",
@@ -840,29 +848,20 @@ MUTANTS: tuple[Mutant, ...] = (
         "a refused connection in one task hides the payment that a cancelled one had made",
     ),
     Mutant(
-        "acted-before-any-replace-is-a-check",
+        "acted-before-an-sdk-sent-it-again",
         ACTED_BEFORE,
-        FIRST_CHECKS,
-        "        called.attr in _METHODS and _is_made_of_data(of, names)",
-        "        called.attr in _METHODS",
-        "Path.replace counts as str.replace, so the error after a move says that nothing moved",
-    ),
-    Mutant(
-        "acted-before-a-global-that-is-none-is-data",
-        ACTED_BEFORE,
-        FIRST_CHECKS,
-        "    value = names.outside.get(name)\n"
-        "    return _is_function(value) or _is_library(value) or _is_error(value)",
-        "    return name in names.outside",
-        "a write through a client that connect() sets later counts as a check",
-    ),
-    Mutant(
-        "acted-before-in-the-line-that-opens-a-file",
-        ACTED_BEFORE,
-        FIRST_CHECKS,
-        " or not _reads_only_known(nodes, names)",
+        OUTCOMES,
+        "    if _sent_again(error):\n        return True\n",
         "",
-        "'with session, open(...)' that cannot open says nothing was done, and the session had paid",
+        "the first request acted and its answer was lost, and the 400 of the second is believed",
+    ),
+    Mutant(
+        "acted-before-any-file-error-is-a-refusal",
+        ACTED_BEFORE,
+        OUTCOMES,
+        "    return bool(own) and _is_one_operation(frames[own[-1] + 1 :]) and not may_have_acted(exc)",
+        "    return True",
+        "a client that sent a payment and could not save the receipt says that nothing was sent",
     ),
     # Layer 1: an idempotency key is used only while its receiver remembers it.
     Mutant(
