@@ -1990,7 +1990,49 @@ async def test_memory_context_hands_every_keyword_on_when_it_starts_a_run():
     (forwarded,) = agent.forwarded
     block, question = split_input(forwarded.pop("input"))
     assert block.startswith(BLOCK_START) and "9 Oak Ave" in block and question == QUESTION
-    assert forwarded == {"run_id": "r2", "cancel": cancel, **others}
+    passed = forwarded.pop("cancel")  # the run's own view of the event: see the next test
+    assert not passed.is_set() and forwarded == {"run_id": "r2", **others}
+    cancel.set()
+    assert passed.is_set()
+
+
+async def test_a_cancel_that_the_recall_saw_ends_the_run_though_the_app_clears_it():
+    """The app has one event for all its runs. The recall was given up for it, and the run then answered without its memory."""
+    memory, cancel, journal = HangingRecall(), asyncio.Event(), MemoryJournal()
+
+    async def clear() -> None:
+        while not memory.cancelled:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+        cancel.clear()
+
+    llm = FakeLLM(reply("I do not know your address."))
+    agent = Agent("fake", provider=llm, journal=journal)
+    async with asyncio.timeout(TIMEOUT_S):
+        running = asyncio.create_task(
+            MemoryContext(memory).arun(agent, QUESTION, group="acme", run_id="r1", cancel=cancel)
+        )
+        await memory.entered.wait()
+        clearing = asyncio.create_task(clear())
+        cancel.set()
+        result = await running
+        await clearing
+    assert result.stop_reason is StopReason.CANCELLED and llm.requests == []
+
+
+async def test_a_cancel_that_is_cleared_at_once_does_not_read_as_a_memory_that_is_slow():
+    """compose() is given the app's own event. It was seen set, and it was clear when the recall was given up."""
+
+    class ClearedAtOnce(asyncio.Event):
+        looks = 0
+
+        def is_set(self) -> bool:
+            self.looks += 1
+            return self.looks == 2  # the second look is the one that the recall waits for
+
+    memory = MemoryContext(HangingRecall(), strict=True)
+    async with asyncio.timeout(TIMEOUT_S):
+        asked = await memory.compose(QUESTION, group="acme", cancel=ClearedAtOnce())
+    assert unavailable_block() in asked
 
 
 async def test_a_run_left_open_by_an_outage_is_continued_without_a_second_recall():

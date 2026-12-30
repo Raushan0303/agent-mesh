@@ -353,12 +353,27 @@ TOLD_ONCE = (
 )
 OVER_BY_THEN = (
     "arun lets go of a run only once its cancel is written: the end of a step cuts off neither that "
-    "write nor an observer that is shown it, and task.cancel(), once or again, only the observer, so "
-    "the next arun finds a whole log"
+    "write nor an observer that is shown it, and task.cancel(), once or again, only the observer and "
+    "a write that takes longer than 5 seconds, so the next arun finds a whole log"
+)
+STOPS_AT_ONCE = (
+    "a program that sets the event and cancels its tasks right after leaves a run whose log says that "
+    "it was told to stop, or a WARNING within 5 seconds that it does not, and what a tool had done by "
+    "then is in the log too"
+)
+OTHER_LOOP = (
+    "an agent that a sync tool drives in an event loop of its own has its caller write the cancel in "
+    "the caller's loop, waits no longer than 5 seconds for it, and writes nothing to the log of a run "
+    "that arun has left"
 )
 REPLAY_NOTICES = (
     "a replay says so when today's loop no longer writes down that a run was told to stop, forgets it "
     "after a restart, pauses all the same, or starts another call of that reply"
+)
+REPLAY_WAITS = (
+    "a replay tells a run to stop at the last thing that its step waits for, also before a call starts "
+    "again and while a tool's check looks, and says so when today's loop then starts a call or leaves "
+    "the run open"
 )
 REPLAY_SAME = (
     "a replay finds a cancelled run of today's loop unchanged, wherever its log says that it was told "
@@ -4988,6 +5003,14 @@ MUTANTS: tuple[Mutant, ...] = (
         "two lost connections in a row, and a person is asked about a payment whose result was known",
     ),
     Mutant(
+        "cancel-keeps-the-log-from-the-step",
+        CANCEL_KEEPS_RESULTS,
+        AGENT,
+        "                self._unsure, patient=not isinstance(event, CancelRequested)\n",
+        "                self._unsure, patient=True\n",
+        "a result waits for 7.5 seconds behind a cancel that has a next try of its own",
+    ),
+    Mutant(
         "cancel-is-waited-for",
         TOLD_ONCE,
         CONTROLS,
@@ -5016,16 +5039,17 @@ MUTANTS: tuple[Mutant, ...] = (
         "cancel-of-the-task-lets-the-run-go-too-soon",
         OVER_BY_THEN,
         AGENT,
-        "                if cut and not self.state.cancel_requested:\n",
-        "                raise\n                if cut and not self.state.cancel_requested:\n",
+        "                if not cut or self.state.cancel_requested:\n",
+        "                raise\n                if not cut or self.state.cancel_requested:\n",
         "the record lands once the lease is free, and the next arun meets another writer",
     ),
     Mutant(
         "cancel-of-the-task-a-second-time-lets-the-run-go",
         OVER_BY_THEN,
         AGENT,
-        "                    until = until or time.monotonic() + _STORE_WAIT_S\n",
-        "                    until = time.monotonic()\n",
+        "                cancelled, cut = exc, True\n",
+        "                self._leaves_at = time.monotonic() if cut else None\n"
+        "                cancelled, cut = exc, True\n",
         "a web framework cancels a task until it ends: the record lands in the next arun's log",
     ),
     Mutant(
@@ -5043,6 +5067,80 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if self._only_waits and raised is not None and _is_set(cancel):\n",
         "        if False:\n",
         "a program sets the event and cancels its tasks, and the next scan goes on with the run",
+    ),
+    Mutant(
+        "cancel-of-the-task-waits-for-the-observer",
+        OVER_BY_THEN,
+        AGENT,
+        "        elif cut or self._only_waits:\n            watcher.cancel()\n",
+        "        elif self._only_waits:\n            watcher.cancel()\n",
+        "a mirror of the log that hangs holds up the end of the program for 5 seconds",
+    ),
+    # Layer 1: a program that stops sets the event, and cancels its tasks right after.
+    Mutant(
+        "stops-at-once-and-the-cancel-is-lost",
+        STOPS_AT_ONCE,
+        AGENT,
+        "            on_leaving.push_async_exit(run.note_cancel_when_cut)\n",
+        "",
+        "the cancel waited behind the write of a reply: the next scan goes on with the run, and pays",
+    ),
+    Mutant(
+        "stops-at-once-and-a-dead-disk-hangs-it",
+        STOPS_AT_ONCE,
+        AGENT,
+        "            left = self._time_left() if cut else None\n",
+        "            left = None\n",
+        "asyncio.run cancels a task once as the program ends, and the program never ends",
+    ),
+    Mutant(
+        "stops-at-once-and-each-cancel-waits-anew",
+        STOPS_AT_ONCE,
+        AGENT,
+        "        self._leaves_at = self._leaves_at or now + _STORE_WAIT_S\n",
+        "        self._leaves_at = now + _STORE_WAIT_S\n",
+        "a web framework that cancels until the task ends waits for as long as it does so",
+    ),
+    Mutant(
+        "stops-at-once-and-a-result-is-lost",
+        STOPS_AT_ONCE,
+        AGENT,
+        "        if not result or not (self._lock.locked() or self._unsure is not None):\n",
+        "        if True:\n",
+        "a payment was made as the cancel was written, and a person is asked what it did",
+    ),
+    Mutant(
+        "stops-at-once-and-tries-the-write-once",
+        STOPS_AT_ONCE,
+        AGENT,
+        "            self._step_is_over = False  # so a write that fails is tried again\n",
+        "",
+        "the disk is busy for a moment as the program ends, and the next scan goes on with the run",
+    ),
+    # Layer 1: a sync tool that drives an agent in an event loop of its own.
+    Mutant(
+        "other-loop-takes-the-lock-of-the-run",
+        OTHER_LOOP,
+        AGENT,
+        "        if asyncio.get_running_loop() is not self._loop:\n",
+        "        if False:\n",
+        "in asyncio's debug mode the program hangs for good, and else the agent raises RuntimeError",
+    ),
+    Mutant(
+        "other-loop-writes-into-a-run-that-was-left",
+        OTHER_LOOP,
+        AGENT,
+        "        self.cancel = None  # an agent that a tool's thread still drives writes nothing here now\n",
+        "",
+        "a thread goes on after its run was let go, and the next arun meets another writer",
+    ),
+    Mutant(
+        "other-loop-is-waited-for-without-end",
+        OTHER_LOOP,
+        AGENT,
+        "        while not there.done() and time.monotonic() < until:",
+        "        while not there.done():",
+        "the caller's loop is gone, and the tool's thread waits for it for ever",
     ),
     Mutant(
         "replay-does-not-ask-who-writes-the-cancel",
@@ -5064,7 +5162,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "replay-lets-a-cancelled-run-pause",
         REPLAY_NOTICES,
         REPLAY,
-        "        if isinstance(event, RunPaused) and self.told and not self.drive_is_over:\n",
+        "        if isinstance(event, RunPaused) and self.told:  # the replay ends before one of the log\n",
         "        if False:\n",
         "a loop that waits for a person though the run was cancelled passes",
     ),
@@ -5085,6 +5183,46 @@ MUTANTS: tuple[Mutant, ...] = (
         "a loop that starts the next payment of the reply after a cancel passes",
     ),
     Mutant(
+        "replay-tells-it-before-the-check-looks",
+        REPLAY_WAITS,
+        REPLAY,
+        "        return bool(self.events) and self.left_of_the_step() == [] and self.waits_next()\n",
+        "        return False\n",
+        "a loop that writes no cancel down while a tool's check looks passes",
+    ),
+    Mutant(
+        "replay-tells-it-before-the-call-waits-to-run-again",
+        REPLAY_WAITS,
+        REPLAY,
+        "            return outcome  # the cancel comes then\n",
+        "            pass\n",
+        "a loop that makes a payment again after a cancel, because the first try took long, passes",
+    ),
+    Mutant(
+        "replay-lets-a-read-start-after-it",
+        REPLAY_WAITS,
+        REPLAY,
+        "        if told and not isinstance(tool, AgentTool):",
+        "        if False:",
+        "a loop that starts the reads of the reply after a cancel passes: no log says that they began",
+    ),
+    Mutant(
+        "replay-lets-the-run-stay-open-after-it",
+        REPLAY_WAITS,
+        REPLAY,
+        "                if self.tape.told and not (result.finished or self.tape.drive_is_over):\n",
+        "                if False:\n",
+        "a loop that waits for the end of an outage though the run was cancelled passes",
+    ),
+    Mutant(
+        "replay-takes-any-check-for-the-one-that-was-asked",
+        REPLAY_SAME,
+        REPLAY,
+        "            return checks and was_next and first.id not in state.outcome_requests\n",
+        "            return checks and first.id not in state.outcome_requests\n",
+        "a payment and a letter died side by side: the replay asks about them in another order",
+    ),
+    Mutant(
         "replay-takes-the-wait-of-all-for-that-of-the-first",
         REPLAY_SAME,
         REPLAY,
@@ -5099,6 +5237,14 @@ MUTANTS: tuple[Mutant, ...] = (
         "            isinstance(e, ToolFinished | ToolOutputStored) and e.call_id == call.id for e in ends\n",
         "            _is_about(e, call.id) for e in ends\n",
         "a healthy run with a payment that ran again after a time-out counts as changed",
+    ),
+    Mutant(
+        "replay-takes-any-wait-of-an-agent-for-the-one-in-the-log",
+        REPLAY_SAME,
+        REPLAY,
+        '    return ours is not None and ours == recorded.model_copy(update={"run_id": ours.run_id})\n',
+        "    return ours is not None\n",
+        "the second agent went on and the first did not: the replay keeps it from that, and CI fails",
     ),
     # Layer 1: an agent whose process dies again and again.
     Mutant(

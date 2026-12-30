@@ -40,6 +40,7 @@ from meshloop.events import CancelRequested, ChildrenWaiting, Event, Record, Run
 from meshloop.journal_sqlite import SqliteJournal
 from meshloop.recovery import scan
 from meshloop.testing import FakeLLM, call, calls, reply
+from meshloop.verify import Verdict, happened
 
 pytestmark = pytest.mark.asyncio
 
@@ -54,19 +55,34 @@ RESULT_KEPT = (
     "a cancel that cannot be written to the log takes no result with it: what the step at work gave "
     "is stored, the cancel is written once at most, and the run ends as cancelled"
 )
+STOPS_AT_ONCE = (
+    "a program that sets the event and cancels its tasks right after leaves a run whose log says that "
+    "it was told to stop, or a WARNING within 5 seconds that it does not, and what a tool had done by "
+    "then is in the log too"
+)
 TOLD_ONCE = (
     "once a run was told to stop, no other call of that reply starts and nobody is asked about one: "
     "also when another thread sets the event, in asyncio's debug mode too, and when it is cleared "
     "again while the step works"
 )
+OTHER_LOOP = (
+    "an agent that a sync tool drives in an event loop of its own has its caller write the cancel in "
+    "the caller's loop, waits no longer than 5 seconds for it, and writes nothing to the log of a run "
+    "that arun has left"
+)
 OVER_BY_THEN = (
     "arun lets go of a run only once its cancel is written: the end of a step cuts off neither that "
-    "write nor an observer that is shown it, and task.cancel(), once or again, only the observer, so "
-    "the next arun finds a whole log"
+    "write nor an observer that is shown it, and task.cancel(), once or again, only the observer and "
+    "a write that takes longer than 5 seconds, so the next arun finds a whole log"
 )
 REPLAY_NOTICES = (
     "a replay says so when today's loop no longer writes down that a run was told to stop, forgets it "
     "after a restart, pauses all the same, or starts another call of that reply"
+)
+REPLAY_WAITS = (
+    "a replay tells a run to stop at the last thing that its step waits for, also before a call starts "
+    "again and while a tool's check looks, and says so when today's loop then starts a call or leaves "
+    "the run open"
 )
 REPLAY_SAME = (
     "a replay finds a cancelled run of today's loop unchanged, wherever its log says that it was told "
@@ -423,6 +439,107 @@ async def test_the_caller_may_wait_for_its_event_in_another_loop():
     assert (await bounded(running)).stop_reason is StopReason.CANCELLED and paid == ["b1"]
 
 
+# ---- an agent in an event loop of its own
+
+
+class Desk:
+    """A sync tool that runs another agent the way it can: in an event loop of its own. That one's model
+    is at work until ``go``."""
+
+    def __init__(self, journal: "Books") -> None:
+        self.journal, self.cancel, self.go = journal, asyncio.Event(), threading.Event()
+        self.reached, self.ended = threading.Event(), list[RunResult]()
+
+        async def slow(_request: ModelRequest) -> ModelResponse:
+            self.reached.set()
+            while not self.go.is_set():  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+            return NEXT
+
+        low = Agent(
+            "low", provider=FakeLLM(slow, reply("low")), tools=[paying([])], journal=Books()
+        )
+
+        @tool
+        def ask(ctx: ToolContext) -> str:
+            """Ask the other agent."""
+            told = low.arun("go", run_id="low", parent=ctx, cancel=self.cancel)
+            self.ended.append(asyncio.run(told))
+            return "asked"
+
+        llm = FakeLLM(calls(call("ask", id="a1")), NEXT, reply("done"))
+        self.agent = Agent("m", provider=llm, tools=[ask, paying([])], journal=journal)
+
+    async def at_work(self) -> "asyncio.Task[RunResult]":
+        running = asyncio.create_task(self.agent.arun("go", run_id="r", cancel=self.cancel))
+        await until(self.reached.is_set)
+        return running
+
+
+@pytest.mark.proof(OTHER_LOOP)
+@pytest.mark.parametrize("debug", [False, True])
+async def test_an_agent_in_a_loop_of_its_own_is_told_to_stop_too(debug):
+    """It wrote to its caller's log from its own loop, and waited there for a lock of the other one: a
+    ``RuntimeError``, and in asyncio's debug mode it hung for good."""
+
+    async def stopped() -> None:
+        desk = Desk(journal := Slow())
+        running = await desk.at_work()
+        desk.cancel.set()
+        await bounded(journal.write.reached.wait())
+        await asyncio.sleep(0.15)  # by now the agent looked at the event as well
+        journal.write.open.set()
+        await until(lambda: "cancel_requested" in journal.types("r"))
+        desk.go.set()
+        assert (await bounded(running, 10)).stop_reason is StopReason.CANCELLED
+        assert [result.stop_reason for result in desk.ended] == [StopReason.CANCELLED]
+        assert journal.types("r").count("cancel_requested") == 1
+
+    await on_a_thread(lambda: asyncio.run(stopped(), debug=debug))
+
+
+@pytest.mark.proof(OTHER_LOOP)
+async def test_an_agent_in_a_loop_of_its_own_writes_nothing_once_its_caller_was_left():
+    """``task.cancel()`` ends the caller and not the tool's thread. The next ``arun`` met "another
+    writer" when the event was set after that."""
+    desk = Desk(journal := Books())
+    running = await desk.at_work()
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
+    before = journal.types("r")
+    desk.cancel.set()
+    await asyncio.sleep(0.15)
+    desk.go.set()
+    await until(lambda: bool(desk.ended))
+    assert desk.ended[0].stop_reason is StopReason.CANCELLED and journal.types("r") == before
+
+
+@pytest.mark.proof(OTHER_LOOP)
+@pytest.mark.parametrize("loop_is", ["closed", "busy"])
+async def test_an_agent_does_not_wait_for_a_loop_that_is_gone(loop_is, monkeypatch):
+    monkeypatch.setattr("meshloop.agent._STORE_WAIT_S", 0.05)
+    told: list[bool] = []
+
+    def work() -> None:
+        async def run_of_the_caller() -> Any:
+            return meshloop.agent._Run(Agent("m", provider=FakeLLM()), "r", [])
+
+        loop = asyncio.new_event_loop()  # it runs nothing after this
+        run = loop.run_until_complete(run_of_the_caller())
+        run.cancel = asyncio.Event()
+        run.cancel.set()
+        if loop_is == "closed":
+            loop.close()
+        told.append(asyncio.run(run.note_cancel()))
+        if loop_is == "busy":
+            run.cancel = None  # its arun is over by the time that the loop goes on
+            loop.run_until_complete(asyncio.sleep(0))
+        loop.close()
+
+    await on_a_thread(work)
+    assert told == [loop_is == "closed"]  # there is nothing to try again then
+
+
 @pytest.mark.proof(TOLD_ONCE)
 @pytest.mark.parametrize("then", ["cleared", "cleared and set again"])
 @pytest.mark.parametrize("step", STEPS)
@@ -691,12 +808,12 @@ class Unreadable(Fails):
 
     def __init__(self, reads: int, *, landed: bool) -> None:
         super().__init__(1, landed=landed)
-        self.reads = reads
+        self.reads, self.raises = reads, StorageError
 
     async def load(self, run_id: str) -> list[Record]:
         if not self.left and self.reads:
             self.reads -= 1
-            raise StorageError("the connection was lost")
+            raise self.raises("the connection was lost")
         return await super().load(run_id)
 
 
@@ -725,32 +842,60 @@ async def test_a_log_that_cannot_be_read_back_at_once_loses_no_result(reads, lan
     assert journal.types("r").count("cancel_requested") == landed
 
 
-async def test_a_log_that_nobody_can_read_back_ends_the_arun(monkeypatch):
-    """Without an answer the run cannot know where its next record goes."""
-    monkeypatch.setattr("meshloop.agent._RETRY_FIRST_S", 0.001)
+@pytest.mark.parametrize("raises, waits", [(StorageError, 4), (LogError, 0)])
+async def test_a_log_that_nobody_can_read_back_ends_the_arun(raises, waits, monkeypatch):
+    """Without an answer the run cannot know where its next record goes. A damaged log stays damaged,
+    so it is read once."""
+    waited: list[float] = []
+
+    async def at_once(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr("meshloop.agent._sleep", at_once)
     gate, journal, paid, cancel = Gate(), Unreadable(99, landed=False), [], asyncio.Event()
+    journal.raises = raises
     running = asyncio.create_task(acting(gate, journal, paid).arun("go", run_id="r", cancel=cancel))
     await bounded(gate.reached.wait())
     cancel.set()
     await until(lambda: not journal.left)
     gate.open.set()
-    with pytest.raises(StorageError, match="the connection was lost"):
+    with pytest.raises(raises, match="the connection was lost"):
         await bounded(running)
-    assert "tool_finished" not in journal.types("r") and paid == ["b1"]
+    assert "tool_finished" not in journal.types("r") and paid == ["b1"] and len(waited) == waits
+
+
+@pytest.mark.proof(RESULT_KEPT)
+async def test_the_cancel_does_not_keep_the_log_from_the_step_while_it_cannot_be_read(monkeypatch):
+    """It has a next try of its own. The step's record, which has none, waits between two reads."""
+    monkeypatch.setattr("meshloop.agent._RETRY_FIRST_S", 0.01)
+    waited: list[float] = []
+
+    async def at_once(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr("meshloop.agent._sleep", at_once)
+    gate, journal, cancel = Gate(), Unreadable(3, landed=False), asyncio.Event()
+    running = asyncio.create_task(acting(gate, journal, []).arun("go", run_id="r", cancel=cancel))
+    await bounded(gate.reached.wait())
+    cancel.set()
+    await until(lambda: "cancel_requested" in journal.types("r"))
+    assert waited == [] and journal.reads == 0
+    gate.open.set()
+    assert (await bounded(running)).stop_reason is StopReason.CANCELLED
 
 
 # ---- the step ends while the cancel is written
 
 
 class Slow(Books):
-    """The write of a cancel takes until it is let go."""
+    """The write of a cancel, or of another record, takes until it is let go."""
 
-    def __init__(self) -> None:
+    def __init__(self, what: str = "cancel_requested") -> None:
         super().__init__()
-        self.write = Gate()
+        self.what, self.write = what, Gate()
 
     async def append(self, run_id: str, record: Record) -> None:
-        if isinstance(record.event, CancelRequested):
+        if record.event.type == self.what:
             await self.write()
         await super().append(run_id, record)
 
@@ -782,24 +927,34 @@ async def test_a_task_that_is_cancelled_waits_for_the_write_of_the_cancel(step, 
     assert journal.types("r")[: len(before)] == before
 
 
-async def test_a_write_that_never_ends_does_not_hold_a_task_that_is_cancelled_again(monkeypatch):
-    """As for any other write: the first ``task.cancel()`` waits for it, and not for ever after a
-    second one."""
-    monkeypatch.setattr("meshloop.agent._STORE_WAIT_S", 0.05)
+@pytest.mark.proof(STOPS_AT_ONCE)
+@pytest.mark.parametrize("step_is", ["at work", "over"])
+@pytest.mark.parametrize("cancels", ["once", "until it ends"])
+async def test_a_write_that_never_ends_does_not_hold_a_task_that_is_cancelled(
+    step_is, cancels, monkeypatch, caplog
+):
+    """A dead network disk. ``asyncio.run`` cancels each task once as the program ends, and that hung.
+    A web framework cancels until the task ends, which must not begin the wait anew each time."""
+    monkeypatch.setattr("meshloop.agent._STORE_WAIT_S", 0.3)
     gate, journal, cancel = Gate(), Slow(), asyncio.Event()
-    running = asyncio.create_task(counting(gate, journal, []).arun("go", run_id="r", cancel=cancel))
+    running = asyncio.create_task(acting(gate, journal, []).arun("go", run_id="r", cancel=cancel))
     await bounded(gate.reached.wait())
     cancel.set()
     await bounded(journal.write.reached.wait())
-    gate.open.set()
-    await asyncio.sleep(0.02)
+    if step_is == "over":
+        gate.open.set()
+        await asyncio.sleep(0.02)
     running.cancel()
-    await asyncio.sleep(0.2)
-    assert not running.done()
-    running.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await bounded(running, 5)
-    journal.write.open.set()  # nothing is left behind for the next test
+    try:
+        async with asyncio.timeout(10):
+            while cancels != "once" and not running.done():
+                await asyncio.sleep(0.05)
+                running.cancel()
+            await asyncio.wait({running})
+    finally:
+        journal.write.open.set()  # nothing is left behind for the next test
+    assert running.cancelled()
+    assert "'r' was told to stop and its task was cancelled before its log could say" in caplog.text
 
 
 @pytest.mark.proof(OVER_BY_THEN)
@@ -864,6 +1019,107 @@ async def test_a_cancel_at_the_very_end_of_a_step_is_written_too(ends):
     assert journal.types("r")[-1] == "cancel_requested"
     (ended,) = await bounded(scan(journal, [deciding(gate, journal, paid)], outage_wait=0))
     assert ended.stop_reason is StopReason.CANCELLED and paid == []
+
+
+@pytest.mark.proof(STOPS_AT_ONCE)
+@pytest.mark.parametrize("writes", ["run_started", "model_requested", "model_responded"])
+async def test_a_cancel_that_waits_behind_a_write_is_not_lost_to_the_end_of_the_task(writes):
+    """The step wrote a record just then, or the run had only begun. The cancel waited for its turn and
+    was gone with the task, without a word: the next scan went on with the run, and paid."""
+    gate, journal, paid, cancel = Gate(), Slow(writes), [], asyncio.Event()
+    gate.open.set()
+    running = asyncio.create_task(asking(gate, journal, paid).arun("go", run_id="r", cancel=cancel))
+    await bounded(journal.write.reached.wait())
+    cancel.set()
+    await asyncio.sleep(0.1)  # by now the run looked at the event
+    running.cancel()
+    await asyncio.sleep(0.02)
+    journal.write.open.set()
+    with pytest.raises(asyncio.CancelledError):
+        await bounded(running)
+    assert journal.types("r")[-2:] == [writes, "cancel_requested"]
+    (ended,) = await bounded(scan(journal, [asking(gate, journal, paid)], outage_wait=0))
+    assert ended.stop_reason is StopReason.CANCELLED and paid == []
+
+
+@pytest.mark.proof(STOPS_AT_ONCE)
+async def test_a_cancel_whose_write_fails_as_the_task_ends_is_written_again(monkeypatch):
+    monkeypatch.setattr("meshloop.agent._RETRY_FIRST_S", 0.01)
+    gate, journal, cancel = Gate(), Fails(3, landed=False), asyncio.Event()
+    running = asyncio.create_task(reading(gate, journal, []).arun("go", run_id="r", cancel=cancel))
+    await bounded(gate.reached.wait())
+    cancel.set()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await bounded(running)
+    assert journal.types("r")[-1] == "cancel_requested" and not journal.left
+
+
+@pytest.mark.proof(STOPS_AT_ONCE)
+@pytest.mark.parametrize("times", [1, 3])
+@pytest.mark.parametrize("behind", ["the write of the cancel", "the reads after it failed"])
+async def test_what_a_tool_did_is_not_lost_as_it_waits_for_the_cancel(behind, times, monkeypatch):
+    """The payment was made, and its result waited for its turn when the task was cancelled. A person was
+    asked what the payment had done."""
+    reads = Gate()
+
+    async def wait(_seconds: float) -> None:
+        await reads()
+
+    monkeypatch.setattr("meshloop.agent._sleep", wait)
+    journal: Any = Slow() if behind == "the write of the cancel" else Unreadable(1, landed=True)
+    at = journal.write if isinstance(journal, Slow) else reads
+    gate, paid, cancel = Gate(), [], asyncio.Event()
+    running = asyncio.create_task(acting(gate, journal, paid).arun("go", run_id="r", cancel=cancel))
+    await bounded(gate.reached.wait())
+    cancel.set()
+    if at is reads:
+        await until(lambda: not journal.left)
+        gate.open.set()
+    await bounded(at.reached.wait())
+    gate.open.set()
+    await asyncio.sleep(0.02)
+    for _ in range(times):
+        running.cancel()
+        await asyncio.sleep(0.02)
+    at.open.set()
+    with pytest.raises(asyncio.CancelledError):
+        await bounded(running)
+    assert sorted(journal.types("r")[-2:]) == ["cancel_requested", "tool_finished"]
+    ended = await bounded(acting(gate, journal, paid).arun(run_id="r"))
+    assert ended.stop_reason is StopReason.CANCELLED and paid == ["b1"]
+
+
+@pytest.mark.proof(OVER_BY_THEN)
+@pytest.mark.parametrize("shown", ["before the task is cancelled", "after it"])
+async def test_the_end_of_the_task_cuts_off_an_observer_that_is_shown_the_cancel(
+    shown, monkeypatch
+):
+    """The record is stored, so nothing is lost: the program does not wait for a mirror that hangs."""
+    monkeypatch.setattr("meshloop.agent._STORE_WAIT_S", 60.0)
+    gate, observer, journal, cancel = Gate(), Gate(), Slow(), asyncio.Event()
+
+    async def mirror(_run_id: str, record: Record) -> None:
+        if isinstance(record.event, CancelRequested):
+            await observer()
+
+    agent = reading(gate, journal, [])
+    object.__setattr__(agent, "on_event", mirror)
+    running = asyncio.create_task(agent.arun("go", run_id="r", cancel=cancel))
+    await bounded(gate.reached.wait())
+    cancel.set()
+    await bounded(journal.write.reached.wait())
+    if shown == "after it":
+        running.cancel()
+        await asyncio.sleep(0.02)
+    journal.write.open.set()
+    await bounded(observer.reached.wait())
+    running.cancel()
+    try:
+        await bounded(asyncio.wait({running}), 10)
+    finally:
+        observer.open.set()
+    assert running.cancelled() and journal.types("r")[-1] == "cancel_requested"
 
 
 # ---- a replay
@@ -1017,6 +1273,147 @@ async def in_the_second_try() -> tuple[Agent, list[Record]]:
     return agent, journal._runs["r"]
 
 
+async def as_the_second_agent_goes_on() -> tuple[Agent, list[Record]]:
+    """Two agents wait for their provider. Then the first one still does, and the second one waits for a
+    person. The cancel comes as the log says so."""
+    journal, cancel, waits = Books(), asyncio.Event(), list[str]()
+
+    async def on_event(_run_id: str, record: Record) -> None:
+        if record.event.type == "children_waiting":
+            waits.append(record.event.type)
+            if len(waits) == 2:
+                cancel.set()
+
+    asks = calls(call("pay", {"bill": "b1"}, id="p1"))
+    pays: dict[str, Any] = {"tools": [paying([], asks=True)], "journal": journal}
+    near = Agent("near", provider=FakeLLM(out, out), **pays)
+    far = Agent("far", provider=FakeLLM(out, asks), **pays)
+    both = calls(call("near", {"input": "a"}, id="a1"), call("far", {"input": "b"}, id="a2"))
+    agent = Agent(
+        "m",
+        provider=FakeLLM(both, reply("done")),
+        tools=[near.as_tool("near", "Works."), far.as_tool("far", "Pays.")],
+        journal=journal,
+        sequential_side_effects=False,
+        max_parallel_tools=1,
+        on_event=on_event,
+    )
+    assert not (await bounded(agent.arun("go", run_id="r", cancel=cancel))).finished
+    await bounded(agent.arun(run_id="r", cancel=cancel))
+    assert len(waits) == 2 and journal.types("r").count("cancel_requested") == 1
+    return agent, journal._runs["r"]
+
+
+async def in_a_try_before_a_read(*, checked: bool) -> tuple[Agent, list[Record]]:
+    """A payment is at work when the cancel comes, and then takes too long. The read that comes after it
+    in the reply does not start."""
+    journal, cancel = Books(), asyncio.Event()
+
+    async def check(_args: Any, _ctx: ToolContext) -> Verdict:
+        return happened("paid")
+
+    @tool(
+        idempotent=not checked, side_effect=True, timeout_s=0.2, verify=check if checked else None
+    )
+    async def pay(bill: str) -> str:
+        """Pay a bill."""
+        cancel.set()
+        await asyncio.sleep(20)
+        return "paid"
+
+    @tool
+    async def look(bill: str) -> str:
+        """Look at a bill."""
+        return "it is due"
+
+    both = calls(call("pay", {"bill": "b1"}, id="c1"), call("look", {"bill": "b1"}, id="c2"))
+    llm = FakeLLM(both, NEXT, reply("done"))
+    agent = Agent("m", provider=llm, tools=[pay, look], journal=journal)
+    await bounded(agent.arun("go", run_id="r", cancel=cancel))
+    return agent, journal._runs["r"]
+
+
+async def after_two_calls_died() -> tuple[Agent, list[Record]]:
+    """The process died in a payment that could run again and in a letter whose tool has a check. The
+    next one is told to stop from the start, so it asks about both, in the order of the reply."""
+    gate, cancel, begun = Gate(), asyncio.Event(), list[str]()
+
+    async def check(_args: Any, _ctx: ToolContext) -> Verdict:
+        return happened("it is in the outbox")
+
+    @tool(idempotent=True)
+    async def pay() -> str:
+        """Pay a bill."""
+        begun.append("pay")
+        await gate()
+        return "paid"
+
+    @tool(side_effect=True, verify=check)
+    async def send() -> str:
+        """Send a letter."""
+        begun.append("send")
+        await gate()
+        return "sent"
+
+    def agent(journal: Books) -> Agent:
+        llm = FakeLLM(calls(call("pay", id="c1"), call("send", id="c2")), NEXT, reply("done"))
+        tools = [pay, send]
+        return Agent("m", provider=llm, tools=tools, journal=journal, sequential_side_effects=False)
+
+    running = asyncio.create_task(agent(journal := Books()).arun("go", run_id="r"))
+    await until(lambda: len(begun) == 2)
+    await dies(running, journal)
+    again = agent(found := journal.after_a_restart())
+    cancel.set()
+    assert (await bounded(again.arun(run_id="r", cancel=cancel))).unknown_outcomes
+    assert found.types("r")[-3:] == ["outcome_requested", "tool_finished", "run_paused"]
+    return again, found._runs["r"]
+
+
+async def before_the_check_of_the_next_process() -> tuple[Agent, list[Record]]:
+    """The process is told to stop while a letter and a payment are at work, and dies. The next one,
+    which knows of the cancel from the log, asks the letter's check, and a person about the payment."""
+    gate, cancel = Gate(), asyncio.Event()
+
+    async def check(_args: Any, _ctx: ToolContext) -> Verdict:
+        return happened("it is in the outbox")
+
+    @tool(side_effect=True, verify=check)
+    async def send() -> str:
+        """Send a letter."""
+        await gate()
+        return "sent"
+
+    @tool(side_effect=True)
+    async def pay(bill: str) -> str:
+        """Pay a bill."""
+        if bill == "b1":
+            await gate()
+        return "paid"
+
+    def agent(journal: Books) -> Agent:
+        first, second = call("pay", {"bill": "b2"}, id="c2"), call("pay", {"bill": "b1"}, id="c3")
+        llm = FakeLLM(calls(call("send", id="c1"), first, second), NEXT, reply("done"))
+        tools = [send, pay]
+        return Agent("m", provider=llm, tools=tools, journal=journal, sequential_side_effects=False)
+
+    running = asyncio.create_task(agent(journal := Books()).arun("go", run_id="r", cancel=cancel))
+    await until(lambda: "tool_finished" in journal.types("r"))
+    cancel.set()
+    await until(lambda: "cancel_requested" in journal.types("r"))
+    await dies(running, journal)
+    again = agent(found := journal.after_a_restart())
+    assert [c.id for c in (await bounded(again.arun(run_id="r"))).unknown_outcomes] == ["c3"]
+    assert found.types("r")[-5:] == [
+        "cancel_requested",
+        "run_resumed",
+        "tool_finished",
+        "outcome_requested",
+        "run_paused",
+    ]
+    return again, found._runs["r"]
+
+
 async def in_a_paid_read_that_dies() -> tuple[Agent, list[Record]]:
     """Of two reads that cost money, one after the other, the second is at work when the cancel comes and
     the process dies. The log only says that it set its most aside."""
@@ -1052,6 +1449,77 @@ async def in_a_paid_read_that_dies() -> tuple[Agent, list[Record]]:
     await dies(running, journal)
     again = agent(found := journal.after_a_restart())
     await bounded(again.arun(run_id="r"))
+    return again, found._runs["r"]
+
+
+def paying_first(gate: Gate, journal: Books, paid: list[str]) -> Agent:
+    """A payment is at work, and a tool that only reads comes after it: no log says that one started."""
+    agent = reading(gate, journal, paid)
+    look = agent.toolbox.get("look")
+    assert look is not None
+    both = calls(call("pay", {"bill": "b1"}, id="c1"), call("look", {"bill": "b1"}, id="next"))
+    tools = [paying(paid, gate), look]
+    return Agent("m", provider=FakeLLM(both, reply("done")), tools=tools, journal=journal)
+
+
+def failing(gate: Gate, journal: Books, paid: list[str]) -> Agent:
+    """The model is at work, and then its provider is out."""
+
+    async def slow(request: ModelRequest) -> ModelResponse:
+        await gate()
+        return out(request)
+
+    llm = FakeLLM(slow, NEXT, reply("done"))
+    return Agent("m", provider=llm, tools=[paying(paid)], journal=journal)
+
+
+async def before_the_second_try() -> tuple[Agent, list[Record]]:
+    """A payment took too long, and waits a moment before it runs again. The cancel comes then."""
+    journal, cancel = Books(), asyncio.Event()
+
+    @tool(idempotent=True, timeout_s=0.05)
+    async def pay(bill: str) -> str:
+        """Pay a bill."""
+        asyncio.get_running_loop().call_later(0.1, cancel.set)  # the wait is 0.25 s at least
+        await asyncio.sleep(20)
+        return "paid"
+
+    llm = FakeLLM(calls(call("pay", {"bill": "b1"}, id="c1")), NEXT, reply("done"))
+    agent = Agent("m", provider=llm, tools=[pay], journal=journal)
+    assert (await bounded(agent.arun("go", run_id="r", cancel=cancel))).unknown_outcomes
+    assert journal.types("r").count("tool_started") == 1
+    return agent, journal._runs["r"]
+
+
+async def during_the_check() -> tuple[Agent, list[Record]]:
+    """The process died as a letter was sent. The next one asks the tool's check, and the cancel comes
+    while that looks."""
+    gate, looks, cancel = Gate(), Gate(), asyncio.Event()
+
+    async def check(_args: Any, _ctx: ToolContext) -> Verdict:
+        await looks()
+        return happened("it is in the outbox")
+
+    @tool(side_effect=True, verify=check)
+    async def send() -> str:
+        """Send a letter."""
+        await gate()
+        return "sent"
+
+    def agent(journal: Books) -> Agent:
+        llm = FakeLLM(calls(call("send", id="s1")), NEXT, reply("done"))
+        return Agent("m", provider=llm, tools=[send, paying([])], journal=journal)
+
+    running = asyncio.create_task(agent(journal := Books()).arun("go", run_id="r"))
+    await bounded(gate.reached.wait())
+    await dies(running, journal)
+    again = agent(found := journal.after_a_restart())
+    running = asyncio.create_task(again.arun(run_id="r", cancel=cancel))
+    await bounded(looks.reached.wait())
+    cancel.set()
+    await until(lambda: "cancel_requested" in found.types("r"))
+    looks.open.set()
+    assert (await bounded(running)).stop_reason is StopReason.CANCELLED
     return again, found._runs["r"]
 
 
@@ -1093,6 +1561,7 @@ BUGS = [
             "two agents wait again": lambda: as_agents_wait(2),
             "a call runs again": in_the_second_try,
             "a paid read dies": in_a_paid_read_that_dies,
+            "a letter dies": lambda: after_a_crash(told=True),
         }.items()
     ),
     pytest.param(
@@ -1149,6 +1618,58 @@ async def test_a_replay_says_that_a_loop_forgets_a_cancel(
     assert not found.ok and says in found.text(), found.text()
 
 
+@pytest.mark.proof(REPLAY_WAITS)
+@pytest.mark.parametrize(
+    "record, name, line, instead, says",
+    [
+        pytest.param(
+            lambda: in_a_step(paying_first),
+            "_run_tools",
+            "break  # these calls stay unstarted",
+            "pass  # these calls stay unstarted",
+            "starts look (next), though it was told to stop",
+            id="a read starts",
+        ),
+        pytest.param(
+            before_the_second_try,
+            "_run_tools",
+            "if halted():  # it came while this call waited to start (a back-off)",
+            "if False:",
+            "starts pay (c1)",
+            id="a call runs again",
+        ),
+        pytest.param(
+            lambda: in_a_step(failing),
+            "_drive",
+            "if _outage(run.state) and not _is_set(cancel):\n"
+            "                        return run.result()  # stays open",
+            "if _outage(run.state):\n                        return run.result()  # stays open",
+            "leaves the run open, though it was told to stop",
+            id="an outage leaves it open",
+        ),
+        pytest.param(
+            during_the_check,
+            "_drive",
+            "async with run.noting_cancel():\n                        waiting =",
+            "if True:\n                        waiting =",
+            NOT_WRITTEN,
+            id="no check writes it",
+        ),
+    ],
+)
+async def test_a_replay_tells_the_run_to_stop_at_the_last_wait_of_its_step(
+    record: Recorded, name, line, instead, says, monkeypatch
+):
+    """The log only says that the cancel came in between, and the replay took the first wait for it: what
+    the loop does with one that comes later was never tried."""
+    agent, log = await record()
+    good = await areplay(agent, log)
+    assert good.ok, good.text()
+    with_a_bug(monkeypatch, Agent, name, line, instead)
+    found = await areplay(agent, log)
+    assert not found.ok and says in found.text(), found.text()
+
+
 @pytest.mark.proof(REPLAY_SAME)
 @pytest.mark.parametrize("step", STEPS)
 async def test_a_replay_does_not_mind_where_the_log_says_that_the_run_was_told_to_stop(step):
@@ -1171,10 +1692,26 @@ async def test_a_replay_does_not_mind_where_the_log_says_that_the_run_was_told_t
         lambda: as_agents_wait(1),
         lambda: as_agents_wait(2),
         as_reading_agents_wait,
+        as_the_second_agent_goes_on,
         in_the_second_try,
+        lambda: in_a_try_before_a_read(checked=False),
+        lambda: in_a_try_before_a_read(checked=True),
+        after_two_calls_died,
+        before_the_check_of_the_next_process,
         in_a_paid_read_that_dies,
     ],
-    ids=["agents wait", "agents wait again", "reading agents", "a call runs again", "a paid read"],
+    ids=[
+        "agents wait",
+        "agents wait again",
+        "reading agents",
+        "the second agent goes on",
+        "a call runs again",
+        "a read comes after it",
+        "a read comes after one with a check",
+        "two calls died",
+        "the next process checks",
+        "a paid read",
+    ],
 )
 async def test_a_replay_tells_the_run_to_stop_only_when_all_that_waits_has_run(record: Recorded):
     """The record of the agents that wait names them all, so the first of them took it for its own: the

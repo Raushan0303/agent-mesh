@@ -245,11 +245,15 @@
   },
   "cancel-just-before-the-task-ends-is-lost": {
     "result": "killed",
-    "fingerprint": "aa682361ff4e4cc2"
+    "fingerprint": "a800f88c1950a9ee"
+  },
+  "cancel-keeps-the-log-from-the-step": {
+    "result": "killed",
+    "fingerprint": "4cedec4e4845bc08"
   },
   "cancel-of-a-short-step-cuts-off-the-observer": {
     "result": "killed",
-    "fingerprint": "16fed8b2e39c4160"
+    "fingerprint": "442c9789c2e89e82"
   },
   "cancel-of-the-caller-is-lost-in-a-copy": {
     "result": "killed",
@@ -269,11 +273,15 @@
   },
   "cancel-of-the-task-a-second-time-lets-the-run-go": {
     "result": "killed",
-    "fingerprint": "21b39c6d8c357456"
+    "fingerprint": "24f358228738ad07"
   },
   "cancel-of-the-task-lets-the-run-go-too-soon": {
     "result": "killed",
-    "fingerprint": "8adeb17ffcd2c9f5"
+    "fingerprint": "75b69d409b0dc789"
+  },
+  "cancel-of-the-task-waits-for-the-observer": {
+    "result": "killed",
+    "fingerprint": "55585c956e600559"
   },
   "cancel-reads-the-log-back-only-once": {
     "result": "killed",
@@ -1447,6 +1455,18 @@
     "result": "killed",
     "fingerprint": "1dfd167b7bdcfd00"
   },
+  "other-loop-is-waited-for-without-end": {
+    "result": "killed",
+    "fingerprint": "86f6817ad5408d79"
+  },
+  "other-loop-takes-the-lock-of-the-run": {
+    "result": "killed",
+    "fingerprint": "ede43e326be805a2"
+  },
+  "other-loop-writes-into-a-run-that-was-left": {
+    "result": "killed",
+    "fingerprint": "6865ea3f3745cc50"
+  },
   "outage-breaker-off": {
     "result": "killed",
     "fingerprint": "f43b76c6c9d8f617"
@@ -1625,11 +1645,19 @@
   },
   "replay-lets-a-cancelled-run-pause": {
     "result": "killed",
-    "fingerprint": "ca5086480fd1fec3"
+    "fingerprint": "9ade987752fde4bc"
   },
   "replay-lets-a-person-be-asked-first": {
     "result": "killed",
     "fingerprint": "a4574352f525ecb3"
+  },
+  "replay-lets-a-read-start-after-it": {
+    "result": "killed",
+    "fingerprint": "100de55535ee7cf2"
+  },
+  "replay-lets-the-run-stay-open-after-it": {
+    "result": "killed",
+    "fingerprint": "efe3f52a305107e3"
   },
   "replay-loses-a-stored-output": {
     "result": "killed",
@@ -1647,6 +1675,14 @@
     "result": "killed",
     "fingerprint": "b526a6520ec44212"
   },
+  "replay-takes-any-check-for-the-one-that-was-asked": {
+    "result": "killed",
+    "fingerprint": "35113678a9fc0908"
+  },
+  "replay-takes-any-wait-of-an-agent-for-the-one-in-the-log": {
+    "result": "killed",
+    "fingerprint": "a27baaec59196c5b"
+  },
   "replay-takes-the-second-try-for-the-first": {
     "result": "killed",
     "fingerprint": "fed9a945cdc595a1"
@@ -1658,6 +1694,14 @@
   "replay-tells-each-process-of-the-cancel": {
     "result": "killed",
     "fingerprint": "3feb6080f438ccc2"
+  },
+  "replay-tells-it-before-the-call-waits-to-run-again": {
+    "result": "killed",
+    "fingerprint": "7f86f7aee820a863"
+  },
+  "replay-tells-it-before-the-check-looks": {
+    "result": "killed",
+    "fingerprint": "3c51f20d7909b62a"
   },
   "reserved-a-lost-attempt-costs-nothing": {
     "result": "killed",
@@ -1906,6 +1950,26 @@
   "stops-a-filtered-reply-is-an-answer": {
     "result": "killed",
     "fingerprint": "5a262fede9e367d7"
+  },
+  "stops-at-once-and-a-dead-disk-hangs-it": {
+    "result": "killed",
+    "fingerprint": "4dfd42cb48024201"
+  },
+  "stops-at-once-and-a-result-is-lost": {
+    "result": "killed",
+    "fingerprint": "0dbfb87039c83bb9"
+  },
+  "stops-at-once-and-each-cancel-waits-anew": {
+    "result": "killed",
+    "fingerprint": "a51f461c9700d54a"
+  },
+  "stops-at-once-and-the-cancel-is-lost": {
+    "result": "killed",
+    "fingerprint": "a0da734803e6cdf8"
+  },
+  "stops-at-once-and-tries-the-write-once": {
+    "result": "killed",
+    "fingerprint": "5cdcb4993af010e1"
   },
   "storage-the-os-error-escapes": {
     "result": "killed",

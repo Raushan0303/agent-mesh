@@ -1125,16 +1125,53 @@ The last three leave the run open: `result.finished` is false, and the same run 
 from where it stopped. When `result.waiting_children` is not empty, it is another agent that waits.
 
 To stop a run yourself, give `arun` an `asyncio.Event` as `cancel=` and set it. What is running ends
-and keeps its result, nothing new starts, and the run ends with `cancelled`, and its agents
-(`as_tool`) too. Any thread may set the event. Leave it set until `arun` returns, and give a run that
-starts later an event of its own. The cancel counts from the moment the log holds it, as
-`cancel_requested`: within about 0.05 seconds while a step is at work. After a crash, `scan`
+and keeps its result, and nothing else starts, except a call whose start is being written to the log
+just then. The run ends with `cancelled`, and its agents (`as_tool`) too. It ends with `answer` when
+the final reply was already on its way, and pauses with `outcome_unknown` when nobody knows what a call
+did: it ends once you have said so. Any thread may set the event. Leave it set until `arun` returns,
+and give a run that starts later an event of its own.
+
+The cancel counts from the moment the log holds it, as `cancel_requested`: within about 0.05 seconds
+while a step is at work, and longer while another record is being written. After a crash, `scan`
 or `arun` then ends the run and starts nothing. If the process died before that, nobody knows of the
 cancel, and `scan` goes on with the run. When that matters, store the wish yourself before you set the
 event. After a restart, and before the first `scan`, call `arun(run_id=..., cancel=event)` with an
 event that is already set. `RunBusyError` then means that another worker drives the run: try again.
 
-Apart from that limit, exceptions are only for misuse, bugs and storage that fails.
+A program that is told to stop sets the event, waits, and cancels the task only when that takes too
+long:
+
+```python
+import asyncio
+import signal
+
+from meshloop import Agent
+from meshloop.journal_sqlite import SqliteJournal
+
+agent = Agent("groq/llama-3.3-70b-versatile", journal=SqliteJournal("runs.db"))
+
+
+async def main():
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)  # not on Windows
+    run = asyncio.create_task(agent.arun("What do 3 cables cost?", run_id="shop-1", cancel=stop))
+    stopping = asyncio.create_task(stop.wait())
+    await asyncio.wait({run, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    await asyncio.wait({run}, timeout=20)  # over at once when the run has ended
+    run.cancel()  # does nothing then
+    await asyncio.wait({run})
+
+
+asyncio.run(main())
+```
+
+The wait can be as long as the step at work: a model call, a tool, or an agent. `task.cancel()` cuts
+that step off and leaves the run open. A cancel that is not in the log yet is still written, for 5
+seconds at most, and a WARNING says when it is not. A write that has begun is waited for, however slow
+the disk. A second `task.cancel()` ends that wait: the record may land later, the next `arun` can fail
+once with "another writer", and the cancel can be lost, with that WARNING.
+
+Apart from that limit for tools, exceptions are only for misuse, bugs and storage that fails.
 Examples are `ConfigError` for settings that cannot work, `ReplayError` for a run continued
 with a different setup, and `StorageError` for a full disk. [DESIGN.md](DESIGN.md) lists them all.
 
