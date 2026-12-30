@@ -346,6 +346,24 @@ CANCEL_KEEPS_RESULTS = (
     "a cancel that cannot be written to the log takes no result with it: what the step at work gave "
     "is stored, the cancel is written once at most, and the run ends as cancelled"
 )
+TOLD_ONCE = (
+    "once a run was told to stop, no other call of that reply starts and nobody is asked about one: "
+    "also when another thread sets the event, in asyncio's debug mode too, and when it is cleared "
+    "again while the step works"
+)
+OVER_BY_THEN = (
+    "arun lets go of a run only once its cancel is written: the end of a step cuts off neither that "
+    "write nor an observer that is shown it, and task.cancel(), once or again, only the observer, so "
+    "the next arun finds a whole log"
+)
+REPLAY_NOTICES = (
+    "a replay says so when today's loop no longer writes down that a run was told to stop, forgets it "
+    "after a restart, pauses all the same, or starts another call of that reply"
+)
+REPLAY_SAME = (
+    "a replay finds a cancelled run of today's loop unchanged, wherever its log says that it was told "
+    "to stop: as agents wait, as a call runs again, and when the process died then too"
+)
 GETS_FURTHER = (
     "an agent run as a tool that gets something done between two deaths of its process is started "
     "again however often they come, and a person is asked once 3 starts in a row got nothing done"
@@ -4862,6 +4880,127 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if False:\n",
         "the next record goes to the place that the cancel has taken, and the journal refuses it",
     ),
+    Mutant(
+        "cancel-reads-the-log-back-only-once",
+        CANCEL_KEEPS_RESULTS,
+        AGENT,
+        "        delay, tries = _RETRY_FIRST_S, _READS_BACK if patient else 1\n",
+        "        delay, tries = _RETRY_FIRST_S, 1\n",
+        "two lost connections in a row, and a person is asked about a payment whose result was known",
+    ),
+    Mutant(
+        "cancel-is-waited-for",
+        TOLD_ONCE,
+        CONTROLS,
+        "        await asyncio.sleep(LOOK_FOR_CANCEL_S)\n",
+        "        await cancel._event.wait()  # type: ignore[attr-defined]\n",
+        "in asyncio's debug mode set() raises in the thread that calls it, and the run hangs for good",
+    ),
+    Mutant(
+        "cancel-is-over-once-its-event-is-cleared",
+        TOLD_ONCE,
+        AGENT,
+        "        if not super().is_set() and self._event.is_set():\n            self.set()\n"
+        "        return super().is_set()\n",
+        "        return self._event.is_set()\n",
+        "an app that uses one event again has the next payment made, and the log says cancelled",
+    ),
+    Mutant(
+        "cancel-asks-about-the-calls-that-will-not-run",
+        TOLD_ONCE,
+        AGENT,
+        "            if index and _is_set(run.cancel):\n",
+        "            if False:\n",
+        "a person who said stop is asked about each other payment of the reply",
+    ),
+    Mutant(
+        "cancel-of-the-task-lets-the-run-go-too-soon",
+        OVER_BY_THEN,
+        AGENT,
+        "                if cut and not self.state.cancel_requested:\n",
+        "                raise\n                if cut and not self.state.cancel_requested:\n",
+        "the record lands once the lease is free, and the next arun meets another writer",
+    ),
+    Mutant(
+        "cancel-of-the-task-a-second-time-lets-the-run-go",
+        OVER_BY_THEN,
+        AGENT,
+        "                    until = until or time.monotonic() + _STORE_WAIT_S\n",
+        "                    until = time.monotonic()\n",
+        "a web framework cancels a task until it ends: the record lands in the next arun's log",
+    ),
+    Mutant(
+        "cancel-of-a-short-step-cuts-off-the-observer",
+        OVER_BY_THEN,
+        AGENT,
+        "        elif cut or self._only_waits:\n            watcher.cancel()\n",
+        "        else:\n            watcher.cancel()\n",
+        "the copy of the log that on_event keeps has no cancel_requested",
+    ),
+    Mutant(
+        "cancel-just-before-the-task-ends-is-lost",
+        OVER_BY_THEN,
+        AGENT,
+        "        if self._only_waits and raised is not None and _is_set(cancel):\n",
+        "        if False:\n",
+        "a program sets the event and cancels its tasks, and the next scan goes on with the run",
+    ),
+    Mutant(
+        "replay-does-not-ask-who-writes-the-cancel",
+        REPLAY_NOTICES,
+        REPLAY,
+        "        if not self.tape.told:\n            raise _Diverged(_NOT_TOLD)\n",
+        "",
+        "a loop that never writes a cancel down passes, and after a crash it pays",
+    ),
+    Mutant(
+        "replay-lets-a-person-be-asked-first",
+        REPLAY_NOTICES,
+        REPLAY,
+        "        if isinstance(event, OutcomeRequested) and reads_it and not self.told:\n",
+        "        if False:\n",
+        "a loop that asks before it writes the cancel passes: once a person answers, the run goes on",
+    ),
+    Mutant(
+        "replay-lets-a-cancelled-run-pause",
+        REPLAY_NOTICES,
+        REPLAY,
+        "        if isinstance(event, RunPaused) and self.told and not self.drive_is_over:\n",
+        "        if False:\n",
+        "a loop that waits for a person though the run was cancelled passes",
+    ),
+    Mutant(
+        "replay-tells-each-process-of-the-cancel",
+        REPLAY_NOTICES,
+        REPLAY,
+        "        if self.told:\n            self._cancel.clear()",
+        "        if False:\n            self._cancel.clear()",
+        "a loop that does not read cancel_requested passes: after a restart it goes on, and pays",
+    ),
+    Mutant(
+        "replay-keeps-the-next-call-from-starting",
+        REPLAY_NOTICES,
+        REPLAY,
+        "        if acts and not self.tape.told and self.tape.never_does(call.id, turn):\n",
+        "        if acts and self.tape.never_does(call.id, turn):\n",
+        "a loop that starts the next payment of the reply after a cancel passes",
+    ),
+    Mutant(
+        "replay-takes-the-wait-of-all-for-that-of-the-first",
+        REPLAY_SAME,
+        REPLAY,
+        "            any(_waits_so(waiting.get(child.call_id), child) for waiting in known)\n",
+        "            known is not None\n",
+        "the replay of a healthy run stops before its second agent, and CI fails for nothing",
+    ),
+    Mutant(
+        "replay-takes-the-second-try-for-the-first",
+        REPLAY_SAME,
+        REPLAY,
+        "            isinstance(e, ToolFinished | ToolOutputStored) and e.call_id == call.id for e in ends\n",
+        "            _is_about(e, call.id) for e in ends\n",
+        "a healthy run with a payment that ran again after a time-out counts as changed",
+    ),
     # Layer 1: an agent whose process dies again and again.
     Mutant(
         "gets-further-and-is-given-up-on",
@@ -4878,6 +5017,30 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if done is None or done > time.time():\n            return len(starts)\n",
         "        if done is None or done > time.time():\n            return 0\n",
         "an agent that kills its process before its first reply is started again without an end",
+    ),
+    Mutant(
+        "gets-nowhere-and-a-scan-says-nothing",
+        GETS_FURTHER,
+        RECOVERY,
+        "        if self.limit is not None and not (self.only_asks and before <= self.limit):\n",
+        "        if self.limit is not None:\n",
+        "a run that only scans go on with is set aside, and nobody is asked what its agent did",
+    ),
+    Mutant(
+        "gets-nowhere-and-asks-for-ever",
+        GETS_FURTHER,
+        RECOVERY,
+        "        if self.limit is not None and not (self.only_asks and before <= self.limit):\n",
+        "        if self.limit is not None and not self.only_asks:\n",
+        "a run that kills its process as it asks kills each scan, without an end",
+    ),
+    Mutant(
+        "ended-since-and-kills-one-scan-more",
+        ENDED_SINCE,
+        RECOVERY,
+        "        and call.id not in state.outcome_requests\n",
+        "",
+        "a run that was asked about already, and kills its scans, is set aside one death too late",
     ),
     Mutant(
         "ended-since-and-nobody-reads-it",

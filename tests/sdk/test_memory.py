@@ -1774,6 +1774,60 @@ async def test_cancel_set_while_the_recall_runs_stops_the_run_at_once():
     assert isinstance(started, RunStarted) and started.input == unavailable_block() + "hi"
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_a_thread_may_set_the_cancel_while_the_recall_runs(debug):
+    """asyncio.Event is for one thread: a run that waited for it was not woken by a thread that set it, and in asyncio's debug mode ``set()`` raised there. So the run only looks at it."""
+    raised: list[BaseException] = []
+
+    async def stopped() -> StopReason | None:
+        memory, cancel = HangingRecall(), asyncio.Event()
+
+        def stop() -> None:
+            try:
+                cancel.set()
+            except BaseException as exc:
+                raised.append(exc)
+
+        agent = Agent("fake", provider=FakeLLM())
+        async with asyncio.timeout(TIMEOUT_S):
+            run = MemoryContext(memory).arun(agent, "hi", group="acme", cancel=cancel)
+            task = asyncio.create_task(run)
+            await memory.entered.wait()
+            await asyncio.to_thread(stop)
+            return (await task).stop_reason
+
+    ended: list[StopReason | None] = []
+    runs = threading.Thread(target=lambda: ended.append(asyncio.run(stopped(), debug=debug)))
+    runs.daemon = True  # a run that hangs does not hang the tests
+    runs.start()
+    runs.join(3 * TIMEOUT_S)
+    assert ended == [StopReason.CANCELLED] and raised == []
+
+
+async def test_a_cancel_that_belongs_to_another_loop_costs_the_run_no_memory():
+    """An event belongs to the loop that waits for it first. Waiting for it here failed at once, which read as a memory that did not answer: the run started without its facts."""
+
+    class Slow(Spy):
+        async def recall(self, *args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.05)
+            return await super().recall(*args, **kwargs)
+
+    memory, cancel = Slow(await seeded_memory()), asyncio.Event()
+
+    async def waits_for_it() -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await cancel.wait()
+
+    await asyncio.to_thread(asyncio.run, waits_for_it())
+    async with asyncio.timeout(TIMEOUT_S):
+        result = await MemoryContext(memory).arun(
+            Agent("fake", provider=FakeLLM(reply("hi"))), QUESTION, group="acme", cancel=cancel
+        )
+    started = result.events[0]
+    assert isinstance(started, RunStarted) and unavailable_block() not in str(started.input)
+
+
 async def test_cancel_set_before_the_run_starts_skips_the_recall():
     spy, cancel = Spy(await seeded_memory()), asyncio.Event()
     cancel.set()

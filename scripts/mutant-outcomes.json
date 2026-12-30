@@ -187,13 +187,33 @@
     "result": "killed",
     "fingerprint": "5ac41bb18a5b680c"
   },
+  "cancel-asks-about-the-calls-that-will-not-run": {
+    "result": "killed",
+    "fingerprint": "9e2846faf0ea4c1a"
+  },
   "cancel-ends-the-agent-before-its-caller-says-so": {
     "result": "killed",
     "fingerprint": "81cd4b934ef1308a"
   },
+  "cancel-is-over-once-its-event-is-cleared": {
+    "result": "killed",
+    "fingerprint": "4cd00d2d9d44f455"
+  },
   "cancel-is-read-after-the-step": {
     "result": "killed",
     "fingerprint": "d65ac01c681f6907"
+  },
+  "cancel-is-waited-for": {
+    "result": "killed",
+    "fingerprint": "9baa1e57764fd0ab"
+  },
+  "cancel-just-before-the-task-ends-is-lost": {
+    "result": "killed",
+    "fingerprint": "aa682361ff4e4cc2"
+  },
+  "cancel-of-a-short-step-cuts-off-the-observer": {
+    "result": "killed",
+    "fingerprint": "16fed8b2e39c4160"
   },
   "cancel-of-the-caller-is-lost-in-a-copy": {
     "result": "killed",
@@ -210,6 +230,18 @@
   "cancel-of-the-caller-is-read-one-level-up-only": {
     "result": "killed",
     "fingerprint": "26204382611f7fc5"
+  },
+  "cancel-of-the-task-a-second-time-lets-the-run-go": {
+    "result": "killed",
+    "fingerprint": "21b39c6d8c357456"
+  },
+  "cancel-of-the-task-lets-the-run-go-too-soon": {
+    "result": "killed",
+    "fingerprint": "8adeb17ffcd2c9f5"
+  },
+  "cancel-reads-the-log-back-only-once": {
+    "result": "killed",
+    "fingerprint": "e5624bdb53d12230"
   },
   "cancel-that-cannot-be-written-ends-the-arun": {
     "result": "killed",
@@ -631,6 +663,10 @@
     "result": "killed",
     "fingerprint": "64e9e4844780fd02"
   },
+  "ended-since-and-kills-one-scan-more": {
+    "result": "killed",
+    "fingerprint": "aa4f82c21bf1dbbd"
+  },
   "ended-since-and-nobody-reads-it": {
     "result": "killed",
     "fingerprint": "6b48d1e279c1a69f"
@@ -842,6 +878,14 @@
   "gets-further-and-is-given-up-on": {
     "result": "killed",
     "fingerprint": "0ad149e0d3975ec5"
+  },
+  "gets-nowhere-and-a-scan-says-nothing": {
+    "result": "killed",
+    "fingerprint": "630701d3c3c19f77"
+  },
+  "gets-nowhere-and-asks-for-ever": {
+    "result": "killed",
+    "fingerprint": "7da9e479addc4a28"
   },
   "gets-nowhere-and-is-started-for-ever": {
     "result": "killed",
@@ -1543,6 +1587,10 @@
     "result": "killed",
     "fingerprint": "2befaa935d5ac3e0"
   },
+  "replay-does-not-ask-who-writes-the-cancel": {
+    "result": "killed",
+    "fingerprint": "2f774528af919d11"
+  },
   "replay-forgets-a-cancel": {
     "result": "killed",
     "fingerprint": "ac94f57063443ac2"
@@ -1551,6 +1599,18 @@
     "result": "killed",
     "fingerprint": "ed00e01d07e798e8"
   },
+  "replay-keeps-the-next-call-from-starting": {
+    "result": "killed",
+    "fingerprint": "3a0523cbb2b5a9f6"
+  },
+  "replay-lets-a-cancelled-run-pause": {
+    "result": "killed",
+    "fingerprint": "ca5086480fd1fec3"
+  },
+  "replay-lets-a-person-be-asked-first": {
+    "result": "killed",
+    "fingerprint": "a4574352f525ecb3"
+  },
   "replay-loses-a-stored-output": {
     "result": "killed",
     "fingerprint": "ce491cd88f445b66"
@@ -1558,6 +1618,18 @@
   "replay-runs-the-tools": {
     "result": "killed",
     "fingerprint": "36da98d49ebe9ddf"
+  },
+  "replay-takes-the-second-try-for-the-first": {
+    "result": "killed",
+    "fingerprint": "fed9a945cdc595a1"
+  },
+  "replay-takes-the-wait-of-all-for-that-of-the-first": {
+    "result": "killed",
+    "fingerprint": "f3f02b50941efa6c"
+  },
+  "replay-tells-each-process-of-the-cancel": {
+    "result": "killed",
+    "fingerprint": "3feb6080f438ccc2"
   },
   "reserved-a-lost-attempt-costs-nothing": {
     "result": "killed",

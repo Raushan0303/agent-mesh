@@ -386,7 +386,9 @@ ended refuses a raise of its own. A cancel of your run ends it too.
 
 A process that dies while the other agent works does not end that work: the next `arun` or `scan` of
 your run goes on with it, however often that happens, as long as the agent gets something done in
-between. After 3 starts in a row with nothing done, your run pauses with `outcome_unknown`.
+between. After 3 starts in a row with nothing done, your run pauses with `outcome_unknown`. When the
+agent only reads, there is nothing to ask a person: `scan` then sets your run aside with a WARNING, it
+stays open with `stop_reason` None, and `recovery.set_aside(journal)` lists it.
 
 Do not write this tool by hand as `return (await billing.arun(task)).answer`. When billing pauses,
 or its provider is down, or its budget runs out, `answer` is `None`. The model reads `null` and asks
@@ -1083,8 +1085,9 @@ from where it stopped. When `result.waiting_children` is not empty, it is anothe
 
 To stop a run yourself, give `arun` an `asyncio.Event` as `cancel=` and set it. What is running ends
 and keeps its result, nothing new starts, and the run ends with `cancelled`, and its agents
-(`as_tool`) too. The cancel counts from the moment the log holds it, as `cancel_requested`: at once
-while a step is at work, or within a second when another thread sets the event. After a crash, `scan`
+(`as_tool`) too. Any thread may set the event. Leave it set until `arun` returns, and give a run that
+starts later an event of its own. The cancel counts from the moment the log holds it, as
+`cancel_requested`: within about 0.05 seconds while a step is at work. After a crash, `scan`
 or `arun` then ends the run and starts nothing. If the process died before that, nobody knows of the
 cancel, and `scan` goes on with the run. When that matters, store the wish yourself before you set the
 event. After a restart, and before the first `scan`, call `arun(run_id=..., cancel=event)` with an

@@ -40,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, time
 from typing import Any
 
-from .._controls import Decision
+from .._controls import Decision, until_set
 from ..agent import Agent
 from ..errors import ConfigError, ReplayError
 from ..events import RunStarted
@@ -273,8 +273,9 @@ class MemoryContext:
         recall = loop.create_task(self._facts(query, group))
         recall.add_done_callback(_retrieve)
         waiting: set[asyncio.Future[Any]] = {recall}
-        if cancel is not None:
-            waiting.add(loop.create_task(cancel.wait()))
+        told = None if cancel is None else loop.create_task(until_set(cancel))
+        if told is not None:
+            waiting.add(told)
         try:
             done, _ = await asyncio.wait(
                 waiting, timeout=self.recall_timeout_s, return_when=asyncio.FIRST_COMPLETED
@@ -282,7 +283,7 @@ class MemoryContext:
         finally:  # also when the caller itself is cancelled: nothing is left waiting
             for task in waiting:
                 task.cancel()
-        if cancel is not None and cancel.is_set():
+        if told in done or (cancel is not None and cancel.is_set()):
             return None  # the run stops as cancelled at its first step: no facts are needed
         if recall not in done:
             late = f"memory did not answer within {self.recall_timeout_s:g} seconds"
