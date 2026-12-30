@@ -8,7 +8,7 @@ change is listed under "Unreleased".
 ### Changed: a cancel outlives its process, and a healthy agent is not given up on
 
 - A cancel (`arun(cancel=)`) that comes while a model call, a tool or an agent works is written to the log within about
-  0.05 seconds, as `cancel_requested`. Before, only the process knew of it until
+  0.05 seconds, as `cancel_requested` (longer while another record is being written). Before, only the process knew of it until
   the step ended: when it was killed first, a scan went on with the run, which could pay again. Now whoever goes on
   with the run ends it as `cancelled` and starts nothing new. The log of a run that calls an agent says it before that
   agent ends. A write that fails takes no result with it: a WARNING says so, and it is tried again. If the process died
@@ -18,15 +18,23 @@ change is listed under "Unreleased".
   caller may wait for it in another event loop: the run looks at it 20 times a second and never waits for it. Once it
   was seen set, clearing it changes nothing: leave it set until `arun` returns, and give the next run its own.
 - The same for `MemoryContext.arun(cancel=)` while it recalls. An event that another event loop had waited for made
-  the run start without its memory, with a WARNING that the memory had not answered.
+  the run start without its memory, with a WARNING that the memory had not answered. And an event that the app cleared
+  after the recall was given up for it let the run answer without its memory: now it ends as `cancelled`.
 - After a cancel `approve` is no longer asked about the other calls of that reply. They could not run any more.
 - `arun` waits for the write of a cancel before it lets go of the run, also when its task is cancelled (`task.cancel()`)
   once or more often meanwhile, and lets an `on_event` that is shown the cancel finish, as with any other record.
+- A program that sets the event and cancels its tasks right after leaves a log that says so. `arun` writes the cancel
+  before it lets go of the run, for 5 seconds at most, and a WARNING says when it could not. The result of a tool that
+  waits behind that write is stored too. README-meshloop.md shows such a program, and DESIGN.md says what a
+  second `task.cancel()` can still lose.
+- A sync tool may drive an agent in an event loop of its own (`asyncio.run`) and pass the cancel on. That raised a
+  `RuntimeError`, or hung in asyncio's debug mode.
 - A scan ends a run whose log says that it was cancelled also when the run, or an agent of it, waits for an approval or
   for the provider: nobody has to answer first.
 - A replay no longer compares where the log says `cancel_requested`, since the moment it is written depends on the
-  clock. It says "changed" when today's loop does not write it down at all, starts another call of that reply, pauses
-  all the same, or goes on after a restart. The rest of what the run did is compared as before.
+  clock. It says "changed" when today's loop does not write it down at all, starts another call of that reply or the
+  same one again, pauses all the same, leaves the run open, or goes on after a restart. DESIGN.md says what it
+  cannot tell. The rest of what the run did is compared as before.
 - A run whose agent (`as_tool`) was cut off 3 times paused with `outcome_unknown`, although the agent got further each
   time: 3 deploys during a long task were enough. Now a start after which the agent, or an agent of its own, got
   something done (a reply, a result, a person's part) does not count. After 3 starts in a row with nothing done a

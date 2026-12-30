@@ -287,6 +287,8 @@ _RETRY_MAX_S = 30.0
 _sleep = asyncio.sleep  # how the agent waits between attempts; tests replace it
 # How often, at most, a run reads back whether a record landed that its cancel could not wait for.
 _READS_BACK = 5
+# How often an agent in another event loop looks whether the run that called it wrote its cancel down.
+_LOOK_THERE_S = 0.01
 # The generous defaults of two limits that used not to exist: long enough for a hook that asks a
 # slow service or a person at their desk, and as many calls as most APIs take from one client.
 HOOK_TIMEOUT_S = 600.0
@@ -1151,23 +1153,31 @@ class Agent:
         * ``cancel``: set the event to stop the run cleanly before its next step, or before
           the next call of a reply starts (the first one too, when a ``before_tool`` hook was
           still being asked): a call that is running ends and keeps its result, and those
-          that wait their turn never start (``stop_reason="cancelled"``). With
+          that wait their turn never start (``stop_reason="cancelled"``). One whose
+          ``tool_started`` is being written just then still runs. With
           ``sequential_side_effects=False`` the calls of a reply start together, so few are
-          left to stop. A call cut off with an unknown outcome comes first:
-          the run writes that a cancel is waiting, pauses for a person, and once every such
+          left to stop. A final reply that is on its way is kept: the run then ends with
+          ``answer``. A call cut off with an unknown outcome comes first:
+          the run writes that a cancel is waiting, pauses for a person
+          (``outcome_unknown``), and once every such
           call has a result it ends with ``cancelled`` without being cancelled again.
           Nobody is asked about the other calls of a reply either (``approve``).
           Any thread may set the event: the run only looks at it, and never waits for it. Leave
           it set until ``arun`` returns. Once a look has seen it set, clearing it changes nothing.
           A cancel counts from the moment the log holds it (``cancel_requested``), whoever goes
-          on with the run after a crash. While a step works that is within about 0.05 seconds; a
+          on with the run after a crash. While a step works that is within about 0.05 seconds, and
+          longer while another record is being written; a
           WARNING says when the write failed. If the process died before that, nobody knows of
           the cancel, and a recovery scan goes on with the run. So keep the wish in a store of
           your own, and after a restart, before the first scan, call
           ``arun(run_id=..., cancel=event)`` with the event already set.
           Cancelling the task instead (``task.cancel()``) stops at the next await and
           leaves the log open, like a crash: the run can be continued. A journal write in
-          flight is let finish first, however slow the disk, so the log and the run agree.
+          flight is let finish first, however slow the disk, so the log and the run agree. A
+          second ``task.cancel()`` ends that wait. A program that stops sets the event, waits
+          for as long as it can (the step at work may take any time), and then cancels the task:
+          a cancel that is not in the log yet is still written, for 5 seconds at most, and a
+          WARNING says when it is not.
         * ``raise_limits=RunLimits(budget_usd=2.0)`` raises limits of a run that exists, also of
           one that ended because it reached them (``budget``, ``max_turns``, ``context_full``,
           ``max_tool_calls``): it is open again and goes on from its log, so nothing is done
@@ -1244,10 +1254,9 @@ class Agent:
         async with self._lease(run_id), contextlib.AsyncExitStack() as on_leaving:
             run = await _Run.open(self, run_id)
             on_leaving.callback(run.name_unstored_costs)
-            if cancel is not None and not isinstance(cancel, _Cancel):
-                cancel = _Cancel(cancel)
-            run.cancel = cancel
+            run.cancel = cancel = None if cancel is None else _Cancel(cancel)
             run.note_above = parent._note_cancel if parent is not None else None
+            on_leaving.push_async_exit(run.note_cancel_when_cut)
             await run.begin(input, approvals, outcomes, raise_limits, parent)
             if opened is not None:
                 await opened(run)
@@ -3728,6 +3737,7 @@ class _Run:
         self.run_id = run_id
         self.state = _fold(records, run_id)
         self._seq = len(records)
+        self._loop = asyncio.get_running_loop()
         self._lock = asyncio.Lock()
         self._failed_write: BaseException | None = None
         self.started_here: set[str] = set()  # calls this drive has started (see _back_off)
@@ -3764,6 +3774,7 @@ class _Run:
         self._cancel_errors: list[Exception] = []  # of the observers that were shown the cancel
         self._only_waits = True  # the task of noting_cancel does: it can be stopped at once
         self._step_is_over = False  # so that task tries no failed write again
+        self._leaves_at: float | None = None  # see _time_left
         # Whether the log has to say that another arun went on with that turn (RunResumed). It
         # says so already after a pause.
         paused = bool(records) and isinstance(records[-1].event, RunPaused)
@@ -4080,7 +4091,29 @@ class _Run:
         ``run_resumed``. Not a recovery scan's pickup, which says the same, nor a pause that a
         crash had kept out of the log: that ``arun`` does nothing else. Both are stored before an
         observer's exception is raised: one that fails each time would else let every ``arun``
-        store no more than that it went on."""
+        store no more than that it went on.
+
+        A ``task.cancel()`` that comes while what a tool did waits for its turn, behind the write of
+        a cancel or while that one is read back, must not lose it. So the turn is waited for as well,
+        for ``_time_left``, and a write that began as long as any other (``_store``)."""
+        result = isinstance(event, ToolFinished | ToolOutputStored)
+        if not result or not (self._lock.locked() or self._unsure is not None):
+            await self._append_in_turn(event, hook_errors)
+            return
+        turn = asyncio.create_task(self._append_in_turn(event, hook_errors))
+        try:
+            await asyncio.shield(turn)
+        except asyncio.CancelledError:
+            while not turn.done():
+                left = self._time_left()
+                if not left:
+                    turn.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({turn}, timeout=left or None)
+            _ = turn.cancelled() or turn.exception()  # the cancel is what the caller hears of
+            raise
+
+    async def _append_in_turn(self, event: Event, hook_errors: list[Exception] | None) -> None:
         async with self._lock:  # concurrent tool calls append one at a time, in seq order
             await self._append(event, hook_errors)
 
@@ -4146,10 +4179,11 @@ class _Run:
         is shown it (``on_event``) too, as with any other record. When the step ``raised``, the run
         decides nothing more, so a cancel that came since the last look is written now.
 
-        Cancelling the task (``task.cancel()``) cuts off an observer, and never the write: it would
+        Cancelling the task (``task.cancel()``) cuts off an observer, and not the write: it would
         land once the lease is free, in the middle of what the next ``arun`` writes. A second such
-        cancel does not end that wait either, as it does for other writes (``_store``), but then it
-        takes no longer than a thread waits for one."""
+        cancel does not end that wait either, as it does for other writes (``_store``), but it takes
+        no longer than ``_time_left``. One that waits behind the step's own write is stopped, and
+        ``note_cancel_when_cut`` writes it."""
         self._step_is_over = True
         cut = isinstance(raised, asyncio.CancelledError)
         if self._only_waits and raised is not None and _is_set(cancel):
@@ -4157,24 +4191,63 @@ class _Run:
             watcher = asyncio.create_task(self._note_when_it_comes(cancel))
         elif cut or self._only_waits:
             watcher.cancel()
-        cancelled: asyncio.CancelledError | None = None
-        until: float | None = None
-        while not watcher.done():
-            left = None if until is None else until - time.monotonic()
-            if left is not None and left <= 0:
-                watcher.cancel()  # so it lets go of the write
-                break
-            try:
-                await asyncio.wait({watcher}, timeout=left)
-            except asyncio.CancelledError as exc:
-                if cut and not self.state.cancel_requested:
-                    until = until or time.monotonic() + _STORE_WAIT_S
-                else:
-                    watcher.cancel()
-                cancelled, cut = exc, True
+        cancelled = await self._let_finish(watcher, cut=cut)
         if cancelled is not None:
             raise cancelled
-        return None if watcher.cancelled() else watcher.exception()
+        let_go = not watcher.done() or watcher.cancelled()
+        return None if let_go else watcher.exception()
+
+    def _time_left(self) -> float:
+        """How long an ``arun`` whose task was cancelled may still wait for its log to hold what must
+        be in it: as long as a tool's thread waits for a write, counted from the first time."""
+        now = time.monotonic()
+        self._leaves_at = self._leaves_at or now + _STORE_WAIT_S
+        return max(0.0, self._leaves_at - now)
+
+    async def _let_finish(
+        self, noting: asyncio.Task[None], *, cut: bool
+    ) -> asyncio.CancelledError | None:
+        """Wait for the task that writes the cancel, once the task of this ``arun`` was cancelled
+        (``cut``) no longer than ``_time_left``. Returns a ``task.cancel()`` that came meanwhile."""
+        cancelled: asyncio.CancelledError | None = None
+        while not noting.done():
+            left = self._time_left() if cut else None
+            if left == 0:
+                noting.cancel()  # so it lets go of the write
+                break
+            try:
+                await asyncio.wait({noting}, timeout=left)
+            except asyncio.CancelledError as exc:
+                if not cut or self.state.cancel_requested:
+                    noting.cancel()  # cuts off an observer: _store lets the write finish
+                cancelled, cut = exc, True
+        return cancelled
+
+    async def note_cancel_when_cut(
+        self, kind: object, raised: BaseException | None, traceback: object
+    ) -> None:
+        """The last thing before the lease is let go. A program that stops sets ``cancel`` and then
+        cancels the task, which can come before the log holds the cancel: between two steps, or while
+        it waits behind the write of one. Then it is written now, for ``_time_left`` at most."""
+        state, cancel = self.state, self.cancel
+        if (
+            isinstance(raised, asyncio.CancelledError)
+            and cancel is not None
+            and cancel.is_set()
+            and state.started is not None
+            and state.finished is None
+            and not state.cancel_requested
+        ):
+            self._step_is_over = False  # so a write that fails is tried again
+            await self._let_finish(asyncio.create_task(self._note_when_it_comes(cancel)), cut=True)
+            if not state.cancel_requested:
+                logger.warning(
+                    "run %r was told to stop and its task was cancelled before its log could say so. "
+                    "Whoever goes on with it, a recovery scan too, does not know of the cancel: call "
+                    "arun(run_id=..., cancel=event) with the event set before the next scan",
+                    self.run_id,
+                )
+        self.cancel = None  # an agent that a tool's thread still drives writes nothing here now
 
     async def _note_when_it_comes(self, cancel: asyncio.Event) -> None:
         await self.agent._until_set(cancel)
@@ -4196,6 +4269,8 @@ class _Run:
         the record landed."""
         if not _is_set(self.cancel):
             return True  # a tool of your own stopped the agent it runs, and not this run
+        if asyncio.get_running_loop() is not self._loop:
+            return await self._note_cancel_there()
         if self.note_above is not None:
             await self.note_above()
         async with self._lock:
@@ -4221,6 +4296,22 @@ class _Run:
                     )
                 return False
         return True
+
+    async def _note_cancel_there(self) -> bool:
+        """``note_cancel`` for an agent that a tool drives in an event loop of its own
+        (``asyncio.run`` in a sync tool): only this run's loop may take its lock and write to its log.
+        That loop may be closed, or busy with a call that blocks it, so the agent waits no longer than
+        a tool's thread does for a write. This run writes the cancel down by itself as well."""
+        noting = self.note_cancel()
+        try:
+            there = asyncio.run_coroutine_threadsafe(noting, self._loop)
+        except RuntimeError:  # closed: nobody writes to this log any more
+            noting.close()
+            return True
+        until = time.monotonic() + _STORE_WAIT_S
+        while not there.done() and time.monotonic() < until:  # noqa: ASYNC110 (as in until_set)
+            await asyncio.sleep(_LOOK_THERE_S)
+        return there.done() and not there.cancelled() and there.result()
 
     async def _look_for_the_cancel(self, unsure: Record, *, patient: bool) -> None:
         """Whether a record whose write failed is in the log all the same: then the state moves on,

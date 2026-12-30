@@ -41,7 +41,7 @@ from datetime import UTC, datetime, time
 from typing import Any
 
 from .._controls import Decision, until_set
-from ..agent import Agent
+from ..agent import Agent, _Cancel
 from ..errors import ConfigError, ReplayError
 from ..events import RunStarted
 from ..guard import MEMORY_SOURCE, Outside, RunInput, split_outside
@@ -254,6 +254,7 @@ class MemoryContext:
             )
         if raise_limits is not None:
             raise ValueError("a new run has no limits to raise: set them on the Agent")
+        cancel = None if cancel is None else _Cancel(cancel)  # the run sees what the recall saw
         composed = await self.compose(question, group=group, query=query, cancel=cancel)
         asked: RunInput = composed
         if _taints(parent) or not isinstance(input, str):  # each part keeps its own source

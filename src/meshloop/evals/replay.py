@@ -70,8 +70,10 @@ from ..agent import (
     CUT_BY_WINDOW,
     IDEMPOTENT_ATTEMPTS,
     Agent,
+    AwaitOutcome,
     CallModel,
     Hooks,
+    RunTools,
     SendBack,
     _finished_from,
     _plausible,
@@ -1018,7 +1020,7 @@ class _Tape(MemoryJournal):
         self.lost = False  # a result that this arun wrote is not in the log
         self._stored = 0  # so the replay's own log has fewer records than the arun thinks
         self.told = False  # the replay's own log says that the run was told to stop
-        self.counts_next: Callable[[], bool] = lambda: False  # see _Player._counts_next
+        self.waits_next: Callable[[], bool] = lambda: False  # see _Player._waits_next
         self._recorded = recorded
         self._cancel = cancel
         self.events: list[Event] = []
@@ -1028,7 +1030,7 @@ class _Tape(MemoryJournal):
         self.drive, self._to_set_aside = drive, to_set_aside
         if self.told:
             self._cancel.clear()  # whoever goes on with the run has nothing but its log
-        elif drive.start.compared in self._recorded.cancelled_from:
+        elif drive.start.compared in self._recorded.cancelled_from and not self._comes_later():
             self._cancel.set()
 
     @property
@@ -1045,12 +1047,17 @@ class _Tape(MemoryJournal):
         now = self.drive.start <= came < self.drive.end and len(self.events) <= at
         return self._recorded.events[len(self.events) : at] if now else None
 
+    def _comes_later(self) -> bool:
+        """Whether the cancel comes while the next step waits for something, and not before it. The
+        log is the same."""
+        return bool(self.events) and self.left_of_the_step() == [] and self.waits_next()
+
     async def append(self, run_id: str, record: Record) -> None:
         event, recorded = record.event, self._recorded
         reads_it = recorded.cancel is not None and recorded.cancel[1] == len(self.events)
         if isinstance(event, OutcomeRequested) and reads_it and not self.told:
             raise _Diverged(_NOT_TOLD)  # whoever goes on once a person answered has only the log
-        if isinstance(event, RunPaused) and self.told and not self.drive_is_over:
+        if isinstance(event, RunPaused) and self.told:  # the replay ends before one of the log
             raise _Diverged("pauses, though it was told to stop")
         if isinstance(event, ToolFinished) and self.never_does(event.call_id, event.turn):
             self.lost = True  # it had not come that far
@@ -1067,7 +1074,7 @@ class _Tape(MemoryJournal):
         if not recorded.compares(event):
             return
         self.events.append(event)
-        if self.left_of_the_step() == [] and (isinstance(event, ToolStarted) or self.counts_next()):
+        if self.left_of_the_step() == [] and (isinstance(event, ToolStarted) or self.waits_next()):
             return  # let through: the cancel came while that was at work (_Player._told_to_stop)
         after = recorded.events[len(self.events) : self.drive.end.compared]
         cancelled = bool(after) and len(self.events) in recorded.cancelled_from and not self.told
@@ -1133,7 +1140,7 @@ class _Player(Hooks):
         if was is not None and was.max_parallel_tools != agent.max_parallel_tools:
             self._fits_anew.update(tool.name for tool in agent.toolbox.tools())
         self.tape = _Tape(recorded, self._cancel)
-        self.tape.counts_next = self._counts_next
+        self.tape.waits_next = self._waits_next
         self.requests: list[ModelRequest] = []
         self.unpriced: list[int] = []
         self.counted = False
@@ -1169,7 +1176,7 @@ class _Player(Hooks):
             "hooks": (self,),
             "on_event": None,
             "on_delta": None,
-            "_back_off": _no_wait,
+            "_back_off": self._back_off,
             "_toolbox_for": self._toolbox_for,
             "_shown": self._shown,
             "_look": self._look,
@@ -1204,7 +1211,7 @@ class _Player(Hooks):
             self.tape.lost = False
             self._unspent = self._not_stored()
             try:
-                await self._agent.arun(
+                result = await self._agent.arun(
                     _input_of(recorded.started) if not done else None,
                     run_id=recorded.run_id,
                     cancel=self._cancel,
@@ -1227,6 +1234,8 @@ class _Player(Hooks):
                 if not self._ended_as_recorded():
                     return "goes no further: a call that the log holds next is not made"
             else:
+                if self.tape.told and not (result.finished or self.tape.drive_is_over):
+                    return "leaves the run open, though it was told to stop"
                 if len(self.tape.events) == done:
                     return None
             said = self._what_was_said_next()
@@ -1328,9 +1337,20 @@ class _Player(Hooks):
             for child in waits.children
         )
 
-    def _counts_next(self) -> bool:
-        """Whether the next step waits for the provider to count a request, which no log says."""
-        action = self._agent._decide(self._state(), cancelled=False)
+    def _waits_next(self, *, again: ToolCall | None = None) -> bool:
+        """Whether the next step waits for something that no log says: for the provider to count a
+        request, for a tool's check, or to start the call ``again``. A run that knows of the cancel
+        asks about all its cut-off calls, in order: so a check counts only when the log says next what it
+        found."""
+        state = self._state()
+        action = self._agent._decide(state, cancelled=False)
+        if isinstance(action, AwaitOutcome):
+            first = action.calls[0]
+            checks = self._tools.verifier(first.name) is not None
+            was_next = self.tape.next_place(first.id) == len(self.tape.events)
+            return checks and was_next and first.id not in state.outcome_requests
+        if isinstance(action, RunTools):
+            return again in action.calls
         return isinstance(action, CallModel) and action.count
 
     # ---- the model
@@ -1398,6 +1418,8 @@ class _Player(Hooks):
         """In the place of ``Toolbox.verify``: what the tool's check found then. None where the
         log holds no verdict (nobody asked, or a person had to say) and when today's tool has no
         check. The words do not count: the text of a result comes from the log (``_shown``)."""
+        if not self._cancel.is_set():  # one that came before this step, the step writes first
+            await self._told_to_stop(call=call)
         result = self._recorded.result(call)
         if self._tools.verifier(call.name) is None:
             return None
@@ -1482,8 +1504,17 @@ class _Player(Hooks):
         )
         if outcome.waiting is not None:
             self._came_back[call.id] = outcome.waiting.child
+        elif (
+            outcome.unknown and self.tape.left_of_the_step() == [] and self._waits_next(again=call)
+        ):
+            return outcome  # the cancel comes then
         await self._told_to_stop(call=call)
         return outcome
+
+    async def _back_off(self, run: _Run, call: ToolCall) -> None:
+        """In the place of ``Agent._back_off``: nobody is waiting at the other end, but a cancel can
+        come before the call starts again."""
+        await self._told_to_stop(call=call)
 
     async def _let_the_others_end(self, waits: Callable[[], bool]) -> None:
         """Let the calls that run next to this one go on while it ``waits`` and they do."""
@@ -1803,8 +1834,11 @@ class _Player(Hooks):
         crowded = places is not None and len(run.state.turns[turn - 1].calls) > places
         if as_then and crowded and self.tape.found_no_place(call.id, turn):
             return False
+        told = self.tape.told
         if not await Agent._announce(agent, run, call, turn, halted, errors, started):
             return False
+        if told and not isinstance(tool, AgentTool):  # that one first looks at its agent's log
+            raise _Diverged(f"starts {_name(call)}, though it was told to stop")
         if started is None and agent._most_of_tool(run.state, call):
             self._set_aside.add(call.id)
         return True
@@ -1875,7 +1909,7 @@ _CUT_OFF = ToolOutcome(output="", error=None, duration_ms=0.0, unknown=True)
 
 
 async def _no_wait(*_: object) -> None:
-    """In the place of ``Agent._back_off``: nobody is waiting at the other end."""
+    """In the place of what waits for others, or writes to their logs."""
 
 
 def _as_said(decided: ApprovalDecided) -> Approve | Deny:

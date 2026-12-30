@@ -78,6 +78,7 @@ from meshloop.recovery import (
 from meshloop.state import RunState, is_progress
 from meshloop.testing import call, calls, reply
 from meshloop.tools import idempotency_key
+from meshloop.verify import Verdict
 
 pytestmark = pytest.mark.asyncio
 
@@ -1347,6 +1348,34 @@ async def test_a_pickup_that_is_taken_back_hides_no_crash(open_journal):
     assert await scan(journal, [agent]) == []  # it raises, once the email's result is stored
     assert (await journal.load("run-1"))[-1].event.type == "tool_finished"
     await picked_up(journal, "run-1", PICKUP_LIMIT)
+    assert [found.run_id for found in await set_aside(journal)] == ["run-1"]
+
+
+@pytest.mark.proof(POISON)
+async def test_a_run_whose_check_kills_its_process_is_set_aside_at_the_limit():
+    """A run that has nothing to do but ask a person goes on once more than the limit says. This one
+    asks its tool's check first, and that can be what kills."""
+    journal = Mortal()
+    workers = Workers(journal)
+    looks: list[str] = []
+
+    async def check(_args: Any, ctx: ToolContext) -> Verdict | None:
+        looks.append(ctx.call_id)
+        await workers.die()
+        return None
+
+    @tool(side_effect=True, verify=check)
+    async def email(to: str) -> str:
+        """Send an email."""
+        await workers.die()
+        return "sent"
+
+    agent = Agent("m", provider=Model(), tools=[email], journal=journal)
+    await workers.run(lambda: agent.arun("email ada", run_id="run-1"))
+    for _ in range(PICKUP_LIMIT + 2):
+        async with asyncio.timeout(HANG_S):
+            await workers.run(lambda: scan(journal, [agent], outage_wait=0))
+    assert len(looks) == PICKUP_LIMIT and await counted(journal) == PICKUP_LIMIT
     assert [found.run_id for found in await set_aside(journal)] == ["run-1"]
 
 

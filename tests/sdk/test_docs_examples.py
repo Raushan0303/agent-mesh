@@ -23,6 +23,7 @@ import builtins
 import json
 import logging
 import re
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,9 @@ NOT_RUN: dict[str, str] = {
     "OpenTelemetryHooks(tracer_provider=provider": _NEEDS_A_COLLECTOR,
     "export_run(log, tracer_provider=provider": _NEEDS_A_COLLECTOR,
 }
+
+if sys.platform == "win32":
+    NOT_RUN["add_signal_handler(signal.SIGTERM"] = "asyncio has no signal handlers there"
 
 _FENCE = re.compile(r"^```python\n(.*?)^```", re.DOTALL | re.MULTILINE)
 _IMPORTS_MESHLOOP = re.compile(r"^\s*(from|import) meshloop\b", re.MULTILINE)
