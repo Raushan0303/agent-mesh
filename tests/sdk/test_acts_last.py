@@ -28,9 +28,10 @@ import pytest
 
 from meshloop import Agent, RunResult, StopReason, Tool, Toolbox, ToolCall, ToolContext, tool
 from meshloop.errors import ConfigError
+from meshloop.evals.replay import areplay
 from meshloop.journal import MemoryJournal
 from meshloop.testing import FakeLLM, call, calls, reply
-from meshloop.tools import _TOOL_CODE, FunctionTool, NothingDone, ToolOutcome
+from meshloop.tools import _TOOL_CODE, FunctionTool, NothingDone, OutcomeUnknown, ToolOutcome
 from meshloop.verify import Verdict, happened, still_unknown
 
 ONLY_WHEN_SAID = (
@@ -464,6 +465,82 @@ async def test_what_another_tool_says_is_about_that_tool(
     assert bank.done == ([] if acts_last else ["/charge"])
 
 
+def with_a_limit(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    async def limited(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("cents") == 100 or args == (100,):
+            raise NothingDone("over the limit")
+        return await fn(*args, **kwargs)
+
+    return limited
+
+
+def closed_today(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    async def closed(*args: Any, **kwargs: Any) -> Any:
+        raise NothingDone("over the limit")
+
+    return closed
+
+
+@pytest.mark.proof(ONLY_WHEN_SAID)
+@pytest.mark.parametrize("decorator", [with_a_limit, closed_today])
+@pytest.mark.parametrize("what", ["the tool", "another tool", "a helper"])
+@pytest.mark.asyncio
+async def test_a_decorator_speaks_for_the_tool_that_it_is_around(
+    decorator: Callable[..., Any], what: str
+) -> None:
+    """The decorator refuses, so the function inside is not in the traceback."""
+
+    async def fee_of(cents: int) -> str:
+        """Take a fee."""
+        return "ok"
+
+    async def looked_up(cents: int) -> str:
+        return "ok"
+
+    takes = FunctionTool(decorator(fee_of), side_effect=True)
+    helper = decorator(looked_up)
+
+    @tool(side_effect=True)
+    async def pay(cents: int) -> str:
+        """Pay."""
+        refused("/charge")
+        return str(await takes(cents))
+
+    @tool(side_effect=True)
+    async def checks(cents: int) -> str:
+        """Check, and pay."""
+        return str(await helper(cents))
+
+    made = {"the tool": takes, "another tool": pay, "a helper": checks}[what]
+    result = await outcome(made)
+    assert "over the limit" in result.output
+    if what == "a helper" and decorator is closed_today:
+        return  # it does not show which function it is around, and it is around a tool too
+    assert result.unknown is (what == "another tool")
+
+
+@pytest.mark.asyncio
+async def test_a_tool_made_of_the_invoke_of_another_one_says_nothing_for_that_one() -> None:
+    class Desk(Tool):
+        async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> str:
+            """Charge, and tell the crm."""
+            refused("/charge")
+            refused()
+            return "ok"
+
+    desk = Desk(name="desk", description="Pay.", parameters={"type": "object"}, side_effect=True)
+    FunctionTool(desk.invoke, name="again", acts_last=True)
+
+    @tool(acts_last=True)
+    async def pay(cents: int, ctx: ToolContext) -> str:
+        """Pay."""
+        return await desk.invoke({}, ctx)
+
+    assert (await outcome(pay)).unknown and bank.done == ["/charge"]
+
+
 @pytest.mark.asyncio
 async def test_a_tool_that_answers_for_another_one_is_believed() -> None:
     """It caught the other tool's failure, and says itself that nothing was done."""
@@ -668,6 +745,12 @@ async def test_a_tool_is_believed_in_whatever_way_it_was_made(made: Tool) -> Non
     assert result.error is not None and not result.unknown
 
 
+def with_code_of_its_own(fn: Any) -> Any:
+    """The tools that a factory makes share their code, and so they promise only what all of them say. The cases of a test do too."""
+    fn.__code__ = fn.__code__.replace()
+    return fn
+
+
 async def asks_a_clerk(outer: dict[str, bool], inner: dict[str, bool]) -> tuple[RunResult, Any]:
     """A run whose tool charges, and then calls a tool that asks an agent, which needs a yes. Returns how it stood first, and a function that gives the yes and goes on."""
     paid: list[int] = []
@@ -687,9 +770,7 @@ async def asks_a_clerk(outer: dict[str, bool], inner: dict[str, bool]) -> tuple[
         """Ask the clerk."""
         return await asked.invoke({"input": task}, ctx)
 
-    # The tools that a factory makes share their code, and so they promise only what all of them say.
-    ask.__code__ = ask.__code__.replace()
-    between = FunctionTool(ask, **inner)
+    between = FunctionTool(with_code_of_its_own(ask), **inner)
 
     async def desk(task: str, ctx: ToolContext) -> Any:
         """Charge, and ask the clerk."""
@@ -712,8 +793,16 @@ async def asks_a_clerk(outer: dict[str, bool], inner: dict[str, bool]) -> tuple[
 
 
 @pytest.mark.proof(NOT_AGAIN)
-@pytest.mark.parametrize("outer", [{"idempotent": True}, {"acts_last": True}])
-@pytest.mark.parametrize("inner", [{"idempotent": True}, {"acts_last": True}, {}])
+@pytest.mark.parametrize(
+    ("outer", "inner"),
+    [
+        ({"idempotent": True}, {"idempotent": True}),
+        ({"idempotent": True}, {"acts_last": True}),
+        ({"idempotent": True}, {}),
+        ({"acts_last": True}, {"acts_last": True}),
+        ({"acts_last": True}, {}),
+    ],
+)
 @pytest.mark.asyncio
 async def test_an_agent_behind_tools_of_your_own_still_waits_for_its_person(
     outer: dict[str, bool], inner: dict[str, bool]
@@ -729,8 +818,12 @@ async def test_an_agent_behind_tools_of_your_own_still_waits_for_its_person(
 @pytest.mark.proof(NOT_AGAIN)
 @pytest.mark.parametrize(
     ("outer", "inner"),
-    [({"side_effect": True}, {}), ({"idempotent": True}, {"side_effect": True})],
-    ids=["the first tool", "the one between"],
+    [
+        ({"side_effect": True}, {}),
+        ({"idempotent": True}, {"side_effect": True}),
+        ({"acts_last": True}, {"idempotent": True}),
+    ],
+    ids=["the first tool", "the one between", "one that says it had not acted"],
 )
 @pytest.mark.asyncio
 async def test_a_tool_that_acted_before_its_agent_waits_is_not_started_again(
@@ -740,10 +833,47 @@ async def test_a_tool_that_acted_before_its_agent_waits_is_not_started_again(
     caplog.set_level(logging.WARNING, "meshloop.tools")
     async with asyncio.timeout(TIMEOUT_S):
         paused, _ = await asks_a_clerk(outer, inner)
-    assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN
-    if "side_effect" in outer:
-        assert bank.done == ["/charge"]
-    assert "runs again" in caplog.text and "idempotent=True" in caplog.text
+    assert paused.stop_reason is StopReason.OUTCOME_UNKNOWN and bank.done == ["/charge"]
+    named = "desk" if "side_effect" in outer else "ask"
+    assert f"{named!r} may have acted" in caplog.text and "idempotent=True" in caplog.text
+
+
+@pytest.mark.parametrize("says_so", [True, False])
+@pytest.mark.parametrize("how", ["as it is", "in its own words"])
+@pytest.mark.asyncio
+async def test_an_idempotent_tool_is_not_started_again_for_one_that_may_not_be(
+    how: str, says_so: bool
+) -> None:
+    """It charges the card through another tool, and the answer is lost. A new start would charge it again, and the author of that other tool never said that it may."""
+
+    def charge(cents: int) -> str:
+        """Charge the card."""
+        refused("/charge")
+        refused("/slow")
+        return "ok"
+
+    charges = FunctionTool(with_code_of_its_own(charge), idempotent=says_so, side_effect=True)
+
+    @tool(idempotent=True)
+    def order(cents: int) -> str:
+        """Order."""
+        try:
+            return charges(cents)
+        except httpx.ReadTimeout as exc:
+            if how == "as it is":
+                raise
+            raise OutcomeUnknown("no order number came") from exc
+
+    model = FakeLLM(calls(call("order", {"cents": 5})), reply("done"))
+    agent = Agent("fake", provider=model, tools=[order], journal=MemoryJournal())
+    result = await agent.arun("go")
+    assert result.stop_reason is StopReason.OUTCOME_UNKNOWN
+    assert bank.done == ["/charge"] * (3 if says_so else 1)
+    assert ("another tool that it had called" in (result.error or "")) is not says_so
+    # The other tool is no reason to ask when nobody would have started this one again.
+    assert not (await outcome(FunctionTool(order.fn, side_effect=True))).asks
+    played = await areplay(agent, await agent.journal.load(result.run_id))
+    assert played.ok, played.text()
 
 
 @pytest.mark.proof(ONLY_WHEN_SAID)

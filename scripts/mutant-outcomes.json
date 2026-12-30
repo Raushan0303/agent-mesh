@@ -43,6 +43,22 @@
     "result": "killed",
     "fingerprint": "e201c5914f907a8f"
   },
+  "after-a-wait-a-cut-off-start-is-forgotten": {
+    "result": "killed",
+    "fingerprint": "f9e5ff8552f6630d"
+  },
+  "after-a-wait-a-key-has-no-age": {
+    "result": "killed",
+    "fingerprint": "2f51cc5d793ceb3d"
+  },
+  "after-a-wait-no-start-is-logged": {
+    "result": "killed",
+    "fingerprint": "68329a059017c816"
+  },
+  "after-an-old-wait-every-tool-starts": {
+    "result": "killed",
+    "fingerprint": "2e97947d9d17a756"
+  },
   "again-a-validators-message-is-sent": {
     "result": "killed",
     "fingerprint": "2e391a46a8d2031f"
@@ -1585,7 +1601,7 @@
   },
   "reserved-nobody-looks-at-the-others": {
     "result": "killed",
-    "fingerprint": "7280680b3ece3d95"
+    "fingerprint": "0c7cc71fd157c442"
   },
   "reserved-the-budget-does-not-count-it": {
     "result": "killed",
@@ -1774,6 +1790,10 @@
   "spent-below-one-level-only": {
     "result": "killed",
     "fingerprint": "b34a74af2d4d21d9"
+  },
+  "started-again-over-one-that-may-not-be": {
+    "result": "killed",
+    "fingerprint": "f683f379532e0666"
   },
   "stop-a-tools-stop-is-only-text": {
     "result": "killed",
@@ -1977,11 +1997,11 @@
   },
   "unclear-any-error-is-ordinary": {
     "result": "killed",
-    "fingerprint": "aea23d635fcad6be"
+    "fingerprint": "8d0d8c90447b4aae"
   },
   "unclear-later-attempt-settles-the-first": {
     "result": "killed",
-    "fingerprint": "7edaf42c75ae9fc1"
+    "fingerprint": "3bb035a2270f5d57"
   },
   "unclear-mcp-error-answer-is-ordinary": {
     "result": "killed",
@@ -2041,11 +2061,15 @@
   },
   "waits-by-the-word-of-the-first-tool": {
     "result": "killed",
-    "fingerprint": "079d223060f80421"
+    "fingerprint": "94e04a7f4a0ef6c5"
+  },
+  "waits-for-one-that-had-acted-behind-one-that-acts-last": {
+    "result": "killed",
+    "fingerprint": "7e057d025650730e"
   },
   "waits-whatever-the-tool-had-done": {
     "result": "killed",
-    "fingerprint": "1dedc1e88f220618"
+    "fingerprint": "778d6200bfb8758f"
   },
   "worked-out-a-repeat-explains": {
     "result": "killed",

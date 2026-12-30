@@ -249,6 +249,8 @@ class RunState:
     # For a cut-off call that runs an agent: how many of its starts, the last ones in a row, came to
     # nothing. That is in the agent's log, so whoever drives the run looks it up and keeps it here.
     in_vain: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+    # The starts of a call (the first is 1) that ended because an agent it had asked was not over.
+    waited_starts: dict[str, set[int]] = field(default_factory=dict)
     requested: dict[str, ApprovalRequested] = field(default_factory=dict)
     decisions: dict[str, bool] = field(default_factory=dict)
     decided: dict[str, ApprovalDecided] = field(default_factory=dict)  # with note, retry, by
@@ -464,8 +466,6 @@ class RunState:
                 self.started_calls[event.call_id] = event
                 self.attempts[event.call_id] += 1
                 self.in_vain.pop(event.call_id, None)  # it was counted without this one
-                self.child_waits.pop(event.call_id, None)
-                self.child_holds.pop(event.call_id, None)
                 self._hold(event.call_id, event.reserved_usd)
             case ToolReserved():
                 self._hold(event.call_id, event.reserved_usd)
@@ -494,6 +494,8 @@ class RunState:
             case ChildrenWaiting():
                 self.child_waits = {child.call_id: child for child in event.children}
                 for child in event.children:
+                    if start := self.attempts[child.call_id]:
+                        self.waited_starts.setdefault(child.call_id, set()).add(start)
                     self.child_holds.pop(child.call_id, None)
                     if child.holds_usd is not None:
                         self.child_holds[child.call_id] = child.holds_usd
@@ -563,9 +565,12 @@ class RunState:
 
     def _hold(self, call_id: str, reserved: float | None) -> None:
         """An attempt of the call begins, which can cost ``reserved`` (None: nobody said). If there
-        was one before it, nobody saw how that ended."""
+        was one before it, nobody saw how that ended, unless it ended in a wait for an agent: then
+        what it had spent is in the log. That wait is over."""
         lost = self._tool_holds.pop(call_id, None)
-        if lost is not None:
+        waited = self.child_waits.pop(call_id, None) is not None
+        self.child_holds.pop(call_id, None)
+        if lost is not None and not waited:
             self._lost_tool_cost += lost.left
         if reserved is not None:
             self._tool_holds[call_id] = _Hold(reserved)
@@ -937,10 +942,15 @@ class RunState:
             c.id in self.started_calls and call_signature(c) == signature for c in turn.calls
         )
 
+    def starts_without_a_wait(self, call_id: str) -> int:
+        """How many starts of a call did not end in a wait for an agent that it had asked."""
+        return self.attempts[call_id] - len(self.waited_starts.get(call_id, ()))
+
     def starts_in_vain(self, call_id: str) -> int:
-        """How many starts of a cut-off call count toward the limit: every one, but for an agent
-        only those since it last got something done (``in_vain``)."""
-        return self.in_vain.get(call_id, self.attempts[call_id])
+        """How many starts of a cut-off call count toward the limit: every one that did not end in a
+        wait for an agent, but for an agent only those since it last got something done
+        (``in_vain``)."""
+        return self.in_vain.get(call_id, self.starts_without_a_wait(call_id))
 
     def cut_off_calls(self) -> tuple[ToolCall, ...]:
         """Calls that were started but have no result: a crash or a timeout cut them off,

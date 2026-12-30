@@ -61,6 +61,7 @@ from .._copies import first_copies
 from .._shares import NOTHING, Share
 from .._subagent import AgentTool, _cancelled
 from ..agent import (
+    _CALLED_ANOTHER,
     _MAX_COUNT,
     _OLD_COPY,
     _STILL_RUNNING,
@@ -1146,6 +1147,8 @@ class _Player(Hooks):
             "_leave_agent": _no_wait,  # what it counted is in the log
             "_put_off_again": _no_wait,  # it writes to the agent's own log
             "_key_too_old": self._key_too_old,
+            "_starts_over": self._starts_over,
+            "_still_waits": _no_wait,  # the log says when it went on
             "_count_starts": self._count_starts,
             "_send_back": self._send_back,
             "_store_late_costs": self._store_late_costs,
@@ -1337,6 +1340,15 @@ class _Player(Hooks):
         # The agent had no try left, and today's has: that is a difference.
         return again if self._was is not None and tried >= self._was.output_retries else None
 
+    def _starts_over(self, run: _Run, call: ToolCall) -> bool:
+        """In the place of ``Agent._starts_over``. Logs written before a waiting call went on with a
+        start of its own do not have one."""
+        if isinstance(self._tools.get(call.name), AgentTool):
+            return False
+        if isinstance(self.tape.next_of(call.id), ToolStarted | OutcomeRequested):
+            return True
+        return self._recorded.reserved_in(self.tape.drive, call.id) is not None
+
     def _key_too_old(self, state: RunState, call: ToolCall, key: str, now: float | None) -> bool:
         """In the place of ``Agent._key_too_old``. The clock of the recorded run is gone, so
         what the loop then did about the key says how old it was."""
@@ -1428,7 +1440,9 @@ class _Player(Hooks):
             spent = self._spent_before_the_result(call)
             return dataclasses.replace(_CUT_OFF, waiting=ChildWaits(ours), spent_before=spent)
         if self._cut_off(call):
-            return _CUT_OFF
+            # Another tool that it had called may not run twice, so it was not started again.
+            asks = isinstance(event, OutcomeRequested) and _CALLED_ANOTHER in (event.note or "")
+            return dataclasses.replace(_CUT_OFF, asks=asks)
         result = self._recorded.result(call)
         refused = _refused(tool, call, ctx)
         if refused is not None and (result is None or result.error != "bad_arguments"):

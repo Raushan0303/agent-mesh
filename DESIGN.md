@@ -408,7 +408,8 @@ The bound has limits, and they are stated here:
   cost is counted before the next one starts (`tool_reserved`, or `tool_started` for a side effect),
   and they pass the budget by one call at most. An attempt whose end nobody saw (a crash, a timeout)
   stays counted at its most, or at what it reported when that is more. This is careful: the attempt
-  may have cost less. Proof: "a call whose tool says the most it can cost counts for that until it
+  may have cost less. One that ended because its agent waits for somebody has reported all it spent,
+  so nothing more stays counted when the call starts again. Proof: "a call whose tool says the most it can cost counts for that until it
   has ended, so a crash in it, or calls beside it, pass the budget by at most one such call". A tool
   that spends more than it said is logged as a WARNING, and the bound is off by the difference.
 - A paid tool that says no such amount leaves nothing behind for what it had not yet reported when
@@ -1459,18 +1460,33 @@ server says is a proof only for a tool that says that its one act is its last st
     have promised to act last. The same goes for the error that an error of the tool's own was raised
     `from`. The traceback says which tools these were: meshloop knows the functions that are tools by
     their code. One function that is two tools has promised only what both say, and so have the tools that
-    a factory makes of one inner function, also those that are gone. That can only make a run ask when it
-    need not have. A helper, or a method of another `Tool` that is not its `invoke`, speaks for the tool
+    a factory makes of one inner function, also those that are gone. That can make a run ask, or start an
+    idempotent call again, when it need not have. A helper, or a method of another `Tool` that is not its `invoke`, speaks for the tool
     that calls it. Missed are a tool that had
     returned something which failed later (an async generator, a task), and an exception that was
     raised again without its traceback, or by two threads at once: make a new one each time.
+  - A decorator is part of the tool that it is around. meshloop finds that tool in the decorator's own
+    variables. One that does not use the function it is around at all is taken for a tool as soon as it
+    is around one.
   - An agent that waits for a person is no failure, and its caller waits too, with a tool of your own
-    between them as well. But a call that waits starts again from the top when the run goes on. So every
-    tool on the way must say that it may (`idempotent`, `acts_last`, or no side effect); if one does not,
-    the outcome is unknown. Before, a tool that charged a card and then asked an agent charged it again each
-    time somebody looked at the run. Proof: "a tool that had acted before the agent it asked waits for
-    a person is not started again: the run asks what happened, unless every tool on the way may run
-    twice".
+    between them as well. But such a tool starts again from the top when the run goes on. So every tool
+    on the way must say that it may (`idempotent`, `acts_last`, or no side effect), and when yours says
+    `acts_last`, so must each one that it called. If one does not, the outcome is unknown. Before, a tool
+    that charged a card and then asked an agent charged it again each time somebody looked at the run.
+    Proof: "a tool that had acted before the agent it asked waits for a person is not started again: the
+    run asks what happened, unless every tool on the way may run twice".
+  - That start is one like any other: it is in the log (`tool_started`) before the tool runs, so from
+    then on the log no longer says that the call waits. A crash or a lost answer after it is a question
+    to a person, the age of the key counts, and an idempotent tool has three tries. Before, the log had
+    no such start, and whatever happened after the wait was read as the wait: a tool that charged after
+    a person's yes charged once more at each `arun`. While the agent's log says that it still waits for a
+    person, the tool is not started at all. Only an agent with a journal of its own has to be asked by
+    the tool each time. Proof: "a tool of your own that had waited for an agent goes on with a new
+    start in the log, so what it does after the wait is done once: a crash or a lost answer there is a
+    question to a person".
+  - An idempotent tool is not started again when the failure came out of a tool that it had called, and
+    that one may not run twice: a person is asked at once. After a crash or a timeout nobody knows which
+    tool was at work, so there the word of the first one counts.
   - An MCP tool needs no flag: it knows by itself whether the server refused the call, and then it raises
     `NothingDone`. A call is one request; only when the server no longer knows the session, and so did
     not read the call, is it sent again.
@@ -1628,8 +1644,9 @@ A child's run ends the call in one of these ways:
   already says, or will say: as long as the child's run is open, a report about the call
   (`outcomes=`) is a `ValueError` that names the run. "It did not pay" can be true now and false a
   moment later, since a scan goes on with the child. Continue the child, or cancel it. A poll that
-  finds nothing new writes nothing, and is not counted as a start of the call. Several children can
-  wait at once: a person's answer comes before a provider's return.
+  finds nothing new writes nothing, and is not counted as a start of the call. A tool of your own
+  that had asked an agent does go on with a new start ([Side effects](#side-effects-and-crashes)).
+  Several children can wait at once: a person's answer comes before a provider's return.
 - **It used up what the parent gave it** of the parent's budget. There is no result either. The call
   stays open, and the parent goes on with the same run once it has more to give (see **Money**).
 - **It ended without an answer** (a limit of its own, an error, a refusal). The model reads an
@@ -2975,6 +2992,7 @@ survives means a weak test: the test is strengthened until it dies, never the mu
 | What only looks like such a proof is none ([Side effects](#side-effects-and-crashes)) | a request that failed after a redirect or that its SDK had sent before, a group of failed tasks, and a file error that is not about one operation of the tool's own are not read as proof that nothing was done |
 | A proof is about one step, and the call may have done another ([Side effects](#side-effects-and-crashes)) | a refusal or a failed connection is an ordinary error of a side effect only when the tool says that its one act is its last step (acts_last=True); of any other tool it leaves the outcome unknown, however the tool is written |
 | A call that waits for its agent starts again, and only if it may ([Side effects](#side-effects-and-crashes)) | a tool that had acted before the agent it asked waits for a person is not started again: the run asks what happened, unless every tool on the way may run twice |
+| What a tool does after such a wait is done once ([Side effects](#side-effects-and-crashes)) | a tool of your own that had waited for an agent goes on with a new start in the log, so what it does after the wait is done once: a crash or a lost answer there is a question to a person |
 | A cut-off call runs again only while its receiver remembers its key ([Side effects](#side-effects-and-crashes)) | a cut-off call is not run again once its receiver may have forgotten the call's idempotency key: the run asks a person instead |
 | A decision belongs to one run, and never changes ([Approvals](#approvals)) | a decision belongs to one run's log and can be repeated but never changed |
 | A tool's failure becomes a result and does not stop the run, apart from the known limit in [Tools](#tools) | a tool's failure becomes an error result the model can read |

@@ -20,7 +20,8 @@ the run id and the run's nonce (``run_trace_id``)::
     run                     the root: zero-length, at the run's start
       invoke_agent          segment 1: the run, until it pauses, its provider fails, or it ends
         chat <model>            one per model request: answered, failed, or cut off
-        execute_tool <tool>     one per tool result, and one per attempt that was cut off
+        execute_tool <tool>     one per tool result, and one per attempt that was cut off or
+                                ended in a wait for an agent that the tool had asked
                                 (and one for money that a call reports after its result)
       invoke_agent          segment 2: the run after a person answered
         ...
@@ -95,7 +96,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from queue import SimpleQueue
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, TypeVar, assert_never
@@ -279,6 +280,9 @@ _COMPACTION = "meshloop.compaction"
 _COMPACTED_THROUGH = "meshloop.compaction.through_turn"
 _ATTEMPT = "meshloop.tool.attempt"
 _COST_UNKNOWN = "meshloop.tool.cost_unknown"  # it spent money, and could not say how much
+# On the span of an attempt that ended because an agent it had asked was not over. The call went
+# on with another one.
+_WAITED = "meshloop.tool.waited"
 # On a span that holds only what a call spent after its own span was sent.
 _LATE_COST = "meshloop.tool.late_cost"
 _VERDICT = "meshloop.tool.verdict"  # what the tool's own check said of the call
@@ -1022,6 +1026,7 @@ class _Trace:
         if emit and self.settings.capture_content and model_call:
             sent = _json_newest(_sent_newest_first(self.state), self.settings.max_content_chars)
         before, by_tools = _Money.of(self.state), self.state.tool_cost_usd
+        waited = set(self.state.child_waits)
         self.state.apply(event)
         if isinstance(event, ToolFinished | ToolOutputStored | ToolSpent):
             self._note_spent(event, self.state.tool_cost_usd - by_tools, at)
@@ -1048,6 +1053,8 @@ class _Trace:
             self.live_ns = start
         self.end_ns = max(self.end_ns, at)
         self.seq = record.seq
+        if isinstance(event, ToolStarted | ToolReserved) and event.call_id in waited:
+            ops += self._waited_span(event.call_id, emit=emit)
         ops += self._record(event, at, start, pending, emit=emit, sent=sent, timed=timed, cost=cost)
         ops += self._maybe_end(event)
         return ops
@@ -1700,6 +1707,22 @@ class _Trace:
             content.text(_VERDICT_NOTE, event.verdict_note)
             said.update(content.attributes)
         return said
+
+    def _waited_span(self, call_id: str, *, emit: bool) -> list[_Op]:
+        """The span of an attempt that ended in a wait for an agent, now that the call goes on with
+        another one: from its start to when the log last told of it. It had told all it spent, so
+        nothing stays reserved for it (``RunState._hold``). None when it has one: the run had ended
+        in between."""
+        call = self._spans_of(call_id)
+        call.held = 0.0
+        if call.began is None or call.shown:
+            return []
+        call.shown = True
+        span = self._cut_off_span(call_id)
+        del span.attributes[_ERROR_TYPE]
+        span.attributes[_WAITED] = True
+        ended = max(call.began, call.told)
+        return [replace(span, end_ns=ended, error=None)] if emit else []
 
     def _cut_off_span(self, call_id: str) -> _Leaf:
         """A zero-length span at the time the attempt started: the log says when it began,
