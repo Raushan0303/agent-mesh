@@ -19,3 +19,12 @@ htmlcov/
 docs/
 blog/
 rebuild_git.sh
+.claude/worktrees/
+.claude/settings.local.json
+.evals/
+eval-report.json
+# examples/memory_graphiti.py's embedded graph when it runs without --offline (MESHLOOP_GRAPH)
+memory.relate/
+# what patch leaves behind when a hunk is offset or fails
+*.orig
+*.rej

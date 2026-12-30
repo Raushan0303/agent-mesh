@@ -179,11 +179,20 @@ async def test_chaos_idempotency_zero_duplicates():
             worker.terminate()
             worker.wait(timeout=5)
 
-    # Final aggregate check: total rows should equal number of trials
+    # Final aggregate check: this run's rows should equal number of trials.
+    # Scoped to this run's workflow IDs: other Temporal tests in the suite
+    # share these tables, and their workflows can finish during this run.
     conn = await asyncpg.connect(settings.agent_db_dsn)
+    prefixes = [f"{wid}:%" for wid in workflow_ids]
     try:
-        total_pos = await conn.fetchval("SELECT count(*) FROM sourcing_agent_purchase_orders")
-        total_pays = await conn.fetchval("SELECT count(*) FROM sourcing_agent_payment_intents")
+        total_pos = await conn.fetchval(
+            "SELECT count(*) FROM sourcing_agent_purchase_orders WHERE idempotency_key LIKE ANY($1::text[])",
+            prefixes,
+        )
+        total_pays = await conn.fetchval(
+            "SELECT count(*) FROM sourcing_agent_payment_intents WHERE idempotency_key LIKE ANY($1::text[])",
+            prefixes,
+        )
     finally:
         await conn.close()
 

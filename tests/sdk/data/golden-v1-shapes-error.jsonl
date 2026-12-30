@@ -1,0 +1,4 @@
+{"v":1,"seq":0,"at":1798156800.0,"event":{"type":"run_started","run_id":"golden-v1-shapes-error","input":"Summarise the meeting.","model":"gpt-5","fingerprint":"bd3ca71a6d688ec4bcb0bc993547943b1914dca1b64d43f67bb16083bf639be7","nonce":"cdde4dfc73ca2e85f75a894d7a0ffd7c","system":"You summarise meetings.","limits":{"max_turns":null,"budget_usd":null,"loop_limit":null}},"crc":"03f1824f"}
+{"v":1,"seq":1,"at":1798156830.0,"event":{"type":"model_requested","turn":1,"reserved_usd":0.03,"attempt_id":"1419fb4efb474325af54e87469e6fba6"},"crc":"6429a5e9"}
+{"v":1,"seq":2,"at":1798156860.0,"event":{"type":"model_failed","turn":1,"error":"model call failed: 401 Unauthorized: invalid API key","status":401,"retryable":false,"lost_attempts":0},"crc":"5dd7379c"}
+{"v":1,"seq":3,"at":1798156890.0,"event":{"type":"run_finished","stop_reason":"error","answer":null,"error":"model call failed: 401 Unauthorized: invalid API key"},"crc":"18fd477d"}

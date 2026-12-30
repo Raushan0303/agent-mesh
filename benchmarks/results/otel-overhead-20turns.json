@@ -1,0 +1,105 @@
+{
+  "what": "time the live OpenTelemetry hook adds to one run, in milliseconds",
+  "command": "python benchmarks/otel_overhead.py --turns 20 --rounds 300",
+  "turns": 20,
+  "rounds": 300,
+  "records_per_run": 64,
+  "spans_per_run": 43.0,
+  "meshloop": "0.1.0.dev0",
+  "opentelemetry": "1.46.2",
+  "python": "3.14.6",
+  "machine": "Darwin arm64, 12 CPUs",
+  "load_average": [
+    4.7,
+    9.7,
+    17.3
+  ],
+  "run_ms": {
+    "off": {
+      "wall_ms": {
+        "median": 9.4027,
+        "p10": 8.9079,
+        "p90": 10.4191
+      },
+      "cpu_ms": {
+        "median": 6.577,
+        "p10": 6.0566,
+        "p90": 7.4184
+      }
+    },
+    "off again": {
+      "wall_ms": {
+        "median": 9.4152,
+        "p10": 8.8774,
+        "p90": 10.6173
+      },
+      "cpu_ms": {
+        "median": 6.594,
+        "p10": 6.0649,
+        "p90": 7.5541
+      }
+    },
+    "live": {
+      "wall_ms": {
+        "median": 13.5664,
+        "p10": 12.7776,
+        "p90": 15.2439
+      },
+      "cpu_ms": {
+        "median": 10.8975,
+        "p10": 10.0759,
+        "p90": 12.2485
+      }
+    },
+    "live, content": {
+      "wall_ms": {
+        "median": 15.1973,
+        "p10": 14.3954,
+        "p90": 17.3355
+      },
+      "cpu_ms": {
+        "median": 12.53,
+        "p10": 11.6224,
+        "p90": 14.4555
+      }
+    }
+  },
+  "added_ms": {
+    "off again": {
+      "wall_ms": {
+        "median": -0.0056,
+        "p10": -0.7539,
+        "p90": 0.8705
+      },
+      "cpu_ms": {
+        "median": 0.007,
+        "p10": -0.6412,
+        "p90": 0.7312
+      }
+    },
+    "live": {
+      "wall_ms": {
+        "median": 4.1327,
+        "p10": 3.1998,
+        "p90": 5.367
+      },
+      "cpu_ms": {
+        "median": 4.201,
+        "p10": 3.5119,
+        "p90": 5.3157
+      }
+    },
+    "live, content": {
+      "wall_ms": {
+        "median": 5.7401,
+        "p10": 4.9718,
+        "p90": 7.4033
+      },
+      "cpu_ms": {
+        "median": 5.907,
+        "p10": 5.1649,
+        "p90": 7.4086
+      }
+    }
+  }
+}

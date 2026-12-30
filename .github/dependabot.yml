@@ -1,0 +1,21 @@
+# Dependabot opens a pull request when a pinned action or a Python dependency has a new
+# release (SEC-9). The actions in .github/workflows are pinned to full commit SHAs, and
+# Dependabot updates the SHA and the version comment together. Each ecosystem's updates come
+# grouped in one pull request a week, so CI and review run once for them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      python:
+        patterns: ["*"]

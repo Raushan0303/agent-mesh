@@ -1,0 +1,1668 @@
+{
+ "$defs": {
+  "AnswerRejected": {
+   "additionalProperties": false,
+   "properties": {
+    "feedback": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "answer_rejected",
+     "default": "answer_rejected",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "feedback"
+   ],
+   "type": "object"
+  },
+  "ApprovalDecided": {
+   "additionalProperties": false,
+   "properties": {
+    "approved": {
+     "type": "boolean"
+    },
+    "by": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "call_id": {
+     "type": "string"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "retry": {
+     "default": false,
+     "type": "boolean"
+    },
+    "type": {
+     "const": "approval_decided",
+     "default": "approval_decided",
+     "type": "string"
+    }
+   },
+   "required": [
+    "call_id",
+    "approved"
+   ],
+   "type": "object"
+  },
+  "ApprovalRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "call": {
+     "$ref": "#/$defs/ToolCall"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "approval_requested",
+     "default": "approval_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call"
+   ],
+   "type": "object"
+  },
+  "AssistantMessage": {
+   "additionalProperties": false,
+   "properties": {
+    "content": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "provider_state": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ProviderState"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "refusal": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "role": {
+     "const": "assistant",
+     "default": "assistant",
+     "type": "string"
+    },
+    "tool_calls": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/ToolCall"
+     },
+     "type": "array"
+    }
+   },
+   "type": "object"
+  },
+  "CancelRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "cancel_requested",
+     "default": "cancel_requested",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "ChildrenWaiting": {
+   "additionalProperties": false,
+   "properties": {
+    "children": {
+     "items": {
+      "$ref": "#/$defs/WaitingChild"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "children_waiting",
+     "default": "children_waiting",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "children"
+   ],
+   "type": "object"
+  },
+  "CompactionFailed": {
+   "additionalProperties": false,
+   "properties": {
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "error": {
+     "type": "string"
+    },
+    "lost_attempts": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "replied": {
+     "type": "boolean"
+    },
+    "request_hash": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "retryable": {
+     "type": "boolean"
+    },
+    "status": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "type": {
+     "const": "compaction_failed",
+     "default": "compaction_failed",
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "turn",
+    "error",
+    "status",
+    "retryable",
+    "lost_attempts",
+    "replied",
+    "usage",
+    "cost_usd",
+    "model"
+   ],
+   "type": "object"
+  },
+  "CompactionRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reserved_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "through_turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "type": {
+     "const": "compaction_requested",
+     "default": "compaction_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "through_turn",
+    "reserved_usd",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "ContextCompacted": {
+   "additionalProperties": false,
+   "properties": {
+    "actions": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "latency_ms": {
+     "type": "number"
+    },
+    "lost_attempts": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "summary": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "through_turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "turn": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "type": {
+     "const": "context_compacted",
+     "default": "context_compacted",
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "turn",
+    "through_turn",
+    "summary",
+    "actions",
+    "usage",
+    "cost_usd",
+    "model",
+    "latency_ms",
+    "lost_attempts"
+   ],
+   "type": "object"
+  },
+  "LimitsRaised": {
+   "additionalProperties": false,
+   "properties": {
+    "by_parent": {
+     "default": false,
+     "type": "boolean"
+    },
+    "limits": {
+     "$ref": "#/$defs/RunLimits"
+    },
+    "share_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "type": {
+     "const": "limits_raised",
+     "default": "limits_raised",
+     "type": "string"
+    }
+   },
+   "required": [
+    "limits"
+   ],
+   "type": "object"
+  },
+  "ModelCost": {
+   "additionalProperties": false,
+   "properties": {
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "model": {
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "model",
+    "usage",
+    "cost_usd"
+   ],
+   "type": "object"
+  },
+  "ModelFailed": {
+   "additionalProperties": false,
+   "properties": {
+    "error": {
+     "type": "string"
+    },
+    "lost_attempts": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "retryable": {
+     "type": "boolean"
+    },
+    "status": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "too_long": {
+     "default": false,
+     "type": "boolean"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "model_failed",
+     "default": "model_failed",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "error",
+    "retryable"
+   ],
+   "type": "object"
+  },
+  "ModelRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reserved_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "model_requested",
+     "default": "model_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "reserved_usd",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "ModelResponded": {
+   "additionalProperties": false,
+   "properties": {
+    "cache_safe": {
+     "type": "boolean"
+    },
+    "cost_by_model": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/ModelCost"
+     },
+     "type": "array"
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "finish_reason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "latency_ms": {
+     "type": "number"
+    },
+    "lost_attempts": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "message": {
+     "$ref": "#/$defs/AssistantMessage"
+    },
+    "model": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "prefix_break": {
+     "anyOf": [
+      {
+       "enum": [
+        "system",
+        "tools",
+        "settings",
+        "history"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "prefix_hash": {
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "model_responded",
+     "default": "model_responded",
+     "type": "string"
+    },
+    "usage": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Usage"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "turn",
+    "message",
+    "usage",
+    "cost_usd",
+    "finish_reason",
+    "model",
+    "latency_ms",
+    "prefix_hash",
+    "cache_safe"
+   ],
+   "type": "object"
+  },
+  "OutcomeRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "call": {
+     "$ref": "#/$defs/ToolCall"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "outcome_requested",
+     "default": "outcome_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call"
+   ],
+   "type": "object"
+  },
+  "OutsideSpan": {
+   "additionalProperties": false,
+   "properties": {
+    "end": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "source": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "start": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "start",
+    "end",
+    "source"
+   ],
+   "type": "object"
+  },
+  "OutsideTool": {
+   "additionalProperties": false,
+   "properties": {
+    "description": {
+     "type": "string"
+    },
+    "idempotent": {
+     "type": "boolean"
+    },
+    "name": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "parameters": {
+     "type": "object"
+    },
+    "requires_approval": {
+     "type": "boolean"
+    },
+    "side_effect": {
+     "type": "boolean"
+    },
+    "source": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "version": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "source",
+    "name",
+    "description",
+    "parameters",
+    "requires_approval",
+    "side_effect",
+    "idempotent",
+    "version"
+   ],
+   "type": "object"
+  },
+  "ProviderState": {
+   "additionalProperties": false,
+   "properties": {
+    "data": {
+     "type": "string"
+    },
+    "dialect": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "dialect",
+    "data"
+   ],
+   "type": "object"
+  },
+  "RunFinished": {
+   "additionalProperties": false,
+   "properties": {
+    "answer": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "error": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "stop_reason": {
+     "$ref": "#/$defs/StopReason"
+    },
+    "type": {
+     "const": "run_finished",
+     "default": "run_finished",
+     "type": "string"
+    }
+   },
+   "required": [
+    "stop_reason"
+   ],
+   "type": "object"
+  },
+  "RunLimits": {
+   "additionalProperties": false,
+   "properties": {
+    "budget_usd": {
+     "anyOf": [
+      {
+       "exclusiveMinimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "loop_limit": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "max_context_tokens": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "max_tool_calls": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "max_turns": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "type": "object"
+  },
+  "RunPaused": {
+   "additionalProperties": false,
+   "properties": {
+    "call_ids": {
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "kind": {
+     "enum": [
+      "approval",
+      "outcome"
+     ],
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "run_paused",
+     "default": "run_paused",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_ids",
+    "kind"
+   ],
+   "type": "object"
+  },
+  "RunPickedUp": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "child_records": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "pickups": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "type": {
+     "const": "run_picked_up",
+     "default": "run_picked_up",
+     "type": "string"
+    }
+   },
+   "required": [
+    "pickups",
+    "child_records",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "RunResumed": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "type": {
+     "const": "run_resumed",
+     "default": "run_resumed",
+     "type": "string"
+    }
+   },
+   "required": [
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "RunStarted": {
+   "additionalProperties": false,
+   "properties": {
+    "fingerprint": {
+     "type": "string"
+    },
+    "input": {
+     "type": "string"
+    },
+    "limits": {
+     "$ref": "#/$defs/RunLimits"
+    },
+    "model": {
+     "type": "string"
+    },
+    "nonce": {
+     "default": "",
+     "type": "string"
+    },
+    "outside": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/OutsideSpan"
+     },
+     "type": "array"
+    },
+    "outside_tools": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/OutsideTool"
+     },
+     "type": "array"
+    },
+    "parent_call_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "parent_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "reset_tool_choice": {
+     "default": false,
+     "type": "boolean"
+    },
+    "run_id": {
+     "type": "string"
+    },
+    "share_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "system": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "type": {
+     "const": "run_started",
+     "default": "run_started",
+     "type": "string"
+    }
+   },
+   "required": [
+    "run_id",
+    "input",
+    "model",
+    "fingerprint"
+   ],
+   "type": "object"
+  },
+  "StopReason": {
+   "enum": [
+    "answer",
+    "max_turns",
+    "max_tokens",
+    "budget",
+    "needs_approval",
+    "loop_detected",
+    "cancelled",
+    "error",
+    "outcome_unknown",
+    "refused",
+    "provider_unavailable",
+    "context_full",
+    "max_tool_calls"
+   ],
+   "type": "string"
+  },
+  "StopRequested": {
+   "additionalProperties": false,
+   "properties": {
+    "reason": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "stop_reason": {
+     "$ref": "#/$defs/StopReason"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "stop_requested",
+     "default": "stop_requested",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "stop_reason",
+    "reason"
+   ],
+   "type": "object"
+  },
+  "ToolCall": {
+   "additionalProperties": false,
+   "properties": {
+    "arguments": {
+     "type": "string"
+    },
+    "id": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "arguments"
+   ],
+   "type": "object"
+  },
+  "ToolFinished": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "child_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": 0
+    },
+    "duration_ms": {
+     "default": 0,
+     "type": "number"
+    },
+    "error": {
+     "anyOf": [
+      {
+       "enum": [
+        "unknown_tool",
+        "bad_arguments",
+        "timeout",
+        "exception",
+        "denied",
+        "blocked",
+        "did_not_happen"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "name": {
+     "type": "string"
+    },
+    "output": {
+     "type": "string"
+    },
+    "partly_done": {
+     "default": false,
+     "type": "boolean"
+    },
+    "repeats": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "reported": {
+     "default": false,
+     "type": "boolean"
+    },
+    "stop": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/StopReason"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_finished",
+     "default": "tool_finished",
+     "type": "string"
+    },
+    "verdict": {
+     "anyOf": [
+      {
+       "enum": [
+        "happened",
+        "did_not_happen",
+        "still_unknown"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verdict_note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verified": {
+     "default": false,
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "output"
+   ],
+   "type": "object"
+  },
+  "ToolOutputStored": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "child_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": 0
+    },
+    "duration_ms": {
+     "minimum": 0,
+     "type": "number"
+    },
+    "handle": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "text": {
+     "type": "string"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_output_stored",
+     "default": "tool_output_stored",
+     "type": "string"
+    },
+    "verdict": {
+     "anyOf": [
+      {
+       "enum": [
+        "happened",
+        "did_not_happen",
+        "still_unknown"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verdict_note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "verified": {
+     "default": false,
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "handle",
+    "text",
+    "duration_ms"
+   ],
+   "type": "object"
+  },
+  "ToolReserved": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "call_id": {
+     "type": "string"
+    },
+    "reserved_usd": {
+     "minimum": 0,
+     "type": "number"
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_reserved",
+     "default": "tool_reserved",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "reserved_usd",
+    "attempt_id"
+   ],
+   "type": "object"
+  },
+  "ToolSpent": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "child_run_id": {
+     "anyOf": [
+      {
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "cost_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_spent",
+     "default": "tool_spent",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "cost_usd",
+    "child_run_id"
+   ],
+   "type": "object"
+  },
+  "ToolStarted": {
+   "additionalProperties": false,
+   "properties": {
+    "attempt_id": {
+     "default": "",
+     "type": "string"
+    },
+    "call_id": {
+     "type": "string"
+    },
+    "idempotency_key": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "reserved_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "turn": {
+     "type": "integer"
+    },
+    "type": {
+     "const": "tool_started",
+     "default": "tool_started",
+     "type": "string"
+    }
+   },
+   "required": [
+    "turn",
+    "call_id",
+    "name",
+    "idempotency_key"
+   ],
+   "type": "object"
+  },
+  "Usage": {
+   "additionalProperties": false,
+   "properties": {
+    "cache_read_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "cache_write_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "input_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "output_tokens": {
+     "default": 0,
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "type": "object"
+  },
+  "WaitingChild": {
+   "additionalProperties": false,
+   "properties": {
+    "call_id": {
+     "type": "string"
+    },
+    "holds_usd": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "run_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "stop_reason": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/StopReason"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "call_id",
+    "run_id",
+    "stop_reason",
+    "note"
+   ],
+   "type": "object"
+  }
+ },
+ "additionalProperties": false,
+ "properties": {
+  "at": {
+   "anyOf": [
+    {
+     "type": "number"
+    },
+    {
+     "type": "null"
+    }
+   ],
+   "default": null
+  },
+  "event": {
+   "discriminator": {
+    "mapping": {
+     "answer_rejected": "#/$defs/AnswerRejected",
+     "approval_decided": "#/$defs/ApprovalDecided",
+     "approval_requested": "#/$defs/ApprovalRequested",
+     "cancel_requested": "#/$defs/CancelRequested",
+     "children_waiting": "#/$defs/ChildrenWaiting",
+     "compaction_failed": "#/$defs/CompactionFailed",
+     "compaction_requested": "#/$defs/CompactionRequested",
+     "context_compacted": "#/$defs/ContextCompacted",
+     "limits_raised": "#/$defs/LimitsRaised",
+     "model_failed": "#/$defs/ModelFailed",
+     "model_requested": "#/$defs/ModelRequested",
+     "model_responded": "#/$defs/ModelResponded",
+     "outcome_requested": "#/$defs/OutcomeRequested",
+     "run_finished": "#/$defs/RunFinished",
+     "run_paused": "#/$defs/RunPaused",
+     "run_picked_up": "#/$defs/RunPickedUp",
+     "run_resumed": "#/$defs/RunResumed",
+     "run_started": "#/$defs/RunStarted",
+     "stop_requested": "#/$defs/StopRequested",
+     "tool_finished": "#/$defs/ToolFinished",
+     "tool_output_stored": "#/$defs/ToolOutputStored",
+     "tool_reserved": "#/$defs/ToolReserved",
+     "tool_spent": "#/$defs/ToolSpent",
+     "tool_started": "#/$defs/ToolStarted"
+    },
+    "propertyName": "type"
+   },
+   "oneOf": [
+    {
+     "$ref": "#/$defs/RunStarted"
+    },
+    {
+     "$ref": "#/$defs/ModelRequested"
+    },
+    {
+     "$ref": "#/$defs/ModelResponded"
+    },
+    {
+     "$ref": "#/$defs/ModelFailed"
+    },
+    {
+     "$ref": "#/$defs/CompactionRequested"
+    },
+    {
+     "$ref": "#/$defs/ContextCompacted"
+    },
+    {
+     "$ref": "#/$defs/CompactionFailed"
+    },
+    {
+     "$ref": "#/$defs/ToolStarted"
+    },
+    {
+     "$ref": "#/$defs/ToolReserved"
+    },
+    {
+     "$ref": "#/$defs/ToolFinished"
+    },
+    {
+     "$ref": "#/$defs/ToolOutputStored"
+    },
+    {
+     "$ref": "#/$defs/ToolSpent"
+    },
+    {
+     "$ref": "#/$defs/ChildrenWaiting"
+    },
+    {
+     "$ref": "#/$defs/ApprovalRequested"
+    },
+    {
+     "$ref": "#/$defs/ApprovalDecided"
+    },
+    {
+     "$ref": "#/$defs/OutcomeRequested"
+    },
+    {
+     "$ref": "#/$defs/CancelRequested"
+    },
+    {
+     "$ref": "#/$defs/RunPaused"
+    },
+    {
+     "$ref": "#/$defs/StopRequested"
+    },
+    {
+     "$ref": "#/$defs/AnswerRejected"
+    },
+    {
+     "$ref": "#/$defs/LimitsRaised"
+    },
+    {
+     "$ref": "#/$defs/RunPickedUp"
+    },
+    {
+     "$ref": "#/$defs/RunResumed"
+    },
+    {
+     "$ref": "#/$defs/RunFinished"
+    }
+   ]
+  },
+  "seq": {
+   "type": "integer"
+  },
+  "v": {
+   "default": 1,
+   "type": "integer"
+  }
+ },
+ "required": [
+  "seq",
+  "event"
+ ],
+ "type": "object"
+}

@@ -1,0 +1,86 @@
+# Plant the mutants of scripts/mutants.py under the SDK's headline claims, and fail when a
+# claim's proof tests let one survive, or when scripts/mutant-outcomes.json (the record that
+# PROOFS.md's "killed k/n" and "holds (weak)" are written from) no longer says what this run
+# found (L-P4). A survivor means a weak test: strengthen the test until the mutant dies. It
+# runs the proof tests once per mutant, so it runs nightly and on demand, never on a push or a
+# pull request: the ci workflow's tests/sdk/test_mutants.py checks on every push that each
+# mutant can still be planted and has a recorded outcome for the mutant as it is now.
+#
+# The environment is the one that writes PROOFS.md (the ci workflow's package job): the otel
+# extra and the dev, interop and otel-test groups, so every default-environment claim's tests
+# run rather than skip.
+name: mutants
+
+on:
+  schedule:
+    - cron: "17 3 * * *"  # nightly, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      claim:
+        description: "only the mutants of claims that contain this text (empty: every mutant)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[otel]" --group dev --group interop --group otel-test
+      # The input reaches the script as an environment variable, never pasted into the shell.
+      # The outcome of every mutant, and each survivor's test output, is in the job's log.
+      - env:
+          CLAIM: ${{ inputs.claim }}
+        run: |
+          if [ -n "$CLAIM" ]; then
+            python scripts/mutants.py --check --claim "$CLAIM"
+          else
+            python scripts/mutants.py --check
+          fi
+
+  # The large set of the random-kill suite (tests/chaos): 2,000 runs on each of the JSON lines
+  # and SQLite journals and 200 on Postgres, killed at random moments from a new seed every
+  # night, and every crash point on all three; the same for an agent that runs another agent
+  # (family.py), with 1,000, 1,000 and 200 runs; then 20,000 bits of each of three real log files,
+  # flipped one at a time (test_journal_damage.py). A failure prints its seed and run number. The kill
+  # moments follow from the seed, but where a kill lands still depends on the machine.
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: meshloop
+          POSTGRES_PASSWORD: ci-throwaway
+          POSTGRES_DB: meshloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshloop -d meshloop"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      MESHLOOP_PG_DSN: "host=127.0.0.1 port=5432 dbname=meshloop user=meshloop password=ci-throwaway"
+      MESHLOOP_CHAOS_RUNS: "2000"
+      MESHLOOP_CHAOS_SEED: ${{ github.run_id }}
+      MESHLOOP_FLIPS: "20000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip  # --group needs pip 25.1+
+      - run: python -m pip install ".[postgres]" --group dev
+      - run: python -m pytest tests/chaos tests/sdk/test_journal_damage.py -q -rs

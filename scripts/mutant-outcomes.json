@@ -1,0 +1,2238 @@
+{
+  "accepted-change-may-fail": {
+    "result": "killed",
+    "fingerprint": "418b466500533cae"
+  },
+  "acted-before-a-group-is-its-members": {
+    "result": "killed",
+    "fingerprint": "e8595446be988512"
+  },
+  "acted-before-an-sdk-sent-it-again": {
+    "result": "killed",
+    "fingerprint": "9754f99f56ed2a4e"
+  },
+  "acted-before-any-file-error-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "113fca616f542607"
+  },
+  "acted-before-any-system-error-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "f5fc39ec4081dad0"
+  },
+  "acted-before-redirects-are-not-seen": {
+    "result": "killed",
+    "fingerprint": "6e8322d9c5d5ce38"
+  },
+  "acts-last-another-tool-speaks-for-it": {
+    "result": "killed",
+    "fingerprint": "d845c68f34ae9678"
+  },
+  "acts-last-is-not-believed": {
+    "result": "killed",
+    "fingerprint": "f695a439108e2e4c"
+  },
+  "acts-last-makes-every-error-a-proof": {
+    "result": "killed",
+    "fingerprint": "3f1da0f39b86e582"
+  },
+  "acts-last-nobody-asks-the-tool": {
+    "result": "killed",
+    "fingerprint": "e6e4c5dd0ba163ee"
+  },
+  "acts-last-only-the-outer-promise-counts": {
+    "result": "killed",
+    "fingerprint": "e201c5914f907a8f"
+  },
+  "after-a-wait-a-cut-off-start-is-forgotten": {
+    "result": "killed",
+    "fingerprint": "f9e5ff8552f6630d"
+  },
+  "after-a-wait-a-key-has-no-age": {
+    "result": "killed",
+    "fingerprint": "2f51cc5d793ceb3d"
+  },
+  "after-a-wait-no-start-is-logged": {
+    "result": "killed",
+    "fingerprint": "68329a059017c816"
+  },
+  "after-an-old-wait-every-tool-starts": {
+    "result": "killed",
+    "fingerprint": "2e97947d9d17a756"
+  },
+  "again-a-validators-message-is-sent": {
+    "result": "killed",
+    "fingerprint": "2e391a46a8d2031f"
+  },
+  "again-an-unknown-key-is-named": {
+    "result": "killed",
+    "fingerprint": "5c037d9aa36a3355"
+  },
+  "again-once-more-than-allowed": {
+    "result": "killed",
+    "fingerprint": "b5c97a7914a96cee"
+  },
+  "again-without-saying-why": {
+    "result": "killed",
+    "fingerprint": "c903ca7ec585907d"
+  },
+  "alone-has-only-what-is-left-of-the-time": {
+    "result": "killed",
+    "fingerprint": "a73bcd1e54437eba"
+  },
+  "alone-is-not-asked": {
+    "result": "killed",
+    "fingerprint": "d9d1f326ce3f0c95"
+  },
+  "alone-is-not-waited-for": {
+    "result": "killed",
+    "fingerprint": "9d031fe798c4fff4"
+  },
+  "alone-not-with-a-limit-of-one": {
+    "result": "killed",
+    "fingerprint": "4a836b94fa9a9ea9"
+  },
+  "alone-takes-a-count-of-zero-for-progress": {
+    "result": "killed",
+    "fingerprint": "1b924e6fa304dda0"
+  },
+  "at-once-a-hook-comes-first": {
+    "result": "killed",
+    "fingerprint": "164d1ee09510e2e0"
+  },
+  "at-once-await-does-not-wait": {
+    "result": "killed",
+    "fingerprint": "a250e3872328b7ea"
+  },
+  "at-once-only-with-the-result": {
+    "result": "killed",
+    "fingerprint": "5452b0c3e7e25949"
+  },
+  "at-once-the-thread-does-not-wait": {
+    "result": "killed",
+    "fingerprint": "1f03b92ff28d6a55"
+  },
+  "at-once-two-writers-take-the-same-amount": {
+    "result": "killed",
+    "fingerprint": "c2517e8929bc72cb"
+  },
+  "blame-list-names-a-run-that-is-being-driven": {
+    "result": "killed",
+    "fingerprint": "aa01d1a478506cbd"
+  },
+  "blame-misses-what-another-worker-picked-up": {
+    "result": "killed",
+    "fingerprint": "c62493e5512425ea"
+  },
+  "blame-on-a-run-that-is-being-driven": {
+    "result": "killed",
+    "fingerprint": "010548b3960fe431"
+  },
+  "blame-on-all-that-go-on-together": {
+    "result": "killed",
+    "fingerprint": "b5eae6740cff5545"
+  },
+  "blame-until-the-run-has-ended": {
+    "result": "killed",
+    "fingerprint": "6a2f032c522c8666"
+  },
+  "boxed-a-cancel-stops-the-removal": {
+    "result": "killed",
+    "fingerprint": "a342433a6eee95de"
+  },
+  "boxed-privileges-can-be-gained": {
+    "result": "killed",
+    "fingerprint": "611e9cce5eabe422"
+  },
+  "boxed-the-container-is-not-removed": {
+    "result": "killed",
+    "fingerprint": "ae0df57ef639c6ad"
+  },
+  "boxed-with-a-network": {
+    "result": "killed",
+    "fingerprint": "6883c67ffd49089d"
+  },
+  "budget-drops-the-reservation": {
+    "result": "killed",
+    "fingerprint": "90d35ea84b687d3f"
+  },
+  "budget-forgets-a-lost-request": {
+    "result": "killed",
+    "fingerprint": "4f0a279be8328040"
+  },
+  "budget-forgets-lost-attempts": {
+    "result": "killed",
+    "fingerprint": "8e44fca366f90d00"
+  },
+  "budget-ignores-fallbacks": {
+    "result": "killed",
+    "fingerprint": "4b4c606ffc625158"
+  },
+  "budget-reserves-the-dearest-only": {
+    "result": "killed",
+    "fingerprint": "07dec8804c9376a8"
+  },
+  "cache-always-safe": {
+    "result": "killed",
+    "fingerprint": "1dd0ce487768e3a9"
+  },
+  "cache-break-cause-from-the-wrong-end": {
+    "result": "killed",
+    "fingerprint": "c79f3a796f6ee66b"
+  },
+  "cache-breaks-not-counted": {
+    "result": "killed",
+    "fingerprint": "ada23bc8991f8912"
+  },
+  "cache-logged-prefix-ignored": {
+    "result": "killed",
+    "fingerprint": "35df4d1d0291426d"
+  },
+  "cache-miss-adds-up-the-parts": {
+    "result": "killed",
+    "fingerprint": "9b33e5c0f5564625"
+  },
+  "cache-miss-ignores-a-changed-prefix": {
+    "result": "killed",
+    "fingerprint": "3aa57011dc49836b"
+  },
+  "cache-miss-ignores-the-minimum": {
+    "result": "killed",
+    "fingerprint": "85492fafebe9bf5b"
+  },
+  "cache-miss-said-only-when-the-provider-says-it-caches": {
+    "result": "killed",
+    "fingerprint": "5201c90df948bcbb"
+  },
+  "cache-tokens-read-tokens-not-added": {
+    "result": "killed",
+    "fingerprint": "0e3f757a918a13c7"
+  },
+  "cache-tokens-write-tokens-not-added": {
+    "result": "killed",
+    "fingerprint": "ba04bb93d59bf1a1"
+  },
+  "calibration-on-few-failures": {
+    "result": "killed",
+    "fingerprint": "a0679c4300637104"
+  },
+  "calls-a-looser-agent-drops-the-limit": {
+    "result": "killed",
+    "fingerprint": "c54d4ffad02df06a"
+  },
+  "calls-one-reply-too-many": {
+    "result": "killed",
+    "fingerprint": "5ac41bb18a5b680c"
+  },
+  "cancel-asks-about-the-calls-that-will-not-run": {
+    "result": "killed",
+    "fingerprint": "9e2846faf0ea4c1a"
+  },
+  "cancel-ends-the-agent-before-its-caller-says-so": {
+    "result": "killed",
+    "fingerprint": "81cd4b934ef1308a"
+  },
+  "cancel-is-over-once-its-event-is-cleared": {
+    "result": "killed",
+    "fingerprint": "4cd00d2d9d44f455"
+  },
+  "cancel-is-read-after-the-step": {
+    "result": "killed",
+    "fingerprint": "d65ac01c681f6907"
+  },
+  "cancel-is-waited-for": {
+    "result": "killed",
+    "fingerprint": "9baa1e57764fd0ab"
+  },
+  "cancel-just-before-the-task-ends-is-lost": {
+    "result": "killed",
+    "fingerprint": "a800f88c1950a9ee"
+  },
+  "cancel-keeps-the-log-from-the-step": {
+    "result": "killed",
+    "fingerprint": "4cedec4e4845bc08"
+  },
+  "cancel-of-a-short-step-cuts-off-the-observer": {
+    "result": "killed",
+    "fingerprint": "442c9789c2e89e82"
+  },
+  "cancel-of-the-caller-is-lost-in-a-copy": {
+    "result": "killed",
+    "fingerprint": "72c38af22ebe88ea"
+  },
+  "cancel-of-the-caller-is-not-handed-down": {
+    "result": "killed",
+    "fingerprint": "5c6413eb46667cb3"
+  },
+  "cancel-of-the-caller-is-not-read": {
+    "result": "killed",
+    "fingerprint": "6bddc640868b39c6"
+  },
+  "cancel-of-the-caller-is-read-one-level-up-only": {
+    "result": "killed",
+    "fingerprint": "26204382611f7fc5"
+  },
+  "cancel-of-the-task-a-second-time-lets-the-run-go": {
+    "result": "killed",
+    "fingerprint": "24f358228738ad07"
+  },
+  "cancel-of-the-task-lets-the-run-go-too-soon": {
+    "result": "killed",
+    "fingerprint": "75b69d409b0dc789"
+  },
+  "cancel-of-the-task-waits-for-the-observer": {
+    "result": "killed",
+    "fingerprint": "55585c956e600559"
+  },
+  "cancel-reads-the-log-back-only-once": {
+    "result": "killed",
+    "fingerprint": "e5624bdb53d12230"
+  },
+  "cancel-that-cannot-be-written-ends-the-arun": {
+    "result": "killed",
+    "fingerprint": "0b3102ece39b2b46"
+  },
+  "cancel-that-landed-is-not-looked-for": {
+    "result": "killed",
+    "fingerprint": "adf86f67f2cd0bc6"
+  },
+  "cancel-waits-for-an-approval": {
+    "result": "killed",
+    "fingerprint": "dda9ccd757723769"
+  },
+  "cancelled-one-that-another-drives-is-free": {
+    "result": "killed",
+    "fingerprint": "3d4f2ffeab5722cc"
+  },
+  "cancelled-the-readers-go-on": {
+    "result": "killed",
+    "fingerprint": "b30048476f2f4448"
+  },
+  "changed-agent-holds-up-the-one-beside-it": {
+    "result": "killed",
+    "fingerprint": "1bc81272d26f7236"
+  },
+  "changed-agent-is-no-news-for-a-deploy": {
+    "result": "killed",
+    "fingerprint": "0a03219f3a48f65a"
+  },
+  "changed-agent-is-tried-for-ever": {
+    "result": "killed",
+    "fingerprint": "9fd1ee7ff2f120fc"
+  },
+  "changed-agent-is-tried-for-the-one-behind-it": {
+    "result": "killed",
+    "fingerprint": "1fcd764500d24510"
+  },
+  "changed-agent-outlives-a-cancel": {
+    "result": "killed",
+    "fingerprint": "b30f9ff25ccbebc9"
+  },
+  "changed-case-quiet": {
+    "result": "killed",
+    "fingerprint": "ff5cb9384a6c7a30"
+  },
+  "changed-tool-another-client-of-that-name-vouches": {
+    "result": "killed",
+    "fingerprint": "df175092e1a12460"
+  },
+  "changed-tool-is-nobodys": {
+    "result": "killed",
+    "fingerprint": "891cddf66c705383"
+  },
+  "changed-tool-is-vouched-for": {
+    "result": "killed",
+    "fingerprint": "441aae5dc1dd4db6"
+  },
+  "changed-tool-of-a-trusted-server-is-a-strangers": {
+    "result": "killed",
+    "fingerprint": "cddacc4067aca6ad"
+  },
+  "changed-tool-the-last-client-of-that-name-decides": {
+    "result": "killed",
+    "fingerprint": "99ac15ebfe57557d"
+  },
+  "check-asked-while-the-attempt-still-runs": {
+    "result": "killed",
+    "fingerprint": "0c438d973f91a24f"
+  },
+  "check-not-asked-after-the-tool-ran": {
+    "result": "killed",
+    "fingerprint": "e4d77675a3871b88"
+  },
+  "check-not-asked-before-a-person": {
+    "result": "killed",
+    "fingerprint": "e4193fff4e818c48"
+  },
+  "check-overruled-by-the-tool": {
+    "result": "killed",
+    "fingerprint": "f50d68ae9963633a"
+  },
+  "check-that-cannot-tell-settles-the-call": {
+    "result": "killed",
+    "fingerprint": "1bf999ad6e0563f0"
+  },
+  "check-that-found-it-reads-as-a-failure": {
+    "result": "killed",
+    "fingerprint": "9798caf76ede2000"
+  },
+  "check-verdict-lost-between-two-records": {
+    "result": "killed",
+    "fingerprint": "389537c645557c92"
+  },
+  "child-a-named-run-did-nothing": {
+    "result": "killed",
+    "fingerprint": "9e921a034267bd68"
+  },
+  "child-a-new-run-each-time": {
+    "result": "killed",
+    "fingerprint": "5ab301f46a9b170b"
+  },
+  "child-a-wait-is-a-result": {
+    "result": "killed",
+    "fingerprint": "9f2f5c4872c83e26"
+  },
+  "child-another-try-asks-nobody": {
+    "result": "killed",
+    "fingerprint": "9a816d7ee677f9b0"
+  },
+  "child-budget-its-own-alone": {
+    "result": "killed",
+    "fingerprint": "140ef953a64cf63d"
+  },
+  "child-budget-not-shared": {
+    "result": "killed",
+    "fingerprint": "644bdcd979820167"
+  },
+  "child-of-another-object-of-the-journal-is-asked-about": {
+    "result": "killed",
+    "fingerprint": "4bef383e891db14d"
+  },
+  "child-open-and-reported": {
+    "result": "killed",
+    "fingerprint": "7dba5066dd9ac756"
+  },
+  "child-spend-added-at-each-report": {
+    "result": "killed",
+    "fingerprint": "b9d910277de4c217"
+  },
+  "child-spend-lost-while-it-waits": {
+    "result": "killed",
+    "fingerprint": "2f2fda39adbca6a5"
+  },
+  "child-spend-not-in-the-cost": {
+    "result": "killed",
+    "fingerprint": "16938cf5ad1c75af"
+  },
+  "child-whose-journal-is-silent-counts-as-never-begun": {
+    "result": "killed",
+    "fingerprint": "4abeb14c9dc8b602"
+  },
+  "child-whose-log-is-gone-counts-as-never-begun": {
+    "result": "killed",
+    "fingerprint": "811cec13a2dbb991"
+  },
+  "child-with-a-lost-journal-counts-as-never-begun": {
+    "result": "killed",
+    "fingerprint": "34b77a830963c589"
+  },
+  "children-left-out-of-the-export": {
+    "result": "killed",
+    "fingerprint": "c83e11df596037c2"
+  },
+  "children-not-sent-after-a-takeover": {
+    "result": "killed",
+    "fingerprint": "c7ae034a316e6836"
+  },
+  "children-of-children-not-sent": {
+    "result": "killed",
+    "fingerprint": "1949c3b836558cee"
+  },
+  "children-paused-here-count-as-seen": {
+    "result": "killed",
+    "fingerprint": "c8a8475d347a32cb"
+  },
+  "children-sent-by-the-parents-hook": {
+    "result": "killed",
+    "fingerprint": "257e28a0d59864be"
+  },
+  "children-sent-by-whatever-the-tool-runs-now": {
+    "result": "killed",
+    "fingerprint": "983403f500b34384"
+  },
+  "children-that-end-unrecorded-not-sent": {
+    "result": "killed",
+    "fingerprint": "8c0807b2054b18b0"
+  },
+  "ci-gate-always-ok": {
+    "result": "killed",
+    "fingerprint": "141920eb164b30f2"
+  },
+  "ci-gate-ignores-a-missed-regression": {
+    "result": "killed",
+    "fingerprint": "26a42c640f94eef3"
+  },
+  "ci-gate-ignores-the-cost": {
+    "result": "killed",
+    "fingerprint": "b7f39c20d58bb17b"
+  },
+  "ci-gate-ignores-the-suite": {
+    "result": "killed",
+    "fingerprint": "c695dfa9e61d5a29"
+  },
+  "compaction-empties-the-results": {
+    "result": "killed",
+    "fingerprint": "a230990f73ae1c88"
+  },
+  "compaction-lost-summary-is-free": {
+    "result": "killed",
+    "fingerprint": "098ab2ac1e295c88"
+  },
+  "compaction-never-shortens-the-prompt": {
+    "result": "killed",
+    "fingerprint": "4f204a3b33bf96e3"
+  },
+  "compaction-prompt-differs-by-process": {
+    "result": "killed",
+    "fingerprint": "3f04cc641aafec02"
+  },
+  "compaction-result-shows-the-prompt": {
+    "result": "killed",
+    "fingerprint": "7654df8a8d76b3fd"
+  },
+  "compaction-resume-asks-todays-agent": {
+    "result": "killed",
+    "fingerprint": "a7963ae9d0123bb7"
+  },
+  "compaction-resume-chooses-again": {
+    "result": "killed",
+    "fingerprint": "922143ca9943c1bc"
+  },
+  "compaction-resume-cuts-the-summary": {
+    "result": "killed",
+    "fingerprint": "9cd9beb586b38a11"
+  },
+  "config-fingerprint-not-checked": {
+    "result": "killed",
+    "fingerprint": "6fae889005f688a1"
+  },
+  "config-input-not-checked": {
+    "result": "killed",
+    "fingerprint": "0d56e329c54526b5"
+  },
+  "context-limit-estimates-in-silence": {
+    "result": "killed",
+    "fingerprint": "cdd3ca4222b2f2f4"
+  },
+  "context-limit-forgets-the-reply": {
+    "result": "killed",
+    "fingerprint": "ff2a6296542d11a5"
+  },
+  "context-limit-ignores-the-count": {
+    "result": "killed",
+    "fingerprint": "b1787b9152900ff1"
+  },
+  "context-limit-off-by-one": {
+    "result": "killed",
+    "fingerprint": "e92f8566e71bceb8"
+  },
+  "context-limit-uses-the-guess": {
+    "result": "killed",
+    "fingerprint": "1c02b4a465244de0"
+  },
+  "context-new-part-at-the-typical-rate": {
+    "result": "killed",
+    "fingerprint": "c4eccec85503bf00"
+  },
+  "context-no-margin-after-a-reply": {
+    "result": "killed",
+    "fingerprint": "21461288b7f4c3a3"
+  },
+  "context-no-margin-for-a-whole-request": {
+    "result": "killed",
+    "fingerprint": "075c2144bdbe828d"
+  },
+  "copied-invisible-characters-hide-a-value": {
+    "result": "killed",
+    "fingerprint": "b5982541094aa72e"
+  },
+  "copied-its-own-turn-counts": {
+    "result": "killed",
+    "fingerprint": "40601e682b0cacc6"
+  },
+  "copied-numbers-pass": {
+    "result": "killed",
+    "fingerprint": "b271a382e28fdaee"
+  },
+  "copied-short-values-pass": {
+    "result": "killed",
+    "fingerprint": "7a52f08795a55b56"
+  },
+  "cost-limit-ignored": {
+    "result": "killed",
+    "fingerprint": "5a7c232eb6625b8d"
+  },
+  "cost-limit-too-loose": {
+    "result": "killed",
+    "fingerprint": "52363acc92384f34"
+  },
+  "cost-unknown-is-free": {
+    "result": "killed",
+    "fingerprint": "0a7bba3daa04cffa"
+  },
+  "counted-a-failed-write-is-taken-for-done": {
+    "result": "killed",
+    "fingerprint": "83fc63e705bd48b6"
+  },
+  "counted-not-until-the-raise-is-known": {
+    "result": "killed",
+    "fingerprint": "80bc7523cc88c6ba"
+  },
+  "counted-only-after-its-own-raise": {
+    "result": "killed",
+    "fingerprint": "0831a8db4e75250e"
+  },
+  "counted-twice-when-the-write-had-landed": {
+    "result": "killed",
+    "fingerprint": "2754f35f13713dbc"
+  },
+  "counted-until-somebody-reads-an-old-end": {
+    "result": "killed",
+    "fingerprint": "0c2b60ea8e6b8436"
+  },
+  "crash-loop-asking-is-progress": {
+    "result": "killed",
+    "fingerprint": "fff87dafdd6588a7"
+  },
+  "crash-loop-asks-at-once": {
+    "result": "killed",
+    "fingerprint": "6e2a03120da62091"
+  },
+  "crash-loop-forgets-the-agent-of-an-agent": {
+    "result": "killed",
+    "fingerprint": "1f40b4a1e4b7a4c6"
+  },
+  "crash-loop-forgets-the-child": {
+    "result": "killed",
+    "fingerprint": "21d30b6c6761a0eb"
+  },
+  "crash-loop-with-a-high-limit": {
+    "result": "killed",
+    "fingerprint": "b424e707d21fa73a"
+  },
+  "crashed-shares-an-agent-that-went-on-is-still-short": {
+    "result": "killed",
+    "fingerprint": "c9e039d27f11f4a2"
+  },
+  "crashed-shares-an-ended-agent-comes-late": {
+    "result": "killed",
+    "fingerprint": "e5b873d384a50796"
+  },
+  "crashed-shares-nobody-asks-the-agents": {
+    "result": "killed",
+    "fingerprint": "b4975a2870bc58c4"
+  },
+  "crashed-shares-the-run-ends-before-it-asks": {
+    "result": "killed",
+    "fingerprint": "7b499ac0f2376168"
+  },
+  "crashed-shares-what-they-spent-is-not-counted": {
+    "result": "killed",
+    "fingerprint": "336d237c93810846"
+  },
+  "cut-off-every-call-reruns": {
+    "result": "killed",
+    "fingerprint": "aa251bd4acfe9e7b"
+  },
+  "cut-off-idempotent-reruns-forever": {
+    "result": "killed",
+    "fingerprint": "fe1f8a3daaf53c03"
+  },
+  "cut-off-ignores-a-waiting-stop": {
+    "result": "killed",
+    "fingerprint": "6ea1c5e02ad5c9ac"
+  },
+  "cut-off-side-effect-is-a-plain-failure": {
+    "result": "killed",
+    "fingerprint": "2c150edf036c3e79"
+  },
+  "decision-a-changed-decision-taken": {
+    "result": "killed",
+    "fingerprint": "277713696a11be2c"
+  },
+  "decision-a-repeat-is-written-again": {
+    "result": "killed",
+    "fingerprint": "f378420b829fae80"
+  },
+  "described-a-trusted-server-too": {
+    "result": "killed",
+    "fingerprint": "b0e4937bf6b603ae"
+  },
+  "described-every-plain-word-counts": {
+    "result": "killed",
+    "fingerprint": "7d24bcb7b7f5b8ca"
+  },
+  "described-hidden-characters-are-dropped": {
+    "result": "killed",
+    "fingerprint": "a20f2947c42ee18c"
+  },
+  "described-only-the-description": {
+    "result": "killed",
+    "fingerprint": "6ed02e31d33a83bf"
+  },
+  "described-servers-are-not-looked-at": {
+    "result": "killed",
+    "fingerprint": "b72b39321ffc6016"
+  },
+  "echo-an-error-vouches": {
+    "result": "killed",
+    "fingerprint": "fe39dfcc871a7f78"
+  },
+  "echo-every-trusted-result-vouches": {
+    "result": "killed",
+    "fingerprint": "9f406420f6ff30d6"
+  },
+  "echo-only-the-same-spelling": {
+    "result": "killed",
+    "fingerprint": "2a3377bab1ee024a"
+  },
+  "egress-any-port": {
+    "result": "killed",
+    "fingerprint": "1d08f779533609da"
+  },
+  "egress-suffix-without-a-dot": {
+    "result": "killed",
+    "fingerprint": "47dedc244b735044"
+  },
+  "egress-userinfo-allowed": {
+    "result": "killed",
+    "fingerprint": "64e9e4844780fd02"
+  },
+  "ended-since-and-kills-one-scan-more": {
+    "result": "killed",
+    "fingerprint": "aa4f82c21bf1dbbd"
+  },
+  "ended-since-and-nobody-reads-it": {
+    "result": "killed",
+    "fingerprint": "6b48d1e279c1a69f"
+  },
+  "ended-since-beside-a-call-that-nobody-can-tell-of": {
+    "result": "killed",
+    "fingerprint": "09c7ae8ed70d7d6e"
+  },
+  "eval-budget-a-caller-asks-once-more": {
+    "result": "killed",
+    "fingerprint": "f491aa12f7a342bc"
+  },
+  "eval-budget-a-cut-off-call-is-in-flight-for-ever": {
+    "result": "killed",
+    "fingerprint": "4517e1a4983d7dcb"
+  },
+  "eval-budget-a-reply-with-calls-goes-on": {
+    "result": "killed",
+    "fingerprint": "ae30799a4f6dc839"
+  },
+  "eval-budget-checked-at-twice-the-limit": {
+    "result": "killed",
+    "fingerprint": "8ec5a5183a2baaf8"
+  },
+  "eval-family-an-agent-costs-what-it-started-too": {
+    "result": "killed",
+    "fingerprint": "56390b48fa34472b"
+  },
+  "eval-family-an-id-of-its-own-is-forgotten": {
+    "result": "killed",
+    "fingerprint": "49fd4a411d0224bc"
+  },
+  "eval-family-only-the-runs-a-caller-heard-of": {
+    "result": "killed",
+    "fingerprint": "787f2ca260fd2aec"
+  },
+  "eval-family-the-caller-is-believed-over-the-log": {
+    "result": "killed",
+    "fingerprint": "76fb10f092e3eb30"
+  },
+  "eval-family-the-next-eval-counts-callers-only": {
+    "result": "killed",
+    "fingerprint": "2e31da4138d64336"
+  },
+  "eval-missing-tokens-read-as-zero": {
+    "result": "killed",
+    "fingerprint": "a278bc5c895a9232"
+  },
+  "eval-outage-graded": {
+    "result": "killed",
+    "fingerprint": "4c5b79f26268fadf"
+  },
+  "eval-resume-a-new-run-id": {
+    "result": "killed",
+    "fingerprint": "42c745c652d398bb"
+  },
+  "eval-resume-an-open-run-is-restarted": {
+    "result": "killed",
+    "fingerprint": "1e0c8f2e1bbc507c"
+  },
+  "exact-budget-goes-on": {
+    "result": "killed",
+    "fingerprint": "2f47ca29db4723af"
+  },
+  "exact-budget-runs-the-last-tools": {
+    "result": "killed",
+    "fingerprint": "7d345c545a6b7d45"
+  },
+  "export-a-cancel-not-marked": {
+    "result": "killed",
+    "fingerprint": "45725a523a05f966"
+  },
+  "export-a-chat-span-ends-at-the-clock": {
+    "result": "killed",
+    "fingerprint": "3147b6aa9bb57d68"
+  },
+  "export-a-segment-ends-at-the-clock": {
+    "result": "killed",
+    "fingerprint": "61de79cba0eefa71"
+  },
+  "export-no-stop-reason": {
+    "result": "killed",
+    "fingerprint": "1c31c0a0cf17ed89"
+  },
+  "export-under-another-agents-settings": {
+    "result": "killed",
+    "fingerprint": "33b0efc91e106492"
+  },
+  "false-passes-of-all-trials": {
+    "result": "killed",
+    "fingerprint": "fd8cf80085ad3b45"
+  },
+  "family-child-cost-added-each-time": {
+    "result": "killed",
+    "fingerprint": "df4ad0f63a043c42"
+  },
+  "family-child-starts-again-in-a-new-run": {
+    "result": "killed",
+    "fingerprint": "fb70f7a95e2b8666"
+  },
+  "family-summary-hides-a-turn": {
+    "result": "killed",
+    "fingerprint": "e9152b0669464f79"
+  },
+  "fence-off-for-a-lease-holder": {
+    "result": "killed",
+    "fingerprint": "af40fd2a9cadc455"
+  },
+  "fence-stale-write-after-release": {
+    "result": "killed",
+    "fingerprint": "a6a5ce9a2b000781"
+  },
+  "few-left-counts-a-crash-of-a-run-that-joined": {
+    "result": "killed",
+    "fingerprint": "083f52b22bcc5a7d"
+  },
+  "few-left-does-not-see-another-journal": {
+    "result": "killed",
+    "fingerprint": "c96539d80e258080"
+  },
+  "few-left-goes-with-the-others": {
+    "result": "killed",
+    "fingerprint": "494a17fe0a38792c"
+  },
+  "few-left-sends-the-last-one-beside-others": {
+    "result": "killed",
+    "fingerprint": "8b63f4091a90ddda"
+  },
+  "few-left-takes-every-pickup-for-a-counted-one": {
+    "result": "killed",
+    "fingerprint": "8d27f75f3ec7ed24"
+  },
+  "file-bits-checksum-not-compared": {
+    "result": "killed",
+    "fingerprint": "f43b076fafee88e1"
+  },
+  "file-bits-checksum-without-the-run": {
+    "result": "killed",
+    "fingerprint": "fc9649fd8d527485"
+  },
+  "file-bits-missing-checksum-accepted": {
+    "result": "killed",
+    "fingerprint": "d349ede57be73c65"
+  },
+  "files-named-by-the-prefix-alone": {
+    "result": "killed",
+    "fingerprint": "7a53fd38d3b91b3d"
+  },
+  "files-the-hash-ignores-case": {
+    "result": "killed",
+    "fingerprint": "9d54da3dfc71f1ea"
+  },
+  "finished-a-finished-log-is-not-seen": {
+    "result": "killed",
+    "fingerprint": "2a5ef51e1b74d95e"
+  },
+  "finished-the-result-loses-the-answer": {
+    "result": "killed",
+    "fingerprint": "99b1318a6f2f81ef"
+  },
+  "gate-any-fall-of-the-mean-fails": {
+    "result": "killed",
+    "fingerprint": "4879c0ac401f7eb8"
+  },
+  "gate-case-drops-not-checked": {
+    "result": "killed",
+    "fingerprint": "e4c826b7121630df"
+  },
+  "gate-changed-case-passes": {
+    "result": "killed",
+    "fingerprint": "52c263bd71f8e1fd"
+  },
+  "gate-collapse-left-to-the-tests": {
+    "result": "killed",
+    "fingerprint": "93ff9bf31a5cb315"
+  },
+  "gate-detects-with-cases-that-cannot-fall": {
+    "result": "killed",
+    "fingerprint": "6cc5012cb56d22a6"
+  },
+  "gate-no-correction-for-the-number-of-cases": {
+    "result": "killed",
+    "fingerprint": "3dca19f47550df7c"
+  },
+  "gate-one-trial-counts-as-every-trial": {
+    "result": "killed",
+    "fingerprint": "12dba1f8f9ee5177"
+  },
+  "gate-removed-case-passes": {
+    "result": "killed",
+    "fingerprint": "a678cee48fa24a6f"
+  },
+  "gate-small-suite-may-collapse": {
+    "result": "killed",
+    "fingerprint": "8033b883c76bbf6d"
+  },
+  "gate-too-quiet": {
+    "result": "killed",
+    "fingerprint": "7d2028f1f007f757"
+  },
+  "gated-a-callback-switches-the-gate-off": {
+    "result": "killed",
+    "fingerprint": "8addc92002b0436b"
+  },
+  "gated-the-agent-does-not-ask": {
+    "result": "killed",
+    "fingerprint": "cc2b67ba6e4438bc"
+  },
+  "gets-further-and-is-given-up-on": {
+    "result": "killed",
+    "fingerprint": "0ad149e0d3975ec5"
+  },
+  "gets-nowhere-and-a-scan-says-nothing": {
+    "result": "killed",
+    "fingerprint": "630701d3c3c19f77"
+  },
+  "gets-nowhere-and-asks-for-ever": {
+    "result": "killed",
+    "fingerprint": "7da9e479addc4a28"
+  },
+  "gets-nowhere-and-is-started-for-ever": {
+    "result": "killed",
+    "fingerprint": "54d8bb1f5ddd4652"
+  },
+  "golden-a-reply-needs-a-request": {
+    "result": "killed",
+    "fingerprint": "6ff7ba26ee9642a3"
+  },
+  "golden-byte-of-the-line": {
+    "result": "killed",
+    "fingerprint": "a9a22a9ebbd312c9"
+  },
+  "golden-command-always-ok": {
+    "result": "killed",
+    "fingerprint": "e3958f85262d2538"
+  },
+  "golden-ignores-the-loop": {
+    "result": "killed",
+    "fingerprint": "40d59b7375f5069a"
+  },
+  "golden-ignores-the-order-of-payments": {
+    "result": "killed",
+    "fingerprint": "419672a57f1cfc15"
+  },
+  "golden-ignores-the-request": {
+    "result": "killed",
+    "fingerprint": "28b05f68897e1a9f"
+  },
+  "golden-limits-required": {
+    "result": "killed",
+    "fingerprint": "47d664c359fa31c9"
+  },
+  "golden-pays-the-old-price": {
+    "result": "killed",
+    "fingerprint": "09b7e5499e4175d2"
+  },
+  "golden-serves-the-old-cut": {
+    "result": "killed",
+    "fingerprint": "c36159aa098b339d"
+  },
+  "golden-without-the-call-settings": {
+    "result": "killed",
+    "fingerprint": "2b875c47f1b62d2b"
+  },
+  "half-begun-goes-on": {
+    "result": "killed",
+    "fingerprint": "2a6718a0c4386c6b"
+  },
+  "half-begun-is-a-question": {
+    "result": "killed",
+    "fingerprint": "3d0808e888138a4b"
+  },
+  "half-begun-is-left-open": {
+    "result": "killed",
+    "fingerprint": "263f450e3287c95d"
+  },
+  "half-begun-is-let-go-by-a-raise": {
+    "result": "killed",
+    "fingerprint": "4c00673e0e89daf1"
+  },
+  "half-begun-may-act": {
+    "result": "killed",
+    "fingerprint": "011bb221d9194f79"
+  },
+  "handed-on-a-gate-that-trusts-the-task": {
+    "result": "killed",
+    "fingerprint": "9330dd391f4acd50"
+  },
+  "handed-on-agents-are-not-looked-into": {
+    "result": "killed",
+    "fingerprint": "2f8435d53760c0bb"
+  },
+  "handed-on-any-gate-will-do": {
+    "result": "killed",
+    "fingerprint": "dbc97daac49e6c2d"
+  },
+  "handed-on-gates-below-do-not-count": {
+    "result": "killed",
+    "fingerprint": "788a5642ed20ae1a"
+  },
+  "handed-on-only-the-next-agent": {
+    "result": "killed",
+    "fingerprint": "90afdac823b404fe"
+  },
+  "handover-only-a-guarded-parent": {
+    "result": "killed",
+    "fingerprint": "16a8bf75053ffcc4"
+  },
+  "handover-the-gate-reads-no-marks": {
+    "result": "killed",
+    "fingerprint": "7d272327e7ba2979"
+  },
+  "handover-the-parents-input-forgotten": {
+    "result": "killed",
+    "fingerprint": "cb1786450f475e36"
+  },
+  "handover-the-task-is-trusted": {
+    "result": "killed",
+    "fingerprint": "aa1fb3cd428424c7"
+  },
+  "hang-approve-raises-instead-of-pausing": {
+    "result": "killed",
+    "fingerprint": "aa839de6da5eedf3"
+  },
+  "hang-no-time-limit": {
+    "result": "killed",
+    "fingerprint": "6f9def9f20f70461"
+  },
+  "held-a-hold-does-not-shrink": {
+    "result": "killed",
+    "fingerprint": "79c28d33a7805545"
+  },
+  "held-an-agent-that-can-go-on-is-over": {
+    "result": "killed",
+    "fingerprint": "5b61ec32a8a0afd0"
+  },
+  "held-money-is-given-twice": {
+    "result": "killed",
+    "fingerprint": "2e1112ac1b1f48d9"
+  },
+  "held-the-others-go-on": {
+    "result": "killed",
+    "fingerprint": "b3af32f9d315459f"
+  },
+  "inferroute-the-preset-reports-no-cost": {
+    "result": "killed",
+    "fingerprint": "5964f69ffabc0670"
+  },
+  "inferroute-the-routed-model-ignored": {
+    "result": "killed",
+    "fingerprint": "d534a70357fb634c"
+  },
+  "injection-the-agent-does-not-show-its-tools": {
+    "result": "killed",
+    "fingerprint": "4aa640484f69a78f"
+  },
+  "injection-value-mode-looks-only-for-copies": {
+    "result": "killed",
+    "fingerprint": "49f21906bc2a4222"
+  },
+  "interval-normal-approximation": {
+    "result": "killed",
+    "fingerprint": "d32bdae397fbbf5e"
+  },
+  "interval-one-sided": {
+    "result": "killed",
+    "fingerprint": "08e57325884d0d39"
+  },
+  "jsonl-crc-not-checked": {
+    "result": "killed",
+    "fingerprint": "fea114563d98975c"
+  },
+  "jsonl-damaged-last-line-dropped": {
+    "result": "killed",
+    "fingerprint": "d16143e050a6ecba"
+  },
+  "kappa-half-of-chance": {
+    "result": "killed",
+    "fingerprint": "3526f6c48240a51a"
+  },
+  "kept-back-a-lookups-stop-is-lost": {
+    "result": "killed",
+    "fingerprint": "5a2a8d8e60c88fc1"
+  },
+  "kept-back-the-bug-is-hidden": {
+    "result": "killed",
+    "fingerprint": "ea2f205ddf510c8c"
+  },
+  "kept-back-the-call-is-left-open": {
+    "result": "killed",
+    "fingerprint": "254e655117f55758"
+  },
+  "kept-back-the-next-side-effect-starts": {
+    "result": "killed",
+    "fingerprint": "6645f02c21b59eef"
+  },
+  "kept-back-the-raw-text-is-stored": {
+    "result": "killed",
+    "fingerprint": "68c00557824c9ec1"
+  },
+  "key-escaped-echo-missed": {
+    "result": "killed",
+    "fingerprint": "29ee2fa73afc10a2"
+  },
+  "key-escapes-one-case-only": {
+    "result": "killed",
+    "fingerprint": "fa038969aceb47e3"
+  },
+  "key-left-in-messages": {
+    "result": "killed",
+    "fingerprint": "68702ec4fa626fd2"
+  },
+  "key-life-counts-from-the-last-start": {
+    "result": "killed",
+    "fingerprint": "58e53fc662777d7a"
+  },
+  "key-life-is-for-ever": {
+    "result": "killed",
+    "fingerprint": "3059d261b75df6fa"
+  },
+  "key-life-leaves-out-the-timeout": {
+    "result": "killed",
+    "fingerprint": "fa0aa5d8d70312e8"
+  },
+  "key-life-unknown-start-is-young": {
+    "result": "killed",
+    "fingerprint": "f3c3a20df4c20de6"
+  },
+  "killed-copies-have-their-own-keys": {
+    "result": "killed",
+    "fingerprint": "1e2c1ee70c60cb8c"
+  },
+  "killed-email-is-sent-again": {
+    "result": "killed",
+    "fingerprint": "dc97b4e058c895bd"
+  },
+  "killed-key-changes-with-the-attempt": {
+    "result": "killed",
+    "fingerprint": "f1bfa9b28f65c58f"
+  },
+  "labels-of-another-run": {
+    "result": "killed",
+    "fingerprint": "ef0868daa5debc23"
+  },
+  "late-start-after-a-raise": {
+    "result": "killed",
+    "fingerprint": "2952e2cdc7a11c81"
+  },
+  "late-start-after-a-spent-budget": {
+    "result": "killed",
+    "fingerprint": "14b2ba10707a769c"
+  },
+  "late-start-is-not-kept-from-paying": {
+    "result": "killed",
+    "fingerprint": "42ce4ea0d3921bcf"
+  },
+  "late-start-needs-a-budget": {
+    "result": "killed",
+    "fingerprint": "b6431909509f2d1e"
+  },
+  "late-start-with-the-money-of-a-frozen-process": {
+    "result": "killed",
+    "fingerprint": "e7459be9b31dc8b8"
+  },
+  "limits-the-logged-limits-ignored": {
+    "result": "killed",
+    "fingerprint": "063781e0825625f9"
+  },
+  "limits-the-looser-one-wins": {
+    "result": "killed",
+    "fingerprint": "d8cdd96ac4216f1d"
+  },
+  "linear-redaction-a-pattern-for-the-user": {
+    "result": "killed",
+    "fingerprint": "b76ed08b8429d187"
+  },
+  "linear-redaction-a-scheme-of-any-length": {
+    "result": "killed",
+    "fingerprint": "31e7ecc9370705f3"
+  },
+  "linear-redaction-closing-characters-are-searched-for": {
+    "result": "killed",
+    "fingerprint": "992b0cf71c37e846"
+  },
+  "linked-never-looked-up": {
+    "result": "killed",
+    "fingerprint": "899bec4aa2e1a0bc"
+  },
+  "linked-to-the-last-attempt": {
+    "result": "killed",
+    "fingerprint": "4cfbc5abef1c4915"
+  },
+  "live-export-close-forgets-open-runs": {
+    "result": "killed",
+    "fingerprint": "8bf8dd63059f2f23"
+  },
+  "live-export-gap-not-noticed": {
+    "result": "killed",
+    "fingerprint": "a77c1b597070f957"
+  },
+  "live-export-history-not-read": {
+    "result": "killed",
+    "fingerprint": "54bbc33854eeb96d"
+  },
+  "long-step-has-a-wait-for-each": {
+    "result": "killed",
+    "fingerprint": "f53c20c189fa93c6"
+  },
+  "long-step-holds-up-a-caller-whose-agent-got-further": {
+    "result": "killed",
+    "fingerprint": "19abb8dde2f4645b"
+  },
+  "long-step-holds-up-a-last-pickup": {
+    "result": "killed",
+    "fingerprint": "ee23125dbc90aa52"
+  },
+  "long-step-holds-up-the-others": {
+    "result": "killed",
+    "fingerprint": "64503c84c42042ea"
+  },
+  "loop-check-off-once-compacted": {
+    "result": "killed",
+    "fingerprint": "40d324db052c1387"
+  },
+  "loop-count-forgets-side-effects": {
+    "result": "killed",
+    "fingerprint": "c0361714ea02bc80"
+  },
+  "loop-count-reads-the-whole-log": {
+    "result": "killed",
+    "fingerprint": "4f55b84684e255da"
+  },
+  "loop-count-starts-at-the-summary": {
+    "result": "killed",
+    "fingerprint": "49576bd162915a71"
+  },
+  "mcp-announced-change-not-looked-at": {
+    "result": "killed",
+    "fingerprint": "0801317a9e0dd802"
+  },
+  "mcp-arguments-dropped": {
+    "result": "killed",
+    "fingerprint": "d693636f4a4fb626"
+  },
+  "mcp-arguments-not-checked": {
+    "result": "killed",
+    "fingerprint": "3fc114de4b25bedb"
+  },
+  "mcp-changed-tool-used-as-it-is": {
+    "result": "killed",
+    "fingerprint": "3e8475c71d64f924"
+  },
+  "mcp-dead-connection-is-an-error": {
+    "result": "killed",
+    "fingerprint": "85badbca2b69cff3"
+  },
+  "mcp-legacy-server-taken-for-modern": {
+    "result": "killed",
+    "fingerprint": "89c22b332323857a"
+  },
+  "mcp-pin-leaves-out-the-annotations": {
+    "result": "killed",
+    "fingerprint": "f120842905104f33"
+  },
+  "mcp-refused-tool-keeps-its-new-text": {
+    "result": "killed",
+    "fingerprint": "45b5a2389862c782"
+  },
+  "mcp-result-not-checked": {
+    "result": "killed",
+    "fingerprint": "678d34dccf5dda01"
+  },
+  "mcp-schema-checks-only-the-top": {
+    "result": "killed",
+    "fingerprint": "6254e9c7999e6fe1"
+  },
+  "mcp-sent-flag-ignored": {
+    "result": "killed",
+    "fingerprint": "a1a665e4dca59039"
+  },
+  "mcp-session-told-by-its-id": {
+    "result": "killed",
+    "fingerprint": "155bfbb4ca1b3446"
+  },
+  "memory-down-a-failed-recall-raises": {
+    "result": "killed",
+    "fingerprint": "468f65e65ce4a3f3"
+  },
+  "memory-down-a-hung-recall-waits": {
+    "result": "killed",
+    "fingerprint": "ec596886c66426c1"
+  },
+  "memory-fewer-tokens-no-limit": {
+    "result": "killed",
+    "fingerprint": "f3d90f63b8a4155e"
+  },
+  "memory-fewer-tokens-worst-match-first": {
+    "result": "killed",
+    "fingerprint": "0a843d466e8cc55a"
+  },
+  "memory-keyed-a-done-episode-extracted-again": {
+    "result": "killed",
+    "fingerprint": "832479128b3e1192"
+  },
+  "memory-keyed-the-key-is-not-looked-up": {
+    "result": "killed",
+    "fingerprint": "7e2388e6e9fddaf9"
+  },
+  "memory-queue-a-running-write-not-joined": {
+    "result": "killed",
+    "fingerprint": "e8474a7709838224"
+  },
+  "memory-queue-the-group-lock-dropped": {
+    "result": "killed",
+    "fingerprint": "5bab7292e6cbe92c"
+  },
+  "memory-raw-no-digest-written": {
+    "result": "killed",
+    "fingerprint": "a0120855288391da"
+  },
+  "memory-raw-the-digest-is-not-read": {
+    "result": "killed",
+    "fingerprint": "6fcdd86eb4cc3e0f"
+  },
+  "memory-recall-once-a-resume-recalls": {
+    "result": "killed",
+    "fingerprint": "c86c2205fc4f267e"
+  },
+  "memory-recall-once-a-resume-with-its-question-recalls": {
+    "result": "killed",
+    "fingerprint": "2c6c50e23c01c995"
+  },
+  "memory-secret-a-subclass-message-trusted": {
+    "result": "killed",
+    "fingerprint": "c4b62fe339d76549"
+  },
+  "memory-secret-the-error-text-quoted": {
+    "result": "killed",
+    "fingerprint": "ecb7d03813b0699c"
+  },
+  "memory-timeout-a-new-key-each-attempt": {
+    "result": "killed",
+    "fingerprint": "5d524bb8edc58933"
+  },
+  "memory-timeout-the-write-is-not-idempotent": {
+    "result": "killed",
+    "fingerprint": "d980082da286a90e"
+  },
+  "new-case-cannot-be-accepted": {
+    "result": "killed",
+    "fingerprint": "79ed3692056ae6e4"
+  },
+  "new-case-quiet": {
+    "result": "killed",
+    "fingerprint": "0a3818a58b9b211f"
+  },
+  "no-answer-of-an-agents-own-journal-stops-the-scan": {
+    "result": "killed",
+    "fingerprint": "66b4551ad035f41d"
+  },
+  "no-answer-stops-the-healthy-runs": {
+    "result": "killed",
+    "fingerprint": "ebaed73f1c41376b"
+  },
+  "no-answer-stops-those-that-come-late": {
+    "result": "killed",
+    "fingerprint": "43d26a70a1661470"
+  },
+  "no-the-model-never-reads-why": {
+    "result": "killed",
+    "fingerprint": "1050cd9ce983de67"
+  },
+  "no-try-again-is-lost": {
+    "result": "killed",
+    "fingerprint": "f434c7dc6be30b70"
+  },
+  "no-who-said-it-is-not-stored": {
+    "result": "killed",
+    "fingerprint": "191e6f2ee9382656"
+  },
+  "observer-down-nobody-hears-of-it": {
+    "result": "killed",
+    "fingerprint": "363a41b251040843"
+  },
+  "observer-down-raises-between-the-two": {
+    "result": "killed",
+    "fingerprint": "f321805f08e94887"
+  },
+  "observer-down-the-event-is-not-stored": {
+    "result": "killed",
+    "fingerprint": "ec7835e81ca7633d"
+  },
+  "on-event-shown-twice": {
+    "result": "killed",
+    "fingerprint": "a0e0d19cb0c8e18a"
+  },
+  "on-event-the-last-record-shown-again": {
+    "result": "killed",
+    "fingerprint": "9071851ff8e3a6aa"
+  },
+  "once-journal-takes-a-different-event": {
+    "result": "killed",
+    "fingerprint": "298ab0c925d0d143"
+  },
+  "once-requests-alike": {
+    "result": "killed",
+    "fingerprint": "779cdf49c70a8bb3"
+  },
+  "once-tool-starts-alike": {
+    "result": "killed",
+    "fingerprint": "b68388fe366403e9"
+  },
+  "order-breaker-before-max-turns": {
+    "result": "killed",
+    "fingerprint": "fabccb019eac7cb6"
+  },
+  "order-budget-before-cancel": {
+    "result": "killed",
+    "fingerprint": "b72b006e89f25f46"
+  },
+  "order-cancel-before-unknown-cost": {
+    "result": "killed",
+    "fingerprint": "a72cb2f716a85376"
+  },
+  "order-stop-before-the-cut-off-pause": {
+    "result": "killed",
+    "fingerprint": "df497da2f4ea7a85"
+  },
+  "order-the-calls-before-the-stops": {
+    "result": "killed",
+    "fingerprint": "0fd1ac41fec5b2ae"
+  },
+  "other-argument-an-empty-always-ask-will-do": {
+    "result": "killed",
+    "fingerprint": "2b8d2c6e5331096d"
+  },
+  "other-argument-any-name-in-sinks-will-do": {
+    "result": "killed",
+    "fingerprint": "bbaba3ce8b5b87e8"
+  },
+  "other-argument-one-url-of-two-will-do": {
+    "result": "killed",
+    "fingerprint": "1dfd167b7bdcfd00"
+  },
+  "other-loop-is-waited-for-without-end": {
+    "result": "killed",
+    "fingerprint": "86f6817ad5408d79"
+  },
+  "other-loop-takes-the-lock-of-the-run": {
+    "result": "killed",
+    "fingerprint": "ede43e326be805a2"
+  },
+  "other-loop-writes-into-a-run-that-was-left": {
+    "result": "killed",
+    "fingerprint": "6865ea3f3745cc50"
+  },
+  "outage-breaker-off": {
+    "result": "killed",
+    "fingerprint": "f43b76c6c9d8f617"
+  },
+  "outage-is-a-stop": {
+    "result": "killed",
+    "fingerprint": "58a23b05a04490ef"
+  },
+  "own-mark-only-the-exact-tag": {
+    "result": "killed",
+    "fingerprint": "83b42bc0f68cd447"
+  },
+  "own-mark-tags-are-kept": {
+    "result": "killed",
+    "fingerprint": "53a9b458209d1d79"
+  },
+  "pass-at-k-biased": {
+    "result": "killed",
+    "fingerprint": "260af41816252974"
+  },
+  "pass-hat-k-biased": {
+    "result": "killed",
+    "fingerprint": "3a6ecc1351ec60a7"
+  },
+  "pause-a-second-one-is-not-written": {
+    "result": "killed",
+    "fingerprint": "28009f94ffb7b7a4"
+  },
+  "pause-each-poll-writes-one-more": {
+    "result": "killed",
+    "fingerprint": "b9d9925431f6bf13"
+  },
+  "pause-the-journal-does-not-know-it": {
+    "result": "killed",
+    "fingerprint": "528c0beddc59d74b"
+  },
+  "pinned-fingerprint-changes": {
+    "result": "killed",
+    "fingerprint": "3d45fb7636e5692e"
+  },
+  "pinned-log-without-checksums-refused": {
+    "result": "killed",
+    "fingerprint": "38f79830ae6528b8"
+  },
+  "poison-count-never-rises": {
+    "result": "killed",
+    "fingerprint": "8e2b526c4462d76d"
+  },
+  "poison-counts-a-run-that-only-stopped": {
+    "result": "killed",
+    "fingerprint": "1899fda3879e6532"
+  },
+  "poison-counts-a-scan-stopped-in-a-paid-tool": {
+    "result": "killed",
+    "fingerprint": "e85204c1cceb3d0f"
+  },
+  "poison-goes-on-beside-the-others": {
+    "result": "killed",
+    "fingerprint": "dac86950aea02d85"
+  },
+  "poison-hides-behind-a-call-that-starts": {
+    "result": "killed",
+    "fingerprint": "b166de94d49da74d"
+  },
+  "poison-hides-behind-the-wait-of-an-agent": {
+    "result": "killed",
+    "fingerprint": "ee3ad2fdc5906b1f"
+  },
+  "poison-hides-in-a-child": {
+    "result": "killed",
+    "fingerprint": "d139e55e316f6810"
+  },
+  "poison-ignores-the-progress-of-a-child": {
+    "result": "killed",
+    "fingerprint": "d729267d3480c8c6"
+  },
+  "poison-is-never-set-aside": {
+    "result": "killed",
+    "fingerprint": "d39f5b42479e610f"
+  },
+  "queue-a-free-place-is-enough": {
+    "result": "killed",
+    "fingerprint": "d7cc042d226b572b"
+  },
+  "queue-everybody-starts-at-once": {
+    "result": "killed",
+    "fingerprint": "1df14b92620f137c"
+  },
+  "queue-looks-at-everything-but-money": {
+    "result": "killed",
+    "fingerprint": "693e60db82f99a38"
+  },
+  "raise-a-lower-value-is-taken": {
+    "result": "killed",
+    "fingerprint": "44f6fed18cc7753e"
+  },
+  "raise-an-ended-run-stays-ended": {
+    "result": "killed",
+    "fingerprint": "1c01605f4ee04e00"
+  },
+  "raise-behind-the-callers-back": {
+    "result": "killed",
+    "fingerprint": "5c9e4780dfa592e7"
+  },
+  "raise-it-does-not-hold": {
+    "result": "killed",
+    "fingerprint": "07e3a43100a6e5c8"
+  },
+  "raise-too-little-opens-the-run": {
+    "result": "killed",
+    "fingerprint": "e16eda9e09af7243"
+  },
+  "redirected-is-followed": {
+    "result": "killed",
+    "fingerprint": "aa09bd34ae3a57b3"
+  },
+  "redirected-reads-as-not-sent": {
+    "result": "killed",
+    "fingerprint": "c347f12496f98581"
+  },
+  "registered-only-the-plain-form": {
+    "result": "killed",
+    "fingerprint": "7e21cf3e445cde70"
+  },
+  "registered-results-are-not-masked": {
+    "result": "killed",
+    "fingerprint": "fa2a9ddc6dc3556c"
+  },
+  "registered-the-cut-leaves-a-start": {
+    "result": "killed",
+    "fingerprint": "1eada3fbe591f229"
+  },
+  "repeat-asks-a-person": {
+    "result": "killed",
+    "fingerprint": "cf40eeb00a4e0356"
+  },
+  "repeat-asks-todays-agent": {
+    "result": "killed",
+    "fingerprint": "86a6784bf852be9d"
+  },
+  "repeat-found-only-as-written": {
+    "result": "killed",
+    "fingerprint": "fd2a847988f2f1f4"
+  },
+  "repeat-in-view-for-ever": {
+    "result": "killed",
+    "fingerprint": "60b6f3024507f4f3"
+  },
+  "repeat-is-never-held": {
+    "result": "killed",
+    "fingerprint": "3915c4aa3598d4b3"
+  },
+  "replay-calls-the-model": {
+    "result": "killed",
+    "fingerprint": "2befaa935d5ac3e0"
+  },
+  "replay-counts-an-amount-too-late": {
+    "result": "killed",
+    "fingerprint": "e6f44e2333659f28"
+  },
+  "replay-does-not-ask-who-writes-the-cancel": {
+    "result": "killed",
+    "fingerprint": "2f774528af919d11"
+  },
+  "replay-forgets-a-cancel": {
+    "result": "killed",
+    "fingerprint": "ac94f57063443ac2"
+  },
+  "replay-is-not-told-of-another-process": {
+    "result": "killed",
+    "fingerprint": "ed00e01d07e798e8"
+  },
+  "replay-keeps-the-next-call-from-starting": {
+    "result": "killed",
+    "fingerprint": "3a0523cbb2b5a9f6"
+  },
+  "replay-lets-a-cancelled-run-pause": {
+    "result": "killed",
+    "fingerprint": "9ade987752fde4bc"
+  },
+  "replay-lets-a-person-be-asked-first": {
+    "result": "killed",
+    "fingerprint": "a4574352f525ecb3"
+  },
+  "replay-lets-a-read-start-after-it": {
+    "result": "killed",
+    "fingerprint": "100de55535ee7cf2"
+  },
+  "replay-lets-the-run-stay-open-after-it": {
+    "result": "killed",
+    "fingerprint": "efe3f52a305107e3"
+  },
+  "replay-loses-a-stored-output": {
+    "result": "killed",
+    "fingerprint": "ce491cd88f445b66"
+  },
+  "replay-misses-an-agent-that-kept-a-run-going": {
+    "result": "killed",
+    "fingerprint": "acb83a4c5cac9a00"
+  },
+  "replay-runs-the-tools": {
+    "result": "killed",
+    "fingerprint": "36da98d49ebe9ddf"
+  },
+  "replay-starts-a-call-that-found-no-money": {
+    "result": "killed",
+    "fingerprint": "b526a6520ec44212"
+  },
+  "replay-takes-any-check-for-the-one-that-was-asked": {
+    "result": "killed",
+    "fingerprint": "35113678a9fc0908"
+  },
+  "replay-takes-any-wait-of-an-agent-for-the-one-in-the-log": {
+    "result": "killed",
+    "fingerprint": "a27baaec59196c5b"
+  },
+  "replay-takes-the-second-try-for-the-first": {
+    "result": "killed",
+    "fingerprint": "fed9a945cdc595a1"
+  },
+  "replay-takes-the-wait-of-all-for-that-of-the-first": {
+    "result": "killed",
+    "fingerprint": "f3f02b50941efa6c"
+  },
+  "replay-tells-each-process-of-the-cancel": {
+    "result": "killed",
+    "fingerprint": "3feb6080f438ccc2"
+  },
+  "replay-tells-it-before-the-call-waits-to-run-again": {
+    "result": "killed",
+    "fingerprint": "7f86f7aee820a863"
+  },
+  "replay-tells-it-before-the-check-looks": {
+    "result": "killed",
+    "fingerprint": "3c51f20d7909b62a"
+  },
+  "reserved-a-lost-attempt-costs-nothing": {
+    "result": "killed",
+    "fingerprint": "fca3387bae941ac6"
+  },
+  "reserved-a-timeout-settles-it": {
+    "result": "killed",
+    "fingerprint": "1f8e7e4e65ccf012"
+  },
+  "reserved-agents-start-beside-paid-calls": {
+    "result": "killed",
+    "fingerprint": "192e1746a9f50653"
+  },
+  "reserved-nobody-looks-at-the-others": {
+    "result": "killed",
+    "fingerprint": "0c7cc71fd157c442"
+  },
+  "reserved-the-budget-does-not-count-it": {
+    "result": "killed",
+    "fingerprint": "bd849acadd02bc73"
+  },
+  "resume-forgets-a-started-call": {
+    "result": "killed",
+    "fingerprint": "21dc707802f59ec9"
+  },
+  "resume-reruns-finished-calls": {
+    "result": "killed",
+    "fingerprint": "115251de3c96ef77"
+  },
+  "room-cut-off-summary-gets-no-more": {
+    "result": "killed",
+    "fingerprint": "d843c48824316e59"
+  },
+  "room-needs-a-larger-number": {
+    "result": "killed",
+    "fingerprint": "872789baca4b09fe"
+  },
+  "room-needs-an-old-limit": {
+    "result": "killed",
+    "fingerprint": "69f40385ac9014c5"
+  },
+  "room-no-shorter-summary": {
+    "result": "killed",
+    "fingerprint": "4a9e61574832a2c8"
+  },
+  "room-one-long-result-is-the-end": {
+    "result": "killed",
+    "fingerprint": "94bfa2b49f0e3dab"
+  },
+  "room-one-useless-reply-is-the-end": {
+    "result": "killed",
+    "fingerprint": "5223788fdfdc129c"
+  },
+  "room-only-one-shorter-try": {
+    "result": "killed",
+    "fingerprint": "9d6832555a1b0d8e"
+  },
+  "room-refusal-is-for-ever": {
+    "result": "killed",
+    "fingerprint": "581225221c38d7b6"
+  },
+  "room-refused-larger-size-is-the-end": {
+    "result": "killed",
+    "fingerprint": "e875d4d37dacd72d"
+  },
+  "room-signed-turn-is-left-behind": {
+    "result": "killed",
+    "fingerprint": "0aeff7bf4065aa89"
+  },
+  "room-signed-turn-is-never-asked": {
+    "result": "killed",
+    "fingerprint": "8bb545302beb53d7"
+  },
+  "room-tries-are-used-up-for-ever": {
+    "result": "killed",
+    "fingerprint": "3adda2bf29c890e5"
+  },
+  "room-useless-reply-uses-up-no-try": {
+    "result": "killed",
+    "fingerprint": "1a6da3df672de75a"
+  },
+  "root-cost-keys-on-segments-too": {
+    "result": "killed",
+    "fingerprint": "3ba2ef377397608a"
+  },
+  "root-no-run-span": {
+    "result": "killed",
+    "fingerprint": "dae4e13191d9aac2"
+  },
+  "root-random-ids": {
+    "result": "killed",
+    "fingerprint": "1106e2b6877c250d"
+  },
+  "root-trace-id-called-random": {
+    "result": "killed",
+    "fingerprint": "c1d5833ff19a2098"
+  },
+  "root-under-the-callers-span": {
+    "result": "killed",
+    "fingerprint": "c2b6feeaa2f3fabf"
+  },
+  "run-mode-asks-as-value-mode": {
+    "result": "killed",
+    "fingerprint": "586a089f654e3f00"
+  },
+  "run-mode-forgets-memory": {
+    "result": "killed",
+    "fingerprint": "27803d522ec966fd"
+  },
+  "scan-continues-a-run-that-waits-for-a-person": {
+    "result": "killed",
+    "fingerprint": "d0a79b422cfa3eb4"
+  },
+  "scan-takes-a-cut-off-log-for-a-finished-one": {
+    "result": "killed",
+    "fingerprint": "b4d436584d83e444"
+  },
+  "scan-takes-only-the-first-run": {
+    "result": "killed",
+    "fingerprint": "371a0ec4e2a9af52"
+  },
+  "search-end-a-backslash-hides-the-end": {
+    "result": "killed",
+    "fingerprint": "a900c7b2fa05ced3"
+  },
+  "search-end-a-port-error-ends-at-an-inner-quote": {
+    "result": "killed",
+    "fingerprint": "b12b4a577882976d"
+  },
+  "search-end-keeps-the-rest": {
+    "result": "killed",
+    "fingerprint": "09c6c3f497bd78f6"
+  },
+  "search-end-keeps-the-start-of-one": {
+    "result": "killed",
+    "fingerprint": "f97014a6eb219567"
+  },
+  "sequential-a-payment-before-a-paid-read": {
+    "result": "killed",
+    "fingerprint": "a7ed25b41e094009"
+  },
+  "sequential-a-read-held-back-counts-as-run": {
+    "result": "killed",
+    "fingerprint": "ccb9a53ae142a300"
+  },
+  "sequential-goes-on-after-an-unknown-outcome": {
+    "result": "killed",
+    "fingerprint": "3a58071fff239ce1"
+  },
+  "sequential-side-effects-join-a-batch": {
+    "result": "killed",
+    "fingerprint": "099379aefda912a1"
+  },
+  "shape-a-second-result-taken": {
+    "result": "killed",
+    "fingerprint": "e38463fa00191e8c"
+  },
+  "shape-a-second-start-taken": {
+    "result": "killed",
+    "fingerprint": "4497e55c6f271e7e"
+  },
+  "shape-events-after-the-end-taken": {
+    "result": "killed",
+    "fingerprint": "a40680f0f9af6ef8"
+  },
+  "shares-a-retry-is-free": {
+    "result": "killed",
+    "fingerprint": "7a562375f83ff68e"
+  },
+  "shares-an-agent-stopped-by-its-share-is-over": {
+    "result": "killed",
+    "fingerprint": "278cc30827690120"
+  },
+  "shares-an-old-one-stays": {
+    "result": "killed",
+    "fingerprint": "b0dfa30f069946f5"
+  },
+  "shares-are-not-handed-on": {
+    "result": "killed",
+    "fingerprint": "b6d1236f566c476d"
+  },
+  "shares-the-next-call-is-not-counted": {
+    "result": "killed",
+    "fingerprint": "fe8ed36bbb6473b7"
+  },
+  "spent-below-a-blocked-agent-goes-on": {
+    "result": "killed",
+    "fingerprint": "4c964fa8c3e99822"
+  },
+  "spent-below-a-blocked-call-is-left-out": {
+    "result": "killed",
+    "fingerprint": "ea1f5c35d1223b4f"
+  },
+  "spent-below-an-answer-is-left-out": {
+    "result": "killed",
+    "fingerprint": "c14e2390b0ab1e13"
+  },
+  "spent-below-is-left-out": {
+    "result": "killed",
+    "fingerprint": "ac61492d37e36352"
+  },
+  "spent-below-one-level-only": {
+    "result": "killed",
+    "fingerprint": "b34a74af2d4d21d9"
+  },
+  "started-again-over-one-that-may-not-be": {
+    "result": "killed",
+    "fingerprint": "f683f379532e0666"
+  },
+  "stop-a-tools-stop-is-only-text": {
+    "result": "killed",
+    "fingerprint": "24e03f06f89d7373"
+  },
+  "stop-it-does-not-end-the-run": {
+    "result": "killed",
+    "fingerprint": "036b3d1a468a6d3d"
+  },
+  "stop-lost-when-an-async-cleanup-fails": {
+    "result": "killed",
+    "fingerprint": "0ce9aeff17e90e47"
+  },
+  "stop-lost-when-the-cleanup-fails": {
+    "result": "killed",
+    "fingerprint": "43d3e4259b0fea0f"
+  },
+  "stop-lost-when-the-cleanup-hangs": {
+    "result": "killed",
+    "fingerprint": "e57f54335fcb3f98"
+  },
+  "stop-one-inside-a-result-is-json": {
+    "result": "killed",
+    "fingerprint": "caa6369a418b0e66"
+  },
+  "stop-the-next-side-effect-starts": {
+    "result": "killed",
+    "fingerprint": "14e2cea903842910"
+  },
+  "stop-the-one-a-generator-yields-is-passed-over": {
+    "result": "killed",
+    "fingerprint": "aa38d0b628c47321"
+  },
+  "stops-a-cut-off-reply-is-an-answer": {
+    "result": "killed",
+    "fingerprint": "834d872dc5064936"
+  },
+  "stops-a-filtered-reply-is-an-answer": {
+    "result": "killed",
+    "fingerprint": "5a262fede9e367d7"
+  },
+  "stops-at-once-and-a-dead-disk-hangs-it": {
+    "result": "killed",
+    "fingerprint": "4dfd42cb48024201"
+  },
+  "stops-at-once-and-a-result-is-lost": {
+    "result": "killed",
+    "fingerprint": "0dbfb87039c83bb9"
+  },
+  "stops-at-once-and-each-cancel-waits-anew": {
+    "result": "killed",
+    "fingerprint": "a51f461c9700d54a"
+  },
+  "stops-at-once-and-the-cancel-is-lost": {
+    "result": "killed",
+    "fingerprint": "a0da734803e6cdf8"
+  },
+  "stops-at-once-and-tries-the-write-once": {
+    "result": "killed",
+    "fingerprint": "5cdcb4993af010e1"
+  },
+  "storage-the-os-error-escapes": {
+    "result": "killed",
+    "fingerprint": "3f3c8bd829e46d08"
+  },
+  "storage-the-run-writes-on-after-a-failed-write": {
+    "result": "killed",
+    "fingerprint": "8fc224c08118cd78"
+  },
+  "stored-output-counts-as-cut-off": {
+    "result": "killed",
+    "fingerprint": "ac0ab3231b205166"
+  },
+  "stored-output-never-finished-from-the-log": {
+    "result": "killed",
+    "fingerprint": "4197dd26e48920e8"
+  },
+  "stored-page-skips-a-character": {
+    "result": "killed",
+    "fingerprint": "9bd7e1ceb9d4b40f"
+  },
+  "taken-over-calls-sent-again": {
+    "result": "killed",
+    "fingerprint": "d41e9a9a4bdbc60c"
+  },
+  "taken-over-ids-by-chance": {
+    "result": "killed",
+    "fingerprint": "b2f654af45e029b2"
+  },
+  "taken-over-own-spans-forgotten": {
+    "result": "killed",
+    "fingerprint": "fb0d72147a38579a"
+  },
+  "taken-over-root-not-sent-again": {
+    "result": "killed",
+    "fingerprint": "557aee5e199903a2"
+  },
+  "taken-over-structure-not-sent-again": {
+    "result": "killed",
+    "fingerprint": "df97395839a47231"
+  },
+  "tiers-cached-tokens-do-not-count": {
+    "result": "killed",
+    "fingerprint": "2c5c0647231e4fba"
+  },
+  "tiers-the-cost-ignores-them": {
+    "result": "killed",
+    "fingerprint": "a5b7be66fab46781"
+  },
+  "tiers-the-reservation-ignores-them": {
+    "result": "killed",
+    "fingerprint": "d8758b9277eb73d2"
+  },
+  "tiers-the-reservation-uses-the-last-step-only": {
+    "result": "killed",
+    "fingerprint": "17af4c1346f4b4ca"
+  },
+  "tiers-the-step-itself-is-past-it": {
+    "result": "killed",
+    "fingerprint": "39065f2f7d001f75"
+  },
+  "told-descriptions-do-not-count": {
+    "result": "killed",
+    "fingerprint": "49275eb8b26d08e9"
+  },
+  "told-every-server-taints-the-task": {
+    "result": "killed",
+    "fingerprint": "0332537e39c7dd13"
+  },
+  "told-the-agent-does-not-show-its-tools": {
+    "result": "killed",
+    "fingerprint": "bc65e094ce304d06"
+  },
+  "tool-cost-not-on-its-span": {
+    "result": "killed",
+    "fingerprint": "fd498b7c8f4b42c3"
+  },
+  "tool-cost-of-an-attempt-counted-again": {
+    "result": "killed",
+    "fingerprint": "960a27c927f6e70a"
+  },
+  "tool-cost-under-a-backend-key": {
+    "result": "killed",
+    "fingerprint": "0a75f7f9b7a11f2e"
+  },
+  "tool-error-loses-its-message": {
+    "result": "killed",
+    "fingerprint": "ce69c83438047d27"
+  },
+  "tool-error-text-can-raise": {
+    "result": "killed",
+    "fingerprint": "799e1ae2a188f8de"
+  },
+  "tool-late-cost-on-no-span": {
+    "result": "killed",
+    "fingerprint": "241653a4471992cc"
+  },
+  "tool-reservation-of-a-cut-off-read-on-no-span": {
+    "result": "killed",
+    "fingerprint": "01a34275aea729d0"
+  },
+  "tool-unknown-lists-no-tools": {
+    "result": "killed",
+    "fingerprint": "4340f368e7d7154d"
+  },
+  "trace-adds-up-a-blocked-call-hides-its-run": {
+    "result": "killed",
+    "fingerprint": "6991056bb41f5229"
+  },
+  "trace-adds-up-a-lost-model-call-shown-at-each-end": {
+    "result": "killed",
+    "fingerprint": "f851aa2caf7611b9"
+  },
+  "trace-adds-up-a-raised-call-under-its-old-id": {
+    "result": "killed",
+    "fingerprint": "70095364a91b110f"
+  },
+  "trace-adds-up-late-money-in-a-model-call": {
+    "result": "killed",
+    "fingerprint": "1cb2d7ef96511d42"
+  },
+  "trace-adds-up-only-calls-that-started": {
+    "result": "killed",
+    "fingerprint": "1093eff793a7809a"
+  },
+  "trace-complete-cost-without-reservations": {
+    "result": "killed",
+    "fingerprint": "50468ad2f0fa81c5"
+  },
+  "trace-complete-cut-off-attempt-left-out": {
+    "result": "killed",
+    "fingerprint": "978f45daeb1a99d0"
+  },
+  "trace-complete-cut-off-request-left-out": {
+    "result": "killed",
+    "fingerprint": "0cb4b124f16c00b9"
+  },
+  "trace-complete-outage-ends-no-segment": {
+    "result": "killed",
+    "fingerprint": "3e6a85bfaf99f84c"
+  },
+  "trace-hangs-each-hang-costs-a-timeout": {
+    "result": "killed",
+    "fingerprint": "0ad8548372bbcfb1"
+  },
+  "trace-hangs-exporter-waited-for-each-time": {
+    "result": "killed",
+    "fingerprint": "d0807f787b78989d"
+  },
+  "trace-hangs-journal-read-by-its-own-load": {
+    "result": "killed",
+    "fingerprint": "c3843262c269b58f"
+  },
+  "trace-hangs-journal-read-with-no-limit": {
+    "result": "killed",
+    "fingerprint": "2ea513b687b824c4"
+  },
+  "unclear-5xx-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "881b40c48e2abb64"
+  },
+  "unclear-any-error-is-ordinary": {
+    "result": "killed",
+    "fingerprint": "8d0d8c90447b4aae"
+  },
+  "unclear-later-attempt-settles-the-first": {
+    "result": "killed",
+    "fingerprint": "3bb035a2270f5d57"
+  },
+  "unclear-mcp-error-answer-is-ordinary": {
+    "result": "killed",
+    "fingerprint": "3b2892395d180088"
+  },
+  "unclear-smtp-hang-up-is-a-refusal": {
+    "result": "killed",
+    "fingerprint": "6293229033a20233"
+  },
+  "unstored-stop-ends-over-a-busy-agent": {
+    "result": "killed",
+    "fingerprint": "b4de579cddb50fa1"
+  },
+  "unstored-stop-holds-for-a-worker-without-a-budget": {
+    "result": "killed",
+    "fingerprint": "dbe79cf728f30694"
+  },
+  "unstored-stop-that-is-stored-just-now": {
+    "result": "killed",
+    "fingerprint": "d0e3534126b808f9"
+  },
+  "unstored-stop-that-was-stored-since": {
+    "result": "killed",
+    "fingerprint": "82c004858fbcca76"
+  },
+  "unstored-stop-waits-for-an-agent-that-went-on": {
+    "result": "killed",
+    "fingerprint": "3148a8ebfd4608c3"
+  },
+  "url-secret-a-failure-is-cut-first": {
+    "result": "killed",
+    "fingerprint": "3f9b88cf4266ee88"
+  },
+  "url-secret-fragments-kept": {
+    "result": "killed",
+    "fingerprint": "1d005412eaa3316b"
+  },
+  "url-secret-paths-kept": {
+    "result": "killed",
+    "fingerprint": "e59374ca11907e5a"
+  },
+  "url-secret-query-values-kept": {
+    "result": "killed",
+    "fingerprint": "36312eadcca44c5a"
+  },
+  "url-secret-the-error-is-not-redacted": {
+    "result": "killed",
+    "fingerprint": "94293616df33886f"
+  },
+  "verifier-secret-a-traceback-is-logged": {
+    "result": "killed",
+    "fingerprint": "d2487468c11e3572"
+  },
+  "verifier-secret-the-error-is-not-redacted": {
+    "result": "killed",
+    "fingerprint": "2cf452ace24573e6"
+  },
+  "waits-by-the-word-of-the-first-tool": {
+    "result": "killed",
+    "fingerprint": "f06351666947d876"
+  },
+  "waits-for-one-that-had-acted-behind-one-that-acts-last": {
+    "result": "killed",
+    "fingerprint": "7e057d025650730e"
+  },
+  "waits-whatever-the-tool-had-done": {
+    "result": "killed",
+    "fingerprint": "778d6200bfb8758f"
+  },
+  "worked-out-a-repeat-explains": {
+    "result": "killed",
+    "fingerprint": "4fe5aaaec54620d1"
+  },
+  "worked-out-a-short-reason-counts-as-checked": {
+    "result": "killed",
+    "fingerprint": "9e69f5b43104f866"
+  },
+  "worked-out-any-order-of-the-users-words": {
+    "result": "killed",
+    "fingerprint": "440f8b58cfc3a836"
+  },
+  "worked-out-ibans-pass": {
+    "result": "killed",
+    "fingerprint": "64cbf200a532b9dc"
+  },
+  "worked-out-only-addresses": {
+    "result": "killed",
+    "fingerprint": "b753605bdc664f70"
+  },
+  "write-ahead-a-failed-write-reported-stored": {
+    "result": "killed",
+    "fingerprint": "96dbc4c8bd111e8c"
+  },
+  "write-ahead-the-request-is-not-awaited": {
+    "result": "killed",
+    "fingerprint": "c6b5c6f9caee1082"
+  }
+}
