@@ -303,6 +303,15 @@ _STILL_RUNNING = (
     "so it may still take effect. A report is refused until it ends; the next arun after "
     "that records how it ended"
 )
+_MAY_NOT_RUN_TWICE = (
+    "it waited for an agent that it had asked, and would start again from the top now. Its tool does "
+    "not say that it may (acts_last=True, idempotent=True), so what it did before it asked could be "
+    "done twice"
+)
+_CALLED_ANOTHER = (
+    "it is not started again, because another tool that it had called did not come to its end, and "
+    "does not say that it may run twice"
+)
 _CHECK_STOPPED = "the run was stopped before the tool's check had answered"
 _OLD_COPY = (
     "Error (blocked): this call is a copy of an earlier one of the same reply, which has run. It "
@@ -1639,7 +1648,7 @@ class Agent:
 
     def _most_of_tool(self, state: RunState, call: ToolCall) -> float | None:
         """The most ``call`` can cost, when its tool says so. None too for a call whose agent
-        waits: that is only asked how it stands."""
+        waits: that is asked how it stands first."""
         tool = self.toolbox.get(call.name)
         return tool.max_cost_usd if tool is not None and call.id not in state.child_waits else None
 
@@ -2814,7 +2823,9 @@ class Agent:
         starts, in_vain = state.attempts[call.id], state.starts_in_vain(call.id)
         key = state.started_calls[call.id].idempotency_key
         if in_vain >= IDEMPOTENT_ATTEMPTS:
-            why = f"started {starts} times and cut off each time; another try will not help"
+            waited = len(state.waited_starts.get(call.id, ()))
+            how = f"cut off {starts - waited} of them" if waited else "cut off each time"
+            why = f"started {starts} times and {how}; another try will not help"
             if isinstance(self.toolbox.get(call.name), AgentTool):
                 why = f"started {starts} times and cut off each time"
                 why += f", and it got nothing done in the last {in_vain}"
@@ -2931,12 +2942,17 @@ class Agent:
                 refused = self._never_runs(run.state, call) or _NOT_APPROVED
                 await self._record(run, call, turn, refused, ctx, errors)
                 return
-            waited = call.id in run.state.child_waits  # it started, and is only asked again
+            wait = run.state.child_waits.get(call.id)
+            again = wait is not None and self._starts_over(run, call)
+            if again and wait is not None and await self._still_waits(wait):
+                waits[call.id] = wait
+                return
+            waited = wait is not None and not again  # it started, and is only asked again
             if isinstance(tool, AgentTool) and not await self._has_its_log(
                 run, call, turn, tool, ctx, errors
             ):
                 return
-            if call.id in run.state.started_calls and not waited:
+            if call.id in run.state.started_calls and wait is None:
                 # cut off, and run again: idempotent
                 entry, ended = await self._left_running(call, ctx, wait=True)
                 if entry is not None and ended is None:  # never two attempts at once
@@ -2963,20 +2979,21 @@ class Agent:
             if tool is not None and tool.side_effect and not waited:
                 if halted():  # it came while this call waited to start (a back-off)
                     return
-                if self._key_too_old(run.state, call, ctx.idempotency_key, time.time()):
+                if again and not (tool.idempotent or tool.acts_last):
+                    # Its wait is from a version that let every tool start again.
+                    await self._ask_instead(run, call, turn, _MAY_NOT_RUN_TWICE, errors)
+                    return
+                if not ctx._nothing_yet and self._key_too_old(
+                    run.state, call, ctx.idempotency_key, time.time()
+                ):
                     # The hooks or a back-off took long, or this is a copy of a call that ended
                     # before the run was left alone. No person is needed for a copy.
                     if call.id not in run.state.started_calls:
                         copy_held = _tool_result(turn, call, _OLD_COPY, "blocked")
                         await run.append(copy_held, hook_errors=errors)
                         return
-                    left = await self._settle_cut_off(run, call, turn, errors)
-                    if left is not None:
-                        why = self._forgotten_key(run.state, call, ctx.idempotency_key)
-                        note = "; ".join(filter(None, (left.attempt, why, left.check)))
-                        await run.append(
-                            OutcomeRequested(turn=turn, call=call, note=note), hook_errors=errors
-                        )
+                    why = self._forgotten_key(run.state, call, ctx.idempotency_key)
+                    await self._ask_instead(run, call, turn, why, errors)
                     return
                 started = ToolStarted(
                     turn=turn,
@@ -3008,6 +3025,12 @@ class Agent:
                         errors.append(outcome.waiting.raised)
                 else:
                     run.unclear[call.id] = outcome
+                    if outcome.asks:
+                        said = await self._last_words(run, call, ctx, errors)
+                        why = (
+                            f"{_CALLED_ANOTHER}. The tool said: {said}" if said else _CALLED_ANOTHER
+                        )
+                        await self._ask_instead(run, call, turn, why, errors)
                 return
             await self._record(run, call, turn, outcome, ctx, errors)
 
@@ -3079,6 +3102,39 @@ class Agent:
             ):
                 await run.append(_tool_result(turn, call, CANCELLED_INSIDE, "exception"))
 
+    def _starts_over(self, run: _Run, call: ToolCall) -> bool:
+        """Whether a call whose agent waits goes on by running from the top. One that is an agent
+        (``as_tool``) is only asked how it stands. A tool of the application's own that asked an agent
+        is started again, with all it does before that, so it is a start like any other: in the log,
+        and under the rules for one that is cut off."""
+        return not isinstance(self.toolbox.get(call.name), AgentTool)
+
+    async def _still_waits(self, wait: WaitingChild) -> bool:
+        """Whether the agent that a tool of the application's own had asked still waits for a person,
+        by its log. The tool is then not started: it would do its first steps once more, each time
+        somebody looks, and come to the same wait. False when it can go on, when the log says no such
+        thing, and for an agent with a journal of its own: only the tool can ask that one."""
+        state = RunState.from_records(await self.journal.load(wait.run_id))
+        paused = state.events[-1] if state.events else None
+        if not isinstance(paused, RunPaused) or state.child_waits:
+            return False
+        if paused.kind == "approval":
+            return wait.stop_reason is StopReason.NEEDS_APPROVAL
+        # A call that runs an agent of its own can be settled by that one's log, and needs nobody.
+        for call_id in paused.call_ids:
+            if await self.journal.load(state.started_calls[call_id].idempotency_key):
+                return False
+        return wait.stop_reason is StopReason.OUTCOME_UNKNOWN
+
+    async def _ask_instead(
+        self, run: _Run, call: ToolCall, turn: int, why: str, errors: list[Exception]
+    ) -> None:
+        """Ask a person about a call that is not started again, unless its tool's check knows."""
+        left = await self._settle_cut_off(run, call, turn, errors)
+        if left is not None:
+            note = "; ".join(filter(None, (left.attempt, why, left.check)))
+            await run.append(OutcomeRequested(turn=turn, call=call, note=note), hook_errors=errors)
+
     async def _announce(
         self,
         run: _Run,
@@ -3092,13 +3148,15 @@ class Agent:
         can cost, when its tool says so. False: it may not run, since what runs beside it can spend
         all that is left. Calls come here one after another, so each one sees what the others
         hold."""
-        most = self._most_of_tool(run.state, call)
+        waited = call.id in run.state.child_waits  # it was let in before
+        tool = self.toolbox.get(call.name)
+        most = tool.max_cost_usd if tool is not None else None
         if not most:
             if started is not None:
                 await run.append(started, hook_errors=errors)
             return True
         async with run.reserving:
-            if halted() or self._past_share(run.state, most) is not None:
+            if halted() or (not waited and self._past_share(run.state, most) is not None):
                 return False
             holds: Event
             if started is not None:
@@ -4390,7 +4448,15 @@ class _Run:
             _note_cancel=self.note_cancel if cancel is not None else None,
             _share=Share(counted, together, others, state.raised.budget_usd is not None, known),
             _stopped=self.stopped,
+            _nothing_yet=self._did_nothing_yet(call),
         )
+
+    def _did_nothing_yet(self, call: ToolCall) -> bool:
+        """Whether every start of ``call`` so far ended in a wait for an agent, before the one act of
+        its tool, which is its last step."""
+        tool, starts = self.agent.toolbox.get(call.name), self.state.attempts[call.id]
+        waited = 0 < starts == len(self.state.waited_starts.get(call.id, ()))
+        return waited and tool is not None and tool.acts_last
 
     def key_of(self, call: ToolCall, turn: int) -> str:
         """The idempotency key ``call`` runs under. A copy of a call to an idempotent side
@@ -4860,7 +4926,7 @@ def _warn_of_a_lost_attempt(state: RunState, call: ToolCall, outcome: ToolOutcom
     """Say so when a call that was cut off has run again and turns out to be a paid one, whose tool
     does not say what it can cost: the attempt before may have spent what no log has."""
     most, _ = state.reported_by(call.id)
-    if state.attempts[call.id] < 2 or most is not None:
+    if state.starts_without_a_wait(call.id) < 2 or most is not None:
         return
     if all(usd == 0.0 for usd in _own_costs(outcome)) and not _reported_since_start(state, call):
         return

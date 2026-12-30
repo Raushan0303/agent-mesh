@@ -3004,6 +3004,7 @@ OWN_NAMES = {
     "meshloop.tool.repeats",
     "meshloop.tool.verdict",
     "meshloop.tool.verdict_note",
+    "meshloop.tool.waited",
     "meshloop.turn",
     "meshloop.usage.by_model",
     "meshloop.usage.cost_usd",

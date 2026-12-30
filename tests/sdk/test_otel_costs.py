@@ -227,6 +227,35 @@ def check_a_written_log(seed: int, ends: Counter[str]) -> None:
     ends["again"] += sum(leaf.attributes.get("meshloop.tool.attempt", 1) > 1 for leaf in leaves)
 
 
+@pytest.mark.parametrize("ended_between", [False, True])
+def test_a_start_that_ended_in_a_wait_has_a_span_that_is_no_error(ended_between: bool) -> None:
+    """The tool had asked an agent that waits for a person. The start after that said that the first one was cut off, and that the $0.50 it may cost was spent."""
+    pays = ToolCall(id="c1", name="pays", arguments="{}")
+    starts = tool_started(pays, 1).model_copy(update={"reserved_usd": 0.5})
+    waits = WaitingChild(call_id="c1", run_id="kid", stop_reason=None, note="")
+    between: list[Any] = [RunFinished(stop_reason=StopReason.BUDGET)]
+    between += [LimitsRaised(limits=RunLimits(budget_usd=9.0))]
+    log = [
+        *(started(), requested(1, random.Random(1)), replied(1, pays, cost=0.0), starts),
+        ToolSpent(turn=1, call_id="c1", cost_usd=0.1, child_run_id=None),
+        ChildrenWaiting(turn=1, children=(waits,)),
+        *(between if ended_between else []),
+        *(starts, tool_finished(pays, 1, cost_usd=0.2)),
+    ]
+    trace, tools = _Trace("r1", SETTINGS), list[_Leaf]()
+    for record in records(*log):
+        made = trace.apply(record, emit=True)
+        tools += [op for op in made if isinstance(op, _Leaf) and op.name == "execute_tool pays"]
+    first, last = tools
+    assert [span.attributes["meshloop.tool.attempt"] for span in tools] == [1, 2]
+    assert last.error is None and "meshloop.tool.waited" not in last.attributes
+    assert sum(span.attributes[COST] for span in tools) == pytest.approx(0.3)
+    if not ended_between:  # else the end of the run had shown it, with the money still held
+        assert first.error is None and "error.type" not in first.attributes
+        assert first.attributes["meshloop.tool.waited"] is True and RESERVED not in first.attributes
+        assert first.attributes[COST] == pytest.approx(0.1) and first.end_ns > first.start_ns
+
+
 # ---- runs of real agents -----------------------------------------------------------------------
 
 

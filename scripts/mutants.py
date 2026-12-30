@@ -608,6 +608,10 @@ NOT_AGAIN = (
     "a tool that had acted before the agent it asked waits for a person is not started again: the run "
     "asks what happened, unless every tool on the way may run twice"
 )
+AFTER_A_WAIT = (
+    "a tool of your own that had waited for an agent goes on with a new start in the log, so what it "
+    "does after the wait is done once: a crash or a lost answer there is a question to a person"
+)
 CHANGED = (
     "the description that a waiting run started with stays outside text for the taint gate when "
     "its MCP server changes or removes that tool"
@@ -768,7 +772,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "unclear-any-error-is-ordinary",
         UNCLEAR,
         TOOLS,
-        "    if not t.side_effect or isinstance(exc, OutcomeUnknown):\n",
+        "    if not t.side_effect:\n",
         "    if True:\n",
         "an error that proves nothing is handed to the model, which does the side effect again",
     ),
@@ -792,7 +796,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "unclear-later-attempt-settles-the-first",
         UNCLEAR,
         TOOLS,
-        "    if side_effect and not unknown and ctx.attempt > 1 and not final:",
+        "    if side_effect and not unknown and ctx.attempt > 1 and not final and not ctx._nothing_yet:",
         "    if False:",
         "a retry that could not connect says that the first attempt did nothing",
     ),
@@ -866,17 +870,66 @@ MUTANTS: tuple[Mutant, ...] = (
         "waits-whatever-the-tool-had-done",
         NOT_AGAIN,
         TOOLS,
-        "        if all(tool.runs_again for tool in tools[:-1]):\n",
+        "        if held_by is None:\n",
         "        if True:\n",
-        "charge, then ask an agent that waits: each look at the run charges again",
+        "charge, then ask an agent that waits: the card is charged again after the person's yes",
     ),
     Mutant(
         "waits-by-the-word-of-the-first-tool",
         NOT_AGAIN,
         TOOLS,
-        "        if all(tool.runs_again for tool in tools[:-1]):\n",
-        "        if len(tools) == 1 or tools[0].runs_again:\n",
+        "        held_by = _may_not_start_again(tools[:-1])\n",
+        "        held_by = _may_not_start_again(tools[:1] if len(tools) > 1 else [])\n",
         "a tool that may run twice calls one that may not, and that one charges again",
+    ),
+    Mutant(
+        "waits-for-one-that-had-acted-behind-one-that-acts-last",
+        NOT_AGAIN,
+        TOOLS,
+        "    if tools and tools[0].did_nothing:\n",
+        "    if False:\n",
+        "it charged under its key and asked; a refusal after the wait then says that nothing was done",
+    ),
+    Mutant(
+        "started-again-over-one-that-may-not-be",
+        NOT_AGAIN,
+        AGENT,
+        "                    if outcome.asks:\n",
+        "                    if False:\n",
+        "an idempotent tool has three tries, and the one it calls charges in each of them",
+    ),
+    # ... and what it does then is a start like any other.
+    Mutant(
+        "after-a-wait-no-start-is-logged",
+        AFTER_A_WAIT,
+        AGENT,
+        "        return not isinstance(self.toolbox.get(call.name), AgentTool)\n",
+        "        return False\n",
+        "the log still says that the call waits, so each arun charges the card once more",
+    ),
+    Mutant(
+        "after-a-wait-a-key-has-no-age",
+        AFTER_A_WAIT,
+        AGENT,
+        "                if not ctx._nothing_yet and self._key_too_old(\n",
+        "                if wait is None and self._key_too_old(\n",
+        "the person answers a day later, and the bank has forgotten the key by then",
+    ),
+    Mutant(
+        "after-an-old-wait-every-tool-starts",
+        AFTER_A_WAIT,
+        AGENT,
+        "                if again and not (tool.idempotent or tool.acts_last):\n",
+        "                if False:\n",
+        "a run that waited under an older version charges again after the upgrade",
+    ),
+    Mutant(
+        "after-a-wait-a-cut-off-start-is-forgotten",
+        AFTER_A_WAIT,
+        AGENT,
+        "        waited = 0 < starts == len(self.state.waited_starts.get(call.id, ()))\n",
+        "        waited = 0 < starts\n",
+        "the answer to the charge is lost, the next start is declined, and the model pays again",
     ),
     Mutant(
         "acted-before-redirects-are-not-seen",
@@ -4667,8 +4720,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "reserved-nobody-looks-at-the-others",
         RESERVED,
         AGENT,
-        "            if halted() or self._past_share(run.state, most) is not None:\n",
-        "            if self._past_share(run.state, most) is not None:\n",
+        "            if halted() or (not waited and self._past_share(run.state, most) is not None):\n",
+        "            if not waited and self._past_share(run.state, most) is not None:\n",
         "calls side by side set their most aside and never see that the budget is spoken for",
     ),
     Mutant(

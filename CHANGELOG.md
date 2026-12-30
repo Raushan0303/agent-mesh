@@ -57,6 +57,15 @@ change is listed under "Unreleased".
 - **A tool that acts and then asks an agent is not started again when that agent waits for a person**, unless
   it is `idempotent` or `acts_last`: the outcome is unknown, and the run asks. Before, each look at the
   waiting run started it from the top, and a card was charged four times for one approval.
+- **What such a tool does after the wait is done once.** Its second start is in the log now (`tool_started`,
+  and `ToolContext.attempt` counts it). Before, a crash or a lost answer after the person's yes was read as "it
+  still waits", so the next `arun` charged the card again; and a run whose agent had ended without an
+  answer could wait for it for good. The age of the key counts too. A look at a run whose agent still waits
+  for a person starts nothing any more.
+  In a trace the start before the wait has a span of its own, with `meshloop.tool.waited` and no error.
+- An `idempotent` tool is not started again by itself when it failed in another tool that it had called, and
+  that one may not run twice: a person is asked.
+- A decorator that fails by itself speaks for the tool that it is around.
 - A refusal of a request that the SDK of OpenAI or Anthropic had sent before (they retry twice unless told not to)
   is no proof: the first one may have been done.
 - THREAT_MODEL.md says what an error of a trusted tool vouches for, and that a run's fingerprint leaves
