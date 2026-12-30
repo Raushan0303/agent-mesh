@@ -1749,7 +1749,7 @@
   },
   "scan-takes-only-the-first-run": {
     "result": "killed",
-    "fingerprint": "532866f703f3c177"
+    "fingerprint": "371a0ec4e2a9af52"
   },
   "search-end-a-backslash-hides-the-end": {
     "result": "killed",

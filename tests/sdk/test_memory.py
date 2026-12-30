@@ -1775,7 +1775,7 @@ async def test_cancel_set_while_the_recall_runs_stops_the_run_at_once():
 
 
 @pytest.mark.parametrize("debug", [False, True])
-def test_a_thread_may_set_the_cancel_while_the_recall_runs(debug):
+async def test_a_thread_may_set_the_cancel_while_the_recall_runs(debug):
     """asyncio.Event is for one thread: a run that waited for it was not woken by a thread that set it, and in asyncio's debug mode ``set()`` raised there. So the run only looks at it."""
     raised: list[BaseException] = []
 
@@ -1800,7 +1800,7 @@ def test_a_thread_may_set_the_cancel_while_the_recall_runs(debug):
     runs = threading.Thread(target=lambda: ended.append(asyncio.run(stopped(), debug=debug)))
     runs.daemon = True  # a run that hangs does not hang the tests
     runs.start()
-    runs.join(3 * TIMEOUT_S)
+    await asyncio.to_thread(runs.join, 3 * TIMEOUT_S)
     assert ended == [StopReason.CANCELLED] and raised == []
 
 

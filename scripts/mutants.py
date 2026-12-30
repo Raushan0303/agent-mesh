@@ -3842,8 +3842,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "scan-takes-only-the-first-run",
         SCAN,
         RECOVERY,
-        "    run_ids = await _unfinished(journal)()\n",
-        "    run_ids = await _unfinished(journal)(1)\n",
+        "    mine = sorted(calls.keys() - parents.keys() - (waiting - answered))\n",
+        "    mine = sorted(calls.keys() - parents.keys() - (waiting - answered))[:1]\n",
         "the open runs after the first are never continued",
     ),
     Mutant(
